@@ -29,6 +29,7 @@ function buildMac(test = false) {
 			(f) => f.endsWith('.blood') && !['package.blood', 'main.blood'].includes(f)
 		))
 			cpSync(join(dir, file), join(stage, file));
+		bloodIn(stage, 'pkg', 'fetch');
 		if (test) for (const action of ['test', 'check', 'lint']) bloodIn(stage, action, '--frozen');
 		bloodIn(stage, 'build', '--frozen', '-o', join(dir, 'tuneiform-mac'));
 	} finally {
@@ -48,7 +49,10 @@ function build() {
 			))
 	) {
 		if (mac) buildMac();
-		else blood('build', '--frozen', '-o', binary);
+		else {
+			blood('pkg', 'fetch');
+			blood('build', '--frozen', '-o', binary);
+		}
 	}
 }
 
@@ -103,6 +107,7 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'])
 process.on('exit', () => server?.kill());
 try {
 	if (process.argv.includes('--test')) {
+		blood('pkg', 'fetch');
 		blood('test', '--frozen');
 		blood('check', '--frozen');
 		blood('lint', '--frozen');
