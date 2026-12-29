@@ -46,7 +46,7 @@ feed.onmessage = ({ data }) => {
 
 ## Commands
 
-Send JSON to `POST /api/v1/command`. Browsers must use the same origin. Native clients also supply `Origin` matching the loopback server. Requests require `Content-Type: application/json` and `X-Tuneiform: 1`. The [command definitions](../terminal/commands.blood) defines the body. Use a card's current ID and version for task-specific commands.
+Send JSON to `POST /api/v1/command`. Browsers must use the same origin. Native clients also supply `Origin` matching the loopback server. Requests require `Content-Type: application/json` and `X-Tuneiform: 1`. See the [command definitions](../terminal/commands.blood) for each request body. Use a card's current ID and version for task-specific commands.
 
 ```js
 const origin = 'http://127.0.0.1:7402';

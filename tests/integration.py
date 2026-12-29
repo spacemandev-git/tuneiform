@@ -1,5 +1,6 @@
 """Black-box native runtime test. Only synthetic loopback data, no T3 account."""
 import base64
+from contextlib import closing
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -262,6 +263,7 @@ def test_agent(task_id):
         assert next(t for t in api()["cards"] if t["id"] == task_id)["inbox"] == "Snoozed"
     finally:
         child.stdin.close()
+        child.stdout.close()
         child.wait(timeout=6)
 
 
@@ -291,7 +293,7 @@ with tempfile.TemporaryDirectory() as temp:
             finally:
                 process.terminate()
                 process.wait(timeout=8)
-        with sqlite3.connect(Path(temp) / "board.sqlite") as db:
+        with closing(sqlite3.connect(Path(temp) / "board.sqlite")) as db:
             assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         print("Passed restart, SQLite integrity and disconnect")
     finally:
