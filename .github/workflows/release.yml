@@ -74,7 +74,19 @@ jobs:
       - name: Install pinned Blood compiler and verify its checksum
         run: ${{ env.PYTHON }} scripts/install-blood.py
       - name: Compile, test, archive and run the extracted application
+        env:
+          # Debian's x64 linker otherwise requires GLIBC_ABI_DT_RELR (glibc 2.36).
+          BLOOD_NO_RELR: '1'
         run: ${{ env.PYTHON }} scripts/build.py --package
+      - name: Verify the Linux glibc requirement
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          readelf --version-info terminal/tuneiform > "$RUNNER_TEMP/symbols"
+          if grep -q GLIBC_ABI_DT_RELR "$RUNNER_TEMP/symbols"; then exit 1; fi
+          newest=$(grep -Eo 'GLIBC_[0-9.]+' "$RUNNER_TEMP/symbols" | sort -Vu | tail -1)
+          test -n "$newest"
+          printf '%s\n' "$newest" GLIBC_2.34 | sort -V -C
       - name: Exercise OAuth, discovery, swarm scheduling and board tools
         run: ${{ env.PYTHON }} tests/integration.py
       - name: Exercise keyboard input and terminal restoration
