@@ -70,17 +70,11 @@ priv fn check_demo(base: str) -> u8 needs { http.Client, std.sys.Stdio } {
     0
 }
 
-priv layer Frontend: ClientWindow needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Process, http.Client } {
-    fn open(base: str, check: bool) -> u8 {
-        if check { return check_demo(base) }
-        run(base)
-        0
-    }
-}
-
 pub fn main() -> u8 {
     provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Host, http.DnsLookup,
-        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), Frontend } {
-        launch()
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        launch { base, check =>
+            if check { check_demo(base) } else { run(base); 0 }
+        }
     }
 }

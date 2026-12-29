@@ -108,3 +108,32 @@ test "responses preserve multiple selections" {
     let payload = answer_data(c, ["CSV, PDF"])
     assert payload.contains("[\"CSV\",\"PDF\"]")
 }
+
+test "dispatch requires a current, writable and healthy T3 environment" {
+    let e = Engine { demo: false, port: 7400 }
+    e.data.connection = "connected"
+    e.data.slots = 1
+    e.data.hosts.push(Node {
+        id: "west", name: "West", status: "live", model: "", error: "", cpu: 30, cores: 4,
+        memory: 30, ram: 16, free: 120, history: [], slots: 1, at: 1000
+    })
+    e.data.projects.push(Project { name: "west:p", title: "P", machine: "west", target: true })
+    for i in 0..3 {
+        let item = work_item("$i", "P", 1000 + i, "west:p", "Task $i")
+        item.target = "west:p"
+        item.urgent = i == 2
+        e.ledger.tasks.push(move item)
+    }
+    assert candidate(e, 2000) == .Some(2)
+    e.ledger.tasks[2].reserved = true
+    assert candidate(e, 2000) == .Some(0)
+    assert candidate(e, 31001).is_none()
+    e.data.hosts[0].readonly = true
+    assert candidate(e, 2000).is_none()
+    e.data.hosts[0].readonly = false
+    e.data.hosts[0].pressure = "severe"
+    assert candidate(e, 2000).is_none()
+    e.data.hosts[0].pressure = ""
+    e.ledger.enabled = false
+    assert candidate(e, 2000).is_none()
+}

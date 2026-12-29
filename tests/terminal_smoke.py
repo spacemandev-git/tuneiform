@@ -22,7 +22,7 @@ def free_port():
         return sock.getsockname()[1]
 
 
-def smoke(demo):
+def smoke(demo, interrupt=False):
     port = free_port()
 
     def snapshot():
@@ -63,6 +63,17 @@ def smoke(demo):
             assert b"TUNEIFORM" in frame
             model = snapshot()
             assert model["demo"] == demo
+            if interrupt:
+                proc.kill()
+                proc.wait(timeout=5)
+                end = time.monotonic() + 5
+                while time.monotonic() < end:
+                    time.sleep(0.05)
+                    try:
+                        snapshot()
+                    except OSError:
+                        return
+                raise AssertionError("An orphaned scheduler kept running after its owner exited")
             if demo:
                 assert model["hosts"] and model["cards"]
                 assert b"Waiting" in frame and b"Running" in frame
@@ -134,3 +145,5 @@ if __name__ == "__main__":
     for sample in (True, False):
         smoke(sample)
         print("Passed", "isolated demo" if sample else "empty workspace")
+    smoke(False, interrupt=True)
+    print("Passed scheduler shutdown after forced exit")

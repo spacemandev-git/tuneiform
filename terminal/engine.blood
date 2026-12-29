@@ -1,9 +1,5 @@
 namespace tuneiform
 
-priv service ClientWindow {
-    fn open(base: str, check: bool) -> u8
-}
-
 priv fn bytes_of(text: str) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(text.len())
     b.push_str(text)
@@ -71,8 +67,22 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     json_reply(404, "{}")
 }
 
-priv fn serve(port: u16, demo: bool) -> u8
-needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+// A just-terminated listener can still be draining kernel requests on Linux.
+priv fn bind_local(port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..10 {
+        if (try http.listen_on(http.LOOPBACK, port)) is .Ok(fd) { return move fd }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+    }
+    http.listen_on(http.LOOPBACK, port)?
+}
+
+priv fn serve(port: u16, demo: bool, owner: u64) -> u8
+needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let .Ok(listener) = try bind_local(port) else {
+        std.sys.Stdio.eprintln("Could not listen on 127.0.0.1:$port. Check PORT.")
+        return 1
+    }
+    defer { let _ = try std.sys.Net.close(move listener) }
     let e = Engine { demo, port }
     if demo { e.data = demo_snapshot(clock_ms()) }
     else {
@@ -106,20 +116,22 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
     let store = std.sync.Mutex.new<Engine>(move e)
     defer { let _ = store.into_inner() }
     provide { Backend(store) } {
-        let result: Option<()> = try http.serve_with(port, http.ServeOptions { tick_ms: .Some(50) }, { _now =>
+        let result: Option<()> = try http.serve_on(listener, http.ServeOptions { tick_ms: .Some(50) }, { _now =>
+            // Signal zero only checks existence. Explicit --server runs have no owner.
+            if owner != 0 && (try std.sys.Process.kill(owner, 0)).is_err() { return http.TickAction.Stop }
             Worker.tick()
             http.TickAction.Continue
         })
         if result.is_none() {
-            std.sys.Stdio.eprintln("Could not listen on 127.0.0.1:$port. Check PORT.")
+            std.sys.Stdio.eprintln("Tuneiform server stopped unexpectedly on port $port.")
             return 1
         }
     }
     0
 }
 
-priv fn launch() -> u8
-needs { ClientWindow, http.Client, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs,
+priv fn launch(open: |str, bool| -> u8) -> u8
+needs { http.Client, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs,
     std.sys.Random, std.sys.Net, std.sys.Poll } {
     let args = std.os.args()
     if args.contains("--version") { out("Tuneiform 0.1.0"); return 0 }
@@ -131,7 +143,16 @@ needs { ClientWindow, http.Client, std.sys.Env, std.sys.Stdio, std.sys.Process, 
     if port == 0 || port > 65535 { std.sys.Stdio.eprintln("Invalid PORT"); return 1 }
     let base = "http://127.0.0.1:$port"
     if args.contains("--mcp") { return agent(base) }
-    if args.contains("--server") { return serve(port.to_u16(), demo) }
+    if args.contains("--server") {
+        let owner: u64 = 0
+        for arg in args {
+            if arg.starts_with("--owner=") {
+                owner = std.num.parse_u64(arg[8..arg.len()]) ?? 0
+                if owner == 0 { return 1 }
+            }
+        }
+        return serve(port.to_u16(), demo, owner)
+    }
     for arg in args {
         if arg != "--demo" && arg != "--check" && !arg.starts_with("-psn_") {
             std.sys.Stdio.eprintln("Unknown argument. See --help.")
@@ -140,11 +161,12 @@ needs { ClientWindow, http.Client, std.sys.Env, std.sys.Stdio, std.sys.Process, 
     }
     if load_board(base) is .Some(data) {
         if data.demo != demo { std.sys.Stdio.eprintln("PORT is in use by another mode."); return 1 }
-        return ClientWindow.open(base, check)
+        return open(base, check)
     }
     let .Ok(path) = try std.sys.Process.self_path() else { return 1 }
     let cmd = std.sys.command(path)
     cmd.args.push("--server")
+    cmd.args.push("--owner=${std.sys.Process.pid()}")
     if demo { cmd.args.push("--demo") }
     let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true
@@ -154,7 +176,7 @@ needs { ClientWindow, http.Client, std.sys.Env, std.sys.Stdio, std.sys.Process, 
         std.sys.Clock.sleep(std.time.Duration { ns: 40_000_000 })
         if load_board(base) is .Some(data) {
             if data.demo != demo { return 1 }
-            return ClientWindow.open(base, check)
+            return open(base, check)
         }
     }
     std.sys.Stdio.eprintln("Could not reach Tuneiform on $base")
