@@ -176,6 +176,9 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
         t.brief = t.title.clone()
         if t.kind == "thread" { t.threadId = t.id.clone(); t.attachments = true }
         if t.id == "t3:forge-01:run-1-0" { t.title = "Project orchestrator · Atlas"; t.orchestrator = true }
+        if t.id == "t3:forge-01:run-1-2" { t.parent = "t3:forge-01:run-1-0" }
+        if t.id == "t3:nova:run-2-1" { t.parent = "t3:studio:run-0-0" }
+        if t.id == "t3:edge-02:run-3-0" { t.parent = "t3:studio:run-0-1" }
         if t.id == "t3:studio:run-0-1" {
             t.brief = "Set a default retention period for full run logs. Keep the history useful for debugging, and check storage costs before changing the policy."
             t.log.push(Note { id: "1", project: "Orbit", label: "Agent", text: "I checked the last month of runs. Most reports arrive within two days. The longest investigation took six days." })
@@ -188,5 +191,6 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
             t.log.push(Note { id: "1", project: t.group.clone(), label: "Agent", text: "The implementation is ready for verification. I’m running the project tests and checking for regressions." })
         }
     }
+    link_children(mut s)
     s
 }

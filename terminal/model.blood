@@ -27,7 +27,9 @@ priv struct Card {
     reply: bool = false, dispatch: bool = false, questions: Vec<Question> = [],
     target: str = "", touched: u64 = 0, threadId: str = "", requestId: str = "", status: str = "",
     brief: str = "", log: Vec<Note> = [], reserved: bool = false, created: u64 = 0,
-    orchestrated: bool = false, orchestrator: bool = false, runId: str = "", attachments: bool = false
+    orchestrated: bool = false, orchestrator: bool = false, runId: str = "", attachments: bool = false,
+    parentTitle: str = "", forked: bool = false, children: u64 = 0, activeChildren: u64 = 0,
+    pendingChildren: bool = false, covered: bool = false
 }
 
 @derive(std.Json)
@@ -51,10 +53,14 @@ priv struct Mark { type: str, id: str, version: str, action: str }
 priv enum Page { Board, Inbox, Fleet, Services, Workspace }
 
 @derive(Copy, Eq)
+priv enum Scope { All, Agents, Tasks }
+
+@derive(Copy, Eq)
 priv enum Editing { None, Search, Decision, Guide, Connect, Disconnect, Destination, Title, Brief, Dispatch, Reply, Answer, Update, Message, Attach }
 
 priv struct View {
     page: Page = .Board,
+    scope: Scope = .All,
     cursor: u64 = 0,
     project: str = "",
     orchestrate: bool = true,
@@ -84,6 +90,17 @@ priv struct View {
 
 priv fn lanes() -> Vec<str> { ["Queued", "Running", "Waiting", "Review", "Done"] }
 
+priv fn scope_name(scope: Scope) -> str {
+    match scope { .All => "All work", .Agents => "Subagents", .Tasks => "Tasks" }
+}
+
+priv fn subagent(c: Card) -> bool { c.kind == "thread" && !c.parent.is_empty() && !c.forked }
+
+priv fn card_role(c: Card) -> str {
+    if c.kind != "thread" { "Task" } else if c.orchestrator { "Orchestrator" }
+    else if subagent(c) { "Subagent" } else if c.forked { "Fork" } else { "Agent" }
+}
+
 priv fn loading_fleet(s: Snapshot) -> bool {
     s.connection == "connecting" || (s.connection == "connected" && s.hosts.is_empty())
 }
@@ -98,7 +115,7 @@ priv fn connection_label(s: Snapshot, offline: bool) -> str {
 
 priv fn matches(c: Card, v: View) -> bool {
     if !v.project.is_empty() && c.project != v.project { return false }
-    v.query.is_empty() || std.text.lower("${c.title} ${c.agent} ${c.host} ${c.group} ${c.detail}").contains(v.query)
+    v.query.is_empty() || std.text.lower("${c.title} ${c.agent} ${c.host} ${c.group} ${c.detail} ${c.parentTitle} ${card_role(c)}").contains(v.query)
 }
 
 priv fn visible(s: Snapshot, v: View) -> Vec<u64> {
@@ -121,7 +138,9 @@ priv fn visible(s: Snapshot, v: View) -> Vec<u64> {
             if name == "Done" && !v.done { continue }
             for i in 0..s.cards.len() {
                 let c = s.cards[i]
-                if c.lane == name && matches(c, v) { rows.push(i) }
+                if c.lane != name || c.covered { continue }
+                if (v.scope == .Agents && !subagent(c)) || (v.scope == .Tasks && c.kind == "thread") { continue }
+                if matches(c, v) { rows.push(i) }
             }
         }
     }

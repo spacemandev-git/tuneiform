@@ -21,6 +21,9 @@ Start with `overview`. Use each host ID as a machine and each card ID as a work 
 | `project` | Project key matching `projects[].name`. Use `group` as a display label. |
 | `kind` | `thread`, `local` or `external` |
 | `parent` | Parent card ID for a child thread, including its environment |
+| `parentTitle` · `forked` | Label for the parent and whether this relationship is a fork. A thread with a parent that is not a fork is a subagent. |
+| `children` · `activeChildren` | Total visible subagents and those still working or waiting |
+| `covered` | The board shows the linked direct task as the work card. Keep the T3 row for thread actions and relationships. |
 | `linked` | T3 thread card ID for a dispatched local task |
 | `lane` | Queued, Running, Waiting, Review or Done |
 | `inbox` | Open, Snoozed, Handled or an empty string. `reason` explains why an item needs attention. |

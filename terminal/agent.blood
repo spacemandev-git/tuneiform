@@ -9,7 +9,7 @@ priv fn tool_catalog() -> str {
     let catalog = [
         r#"{"name":"tasks_list","description":"List local Tuneiform tasks and stages.","inputSchema":{"type":"object","properties":{"project":{"type":"string"}}}}"#,
         r#"{"name":"task_show","description":"Read a task, history, instructions and decisions before work or handoff.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}"#,
-        r#"{"name":"task_update","description":"Report progress, ask the operator, flag a blocker or request review. Only operators decide and close work.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"kind":{"enum":["progress","ask","blocked","review"],"type":"string"},"text":{"type":"string"}},"required":["id","kind","text"]}}"#
+        r#"{"name":"task_update","description":"Move a task through the board. Report progress, ask the operator, flag a blocker, request review or mark verified work done. Include evidence for completion.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"kind":{"enum":["progress","ask","blocked","review","done"],"type":"string"},"text":{"type":"string"}},"required":["id","kind","text"]}}"#
     ]
     "{\"tools\":[${catalog[0]},${catalog[1]},${catalog[2]}]}"
 }
@@ -42,8 +42,8 @@ priv fn board_tool(base: str, params: std.json.Value) -> str needs { http.Client
         if name == "task_update" {
             let kind = str_field(args, "kind")
             let state = if kind == "review" { "review" } else if kind == "ask" || kind == "blocked" { "waiting" }
-                else if kind == "progress" { "doing" } else { "" }
-            if state.is_empty() { return tool_result("Only the operator closes work.", true) }
+                else if kind == "progress" { "doing" } else if kind == "done" { "done" } else { "" }
+            if state.is_empty() { return tool_result("Unknown task update.", true) }
             let text = str_field(args, "text")
             let ask = kind == "ask"
             let body = "{\"type\":\"update\",\"id\":${quote(t.id)},\"version\":${quote(t.version)},\"text\":${quote(text)},\"state\":\"$state\",\"agent\":true,\"asks\":$ask}"

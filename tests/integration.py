@@ -1,6 +1,7 @@
 """Black-box native runtime test. Only synthetic loopback data, no T3 account."""
 import base64
 from contextlib import closing
+from datetime import datetime, timezone
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -31,6 +32,7 @@ started = threading.Event()
 release = threading.Event()
 fail_read = threading.Event()
 board_fetched = threading.Event()
+child_phase = ""
 
 
 def hold(name):
@@ -163,6 +165,19 @@ class T3(BaseHTTPRequestHandler):
             if args.get("clientRequestId"):
                 return value(dict(threads=rows))
             assert args["allProjects"] and args["includeSubagents"]
+            if child_phase and not east and not args["cursor"]:
+                thread.update(status="completed" if child_phase == "completed" else "waiting",
+                              blockedOnThreadWait=child_phase != "completed")
+                child = dict(thread, threadId="dynamic", title="Delegate", readOnly=True,
+                             relationshipToParent="subagent", parentThreadId="a",
+                             updatedAt=datetime.now(timezone.utc).isoformat(), status=child_phase,
+                             settled=child_phase == "completed", blockedOnThreadWait=False)
+                if child_phase == "pending":
+                    thread["pendingBackgroundTasks"] = [
+                        dict(kind="subagent", taskId="bg", childThreadId="dynamic", description="Delegate")
+                    ]
+                elif child["settled"] == args["settled"]:
+                    rows.append(child)
             if args["cursor"]:
                 return value(dict(threads=[dict(thread, threadId="b", parentThreadId="a", readOnly=True, status="completed")]))
             if east and not answered:
@@ -324,6 +339,33 @@ def orchestrate(title, machine):
                    target=f"t3:{machine}:p", orchestrate=True)["id"]
 
 
+def test_child_cards():
+    global child_phase
+    def lookup(s, key):
+        return next((c for c in s["cards"] if c["id"] == key), {})
+    for phase, lane in [("pending", "Running"), ("running", "Running"),
+                        ("waiting", "Waiting"), ("completed", "Done")]:
+        child_phase = phase
+        # A send requests an immediate fresh scan in the fake T3 environment.
+        source = lookup(api(), "t3:west:a")
+        receipt = command(type="message", text="Next test phase", **ref(source))
+        history(source, ticket=receipt["ticket"])
+        def observed(s):
+            child = lookup(s, "t3:west:dynamic")
+            if not child or child["lane"] != lane or (phase == "running" and not child["agent"]):
+                return None
+            return s
+        s = wait_for(observed)
+        child = lookup(s, "t3:west:dynamic")
+        parent = lookup(s, "t3:west:a")
+        assert child["parent"] == parent["id"] and child["parentTitle"] == "Synthetic"
+        assert len([c for c in s["cards"] if c["id"] == child["id"]]) == 1
+        assert parent["lane"] == ("Done" if phase == "completed" else "Running")
+        assert parent["activeChildren"] == (0 if phase == "completed" else 1)
+    child_phase = ""
+    print("Passed stable subagent card from delegation through blocking and settled completion")
+
+
 def test_orchestrators():
     for run in runs.values():
         run["status"] = "completed"
@@ -388,6 +430,7 @@ def test_board():
     wait_for(lambda data: data["connection"] == "connected" and data["slots"] == 6)
     print("Passed retaining the last board through an MCP error and automatic recovery")
     test_conversations(api())
+    test_child_cards()
     imported = next(t for t in s["cards"] if t["id"] == "abc")
     assert [m["text"] for m in history(imported)["items"]] == ["Which format?", "Export logs"]
     command(type="reply", **ref(imported), text="OK")
@@ -426,6 +469,7 @@ def test_board():
     s = api()
     assert card(s, "Job 0")["lane"] == "Waiting"
     assert card(s, "Priority")["link"].startswith("https://")
+    assert next(c for c in s["cards"] if c["id"] == card(s, "Priority")["linked"])["covered"]
     history(card(s, "Priority"))
     assert [a for n, a in calls if n == "t3_thread_read"][-1]["threadId"] == card(s, "Priority")["threadId"]
     assert history(card(s, "Priority"), view="board")["items"][-1]["text"] == "First"
@@ -447,6 +491,11 @@ def test_agent(task_id):
     try:
         rpc("initialize", protocolVersion="2025-06-18")
         assert len(rpc("tools/list")["tools"]) == 3
+        done_id = command(type="create", title="Agent handoff", project="Board", brief="Verify")["id"]
+        for kind, lane in [("progress", "Running"), ("blocked", "Waiting"), ("progress", "Running"),
+                           ("review", "Review"), ("done", "Done")]:
+            r = rpc("tools/call", name="task_update", arguments=dict(id=done_id, kind=kind, text="Tests passed"))
+            assert not r["isError"] and next(t for t in api()["cards"] if t["id"] == done_id)["lane"] == lane
         assert "Use the shared API" in str(rpc("tools/call", name="task_show", arguments={"id": task_id}))
         for kind in ("ask", "done"):
             r = rpc("tools/call", name="task_update", arguments=dict(id=task_id, kind=kind, text="Ready?"))

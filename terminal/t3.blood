@@ -116,7 +116,7 @@ priv fn reconcile(mut e: Engine, now: u64) needs { std.sys.Fs } {
             // Only the matching run can advance an orchestrated task. Earlier
             // delegated tasks also report independently through task_update.
             if t.orchestrated && (t.runId.is_empty() || t.runId != row.runId) { break }
-            if row.status == "completed" {
+            if row.status == "completed" && row.lane != "Running" {
                 record(mut t, "review", "T3 finished. Review the linked thread.", "T3", now)
                 changed = true
             } else if row.status == "failed" || row.status == "cancelled" || row.status == "interrupted" || row.status == "rolled_back" {

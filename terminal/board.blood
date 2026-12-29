@@ -118,6 +118,25 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
         if dispatchable(t) { s.queued += 1 }
         s.cards.push(t.clone())
     }
+    // A direct launch is one unit of work. Keep the source thread addressable
+    // for the reader and use the original task's stable ID on the board.
+    let threads: Map<str, u64> = Map.new()
+    for i in 0..s.cards.len() {
+        if s.cards[i].kind == "thread" { threads.insert(s.cards[i].id.clone(), i) }
+    }
+    for i in 0..s.cards.len() {
+        if s.cards[i].kind != "local" || s.cards[i].orchestrated || s.cards[i].linked.is_empty() { continue }
+        let .Some(source) = threads.get_cloned(s.cards[i].linked) else { continue }
+        if subagent(s.cards[source]) || s.cards[source].orchestrator { continue }
+        let agent = s.cards[source].agent.clone()
+        let kids = s.cards[source].children
+        let active = s.cards[source].activeChildren
+        s.cards[source].covered = true
+        s.cards[i].children = kids
+        s.cards[i].activeChildren = active
+        if !agent.is_empty() { s.cards[i].agent = agent }
+        if s.cards[i].lane == "Running" && s.cards[source].lane == "Waiting" { s.cards[i].lane = "Waiting" }
+    }
     for t in mut s.cards {
         if now >= t.touched { t.age = (now - t.touched) / 60000 }
         t.dispatch = dispatchable(t) && target_of(e.data, t.target).is_some()
@@ -148,7 +167,7 @@ priv fn instruction(board: Ledger, t: Card) -> str {
     for d in board.decisions {
         if d.project.is_empty() || d.project == t.project { note.push("\n- ${d.text}") }
     }
-    note.push("\n\nUse the task board as the record of work. Read task_show before starting and before handoff. Use task_update for progress, questions, blockers and review. Only the operator decides and closes work. If board tools are unavailable, ask questions in T3 and submit a final report for review.")
+    note.push("\n\nUse the task board as the record of work. Read task_show before starting and before handoff. Move this card using task_update with progress while working, ask for an operator decision, blocked for dependencies, review for a handoff, or done for verified completion. Include verification and any remaining risks. Only the operator decides or drops work. If board tools are unavailable, ask questions in T3 and submit a final report for review.")
     note
 }
 
@@ -240,8 +259,8 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
                 let agent = bool_field(cmd, "agent")
                 let stages: Vec<str> = ["open", "doing", "waiting", "review", "done", "dropped"]
                 if !stages.contains(status) ||
-                    (agent && (status == "open" || stage(status) == "Done" || t.lane == "Done")) {
-                    return error_reply("Only the operator may close work.")
+                    (agent && (status == "open" || status == "dropped" || t.lane == "Done" || t.reason == "Question")) {
+                    return error_reply("The operator must resolve questions, reopen or drop work.")
                 }
                 record(mut b.tasks[i], status, text, if agent { "agent" } else { "operator" }, now, status == "waiting" && bool_field(cmd, "asks"))
             } else if kind == "reply" {

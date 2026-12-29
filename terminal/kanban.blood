@@ -75,7 +75,11 @@ priv fn task_tile(mut g: terminal.Grid, c: Card, x: u64, y: u64, w: u64, selecte
     else if !c.reason.is_empty() { label(mut g, x + 2, y + 1, w - 3, c.reason, edge) }
     let agent = if !c.agent.is_empty() { " · ${c.agent}" } else { "" }
     let host = if !c.host.is_empty() { " @ ${c.host}" } else { "" }
-    label(mut g, x + 2, y + 2, w - 9, "${c.group}$agent$host", if selected { blue() } else { muted() })
+    let info = if subagent(c) { "Subagent · ${c.group}$agent" }
+        else if c.children > 0 { "${c.group} · ${c.activeChildren}/${c.children} subagents active" }
+        else if c.kind != "thread" && c.agent.is_empty() { "${c.group} · Task" }
+        else { "${c.group}$agent$host" }
+    label(mut g, x + 2, y + 2, w - 9, info, if selected || subagent(c) { blue() } else { muted() })
     label(mut g, x + w - 6, y + 2, 5, age(c.age), muted())
 }
 

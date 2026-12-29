@@ -40,12 +40,14 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
     label(mut g, x + 1, 0, w - x - 19, "$name  /  ${t.group}", blue(), true)
     label(mut g, w - 16, 0, 16, "● ${connection_label(s, offline)}", mint())
     label(mut g, 2, 1, w - 4, t.title, ink(), true)
-    label(mut g, 2, 2, w - 4, "${target.lane}   ${target.agent}   ${target.host}   ${target.branch}   ${target.reason}", tone(target.lane))
+    let family = if target.parentTitle.is_empty() { "" } else { "   ↳   ${target.parentTitle}" }
+    label(mut g, 2, 2, w - 4, "${card_role(target)}    ${target.lane}   ${target.agent}   ${target.host}$family   ${target.branch}   ${target.reason}", tone(target.lane))
     x = 1
     action(mut g, mut hits, mut x, 3, 'c', "c Catch up", r.summary)
     if !target.questions.is_empty() { action(mut g, mut hits, mut x, 3, 'e', "e Answer", true) }
     else if target.reply { action(mut g, mut hits, mut x, 3, 'e', "e Reply", true) }
     if target.attachments && target.reply { action(mut g, mut hits, mut x, 3, 'p', "p Attach") }
+    if !t.parent.is_empty() { action(mut g, mut hits, mut x, 3, 'u', "u Parent") }
     if r.page.earlierPosition.is_some() { action(mut g, mut hits, mut x, 3, '[', "[ Older") }
     if !r.positions.is_empty() { action(mut g, mut hits, mut x, 3, ']', "] Newer") }
     if has_continuation(r) { action(mut g, mut hits, mut x, 3, '+', "+ More text") }

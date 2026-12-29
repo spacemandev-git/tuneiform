@@ -81,15 +81,23 @@ priv fn from_thread(mut s: Session, data: Snapshot, h: Node, raw: std.json.Value
     if t.link.is_empty() { t.link = "https://app.t3.codes/threads/${encoded(h.id)}/${encoded(id)}" }
     let parent = str_field(raw, "parentThreadId")
     let delegated = field(raw, "delegatedFrom")
-    if !parent.is_empty() { t.parent = "t3:${h.id}:$parent" }
-    else if !delegated.is_null() {
+    t.forked = str_field(raw, "relationshipToParent") == "fork"
+    if !str_field(delegated, "threadId").is_empty() {
         t.parent = "t3:${str_field(delegated, "environmentId")}:${str_field(delegated, "threadId")}"
+        t.parentTitle = str_field(delegated, "title")
+    } else if !parent.is_empty() { t.parent = "t3:${h.id}:$parent" }
+    t.pendingChildren = bool_field(raw, "blockedOnThreadWait")
+    for child in list_field(raw, "pendingBackgroundTasks") {
+        if str_field(child, "kind") == "subagent" { t.pendingChildren = true }
     }
     let locked = h.readonly || bool_field(raw, "readOnly")
     t.reply = !locked && s.tools.contains("t3_thread_send")
     t.attachments = t.reply && h.id == s.primary && s.tools.contains("t3_thread_send_attachments") &&
         s.tools.contains("t3_attachment_prepare_upload")
-    if bool_field(raw, "waitingForInput") || t.status == "waiting" {
+    if t.pendingChildren && !bool_field(raw, "waitingForInput") && (t.status == "waiting" || t.status == "completed" || t.status == "idle") {
+        t.lane = "Running"
+        t.detail = "Waiting for delegated work."
+    } else if bool_field(raw, "waitingForInput") || t.status == "waiting" {
         t.reply = false
         t.lane = "Waiting"
         t.detail = "Open T3 to resolve this request."
@@ -103,8 +111,86 @@ priv fn from_thread(mut s: Session, data: Snapshot, h: Node, raw: std.json.Value
         t.lane = "Review"
         t.reason = "Review"
     }
-    t.version = "$touched-${t.status}-${t.requestId}"
+    t.version = "$touched-${t.status}-${t.requestId}-${t.pendingChildren}"
     t
+}
+
+// A provider can finish and settle a child between two scans. Include a
+// bounded window of recent subagent results without walking the whole archive.
+priv fn completed_children(mut s: Session, mut data: Snapshot, h: Node, mut seen: Vec<str>, now: u64) needs { http.Client } {
+    let args = scoped(s, h.id, "\"allProjects\":true,\"archived\":false,\"includeSubagents\":true,\"settled\":true,\"cursor\":0,\"limit\":100")
+    let page = call_tool(mut s, "t3_thread_list", args)
+    for raw in list_field(page, "threads") {
+        let id = str_field(raw, "threadId")
+        if id.is_empty() || seen.contains(id) || !bool_field(raw, "settled") || !field(raw, "movedTo").is_null() ||
+            str_field(raw, "relationshipToParent") == "fork" || (str_field(raw, "parentThreadId").is_empty() &&
+            str_field(field(raw, "delegatedFrom"), "threadId").is_empty()) { continue }
+        let at = std.num.max(time_of(str_field(raw, "settledAt")), time_of(str_field(raw, "updatedAt")))
+        if now > at && now - at > 86_400_000 { continue }
+        let child = from_thread(mut s, data, h, raw)
+        if child.lane == "Running" || child.status == "queued" { continue }
+        if child.status == "idle" && child.lane == "Queued" { child.lane = "Done" }
+        seen.push(id.clone())
+        data.cards.push(move child)
+    }
+}
+
+// Link by environment and thread ID. A parent's own turn can end while
+// delegated work is still active, including on a different machine.
+priv fn link_children(mut data: Snapshot) {
+    let index: Map<str, u64> = Map.new()
+    for i in 0..data.cards.len() { index.insert(data.cards[i].id.clone(), i) }
+    for i in 0..data.cards.len() {
+        if !subagent(data.cards[i]) { continue }
+        let .Some(parent) = index.get_cloned(data.cards[i].parent) else { continue }
+        if parent == i { continue }
+        let name = data.cards[parent].title.clone()
+        data.cards[i].parentTitle = name
+        data.cards[parent].children += 1
+        let lane = data.cards[i].lane
+        if lane == "Running" || lane == "Queued" || lane == "Waiting" {
+            data.cards[parent].activeChildren += 1
+        }
+    }
+    for card in mut data.cards {
+        if (card.activeChildren > 0 || card.pendingChildren) && card.status == "completed" && card.lane == "Done" {
+            card.lane = "Running"
+            card.detail = "Waiting for delegated work."
+        }
+    }
+}
+
+priv fn pending_cards(mut data: Snapshot, host: Node, threads: Vec<std.json.Value>, mut seen: Vec<str>) {
+    for raw in threads {
+        let key = "t3:${host.id}:${str_field(raw, "threadId")}"
+        for task in list_field(raw, "pendingBackgroundTasks") {
+            if str_field(task, "kind") != "subagent" { continue }
+            let child = str_field(task, "childThreadId")
+            if child.is_empty() || child == str_field(raw, "threadId") { continue }
+            let id = "t3:${host.id}:$child"
+            if seen.contains(child) {
+                for row in mut data.cards {
+                    if row.id == id && row.parent.is_empty() { row.parent = key.clone() }
+                }
+                continue
+            }
+            let .Some(parent) = card_by_id(data, key) else { continue }
+            let title = str_field(task, "description")
+            if title.is_empty() { title = "Delegated task" }
+            let t = work_item(id, parent.group, parent.touched, parent.project, title)
+            t.kind = "thread"
+            t.threadId = child.clone()
+            t.parent = key.clone()
+            t.machine = host.id.clone()
+            t.host = host.name.clone()
+            t.lane = "Running"
+            t.status = "running"
+            t.reply = false
+            t.link = "https://app.t3.codes/threads/${encoded(host.id)}/${encoded(child)}"
+            seen.push(child.clone())
+            data.cards.push(move t)
+        }
+    }
 }
 
 priv fn machine_reading(raw: std.json.Value, label: str, id: str, previous: Snapshot, now: u64, locked: bool) -> Node {
@@ -194,6 +280,10 @@ priv fn inspect_host(mut s: Session, mut data: Snapshot, previous: Snapshot, raw
             if t.lane == "Running" || t.status == "queued" { active += 1 }
             data.cards.push(move t)
         }
+        let initial = seen.len()
+        pending_cards(mut data, h, threads, mut seen)
+        active += seen.len() - initial
+        if !include_settled { completed_children(mut s, mut data, h, mut seen, now) }
         // A run may settle before the next poll. Resolve its original request ID.
         for t in running {
             if t.machine != id || (t.lane != "Running" && !t.orchestrator) || t.threadId.is_empty() || seen.contains(t.threadId) { continue }
@@ -238,5 +328,6 @@ priv fn discover(mut s: Session, previous: Snapshot, settled: bool, running: Vec
         let raw = if str_field(item, "status") == "reachable" { call_tool(mut s, "t3_environment_read", args) } else { std.json.Value.Null }
         inspect_host(mut s, mut data, previous, raw, id, str_field(item, "label"), str_field(item, "access") == "read-only", settled, running, now)
     }
+    link_children(mut data)
     .Some(move data)
 }

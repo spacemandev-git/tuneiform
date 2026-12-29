@@ -229,6 +229,7 @@ priv fn submitted(mut v: View, message: str) {
     if v.message != "Saved" && v.message != "Opened in browser" { return }
     if v.editing == .Brief {
         v.query = ""
+        v.scope = .All
         turn(mut v, .Board)
     }
     finish_edit(mut v)

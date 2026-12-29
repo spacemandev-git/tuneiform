@@ -1,15 +1,15 @@
 namespace tuneiform
 
-priv fn ink() -> terminal.Color { terminal.rgb(230, 237, 247) }
-priv fn muted() -> terminal.Color { terminal.rgb(149, 164, 186) }
+priv fn ink() -> terminal.Color { terminal.rgb(238, 238, 241) }
+priv fn muted() -> terminal.Color { terminal.rgb(170, 170, 180) }
 priv fn mint() -> terminal.Color { terminal.rgb(100, 215, 185) }
 priv fn amber() -> terminal.Color { terminal.rgb(250, 191, 105) }
 priv fn lilac() -> terminal.Color { terminal.rgb(188, 163, 249) }
 priv fn blue() -> terminal.Color { terminal.rgb(97, 178, 255) }
-priv fn panel() -> terminal.Color { terminal.rgb(24, 32, 45) }
-priv fn focus() -> terminal.Color { terminal.rgb(29, 55, 84) }
-priv fn border() -> terminal.Color { terminal.rgb(59, 78, 102) }
-priv fn canvas() -> terminal.Color { terminal.rgb(14, 19, 28) }
+priv fn panel() -> terminal.Color { terminal.rgb(23, 23, 25) }
+priv fn focus() -> terminal.Color { terminal.rgb(42, 42, 48) }
+priv fn border() -> terminal.Color { terminal.rgb(59, 59, 64) }
+priv fn canvas() -> terminal.Color { terminal.rgb(8, 8, 9) }
 
 priv fn tone(lane: str) -> terminal.Color {
     if lane == "Waiting" { amber() } else if lane == "Running" { blue() }
@@ -124,7 +124,8 @@ priv fn lines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u
             let title: u64 = if w >= 74 { 31 } else { 14 }
             if w >= 74 { label(mut g, 15, y, 15, c.group, muted()) }
             let tail: u64 = if w >= 105 { 26 } else { 7 }
-            label(mut g, title, y, w - title - tail, c.title, ink())
+            let marker = if subagent(c) { "↳ Subagent  ·  " } else { "" }
+            label(mut g, title, y, w - title - tail, "$marker${c.title}", ink())
             if w >= 105 { label(mut g, w - tail + 1, y, 17, c.host, muted()) }
             label(mut g, w - 6, y, 5, age(c.age), muted())
         }
@@ -166,7 +167,7 @@ priv fn details(mut g: terminal.Grid, s: Snapshot, v: View, index: u64, top: u64
     } else {
         let c = s.cards[index]
         let owner = if c.agent.is_empty() { "Unassigned" } else { c.agent.clone() }
-        let child = if !c.parent.is_empty() { "  ↳ subagent" } else if !c.linked.is_empty() { "  ↗ linked" } else { "" }
+        let child = if subagent(c) { "  ↳ Subagent of ${c.parentTitle}" } else if !c.linked.is_empty() { "  ↗ linked" } else { "" }
         label(mut g, 2, top, w - 4, "${c.group}  /  ${c.title}", mint())
         label(mut g, 2, top + 1, w - 4, "${c.lane}   $owner$child   ${c.host}   ${c.branch}   ${c.reason}", muted())
         wrap(mut g, top + 2, bottom, c.detail)
@@ -227,7 +228,7 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
     let header = match v.page {
         .Workspace => "Workspace   /   $project    /    ${swarm_label(s)}",
         .Inbox => "${v.box} inbox    /    $project",
-        .Board => "$project    /    ${s.projects.len()} projects    /    ${swarm_label(s)}",
+        .Board => "$project    /    ${scope_name(v.scope)}    /    ${s.projects.len()} projects    /    ${swarm_label(s)}",
         .Fleet => "Fleet    /    ${v.minutes} min history",
         .Services => "Services    /    T3 MCP servers",
     }
@@ -260,7 +261,7 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
     let keys = match v.page {
         .Workspace => "y pause/resume swarm  d record decision  p project  g instructions  c connect  u disconnect",
         .Inbox => "Enter thread   e reply   x handle   z snooze   r reopen   a change inbox   p project",
-        .Board => "Enter thread   / search   p project   n new   t dispatch   e reply   v stage   m layout   a done",
+        .Board => "Enter thread   g work filter   / search   p project   n new   t dispatch   e reply   v stage   m layout   a done",
         .Fleet => "h history   Enter charts",
         .Services => "Enter details",
     }

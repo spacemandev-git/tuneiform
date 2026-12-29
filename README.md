@@ -26,13 +26,17 @@ These builds are unsigned and the macOS app is unnotarized. Compare the archive'
 3. Press **c** or click **Connect T3**, paste the URL and submit. Finish authorization in your browser if prompted.
 4. Press **f** to see linked environments. Use **b** for the board and **p** to cycle through projects, including projects without threads.
 
-A fresh workspace has no machines, projects or credentials. Tuneiform discovers them through your T3 server, subject to its access rules. It includes subagents and hides archived and settled threads by default. The demo uses synthetic data in memory and never connects to your T3 account.
+A fresh workspace has no machines, projects or credentials. Tuneiform discovers them through your T3 server, subject to its access rules. The demo uses synthetic data in memory and never connects to your T3 account.
 
 **Upgrading from v0.1.0?** Close both interfaces and stop any separate `tuneiform --server` before starting the new version. Restart a standalone server first if you use one. Keep the same data directory and port to reuse your sign-in and board.
 
 During initial discovery, **Syncing T3** means the first fleet snapshot is loading. Subsequent updates run in the background. **T3 error** means the upstream refresh failed and Tuneiform is retrying. **Local offline** means the interface has repeatedly failed to reach the local server.
 
 ## Run a swarm
+
+Each task or subagent has its own card. Choose **All work** or press **g** on the board to cycle between all work, subagents and tasks. A direct task keeps its original card when T3 assigns an agent. A shared orchestrator shows its active subagent count. Open a subagent to see who delegated it and use **Parent** or **u** to jump to that thread. This is also how to steer a read-only subagent.
+
+Cards move with T3 status and agent reports. Work waiting on live subagents stays in **Running**. Questions and blockers move to **Waiting**. Agents can request **Review** or report verified work as **Done**. The default view includes recent settled subagents so you can see completed work. Other settled threads and archived threads stay hidden. [Configuration](docs/configuration.md) explains how to include older history.
 
 **Automatic dispatch is on by default. Creating a task in a writable T3 project can start paid work immediately.** Press **w**, then **y** to pause or resume. Pausing keeps existing threads running. Tasks created under **All projects** stay on the local board.
 
@@ -41,7 +45,7 @@ During initial discovery, **Syncing T3** means the first fleet snapshot is loadi
 - Choose **Use direct thread** or press **Space** in the destination step for a dedicated worktree and thread. Choose **Workspace** for a local task. The demo never dispatches.
 - By default, Tuneiform waits five seconds between completed fleet scans and the next poll. When a slot opens, it offers queued work to that project's T3 environment. Urgent work goes first, then the oldest tasks. Projects with the same title on different machines stay distinct.
 - Each launch requests a separate Git worktree through T3. T3 chooses the model and provider and enforces permissions. The queue uses CPU and memory availability without a token budget. [Scheduling details](docs/configuration.md#scheduling) explain how slots are estimated.
-- Completed work goes to **Review**. Failures and uncertain launches go to **Waiting**. Check T3 before requeuing an uncertain launch. Only the operator closes a local task.
+- If a thread finishes without an explicit completion report, its linked task goes to **Review**. Failures and uncertain launches go to **Waiting**. Check T3 before requeuing an uncertain launch. Operators resolve decisions and can reopen or drop work.
 
 To keep dispatch running with both interfaces closed, start `./tuneiform --server` or `.\tuneiform.exe --server` in a separate session first. Both interfaces reuse it. Otherwise closing the interface that started the server also stops polling and dispatch. T3 continues any work it already accepted.
 
@@ -86,7 +90,7 @@ Open **Tuneiform.app** or drag it to Applications. Resize the window to change h
 | `b` `i` `f` `s` `w` | Board, inbox, fleet, services, workspace |
 | Arrows, `j` `k`, Home, End, Page Up / Down | Navigate |
 | `p` · `/` · Esc | Cycle project · search · back or clear filters |
-| `m` · `a` on board | List or columns · toggle completed work |
+| `g` · `m` · `a` on board | All work, subagents or tasks · list or stage rows · toggle completed work |
 | `n` · `v` · `t` | New task · change local stage · manually launch eligible work after confirmation |
 | `e` · `o` | Reply or answer · open the source |
 | `a` in inbox | Cycle open, snoozed and handled items |
@@ -105,7 +109,7 @@ Inside a card the keys change.
 | `a` · `l` | Toggle activity · switch between linked thread and task log |
 | `p` · `m` · `<` / `>` | Attach media · view or play · select previous or next file |
 | `x` · `z` · `R` | Handle · snooze · reopen an inbox item |
-| `o` · Esc | Open source · close preview, cancel edit or go back |
+| `u` · `o` · Esc | Open parent · open source · close preview, cancel edit or go back |
 
 ## Keep decisions on the board
 

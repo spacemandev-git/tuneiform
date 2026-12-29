@@ -176,7 +176,12 @@ priv fn reader_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process 
     } else if !v.request.is_empty() { return }
     else if code == 'e' || code == terminal.KEY_ENTER { start_reply(mut v, s) }
     else if card_by_id(s, v.reader.id) is .Some(t) {
-        if (code == 'a' && v.reader.view != "board") || (code == 'l' && !t.linked.is_empty()) {
+        if code == 'u' && !t.parent.is_empty() {
+            if card_by_id(s, t.parent) is .Some(parent) {
+                clear_picture(mut v)
+                open_card(mut v, parent)
+            } else { v.message = "Parent thread is outside this workspace." }
+        } else if (code == 'a' && v.reader.view != "board") || (code == 'l' && !t.linked.is_empty()) {
             v.reader.view = if code == 'l' && v.reader.view != "board" { "board" }
                 else if code == 'a' && v.reader.view == "messages" { "activity" } else { "messages" }
             v.reader.positions.clear()

@@ -58,9 +58,9 @@ priv fn strong(mut v: ui.View<Event>, color: u32, size: f32) -> ui.StyleId {
 
 priv fn control(mut v: ui.View<Event>, key: str, label: str, code: u32, active: bool) {
     let style = v.style(ui.Style {
-        color: if active { rgb(0xf5faff) } else { rgb(0xc2d1e5) },
-        bg: if active { rgb(0x2669db) } else { rgb(0x1b2534) },
-        hover_bg: if active { rgb(0x3888f7) } else { rgb(0x2c3c53) },
+        color: if active { rgb(0xf5faff) } else { rgb(0xd2d2d7) },
+        bg: if active { rgb(0x2669db) } else { rgb(0x1b1b1e) },
+        hover_bg: if active { rgb(0x3888f7) } else { rgb(0x2f2f33) },
         pad: ui.Insets { left: 12.0, right: 12.0, top: 8.0, bottom: 8.0 },
         radius: 8.0, font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
     })
@@ -84,9 +84,9 @@ priv fn lines_of(mut v: ui.View<Event>, text: str, cols: u64, limit: u64, style:
 
 priv fn tile_style(mut v: ui.View<Event>, selected: bool) -> ui.StyleId {
     v.style(ui.Style {
-        bg: if selected { rgb(0x172d49) } else { rgb(0x171f2d) },
-        hover_bg: rgb(0x23344a), radius: 10.0, border_w: 1.0,
-        border: if selected { rgb(0x468ce7) } else { rgb(0x283549) }, pad: ui.Insets.all(14.0)
+        bg: if selected { rgb(0x1c1d21) } else { rgb(0x161618) },
+        hover_bg: rgb(0x212125), radius: 10.0, border_w: 1.0,
+        border: if selected { rgb(0x468ce7) } else { rgb(0x2c2c30) }, pad: ui.Insets.all(14.0)
     })
 }
 
@@ -128,7 +128,7 @@ priv fn list_page(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
 priv fn toolbar(mut v: ui.View<Event>, s: Desktop) {
     let page = s.view.page
     let width = v.width()
-    let status = type_style(mut v, 0xaec2d2, 13.0)
+    let status = type_style(mut v, 0xb6b6bf, 13.0)
     let count: u64 = 0
     for c in s.data.cards { if c.inbox == "Open" { count += 1 } }
     v.row("navigation", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
@@ -160,7 +160,10 @@ priv fn toolbar(mut v: ui.View<Event>, s: Desktop) {
                 let search = if s.view.query.is_empty() { "Search" } else { shortened(s.view.query, 26) }
                 control(mut v, "search", search, '/', false)
                 if page == .Inbox { control(mut v, "filter", "${s.view.box}   ›", 'a', false) }
-                else { control(mut v, "done", if s.view.done { "Hide done" } else { "Show done" }, 'a', false) }
+                else {
+                    control(mut v, "scope", "${scope_name(s.view.scope)}  ›", 'g', s.view.scope != .All)
+                    control(mut v, "done", if s.view.done { "Hide done" } else { "Show done" }, 'a', false)
+                }
             }
             v.spacer("gap", .Fill, .Hug)
             if width >= 1020.0 { v.text("state", swarm_label(s.data), status) }
@@ -173,7 +176,7 @@ priv fn toolbar(mut v: ui.View<Event>, s: Desktop) {
 priv fn inspector(mut v: ui.View<Event>, s: Desktop) {
     let body = type_style(mut v, 0xeaf1f7, 15.0)
     let cols = ((v.width() - 84.0) / 8.5).to_u64()
-    let style = v.style(ui.Style { bg: rgb(0x19232d), radius: 9.0, pad: ui.Insets.all(12.0) })
+    let style = v.style(ui.Style { bg: rgb(0x171719), radius: 9.0, pad: ui.Insets.all(12.0) })
     if s.view.editing != .None {
         v.col("editor", ui.Box { style, gap: 10.0 }) { mut v =>
             lines_of(mut v, prompt(s.data, s.view), cols, 5, body)
@@ -204,7 +207,7 @@ priv fn inspector(mut v: ui.View<Event>, s: Desktop) {
 priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
     let width = v.width()
     let height = v.height()
-    let root = v.style(ui.Style { bg: rgb(0x0e131c), pad: ui.Insets.all(if width < 940.0 { 12.0 } else { 20.0 }) })
+    let root = v.style(ui.Style { bg: rgb(0x080809), pad: ui.Insets.all(if width < 940.0 { 12.0 } else { 20.0 }) })
     let notice = type_style(mut v, 0xface91, 14.0)
     let rows = visible(s.data, s.view)
     v.col("root", ui.Box { style: root, h: .Fill, gap: 15.0 }) { mut v =>

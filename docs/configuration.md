@@ -10,6 +10,8 @@ Press **c** in the terminal or choose **Connect T3** in the Mac window. No confi
 
 The `t3` object accepts `refreshSeconds` from 5 to 600 and `includeSettled` as a boolean. A shorter interval or a large history increases MCP traffic. T3 permissions determine whether a thread can be read, messaged or launched. Tuneiform can display only the resources returned by the selected server and its links.
 
+By default the board also checks the newest 100 settled threads per environment for subagent results from the last 24 hours. Enable `includeSettled` to include the full unarchived history. A pending subagent with a T3 child thread ID can appear before the full thread arrives. Its card keeps the same identity when the task starts, blocks or completes.
+
 ## Scheduling
 
 Tuneiform calls `t3_environment_read` and `t3_environment_links` for machine load and access. It reads projects and threads through the same T3 MCP connection. The service inventory shows configured MCP servers, without probing them. There is no dependency on SSH or a machine list.
@@ -44,7 +46,7 @@ On Windows set `command` to the absolute path of `tuneiform.exe` and keep the sa
 
 - `tasks_list` lists local tasks and stages.
 - `task_show` returns the task history, workspace instructions and applicable decisions.
-- `task_update` accepts progress, questions, blockers and review requests. Decisions and closure stay with the operator.
+- `task_update` moves a card to Running with `progress`, Waiting with `ask` or `blocked`, Review with `review` and Done with `done`. Include verification in the completion text. An agent cannot bypass a pending operator question, drop a task or reopen completed work.
 
 ## Connection security
 

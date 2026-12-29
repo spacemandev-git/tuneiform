@@ -15,8 +15,8 @@ priv fn message_panel(mut v: ui.View<Event>, m: Message, i: u64, cols: u64) {
     let mine = m.author == "You" || m.author == "operator"
     let by = strong(mut v, if mine { 0x7ebcff } else { 0x74dbbb }, 13.0)
     let body = type_style(mut v, 0xe2ebf7, 15.0)
-    let dim = type_style(mut v, 0x95a9c4, 12.0)
-    let style = v.style(ui.Style { bg: if mine { rgb(0x172c47) } else { rgb(0x18212f) },
+    let dim = type_style(mut v, 0xa9a9b1, 12.0)
+    let style = v.style(ui.Style { bg: if mine { rgb(0x1e1e24) } else { rgb(0x161618) },
         pad: ui.Insets.all(16.0), radius: 12.0 })
     v.col("post-$i", ui.Box { gap: 8.0, style }) { mut v =>
         v.row("by", ui.Box { gap: 12.0, align: .Center }) { mut v =>
@@ -34,7 +34,7 @@ priv fn summary_panel(mut v: ui.View<Event>, t: Card, r: Reader, cols: u64) {
     let heading = strong(mut v, 0xc3abff, 13.0)
     let title = strong(mut v, 0xe9defe, 16.0)
     let body = type_style(mut v, 0xe0dff3, 14.0)
-    let style = v.style(ui.Style { bg: rgb(0x231f37), border: rgb(0x43385e), border_w: 1.0,
+    let style = v.style(ui.Style { bg: rgb(0x1c1923), border: rgb(0x3b344a), border_w: 1.0,
         pad: ui.Insets.all(16.0), radius: 12.0 })
     v.col("summary", ui.Box { style, gap: 12.0 }) { mut v =>
         v.text("title", "Catch up    ·    Local summary", title)
@@ -51,10 +51,11 @@ priv fn summary_panel(mut v: ui.View<Event>, t: Card, r: Reader, cols: u64) {
 
 priv fn thread_actions(mut v: ui.View<Event>, t: Card, s: Desktop) {
     let r = s.view.reader
-    let dim = type_style(mut v, 0x99acc6, 13.0)
+    let dim = type_style(mut v, 0xb2b2bc, 13.0)
     v.row("navigation", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
         control(mut v, "back", if s.view.page == .Inbox { "‹  Inbox" } else { "‹  Board" }, terminal.KEY_ESCAPE, false)
-        v.text_box("project", "  ${t.group}   /   ${t.lane}     ${t.host}    ${t.agent}", .Fill, .Hug, dim)
+        v.text_box("project", "  ${t.group}   /   ${card_role(t)}   /   ${t.lane}     ${t.host}    ${t.agent}", .Fill, .Hug, dim)
+        if !t.parent.is_empty() { control(mut v, "parent", "↑ Parent", 'u', false) }
         if !t.inbox.is_empty() {
             if t.inbox == "Open" {
                 control(mut v, "handle", "Handle", 'x', false)
@@ -67,6 +68,7 @@ priv fn thread_actions(mut v: ui.View<Event>, t: Card, s: Desktop) {
     }
     let title = strong(mut v, 0xf2f6ff, 21.0)
     v.text_box("subject", t.title, .Fill, .Hug, title)
+    if !t.parentTitle.is_empty() { v.text_box("parent-title", "Delegated by    ${t.parentTitle}", .Fill, .Hug, dim) }
     v.row("tools", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
         control(mut v, "summary", "Catch up", 'c', r.summary)
         if r.view != "board" { control(mut v, "activity", if r.view == "activity" { "Messages" } else { "Activity" }, 'a', r.view == "activity") }

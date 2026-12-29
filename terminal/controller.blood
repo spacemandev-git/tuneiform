@@ -78,6 +78,10 @@ priv fn navigate(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) -> bool {
     else if code == 'f' { turn(mut v, .Fleet) }
     else if code == 's' { turn(mut v, .Services) }
     else if code == 'm' { v.list = !v.list }
+    else if code == 'g' && v.page == .Board {
+        v.scope = match v.scope { .All => .Agents, .Agents => .Tasks, .Tasks => .All }
+        v.cursor = 0
+    }
     else if code == 'a' {
         if v.page == .Inbox {
             v.box = if v.box == "Open" { "Snoozed" } else if v.box == "Snoozed" { "Handled" } else { "Open" }
@@ -91,6 +95,7 @@ priv fn navigate(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) -> bool {
             v.query = ""
             v.project = ""
             v.box = "Open"
+            v.scope = .All
             turn(mut v, .Board)
         }
     } else if code == 'p' && (v.page == .Board || v.page == .Inbox || v.page == .Workspace) { cycle_project(mut v, s) }
