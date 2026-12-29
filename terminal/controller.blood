@@ -25,6 +25,9 @@ priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.s
     // Navigation stays available, but never queue a second write.
     if navigate(mut v, s, rows, code) || !v.request.is_empty() { return }
     if code == 'c' && !s.demo { v.editing = .Connect }
+    else if code == 'r' && v.page == .Services && s.connection == "connected" && !s.demo {
+        v.editing = .BoardTools
+    }
     else if code == 'u' && !s.demo && s.connection != "disconnected" { v.editing = .Disconnect }
     else if code == 'n' {
         v.orchestrate = true
@@ -32,7 +35,7 @@ priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.s
         v.revision = ""
         v.editing = .Title
         for p in s.projects {
-            if p.target { v.editing = .Destination; break }
+            if task_destination(p) { v.editing = .Destination; break }
         }
     }
     else if code == 'y' && v.page == .Workspace && !s.demo {
@@ -82,10 +85,12 @@ priv fn navigate(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) -> bool {
         v.scope = match v.scope { .All => .Agents, .Agents => .Tasks, .Tasks => .All }
         v.cursor = 0
     }
-    else if code == 'a' {
-        if v.page == .Inbox {
-            v.box = if v.box == "Open" { "Snoozed" } else if v.box == "Snoozed" { "Handled" } else { "Open" }
-        } else { v.done = !v.done }
+    else if v.page == .Board && (code == 'a' || (code >= '1' && code <= '6')) {
+        let index = if code == 'a' { 5 } else { (code - '1').to_u64() }
+        toggle_stage(mut v, s, rows, lanes()[index])
+    }
+    else if code == 'a' && v.page == .Inbox {
+        v.box = if v.box == "Open" { "Snoozed" } else if v.box == "Snoozed" { "Handled" } else { "Open" }
         v.cursor = 0
     } else if code == 'h' {
         v.minutes = if v.minutes == 5 { 15 } else if v.minutes == 15 { 60 } else { 5 }

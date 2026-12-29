@@ -11,7 +11,35 @@ priv struct Reader {
     id: str = "", view: str = "messages", page: Transcript = Transcript {},
     positions: Vec<u64> = [], query: Option<ThreadQuery> = .None, due: u64 = 0,
     scroll: u64 = 0, summary: bool = false, error: str = "", revision: str = "",
-    recent: Vec<Media> = [], mediaIndex: u64 = 0
+    recent: Vec<Media> = [], mediaIndex: u64 = 0, lines: Vec<Vec<MdLine>> = []
+}
+
+priv fn author_label(m: Message) -> str {
+    if m.author == "command" || m.author == "command_execution" { return "Command" }
+    if m.author == "tool_call" { return "Tool call" }
+    if m.author == "tool_result" { return "Tool result" }
+    if m.author == "file_change" { return "File change" }
+    terminal.sanitize(m.author).replace("\n", " ")
+}
+
+priv fn message_time(stamp: str) -> str {
+    let clean = terminal.sanitize(stamp).replace("\n", " ")
+    if clean.len() >= 16 && clean.byte(10) == 'T' {
+        let zone = if clean.ends_with("Z") { " UTC" } else { "" }
+        return "${clean[0..clean.floor_char_boundary(16)].clone().replace("T", " ")}$zone"
+    }
+    clean
+}
+
+priv fn message_lines(m: Message) -> Vec<MdLine> {
+    if m.literal { literal_lines(m.text) } else { markdown_lines(m.text) }
+}
+
+// Parse only when the page changes. Scrolling, resizing and typing only
+// change the layout, and More text can complete a previously open fence.
+priv fn cache_lines(mut r: Reader) {
+    r.lines.clear()
+    for m in r.page.items { r.lines.push(message_lines(m)) }
 }
 
 priv fn sending(r: Reader) -> bool {
@@ -72,6 +100,7 @@ priv fn reset_page(mut v: View) {
     clear_picture(mut v)
     v.reader.mediaIndex = 0
     v.reader.page = Transcript {}
+    v.reader.lines.clear()
     v.reader.scroll = 0
     reload(mut v)
 }
@@ -111,10 +140,11 @@ priv fn accept_page(mut v: View, move page: Transcript, now: u64) {
     if !item.is_empty() {
         for part in page.items {
             if part.itemId != item || (part.nextTextOffset is .Some(next) && next <= offset) { continue }
-            for m in mut v.reader.page.items {
-                if m.itemId != item { continue }
-                m.text.push(part.text)
-                m.nextTextOffset = part.nextTextOffset
+            for i in 0..v.reader.page.items.len() {
+                if v.reader.page.items[i].itemId != item { continue }
+                v.reader.page.items[i].text.push(part.text)
+                v.reader.page.items[i].nextTextOffset = part.nextTextOffset
+                v.reader.lines[i] = message_lines(v.reader.page.items[i])
                 return
             }
         }
@@ -134,6 +164,7 @@ priv fn accept_page(mut v: View, move page: Transcript, now: u64) {
         }
     }
     v.reader.page = move page
+    cache_lines(mut v.reader)
 }
 
 priv fn has_continuation(r: Reader) -> bool {
@@ -232,7 +263,7 @@ priv fn reader_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process 
 }
 
 priv fn excerpt(text: str) -> str {
-    let clean = text.trim().replace("\n", " ")
+    let clean = text.trim()
     if clean.len() <= 220 { return clean }
     "${clean[0..clean.floor_char_boundary(217)]}…"
 }
@@ -243,6 +274,7 @@ priv fn briefing(t: Card, r: Reader) -> Vec<Message> {
     let update = ""
     let request = ""
     for m in r.page.items {
+        if m.literal { continue }
         if m.author == "You" || m.author == "operator" {
             if request.is_empty() { request = excerpt(m.text) }
         } else if m.author == "Brief" { goal = m.text.clone() }
@@ -255,6 +287,7 @@ priv fn briefing(t: Card, r: Reader) -> Vec<Message> {
     let next = if !t.detail.is_empty() { excerpt(t.detail) }
         else if t.lane == "Review" { "Review the result and record your decision." }
         else if t.lane == "Running" { "Work is in progress." }
+        else if t.lane == "Backlog" { "Awaiting pickup." }
         else if t.lane == "Queued" { "Waiting for work to start." }
         else if t.lane == "Done" { "Work has finished." }
         else { "Check the latest update before continuing." }

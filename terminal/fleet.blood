@@ -1,0 +1,135 @@
+namespace tuneiform
+
+// Keep the unrounded T3 measurements for pooling. Older snapshots and the demo
+// supply only the rounded percentages and capacities shown on individual rows.
+@derive(Copy, std.Json)
+priv struct Telemetry {
+    cpuUsedPercent: f64, memoryTotalGb: f64, memoryAvailableGb: f64, diskFreeGb: f64
+}
+
+priv struct FleetTotals {
+    cores: str = "—", ram: str = "—", disk: str = "—",
+    online: u64 = 0, hosts: u64, slots: u64 = 0, running: u64 = 0
+}
+
+@derive(Copy)
+priv struct ResourceSum {
+    used: f64 = 0.0, total: f64 = 0.0, usageKnown: bool = true, capacityKnown: bool = true
+}
+
+priv fn add_resource(mut sum: ResourceSum, used: f64, total: f64) {
+    if total <= 0.0 { sum.capacityKnown = false; return }
+    sum.total += total
+    if used < 0.0 || used > total { sum.usageKnown = false; return }
+    sum.used += used
+}
+
+priv fn fleet_amount(n: f64) -> str {
+    let tenths = std.f64.round(n * 10.0).to_u64()
+    if tenths % 10 == 0 { "${tenths / 10}" } else { "${tenths / 10}.${tenths % 10}" }
+}
+
+priv fn usage_ratio(sum: ResourceSum, unit: str) -> str {
+    if !sum.capacityKnown || sum.total == 0.0 { return "—" }
+    let used = if sum.usageKnown { fleet_amount(sum.used) } else { "—" }
+    "$used/${fleet_amount(sum.total)}$unit"
+}
+
+priv fn fleet_totals(s: Snapshot) -> FleetTotals {
+    let pool = FleetTotals { hosts: s.hosts.len() }
+    let cpu = ResourceSum {}
+    let ram = ResourceSum {}
+    let disk = 0.0
+    let diskKnown = true
+    for h in s.hosts {
+        if h.status != "live" { continue }
+        pool.online += 1
+        pool.slots += h.slots
+        let sample = h.telemetry ?? Telemetry {
+            cpuUsedPercent: h.cpu.to_f64(), memoryTotalGb: h.ram.to_f64(),
+            memoryAvailableGb: h.ram.to_f64() * (100.0 - h.memory.to_f64()) / 100.0,
+            diskFreeGb: h.free.to_f64()
+        }
+        let cores = h.cores.to_f64()
+        add_resource(mut cpu, cores * sample.cpuUsedPercent / 100.0, cores)
+        let total = sample.memoryTotalGb
+        add_resource(mut ram, total - sample.memoryAvailableGb, if total <= 1.0e9 { total } else { 0.0 })
+        if sample.diskFreeGb < 0.0 || sample.diskFreeGb >= 1.0e12 { diskKnown = false }
+        else { disk += sample.diskFreeGb }
+    }
+    for t in s.cards { if t.kind == "thread" && t.lane == "Running" { pool.running += 1 } }
+    pool.cores = usage_ratio(cpu, "")
+    pool.ram = usage_ratio(ram, " GB")
+    if diskKnown && pool.online > 0 { pool.disk = "${fleet_amount(disk)} GB" }
+    pool
+}
+
+priv fn fleet_header(mut g: terminal.Grid, s: Snapshot, y: u64) {
+    let pool = fleet_totals(s)
+    let x: u64 = 1
+    if g.cols >= 100 {
+        label(mut g, x, y, 10, "COMPUTE", ink(), true)
+        x += 10
+    }
+    let main = if g.cols >= 56 { "Cores used ${pool.cores}   RAM used ${pool.ram}" }
+        else { "Cores ${pool.cores}  RAM ${pool.ram}" }
+    label(mut g, x, y, g.cols - x, main, mint(), true)
+    x += ui.tokens.str_width_with(main, .Unicode)
+    let gap: u64 = if g.cols >= 110 { 3 } else { 2 }
+    for text in ["${pool.online}/${pool.hosts} online", "${pool.disk} disk free", "${pool.slots} open slots", "${pool.running} active threads"] {
+        let width = ui.tokens.str_width_with(text, .Unicode)
+        if x + gap + width >= g.cols { break }
+        x += gap
+        label(mut g, x, y, width, text, muted())
+        x += width
+    }
+}
+
+test "live pool weights CPU and memory by host capacity" {
+    let pool = fleet_totals(demo_snapshot(2_000_000_000))
+    assert pool.cores == "21.4/68"
+    assert pool.ram == "101.4/240 GB"
+    assert pool.disk == "2080 GB"
+    assert pool.online == 4 && pool.hosts == 4 && pool.slots == 44
+}
+
+test "fleet header keeps both totals visible on narrow terminals" {
+    let s = demo_snapshot(2_000_000_000)
+    let v = View { page: .Fleet }
+    let widths: Vec<u64> = [40, 80, 140]
+    for width in widths {
+        let g = terminal.new_grid(width, 12)
+        draw(mut g, s, v, visible(s, v), "", false)
+        let line = ""
+        for x in 0..width { line = "$line${terminal.cell_text(g, x, 2)}" }
+        assert line.contains("21.4/68") && line.contains("101.4/240 GB")
+        if width >= 80 { assert line.contains("4/4 online") && line.contains("2080 GB disk free") }
+        if width >= 140 { assert line.contains("44 open slots") && line.contains("active threads") }
+    }
+}
+
+test "fleet preserves the precision of raw T3 samples across a snapshot" {
+    let raw = std.json.Value.parse(r#"{"environmentId":"h","machine":{"cpuCount":64,"cpuUsedPercent":33.25,"memoryTotalGb":128,"memoryAvailableGb":95.25,"diskFreeGb":100.4}}"#) ?? .Null
+    let host = machine_reading(raw, "Host", "h", Snapshot {}, 1, false)
+    let s = Snapshot { hosts: [host] }
+    let pool = fleet_totals(std.json.decode<Snapshot>(std.json.encode(s)) ?? Snapshot {})
+    assert pool.cores == "21.3/64"
+    assert pool.ram == "32.8/128 GB"
+    assert pool.disk == "100.4 GB"
+}
+
+test "missing telemetry is unknown and offline hosts leave the pool" {
+    let raw = std.json.Value.parse(r#"{"environmentId":"h","machine":{"cpuCount":4,"memoryTotalGb":16}}"#) ?? .Null
+    let s = demo_snapshot(2_000_000_000)
+    s.hosts.push(machine_reading(raw, "Host", "h", Snapshot {}, 1, false))
+    assert s.hosts[4].memory == -1 && s.hosts[4].ram == 16 && s.hosts[4].slots == 0
+    let partial = fleet_totals(s)
+    assert partial.cores == "—/72" && partial.ram == "—/256 GB" && partial.disk == "—"
+    s.hosts[4].status = "down"
+    let live = fleet_totals(s)
+    assert live.online == 4 && live.hosts == 5 && live.cores == "21.4/68"
+    for h in mut s.hosts { h.status = "down" }
+    let empty = fleet_totals(s)
+    assert empty.online == 0 && empty.slots == 0
+    assert empty.cores == "—" && empty.ram == "—" && empty.disk == "—"
+}

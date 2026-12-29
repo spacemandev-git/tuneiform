@@ -202,7 +202,8 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
     let codes: Vec<u32> = ['b', 'i', 'f', 's', 'w']
     let pages: Vec<Page> = [.Board, .Inbox, .Fleet, .Services, .Workspace]
     shade(mut g, 0, 0, w, 1, panel())
-    label(mut g, 1, 0, 12, "▟ TUNEIFORM", blue(), true)
+    label(mut g, 1, 0, 1, "π", mint(), true)
+    label(mut g, 3, 0, 9, "TUNEIFORM", blue(), true)
     let x: u64 = 15
     for i in 0..names.len() {
         if w < 102 && v.page != pages[i] { continue }
@@ -212,10 +213,13 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
         x += names[i].len() + 3
     }
     if w > 48 { label(mut g, w - 16, 0, 16, "●  $status", if offline || s.connection == "error" { amber() } else { mint() }) }
+    if !offline && loading_fleet(s) {
+        let count_text = sync_count(s)
+        label(mut g, 1, 1, w - 2, if w > 48 { count_text } else { "Syncing T3  ·  $count_text" }, mint(), true)
+    }
     let top: u64 = 2
-    if (v.page == .Board || v.page == .Fleet) && h >= 17 && !s.hosts.is_empty() {
-        label(mut g, 1, top, 12, "COMPUTE", ink(), true)
-        label(mut g, 13, top, w - 14, host_metrics(s), muted())
+    if (v.page == .Fleet || (v.page == .Board && h >= 17)) && !s.hosts.is_empty() {
+        fleet_header(mut g, s, top)
         top += 1
     }
     if v.page == .Board && h >= 25 && !s.hosts.is_empty() {
@@ -224,11 +228,16 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
         top += total + 1
     }
     let project = "All projects"
-    for p in s.projects { if v.project == p.name { project = p.title.clone() } }
+    let active: u64 = 0
+    for p in s.projects {
+        if v.project == p.name { project = p.title.clone() }
+        if p.active { active += 1 }
+    }
+    let projects = if active == 1 { "1 active project" } else { "$active active projects" }
     let header = match v.page {
         .Workspace => "Workspace   /   $project    /    ${swarm_label(s)}",
         .Inbox => "${v.box} inbox    /    $project",
-        .Board => "$project    /    ${scope_name(v.scope)}    /    ${s.projects.len()} projects    /    ${swarm_label(s)}",
+        .Board => "$project    /    ${scope_name(v.scope)}    /    $projects    /    ${swarm_label(s)}",
         .Fleet => "Fleet    /    ${v.minutes} min history",
         .Services => "Services    /    T3 MCP servers",
     }
@@ -242,34 +251,42 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
     let footer = h - 2
     let height: u64 = if v.page == .Board && !v.list && w >= 64 && h < 26 { 0 } else if v.detail { std.num.min((footer - top) / 2, 12) } else { 3 }
     let bottom = footer - height
-    if rows.is_empty() {
+    let board = false
+    if v.page == .Board && !v.list && w >= 64 && bottom >= top + 4 {
+        v.across = std.num.max(2, g.cols / 33)
+        board = bands(mut g, s, v, rows, top, bottom, mut hits)
+    }
+    if rows.is_empty() && !board {
         let prompt = if offline { "Reconnecting to $base" }
             else if !s.error.is_empty() { s.error.clone() }
-            else if loading_fleet(s) { "Loading machines, projects and threads from T3…" }
+            else if loading_fleet(s) { "Discovering projects and linked machines…" }
             else if s.connection == "disconnected" && !s.demo && s.cards.is_empty() { "Connect T3 with [c] and paste your MCP URL. Find it in T3 Code → Settings → Sharing & access." }
             else if v.page == .Inbox { "No items in this inbox." }
             else if v.page == .Services { "No services reported. Service telemetry is optional." }
             else { "No work in this view. Esc clears filters." }
         wrap(mut g, top + 1, footer, prompt)
-    } else {
-        if v.page == .Board && !v.list && w >= 64 && bottom >= top + 4 {
-            v.across = std.num.max(2, g.cols / 33)
-            bands(mut g, s, v, rows, top, bottom, mut hits)
-        } else { lines(mut g, s, v, rows, top, bottom, mut hits) }
+    } else if !rows.is_empty() {
+        if !board { lines(mut g, s, v, rows, top, bottom, mut hits) }
         if height > 0 { details(mut g, s, v, rows[v.cursor], bottom, footer) }
     }
     let keys = match v.page {
         .Workspace => "y pause/resume swarm  d record decision  p project  g instructions  c connect  u disconnect",
         .Inbox => "Enter thread   e reply   x handle   z snooze   r reopen   a change inbox   p project",
-        .Board => "Enter thread   g work filter   / search   p project   n new   t dispatch   e reply   v stage   m layout   a done",
+        .Board => "Enter thread   1–6 fold stages   g filter   / search   p project   n new   t dispatch   e reply   v stage   m layout   a done",
         .Fleet => "h history   Enter charts",
-        .Services => "Enter details",
+        .Services => if s.demo || s.connection != "connected" { "Enter details" }
+            else { "r set up board tools    ${s.boardTools}" },
     }
     if v.editing != .None {
         let prompt = prompt(s, v)
+        if v.editing == .BoardTools {
+            label(mut g, 1, footer, w - 2, if w < 102 { "Board tools · all local T3 projects?" } else { prompt }, mint(), true)
+            let skip = if v.title.is_empty() { "cancel" } else { "connect only" }
+            label(mut g, 1, footer + 1, w - 2, "y enable   n $skip   Esc cancel", ink())
+            return
+        }
         if v.editing == .Destination {
-            label(mut g, 1, footer, w - 2, prompt, blue(), true)
-            label(mut g, 1, footer + 1, w - 2, "p project   Space orchestrator/direct   Enter continue   Esc cancel", ink())
+            draw_picker(mut g, s, mut v, footer, mut hits)
             return
         }
         let help = if v.message.is_empty() { "$prompt    Enter save    Esc cancel" } else { v.message.clone() }

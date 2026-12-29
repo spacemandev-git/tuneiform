@@ -85,7 +85,7 @@ def smoke(demo, interrupt=False, stall=False):
                     self.server.loaded = True
                     self.send_json(dict(demo=False, refreshing=False, connection="connected",
                                         swarm=True, error="", projects=[], hosts=[], cards=[],
-                                        services=[], notes=[], queued=0, slots=0))
+                                        services=[], notes=[], queued=0, slots=0, loadedThreads=37))
 
                 def do_POST(self):
                     writes.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
@@ -101,8 +101,9 @@ def smoke(demo, interrupt=False, stall=False):
         )
         try:
             frame = expect(b"q quit", timeout=90)
-            assert b"TUNEIFORM" in frame
+            assert "π".encode() in frame and b"TUNEIFORM" in frame
             if stall:
+                assert b"37 threads loaded" in frame
                 assert entered.wait(5)
                 send("f")
                 assert b"OFFLINE" not in expect(b"min history", timeout=1)
@@ -142,7 +143,9 @@ def smoke(demo, interrupt=False, stall=False):
                 send("\x1b")
                 expect(b"q quit")
                 send("ij\r")
-                expect(b"Both policies passed")
+                thread = expect(b"Both policies passed")
+                assert b"Recommended policy" in thread and b"### Recommended policy" not in thread
+                assert b"Full logs" in thread and b"**Full logs**" not in thread
                 send("c")
                 expect(b"Local summary")
                 send("eKeep summaries for 90 days\r")
@@ -159,6 +162,19 @@ def smoke(demo, interrupt=False, stall=False):
                 expect(b"Open inbox")
                 send("b")
                 expect(b"All projects")
+
+                # The project control opens by click or keyboard. Search and
+                # paste apply only to the dropdown, never to the task title.
+                send("n")
+                expect(b"p project")
+                send("\x1b[<0;13;33M\x1b[<0;13;33m")
+                expect(b"Search projects")
+                send("missing-project")
+                expect(b"No matching projects")
+                send("\x15\x1b[200~orbi\x1b[201~\r\r")
+                expect(b"in Orbit")
+                send("\x1b")
+                expect(b"q quit")
 
                 def current_mark():
                     return next(t["inbox"] for t in snapshot()["cards"] if t["id"] == first)
@@ -191,6 +207,11 @@ def smoke(demo, interrupt=False, stall=False):
                 assert model["connection"] == "disconnected"
                 assert not any(model[k] for k in ["hosts", "cards", "projects", "services"])
                 assert b"Connect T3" in frame
+                send("chttps://local.example/mcp\r")
+                expect(b"y enable")
+                send("\x1b")
+                expect(b"q quit")
+                assert snapshot()["connection"] == "disconnected"
                 send("wdLocal test only\r")
                 expect(b"Saved")
                 assert snapshot()["notes"][1]["text"] == "Local test only"
@@ -200,11 +221,19 @@ def smoke(demo, interrupt=False, stall=False):
                 send("\x1b[200~Check the output\x1b[201~\r")
                 expect(b"Check the output")
                 assert snapshot()["cards"][0]["title"] == "Prepare export"
+                assert snapshot()["cards"][0]["lane"] == "Backlog"
+                # The Backlog header remains clickable with no expanded cards.
+                send("\x1b[<0;4;4M\x1b[<0;4;4m")
+                expect("▸".encode())
+                send("1")
+                expect(b"Check the output")
                 send("eReady for review\r")
                 expect(b"Ready for review")
                 send("vdone\r")
-                expect(b"Stage changed to done")
+                expect(b"Done")
                 assert snapshot()["cards"][0]["lane"] == "Done"
+                send("a")
+                expect(b"Stage changed to done")
 
             send("q")
             expect(b"\x1b[?1049l")

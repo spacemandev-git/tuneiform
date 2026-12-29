@@ -13,7 +13,7 @@ priv fn test_card(id: str, lane: str, project: str) -> Card {
 priv fn sample_board() -> Snapshot {
     Snapshot {
         demo: true,
-        projects: [Project { name: "one", title: "One" }, Project { name: "two", title: "Two" }],
+        projects: [Project { name: "one", title: "One", active: true }, Project { name: "two", title: "Two", active: true }],
         cards: [test_card("C", "Waiting", "two"), test_card("B", "Running", "one"),
                 test_card("A", "Running", "two"), test_card("D", "Done", "one")],
         notes: [Note { id: "guide", project: "", label: "Guidance", text: "Ask before deployment" }]
@@ -22,7 +22,7 @@ priv fn sample_board() -> Snapshot {
 
 test "move between unequal lanes and keep the same card after a refresh" {
     let s = sample_board()
-    let v = View { cursor: 1 }
+    let v = View { cursor: 1, collapsed: [] }
     let rows = visible(s, v)
     assert rows.len() == 4
     assert rows[1] == 2
@@ -34,7 +34,7 @@ test "move between unequal lanes and keep the same card after a refresh" {
     let updated = visible(s, v)
     relocate(mut v, s, updated, "B")
     assert v.cursor == 1
-    v.done = false
+    toggle_stage(mut v, s, updated, "Done")
     assert visible(s, v).len() == 4
 }
 
@@ -53,6 +53,99 @@ test "project and text filters apply to the board and inbox" {
     assert v.project.is_empty()
 }
 
+test "stage headers survive folding every card and retain filtered totals" {
+    let s = sample_board()
+    let v = View {}
+    assert visible(s, v).len() == 3 && v.collapsed.contains("Done")
+    let initial = visible(s, v)
+    assert navigate(mut v, s, initial, '3')
+    let waiting = visible(s, v)
+    assert waiting.len() == 1 && s.cards[waiting[v.cursor]].id == "C"
+    assert navigate(mut v, s, waiting, '4')
+    let none = visible(s, v)
+    assert none.is_empty() && v.cursor == 0
+    let grid = terminal.new_grid(120, 30)
+    let hits: Vec<Hit> = []
+    render(mut grid, s, mut v, none, "", false, mut hits)
+    let done = for hit in hits { if hit.code == '6' { break true } } else { false }
+    assert done
+    for hit in hits { assert hit.code != 0 }
+    v.project = "one"
+    let filtered = stages(s, v, none)
+    assert filtered.len() == 2 && filtered[0].folded && filtered[0].count == 1
+    assert filtered[1].name == "Done" && filtered[1].folded && filtered[1].count == 1
+    assert navigate(mut v, s, none, '3')
+    assert visible(s, v).len() == 1 && s.cards[visible(s, v)[0]].id == "B"
+    v.project = ""
+    turn(mut v, .Inbox)
+    assert visible(s, v).len() == 1
+}
+
+test "setup requests board access only on an explicit yes" {
+    let s = Snapshot { connection: "disconnected" }
+    let url = "https://local.example/mcp"
+    let keys: Vec<u32> = [terminal.KEY_ESCAPE, terminal.KEY_ENTER, 'n', 'y']
+    for key in keys {
+        let v = View { editing: .Connect, draft: url.clone() }
+        edit(mut v, s, terminal.KEY_ENTER)
+        assert v.editing == .BoardTools && v.request.is_empty()
+        edit(mut v, s, key)
+        if key == terminal.KEY_ESCAPE { assert v.request.is_empty() && v.editing == .None }
+        else {
+            let request = std.json.Value.parse(v.request) ?? .Null
+            assert str_field(request, "url") == url
+            assert bool_field(request, "registerBoard") == (key == 'y')
+        }
+    }
+    let service = View { editing: .BoardTools }
+    edit(mut service, s, 'y')
+    assert service.request == "{\"type\":\"registerBoard\"}"
+}
+
+test "browse active threads across machines but keep empty targets available for launch" {
+    let e = Engine { demo: false, port: 7400 }
+    e.data.projects = [
+        Project { name: "a", title: "Shared", target: true },
+        Project { name: "b", title: "Shared", target: true },
+        Project { name: "c", title: "Old" },
+        Project { name: "d", title: "Review" }
+    ]
+    let child = test_card("child", "Running", "b")
+    child.parent = "other-machine"
+    child.reply = false
+    let idle = test_card("idle", "Queued", "c")
+    idle.status = "idle"
+    let settled = test_card("closed", "Waiting", "c")
+    settled.settled = true
+    e.data.cards = [test_card("finished", "Done", "a"), child, idle, settled, test_card("pr", "Review", "d")]
+    e.ledger.tasks.push(work_item("local", "Local", 1, "c", "Board only"))
+    let s = snapshot(e, 1)
+    for page in [Page.Board, Page.Inbox, Page.Workspace] {
+        let v = View { page }
+        cycle_project(mut v, s)
+        assert v.project == "b"
+        cycle_project(mut v, s)
+        assert v.project == "d"
+        cycle_project(mut v, s)
+        assert v.project.is_empty()
+    }
+    let dest = View { editing: .Destination, previousProject: "b" }
+    assert choose_destination(mut dest, s, "a")
+    assert dest.project == "a" && will_queue(s, dest)
+    edit(mut dest, s, terminal.KEY_ENTER)
+    retain_project(mut dest, s)
+    assert dest.editing == .Title && dest.project == "a"
+    edit(mut dest, s, terminal.KEY_ESCAPE)
+    assert dest.project == "b"
+    e.data.cards[0].lane = "Running"
+    e.data.cards[1].lane = "Done"
+    let fresh = snapshot(e, 2)
+    retain_project(mut dest, fresh)
+    assert dest.project.is_empty()
+    cycle_project(mut dest, fresh)
+    assert dest.project == "a"
+}
+
 test "workspace decisions encode an explicit null scope" {
     let value = std.json.encode(Decision { type: "decision", project: .None, text: "Review first" })
     assert value.contains("\"project\":null")
@@ -66,6 +159,24 @@ test "snapshot and command schema round trip" {
     assert data.projects[1].name == "two"
     let action = Mark { type: "mark", id: "t3:host:id", version: "[\"a\"]", action: "handle" }
     assert (try std.json.decode<Mark>(std.json.encode(action))).is_ok()
+}
+
+test "only the initial fleet scan shows live progress and polls faster" {
+    let s = Snapshot { connection: "connecting" }
+    assert sync_count(s) == "0 threads loaded" && loading_fleet(s)
+    s.loadedThreads = 1
+    assert sync_count(s) == "1 thread loaded"
+    s.loadedThreads = 42
+    assert sync_count(s) == "42 threads loaded"
+    let narrow = terminal.new_grid(40, 12)
+    draw(mut narrow, s, View {}, [], "localhost", false)
+    assert terminal.cell_text(narrow, 1, 1) == "S"
+    let host = Node { id: "one", name: "One", status: "live", model: "", error: "",
+        cpu: -1, memory: -1, ram: 0, cores: 0, free: -1, history: [] }
+    let other = Snapshot { connection: "connected", refreshing: true, hosts: [host] }
+    assert !loading_fleet(other) && overview_interval(s) < overview_interval(other)
+    s.demo = true
+    assert !loading_fleet(s)
 }
 
 test "charts retain missing samples and clamp values" {
@@ -90,7 +201,13 @@ test "render tiny, list and Kanban layouts with untrusted text" {
         for h in heights {
             let grid = terminal.new_grid(w, h)
             draw(mut grid, s, v, rows, "localhost", false)
-            if w >= 40 && h >= 12 { assert terminal.cell_text(grid, 1, 0) == "▟" }
+            if w >= 40 && h >= 12 {
+                assert terminal.cell_text(grid, 1, 0) == "π"
+                let mark = terminal.cell_style(grid, 1, 0)
+                assert mark.fg == mint() && mark.attr == terminal.ATTR_BOLD
+                assert terminal.cell_text(grid, 3, 0) == "T" && terminal.cell_text(grid, 11, 0) == "M"
+                assert terminal.cell_style(grid, 3, 0).fg == blue()
+            }
         }
     }
     assert !terminal.sanitize_visible(s.cards[1].title).contains("\x1b")
@@ -177,6 +294,26 @@ test "dispatch requires a current, writable and healthy T3 environment" {
     assert candidate(e, 2000).is_none()
 }
 
+test "a queued orchestrator task waits for its own run to take it" {
+    provide { std.sys.MemFs } {
+        let e = Engine { demo: true, port: 7402 }
+        let t = work_item("local-id", "Project", 0, "one", "Queued work")
+        t.orchestrated = true
+        t.linked = "parent"
+        t.runId = "next"
+        record(mut t, "queued", "Queued", "T3", 1)
+        e.ledger.tasks.push(t)
+        let parent = test_card("parent", "Running", "one")
+        parent.runId = "previous"
+        e.data.cards.push(parent)
+        reconcile(mut e, 2)
+        assert e.ledger.tasks[0].lane == "Queued" && !dispatchable(e.ledger.tasks[0])
+        e.data.cards[0].runId = "next"
+        reconcile(mut e, 3)
+        assert e.ledger.tasks[0].lane == "Running"
+    }
+}
+
 test "the thread reader follows a card through sorting and walks back through long messages" {
     let s = sample_board()
     let v = View {}
@@ -191,6 +328,7 @@ test "the thread reader follows a card through sorting and walks back through lo
     assert v.reader.query is .Some(q) && q.textOffset == 5 && q.itemId == "P"
     accept_page(mut v, Transcript { items: [Message { author: "Agent", itemId: "P", text: " part" }] }, 2)
     assert v.reader.page.items[0].text == "First part"
+    assert v.reader.lines[0][0].spans[0].text == "First part"
     assert !has_continuation(v.reader)
     s.cards[1].lane = "Done"
     start_reply(mut v, s)
@@ -201,6 +339,24 @@ test "the thread reader follows a card through sorting and walks back through lo
     assert v.draft == "Hello" && !sending(v.reader)
     finish_edit(mut v)
     assert !briefing(s.cards[1], v.reader).is_empty()
+}
+
+test "command output stays literal while messages use Markdown, including after More text" {
+    let raw = std.json.Value.parse("{\"items\":[{\"type\":\"command\",\"position\":9,\"commandOutput\":\"# build\\n    **ok**\"},{\"type\":\"assistant_message\",\"position\":8,\"itemId\":\"A\",\"text\":\"**next\",\"nextTextOffset\":6}]}") ?? .Null
+    let v = View {}
+    open_card(mut v, test_card("A", "Running", "one"))
+    accept_page(mut v, thread_history(raw), 1)
+    assert v.reader.lines.len() == 2 && v.reader.lines[0].len() == 2
+    assert v.reader.lines[0][0].kind == .Code && v.reader.lines[0][0].spans[0].text == "# build"
+    assert v.reader.lines[0][1].spans[0].text == "    **ok**"
+    assert author_label(v.reader.page.items[0]) == "Command"
+    read_more(mut v)
+    accept_page(mut v, Transcript { items: [Message { author: "Agent", itemId: "A", text: " step**" }] }, 2)
+    assert v.reader.lines[1][0].spans[0].strong && v.reader.lines[1][0].spans[0].text == "next step"
+    assert v.reader.page.items[1].text == "**next step**"
+    assert message_time("2026-12-29T17:05:33Z") == "2026-12-29 17:05 UTC"
+    reset_page(mut v)
+    assert v.reader.page.items.is_empty() && v.reader.lines.is_empty()
 }
 
 test "messages and Catch up use T3 position even when timestamps or page order disagree" {

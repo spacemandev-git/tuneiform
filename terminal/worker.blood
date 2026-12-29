@@ -11,16 +11,18 @@ priv fn start_scan(mut e: Engine, now: u64) -> Option<Scan> {
     if now < e.next || e.t3.login.endpoint.is_empty() || e.data.connection == "authorizing" { return .None }
     e.next = now + e.interval
     e.data.refreshing = true
+    if e.data.hosts.is_empty() { e.data.loadedThreads = 0 }
     let session = e.t3.clone()
     session.lane = 1
     .Some(Scan {
         generation: e.generation, session, connected: e.data.connection == "connected", settled: e.settled,
         previous: Snapshot { hosts: e.data.hosts.clone() },
-        running: e.ledger.tasks.filter { t => (t.orchestrator || (t.lane == "Running" && !t.orchestrated)) && !t.threadId.is_empty() }
+        running: e.ledger.tasks.filter { t => (t.orchestrator || ((t.lane == "Running" || t.status == "queued") &&
+            !t.orchestrated)) && !t.threadId.is_empty() }
     })
 }
 
-priv fn refresh(mut job: Scan, now: u64) -> Option<Snapshot> needs { http.Client } {
+priv fn refresh(mut job: Scan, now: u64, progress: u64 -> ()) -> Option<Snapshot> needs { http.Client } {
     let renewed = false
     if job.session.login.expires > 0 && now + 30000 >= job.session.login.expires {
         renewed = exchange_token(mut job.session, "", now)
@@ -34,7 +36,7 @@ priv fn refresh(mut job: Scan, now: u64) -> Option<Snapshot> needs { http.Client
             return .None
         }
     }
-    discover(mut job.session, job.previous, job.settled, job.running, now)
+    discover(mut job.session, job.previous, job.settled, job.running, now, progress)
 }
 
 priv fn publish_scan(mut e: Engine, job: Scan, result: Option<Snapshot>, now: u64) needs { std.sys.Fs } {
@@ -55,6 +57,7 @@ priv fn publish_scan(mut e: Engine, job: Scan, result: Option<Snapshot>, now: u6
         e.data = data.clone()
         reconcile(mut e, now)
     } else {
+        if e.data.hosts.is_empty() { e.data.loadedThreads = 0 }
         e.data.connection = "error"
         e.data.error = if e.t3.code == 401 { "T3 sign-in expired. Reconnect to T3." }
             else { "T3 refresh failed. Retrying with the last board visible." }
@@ -79,6 +82,7 @@ priv fn background(store: std.sync.Mutex<Engine>)
 needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock } {
     if store.with({ mut e => e.demo }) { return }
     while !std.tasks.scope_cancelled() {
+        setup_board_tools(store)
         let now = clock_ms()
         let board: Option<(str, bool)> = store.with { mut e =>
             if !e.board_url.is_empty() && now >= e.board_next {
@@ -98,7 +102,17 @@ needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock } {
         let started = clock_ms()
         let scan = store.with { mut e => start_scan(mut e, started) }
         if scan is .Some(job) {
-            let result = refresh(mut job, started)
+            let initial = job.previous.hosts.is_empty()
+            let generation = job.generation
+            let result = refresh(mut job, started) { count =>
+                // Expose just the counter while the worker builds the first
+                // snapshot. A new login or disconnect invalidates this scan.
+                if initial {
+                    store.with { mut e =>
+                        if e.generation == generation && e.data.refreshing { e.data.loadedThreads = count }
+                    }
+                }
+            }
             store.with { mut e => publish_scan(mut e, job, result, clock_ms()) }
         }
         if std.tasks.scope_cancelled() { break }

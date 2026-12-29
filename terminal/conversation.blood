@@ -5,7 +5,7 @@ namespace tuneiform
 @derive(std.Json)
 priv struct Message {
     author: str, text: str, time: str = "", itemId: str = "", nextTextOffset: Option<u64> = .None,
-    media: Vec<Media> = []
+    media: Vec<Media> = [], literal: bool = false
 }
 
 @derive(std.Json)
@@ -16,7 +16,8 @@ priv struct Transcript {
 
 priv struct ConversationJob {
     generation: u64, ticket: str, id: str, expires: u64, tool: str, args: str,
-    started: bool = false, result: Option<Transcript> = .None, upload: Option<Upload> = .None
+    started: bool = false, result: Option<Transcript> = .None, upload: Option<Upload> = .None,
+    checkRequests: bool = false
 }
 
 priv fn board_history(t: Card) -> Transcript {
@@ -56,14 +57,20 @@ priv fn thread_history(raw: std.json.Value) -> Transcript {
             else if kind.is_empty() { "T3" } else { kind.clone() }
         let text = str_field(item, "text")
         if text.is_empty() { text = str_field(item, "title") }
+        let literal = kind.contains("command") || kind.contains("tool") || kind.contains("diff")
         for name in ["commandInput", "commandOutput"] {
             let part = str_field(item, name)
-            if !part.is_empty() && !text.contains(part) { text.push("\n$part") }
+            if part.is_empty() { continue }
+            literal = true
+            if text.contains(part) { continue }
+            if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
+            text.push(part)
         }
         let offset = field(item, "nextTextOffset").as_u64()
         if bool_field(item, "textTruncated") && offset.is_none() { text.push("\n[Text cut short by T3]") }
         page.items.push(Message {
-            author, media: item_media(item, text), text, time: str_field(item, "updatedAt"), itemId: str_field(item, "itemId"), nextTextOffset: offset
+            author, media: item_media(item, text), text, literal, time: str_field(item, "updatedAt"),
+            itemId: str_field(item, "itemId"), nextTextOffset: offset
         })
     }
     page
@@ -136,7 +143,8 @@ priv fn conversation(mut e: Engine, cmd: std.json.Value, now: u64) -> http.Respo
         e.conversations = e.conversations.filter { j => j.result.is_none() }
         if e.conversations.len() >= 12 { return error_reply("Too many pending requests. Try again shortly.") }
     }
-    e.conversations.push(ConversationJob { generation: e.generation, ticket: key.clone(), id,
+    let checkRequests = !sending && t.kind == "thread" && (t.reason == "Question" || t.reason == "T3 request")
+    e.conversations.push(ConversationJob { generation: e.generation, ticket: key.clone(), id, checkRequests,
         expires: now + 90000, tool, args: scoped(e.t3, t.machine, fields) })
     json_reply(200, "{\"ticket\":${quote(key)}}")
 }
@@ -166,19 +174,24 @@ priv fn conversations(store: std.sync.Mutex<Engine>) needs { std.tasks.Tasks, ht
         let next = store.with { mut e => next_call(mut e, clock_ms()) }
         if next is .Some(call) {
             let sending = call.tool != "t3_thread_read"
+            let clear = false
             let result = if std.mem.take(mut call.upload) is .Some(file) {
                 send_media(mut call.session, call.args, move file)
             } else {
                 let raw = call_tool(mut call.session, call.tool, call.args)
-                if !sending { thread_history(raw) }
-                else if raw.is_null() { Transcript { error: "Delivery unconfirmed. Check T3 before retrying." } }
+                if !sending {
+                    clear = field(field(raw, "thread"), "pendingRequestCount").as_u64() == .Some(0)
+                    thread_history(raw)
+                } else if raw.is_null() { Transcript { error: "Delivery unconfirmed. Check T3 before retrying." } }
                 else { Transcript { delivery: field(raw, "delivery").as_str() ?? "sent" } }
             }
             store.with { mut e =>
                 for job in mut e.conversations {
                     if job.generation != e.generation || job.ticket != call.ticket { continue }
                     e.t3.serial = std.num.max(e.t3.serial, call.session.serial)
-                    if sending { e.next = 0 }
+                    // Recheck a cleared question without discarding a newer
+                    // request or restarting a slow scan on every reader poll.
+                    if sending || (clear && job.checkRequests && !e.data.refreshing) { e.next = 0 }
                     job.args = ""
                     job.result = .Some(result.clone())
                     break

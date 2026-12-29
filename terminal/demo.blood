@@ -40,7 +40,7 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
     })
     s.cards.push(Card {
         id: "ATL-182", title: "Add cursor pagination to the search API", group: "Atlas", project: "Atlas",
-        lane: "Queued", inbox: "", reason: "", agent: "",
+        lane: "Backlog", status: "open", inbox: "", reason: "", agent: "",
         host: "", branch: "", machine: "", kind: "external",
         urgent: true, parent: "", detail: "", age: 4,
         version: "1", link: "", linked: "", touched: now - 240000
@@ -166,7 +166,7 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
     })
     s.cards.push(Card {
         id: "PRI-186", title: "Document design token aliases", group: "Prism", project: "Prism",
-        lane: "Queued", inbox: "", reason: "", agent: "",
+        lane: "Backlog", status: "open", inbox: "", reason: "", agent: "",
         host: "", branch: "", machine: "", kind: "external",
         urgent: false, parent: "", detail: "", age: 72,
         version: "1", link: "", linked: "", touched: now - 4320000
@@ -183,7 +183,7 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
             t.brief = "Set a default retention period for full run logs. Keep the history useful for debugging, and check storage costs before changing the policy."
             t.log.push(Note { id: "1", project: "Orbit", label: "Agent", text: "I checked the last month of runs. Most reports arrive within two days. The longest investigation took six days." })
             t.log.push(Note { id: "2", project: "Orbit", label: "You", text: "Can we keep summaries longer than the raw logs?" })
-            t.log.push(Note { id: "3", project: "Orbit", label: "Agent", text: "Yes. Summaries can stay for 90 days. Keeping full logs for a week would reduce storage by about 77% compared with a month. Both policies passed the cleanup tests." })
+            t.log.push(Note { id: "3", project: "Orbit", label: "Agent", text: "### Recommended policy\n\n- **Full logs** for `7 days` to cover the longest investigation.\n- **Run summaries** for `90 days` to track trends.\n\nBoth policies passed the cleanup tests. This saves **77%** on log storage." })
         }
         if !t.detail.is_empty() {
             t.log.push(Note { id: "4", project: t.group.clone(), label: "Agent", text: t.detail.clone() })

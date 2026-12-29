@@ -1,0 +1,70 @@
+namespace tuneiform
+
+// Browsing hides dormant projects. The destination picker must also let the
+// user start a project's first thread on a writable machine.
+priv fn task_destination(p: Project) -> bool { p.target || p.active }
+
+priv fn destination_label(p: Project) -> str {
+    if p.target { p.title.clone() } else { "${p.title} · Board only" }
+}
+
+priv fn destination_options(s: Snapshot, query: str) -> Vec<Project> {
+    let terms = std.text.lower(query.trim()).split(" ")
+    let matches: Vec<Project> = []
+    let workspace = Project { name: "", title: "Workspace" }
+    for i in 0..(s.projects.len() + 1) {
+        let p = if i == 0 { workspace } else { s.projects[i - 1] }
+        if i != 0 && !task_destination(p) { continue }
+        // T3 titles include the machine's display name. Also accept project
+        // keys and environment IDs, in any order, for duplicate titles.
+        let text = std.text.lower("${p.title} ${p.group} ${p.machine} ${p.name}")
+        let found = for word in terms {
+            if !word.is_empty() && !text.contains(word) { break false }
+        } else { true }
+        if found { matches.push(p.clone()) }
+    }
+    matches
+}
+
+priv fn valid_destination(s: Snapshot, name: str) -> bool {
+    if name.is_empty() { return true }
+    for p in s.projects { if p.name == name { return task_destination(p) } }
+    false
+}
+
+priv fn choose_destination(mut v: View, s: Snapshot, name: str) -> bool {
+    // Recheck by stable key in case the list changed while the picker was open.
+    if v.editing != .Destination || !valid_destination(s, name) { return false }
+    v.project = name.clone()
+    v.cursor = 0
+    v.message = ""
+    true
+}
+
+test "destination search can find an inactive writable project by machine" {
+    let s = Snapshot { projects: [
+        Project { name: "t3:east:p", title: "Atlas · Studio", machine: "east", target: true },
+        Project { name: "t3:west:p", title: "Atlas · Laptop", machine: "west", active: true, target: true },
+        Project { name: "watch", title: "Prism", active: true },
+        Project { name: "quiet", title: "Dormant" }
+    ] }
+    assert destination_options(s, "").len() == 4
+    assert destination_options(s, "ATlas").len() == 2
+    let options = destination_options(s, "  studio   Atl ")
+    assert options.len() == 1 && options[0].name == "t3:east:p"
+    assert destination_options(s, "WEST")[0].name == "t3:west:p"
+    assert destination_options(s, "Dormant").is_empty()
+    assert destination_options(s, "board").is_empty()
+    assert destination_options(s, "workspace")[0].name.is_empty()
+    assert destination_options(s, "missing").is_empty()
+    let v = View { editing: .Destination, project: "watch", previousProject: "watch", query: "bugs" }
+    assert choose_destination(mut v, s, options[0].name) && will_queue(s, v)
+    assert v.query == "bugs" && v.draft.is_empty() && v.previousProject == "watch"
+    s.projects[0].target = false
+    assert !choose_destination(mut v, s, options[0].name)
+    edit(mut v, s, terminal.KEY_ENTER)
+    assert v.editing == .Destination && !v.message.is_empty()
+    assert choose_destination(mut v, s, "") && !will_queue(s, v)
+    edit(mut v, s, terminal.KEY_ESCAPE)
+    assert v.project == "watch" && v.editing == .None
+}

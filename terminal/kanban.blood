@@ -42,21 +42,6 @@ priv fn vertical(mut v: View, s: Snapshot, rows: Vec<u64>, down: bool) {
     }
 }
 
-priv fn host_metrics(s: Snapshot) -> str {
-    let live: u64 = 0
-    let cores: u64 = 0
-    let slots: u64 = 0
-    let running: u64 = 0
-    for h in s.hosts {
-        if h.status != "live" { continue }
-        live += 1
-        cores += h.cores
-        slots += h.slots
-    }
-    for t in s.cards { if t.kind == "thread" && t.lane == "Running" { running += 1 } }
-    "$live/${s.hosts.len()} online   ·   $cores cores   ·   $slots slots   ·   $running active threads"
-}
-
 priv fn stripe(mut g: terminal.Grid, x: u64, y: u64, w: u64, color: terminal.Color) {
     label(mut g, x, y, w, std.text.repeat("─", w), color)
 }
@@ -83,47 +68,50 @@ priv fn task_tile(mut g: terminal.Grid, c: Card, x: u64, y: u64, w: u64, selecte
     label(mut g, x + w - 6, y + 2, 5, age(c.age), muted())
 }
 
-@derive(Copy)
-priv struct Band { first: u64, count: u64, tall: u64 = 1 }
-
-priv fn bands(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u64, bottom: u64, mut hits: Vec<Hit>) {
-    let groups: Vec<Band> = []
+priv fn bands(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u64, bottom: u64, mut hits: Vec<Hit>) -> bool {
+    let groups = stages(s, v, rows)
+    if groups.is_empty() { return false }
     let chosen: u64 = 0
-    let i: u64 = 0
-    while i < rows.len() {
-        let start = i
-        let lane = s.cards[rows[i]].lane
-        while i < rows.len() && s.cards[rows[i]].lane == lane { i += 1 }
-        if v.cursor >= start && v.cursor < i { chosen = groups.len() }
-        groups.push(Band { first: start, count: i - start })
+    for i in 0..groups.len() {
+        let b = groups[i]
+        if b.tall > 0 && v.cursor >= b.first && v.cursor < b.first + b.count { chosen = i }
     }
-    let room = bottom - top
-    let stride: u64 = if room + 1 >= groups.len() * 5 { 5 } else { 4 }
-    let visible_groups = std.num.min(groups.len(), (room + stride - 4) / stride)
-    let start = offset(chosen, groups.len(), visible_groups)
-    let end = start + visible_groups
-    let spare = room + stride - 4 - visible_groups * stride
+    // Reserve the selected row first. Collapsed and empty stages only need a header.
+    let start = chosen
+    let end = chosen + 1
+    let spare = bottom - top - 1 - 3 * groups[chosen].tall
+    while start > 0 || end < groups.len() {
+        if start > 0 && spare >= 1 + 3 * groups[start - 1].tall {
+            start -= 1
+            spare -= 1 + 3 * groups[start].tall
+        } else if end < groups.len() && spare >= 1 + 3 * groups[end].tall {
+            spare -= 1 + 3 * groups[end].tall
+            end += 1
+        } else { break }
+    }
     for j in start..end {
+        if groups[j].tall == 0 { continue }
         let extra = std.num.min((groups[j].count - 1) / v.across, spare / 4)
         groups[j].tall += extra
         spare -= extra * 4
     }
+    let gap: u64 = if spare >= end - start - 1 { 1 } else { 0 }
     let y = top
     for j in start..end {
         let band = groups[j]
-        let lane = s.cards[rows[band.first]].lane
+        let lane = band.name
         let accent = tone(lane)
         let total = (band.count + v.across - 1) / v.across
-        let first = if chosen == j { offset((v.cursor - band.first) / v.across, total, band.tall) } else { 0 }
+        let first = if chosen == j && band.tall > 0 { offset((v.cursor - band.first) / v.across, total, band.tall) } else { 0 }
         let skip = first * v.across
         let last = std.num.min(band.count, skip + band.tall * v.across)
-        let more = if band.count > last || skip > 0 { "  ${skip + 1}–$last / ${band.count}" } else { "  ${band.count}" }
-        let token = if lane == "Running" { "◉" } else if lane == "Done" { "✓" } else if lane == "Waiting" { "◆" }
-            else if lane == "Review" { "◇" } else { "○" }
-        label(mut g, 1, y, 12, "$token $lane", accent, true)
-        label(mut g, 3 + lane.len(), y, 18, more, muted())
-        let x0 = 4 + lane.len() + more.len()
-        stripe(mut g, x0, y, g.cols - x0 - 1, if j == chosen { blue() } else { border() })
+        let more = if band.tall > 0 && (band.count > last || skip > 0) { "${skip + 1}–$last / ${band.count}" } else { "${band.count}" }
+        let token = if band.folded { "▸" } else { "▾" }
+        label(mut g, 1, y, 14, "$token ${band.code - '0'}  $lane", accent, true)
+        label(mut g, 8 + lane.len(), y, 18, more, muted())
+        hits.push(Hit { x: 1, y, w: g.cols - 2, code: band.code })
+        let x0 = 10 + lane.len() + more.len()
+        if x0 + 1 < g.cols { stripe(mut g, x0, y, g.cols - x0 - 1, if j == chosen && !rows.is_empty() { blue() } else { border() }) }
         if j == start && start > 0 { label(mut g, g.cols - 13, y, 12, " ↑ $start above ", ink()) }
         if j + 1 == end && end < groups.len() { label(mut g, g.cols - 13, y, 12, " ↓ ${groups.len() - end} below ", ink()) }
         for k in skip..last {
@@ -135,6 +123,7 @@ priv fn bands(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u
             task_tile(mut g, s.cards[rows[index]], x, cy, w, v.cursor == index)
             hits.push(Hit { x, y: cy, w, h: 3, index })
         }
-        y += stride + 4 * (band.tall - 1)
+        y += gap + if band.tall == 0 { 1 } else { 4 * band.tall }
     }
+    true
 }

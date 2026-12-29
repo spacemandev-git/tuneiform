@@ -80,8 +80,10 @@ priv fn finish_launch(mut e: Engine, job: Launch, result: std.json.Value) -> htt
     b.tasks[i].runId = str_field(result, "runId")
     b.tasks[i].linked = "t3:${b.tasks[i].machine}:$id"
     b.tasks[i].link = thread_link(str_field(result, "link"))
-    let status = if b.tasks[i].orchestrated { "Submitted to the project orchestrator." } else { "T3 thread started." }
-    record(mut b.tasks[i], "doing", status, "T3", clock_ms())
+    let queued = str_field(result, "delivery") == "queued" || str_field(result, "status") == "queued"
+    let status = if queued { "Queued in T3, awaiting pickup." }
+        else if b.tasks[i].orchestrated { "Submitted to the project orchestrator." } else { "T3 thread started." }
+    record(mut b.tasks[i], if queued { "queued" } else { "doing" }, status, "T3", clock_ms())
     if !persist(e, b) { return error_reply("T3 started work. Check T3 before retrying.", 500) }
     e.ledger = move b
     json_reply(200, "{\"threadId\":${quote(id)}}")
@@ -109,18 +111,22 @@ priv fn reconcile(mut e: Engine, now: u64) needs { std.sys.Fs } {
             changed = true
             continue
         }
-        if t.linked.is_empty() || t.lane != "Running" { continue }
+        if t.linked.is_empty() || (t.lane != "Running" && t.status != "queued") { continue }
         for row in e.data.cards {
             if row.id != t.linked { continue }
             if t.link.is_empty() { t.link = row.link.clone(); changed = true }
             // Only the matching run can advance an orchestrated task. Earlier
             // delegated tasks also report independently through task_update.
             if t.orchestrated && (t.runId.is_empty() || t.runId != row.runId) { break }
-            if row.status == "completed" && row.lane != "Running" {
+            if t.status == "queued" && row.lane == "Running" {
+                record(mut t, "doing", "T3 picked up the task.", "T3", now)
+                changed = true
+            } else if row.status == "completed" && row.lane != "Running" {
                 record(mut t, "review", "T3 finished. Review the linked thread.", "T3", now)
                 changed = true
             } else if row.status == "failed" || row.status == "cancelled" || row.status == "interrupted" || row.status == "rolled_back" {
                 record(mut t, "waiting", "T3 reported ${row.status}. Check the linked thread.", "T3", now)
+                if row.status == "interrupted" { t.reason = "Interrupted" }
                 changed = true
             }
             break

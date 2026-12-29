@@ -1,18 +1,12 @@
 namespace tuneiform
 
-priv struct TextRow { text: str, color: terminal.Color, heading: bool = false }
-
-priv fn text_rows(mut lines: Vec<TextRow>, msg: Message, w: u64, summary: bool) {
+priv fn text_rows(mut layout: TranscriptLayout, msg: Message, body: Vec<MdLine>, summary: bool) {
     let accent = if summary { lilac() } else if msg.author == "You" || msg.author == "operator" { blue() } else { mint() }
-    let stamp = if msg.time.len() >= 16 { "   ·   ${msg.time[0..msg.time.floor_char_boundary(16)].clone().replace("T", " ")}" } else { "" }
-    lines.push(TextRow { text: "${msg.author}$stamp", color: accent, heading: true })
-    let pos: u64 = 0
-    while pos < msg.text.len() {
-        let part = ui.tokens.next_wrapped_line(msg.text, w, mut pos)
-        lines.push(TextRow { text: msg.text[part.start..part.end].clone(), color: ink() })
-    }
-    if msg.nextTextOffset.is_some() { lines.push(TextRow { text: "+  Continue message", color: amber() }) }
-    lines.push(TextRow { text: "", color: muted() })
+    let stamp = if msg.time.is_empty() { "" } else { "   ·   ${message_time(msg.time)}" }
+    layout.rows.push(TextRow { text: "${author_label(msg)}$stamp", color: accent, heading: true })
+    for line in body { layout_line(mut layout, line) }
+    if msg.nextTextOffset.is_some() { layout.rows.push(TextRow { text: "+  Continue message", color: amber() }) }
+    layout.rows.push(TextRow { kind: .Gap })
 }
 
 priv fn action(mut g: terminal.Grid, mut hits: Vec<Hit>, mut x: u64, y: u64, code: u32, title: str, active: bool = false) {
@@ -70,29 +64,31 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
     }
     let margin = if w > 122 { (w - 118) / 2 } else { 2 }
     let width = w - margin * 2 - 3
-    let lines: Vec<TextRow> = []
+    let layout = TranscriptLayout { width, method: g.width_method }
     if r.summary {
-        lines.push(TextRow { text: "CATCH UP   /   Local summary", color: lilac(), heading: true })
-        for note in briefing(target, r) { text_rows(mut lines, note, width, true) }
+        layout.rows.push(TextRow { text: "CATCH UP   /   Local summary", color: lilac(), heading: true })
+        for note in briefing(target, r) { text_rows(mut layout, note, message_lines(note), true) }
     }
     if !target.questions.is_empty() {
-        text_rows(mut lines, Message { author: "Decision needed", text: target.detail.clone() }, width, false)
+        let question = Message { author: "Decision needed", text: target.detail.clone() }
+        text_rows(mut layout, question, message_lines(question), false)
     }
     if r.page.items.is_empty() {
         let empty = if r.query.is_some() { "Loading history…" } else { "No messages yet." }
-        lines.push(TextRow { text: empty, color: muted() })
+        layout.rows.push(TextRow { text: empty, color: muted() })
     }
-    for msg in r.page.items { text_rows(mut lines, msg, width, false) }
+    for i in 0..r.page.items.len() {
+        let msg = r.page.items[i]
+        if i < r.lines.len() { text_rows(mut layout, msg, r.lines[i], false) }
+        else { text_rows(mut layout, msg, message_lines(msg), false) }
+    }
     let top: u64 = 5
     let room = footer - top
-    let max_scroll = lines.len() - std.num.min(lines.len(), room)
+    let max_scroll = layout.rows.len() - std.num.min(layout.rows.len(), room)
     let start = std.num.min(r.scroll, max_scroll)
-    let end = std.num.min(lines.len(), start + room)
+    let end = std.num.min(layout.rows.len(), start + room)
     for i in start..end {
-        let row = lines[i]
-        let y = top + i - start
-        if row.heading { label(mut g, margin, y, 1, "▌", row.color) }
-        label(mut g, margin + 2, y, width, row.text, row.color, row.heading)
+        draw_text_row(mut g, layout, i, margin, top + i - start)
     }
     if max_scroll > 0 {
         for i in 0..room { label(mut g, w - 2, top + i, 1, "│", border()) }

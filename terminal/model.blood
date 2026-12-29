@@ -2,13 +2,17 @@ namespace tuneiform
 
 // The public /api/v1/overview contract. Unknown telemetry is -1.
 @derive(std.Json)
-priv struct Project { name: str, title: str, target: bool = false, machine: str = "", projectId: str = "", group: str = "" }
+priv struct Project {
+    name: str, title: str, target: bool = false, machine: str = "", projectId: str = "", group: str = "",
+    active: bool = false
+}
 
 @derive(std.Json)
 priv struct Node {
     id: str, name: str, status: str, model: str, error: str,
     cpu: i64, memory: i64, ram: u64, cores: u64, free: i64,
-    history: Vec<Vec<i64>>, slots: u64 = 0, pressure: str = "", at: u64 = 0, readonly: bool = false
+    history: Vec<Vec<i64>>, slots: u64 = 0, pressure: str = "", at: u64 = 0, readonly: bool = false,
+    telemetry: Option<Telemetry> = .None
 }
 
 @derive(std.Json)
@@ -29,7 +33,7 @@ priv struct Card {
     brief: str = "", log: Vec<Note> = [], reserved: bool = false, created: u64 = 0,
     orchestrated: bool = false, orchestrator: bool = false, runId: str = "", attachments: bool = false,
     parentTitle: str = "", forked: bool = false, children: u64 = 0, activeChildren: u64 = 0,
-    pendingChildren: bool = false, covered: bool = false, itemCount: u64 = 0
+    pendingChildren: bool = false, covered: bool = false, itemCount: u64 = 0, settled: bool = false
 }
 
 @derive(std.Json)
@@ -40,7 +44,7 @@ priv struct Decision { type: str, project: Option<str>, text: str }
 
 @derive(std.Json)
 priv struct Snapshot {
-    refreshing: bool = false,
+    refreshing: bool = false, loadedThreads: u64 = 0, boardTools: str = "",
     demo: bool = false, swarm: bool = false, queued: u64 = 0, slots: u64 = 0, connection: str = "", error: str = "",
     projects: Vec<Project> = [], cards: Vec<Card> = [], hosts: Vec<Node> = [], services: Vec<Endpoint> = [],
     notes: Vec<Note> = []
@@ -56,7 +60,7 @@ priv enum Page { Board, Inbox, Fleet, Services, Workspace }
 priv enum Scope { All, Agents, Tasks }
 
 @derive(Copy, Eq)
-priv enum Editing { None, Search, Decision, Guide, Connect, Disconnect, Destination, Title, Brief, Dispatch, Reply, Answer, Update, Message, Attach }
+priv enum Editing { None, Search, Decision, Guide, Connect, BoardTools, Disconnect, Destination, Title, Brief, Dispatch, Reply, Answer, Update, Message, Attach }
 
 priv struct View {
     page: Page = .Board,
@@ -65,6 +69,7 @@ priv struct View {
     project: str = "",
     orchestrate: bool = true,
     previousProject: str = "",
+    picker: ProjectPicker = ProjectPicker {},
     box: str = "Open",
     minutes: u64 = 15,
     detail: bool = false,
@@ -72,7 +77,7 @@ priv struct View {
     reader: Reader = Reader {},
     serial: u64 = 0,
     list: bool = false,
-    done: bool = true,
+    collapsed: Vec<str> = ["Done"],
     message: str = "",
     request: str = "",
     editing: Editing = .None,
@@ -88,7 +93,7 @@ priv struct View {
     answers: Vec<str> = []
 }
 
-priv fn lanes() -> Vec<str> { ["Queued", "Running", "Waiting", "Review", "Done"] }
+priv fn lanes() -> Vec<str> { ["Backlog", "Queued", "Running", "Waiting", "Review", "Done"] }
 
 priv fn scope_name(scope: Scope) -> str {
     match scope { .All => "All work", .Agents => "Subagents", .Tasks => "Tasks" }
@@ -102,7 +107,11 @@ priv fn card_role(c: Card) -> str {
 }
 
 priv fn loading_fleet(s: Snapshot) -> bool {
-    s.connection == "connecting" || (s.connection == "connected" && s.hosts.is_empty())
+    !s.demo && s.hosts.is_empty() && (s.connection == "connecting" || s.connection == "connected" || s.refreshing)
+}
+
+priv fn sync_count(s: Snapshot) -> str {
+    if s.loadedThreads == 1 { "1 thread loaded" } else { "${s.loadedThreads} threads loaded" }
 }
 
 priv fn connection_label(s: Snapshot, offline: bool) -> str {
@@ -116,6 +125,10 @@ priv fn connection_label(s: Snapshot, offline: bool) -> str {
 priv fn matches(c: Card, v: View) -> bool {
     if !v.project.is_empty() && c.project != v.project { return false }
     v.query.is_empty() || std.text.lower("${c.title} ${c.agent} ${c.host} ${c.group} ${c.detail} ${c.parentTitle} ${card_role(c)}").contains(v.query)
+}
+
+priv fn on_board(c: Card, v: View) -> bool {
+    !c.covered && (v.scope != .Agents || subagent(c)) && (v.scope != .Tasks || c.kind != "thread") && matches(c, v)
 }
 
 priv fn visible(s: Snapshot, v: View) -> Vec<u64> {
@@ -135,16 +148,49 @@ priv fn visible(s: Snapshot, v: View) -> Vec<u64> {
         }
     } else {
         for name in lanes() {
-            if name == "Done" && !v.done { continue }
+            if v.collapsed.contains(name) { continue }
             for i in 0..s.cards.len() {
                 let c = s.cards[i]
-                if c.lane != name || c.covered { continue }
-                if (v.scope == .Agents && !subagent(c)) || (v.scope == .Tasks && c.kind == "thread") { continue }
-                if matches(c, v) { rows.push(i) }
+                if c.lane == name && on_board(c, v) { rows.push(i) }
             }
         }
     }
     rows
+}
+
+// Folded cards still contribute to stage totals, never to navigation or hit targets.
+priv struct StageRow { name: str, first: u64, count: u64, code: u32, folded: bool, tall: u64 = 0 }
+
+priv fn stages(s: Snapshot, v: View, rows: Vec<u64>) -> Vec<StageRow> {
+    let result: Vec<StageRow> = []
+    let first: u64 = 0
+    let names = lanes()
+    for i in 0..names.len() {
+        let name = names[i]
+        let start = first
+        let folded = v.collapsed.contains(name)
+        let count: u64 = 0
+        if folded {
+            for t in s.cards { if t.lane == name && on_board(t, v) { count += 1 } }
+        } else {
+            while first < rows.len() && s.cards[rows[first]].lane == name { first += 1 }
+            count = first - start
+        }
+        let intake = i < 2 && v.scope == .All && v.query.is_empty() && v.project.is_empty() &&
+            (!s.cards.is_empty() || !s.hosts.is_empty()) && !loading_fleet(s)
+        if count == 0 && !intake { continue }
+        result.push(StageRow { name: name.clone(), first: start, count, code: '1' + i.to_u32(),
+            folded, tall: if folded || count == 0 { 0 } else { 1 } })
+    }
+    result
+}
+
+priv fn toggle_stage(mut v: View, s: Snapshot, rows: Vec<u64>, name: str) {
+    let selected = if v.cursor < rows.len() { s.cards[rows[v.cursor]].id.clone() } else { "" }
+    if v.collapsed.contains(name) { v.collapsed = v.collapsed.filter { lane => lane != name } }
+    else { v.collapsed.push(name.clone()) }
+    let updated = visible(s, v)
+    relocate(mut v, s, updated, selected)
 }
 
 priv fn row_id(s: Snapshot, page: Page, i: u64) -> str {
@@ -176,9 +222,24 @@ priv fn turn(mut v: View, page: Page) {
 priv fn cycle_project(mut v: View, s: Snapshot) {
     let next: u64 = 0
     for i in 0..s.projects.len() {
-        if s.projects[i].name == v.project { next = i + 1 }
+        if s.projects[i].name == v.project { next = i + 1; break }
     }
-    v.project = if next < s.projects.len() { s.projects[next].name.clone() } else { "" }
+    v.project = ""
+    for i in next..s.projects.len() {
+        let p = s.projects[i]
+        if p.active {
+            v.project = p.name.clone()
+            break
+        }
+    }
+    v.cursor = 0
+}
+
+priv fn retain_project(mut v: View, s: Snapshot) {
+    // Never change the scope of a draft, an open card or an in-flight action.
+    if v.project.is_empty() || v.editing != .None || !v.reader.id.is_empty() || !v.request.is_empty() { return }
+    for p in s.projects { if p.name == v.project && p.active { return } }
+    v.project = ""
     v.cursor = 0
 }
 

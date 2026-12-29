@@ -61,6 +61,11 @@ priv struct Poll {
     next: u64, pending: bool = false, misses: u64 = 0, overview: u64 = 0
 }
 
+// Only poll the local snapshot faster during discovery. T3 scans run independently.
+priv fn overview_interval(s: Snapshot) -> u64 {
+    if loading_fleet(s) { 250_000_000 } else { 2_000_000_000 }
+}
+
 priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, now: u64) -> bool {
     let changed = false
     if poll.overview == 0 { poll.overview = poll.next }
@@ -81,9 +86,14 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
         if (reply.pictureRev == 0 && reply.serial == 0) || reply.board.is_some() {
             if reply.message is .Some(message) { submitted(mut v, message) }
             if reply.board is .Some(snapshot) {
+                if data.boardTools != snapshot.boardTools && !snapshot.boardTools.is_empty() &&
+                    snapshot.boardTools != REGISTERING && v.editing == .None {
+                    v.message = "Board tools · ${snapshot.boardTools}"
+                }
                 let old = visible(data, v)
                 let id = if v.cursor < old.len() { row_id(data, v.page, old[v.cursor]) } else { "" }
                 data = snapshot
+                retain_project(mut v, data)
                 let rows = visible(data, v)
                 relocate(mut v, data, rows, id)
                 poll.misses = 0
@@ -103,7 +113,7 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
                     }
                 }
             } else { poll.misses += 1 }
-            poll.overview = now + if poll.misses > 0 { 500_000_000 } else { 2_000_000_000 }
+            poll.overview = now + if poll.misses > 0 { 500_000_000 } else { overview_interval(data) }
         }
         changed = true
     }

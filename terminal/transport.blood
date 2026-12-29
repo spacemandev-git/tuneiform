@@ -190,13 +190,14 @@ priv fn call_tool(mut s: Session, name: str, args: str) -> std.json.Value needs 
     .Null
 }
 
-priv fn connect(mut e: Engine, url: str) -> http.Response
+priv fn connect(mut e: Engine, url: str, register: bool) -> http.Response
 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if e.demo || !permitted(url) || url.contains("?") || url.contains("#") {
         return error_reply("Use the T3 HTTPS or loopback MCP URL without credentials.")
     }
     e.generation += 1
     e.next = 0
+    e.boardTools = if register { REGISTERING } else { "" }
     let callback = "http://127.0.0.1:${e.port}/oauth/callback"
     if url != e.t3.login.endpoint || callback != e.t3.login.callback {
         e.t3 = Session { login: Login { endpoint: url.clone(), callback } }

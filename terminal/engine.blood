@@ -1,6 +1,6 @@
 namespace tuneiform
 
-priv const VERSION: str = "0.1.1"
+priv const VERSION: str = "0.11"
 
 priv fn bytes_of(text: str) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(text.len())
@@ -23,7 +23,7 @@ priv struct Engine {
     ledger: Ledger = Ledger {}, t3: Session = Session {}, settled: bool = false,
     interval: u64 = 5000, sent: Vec<str> = [], board_url: str = "", operator: str = "",
     external: Vec<Card> = [], board_next: u64 = 0, generation: u64 = 0,
-    conversations: Vec<ConversationJob> = []
+    conversations: Vec<ConversationJob> = [], executable: str = "", boardTools: str = ""
 }
 
 priv layer Backend(store: view std.sync.Mutex<Engine>): http.App
@@ -94,6 +94,7 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
     if demo { e.data = demo_snapshot(clock_ms()) }
     else {
         e.home = config_home()
+        e.executable = std.sys.Process.self_path() ?? ""
         if !(std.sys.Fs.exists(e.home) ?? false) {
             if (try std.sys.Fs.create_dir_mode(e.home, 448)).is_err() { std.sys.Stdio.eprintln("Cannot create Tuneiform home"); return 1 }
         }

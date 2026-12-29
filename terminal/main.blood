@@ -13,7 +13,7 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
     let buf = Vec.filled<u8>(4096, 0)
     let v = View {}
     let data = initial.clone()
-    let poll = Poll { next: host.now() + 2_000_000_000 }
+    let poll = Poll { next: host.now() + overview_interval(data) }
     let rev: u64 = 0
     let hits: Vec<Hit> = []
     while true {
@@ -31,24 +31,32 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
             if ev is .None { break }
             if ev is .Mouse { kind, button, col, row, .. } {
                 if kind == terminal.MOUSE_PRESS && button == 0 {
-                    pointer(mut v, data, hits, col.to_u64(), row.to_u64())
-                } else if v.editing == .None && (kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN) {
+                    if v.editing == .Destination {
+                        picker_click(mut v, data, hits, col.to_u64(), row.to_u64())
+                    } else { pointer(mut v, data, hits, col.to_u64(), row.to_u64()) }
+                } else if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
                     let direction = if kind == terminal.MOUSE_SCROLL_UP { terminal.KEY_UP } else { terminal.KEY_DOWN }
-                    input(mut v, data, rows, direction)
+                    if v.picker.open { let _ = picker_key(mut v, data, direction) }
+                    else if v.editing == .None { input(mut v, data, rows, direction) }
                 }
             }
             if ev is .Paste { span } && v.editing != .None && v.request.is_empty() && !sending(v.reader) {
                 let a = span.off.to_u64()
                 let text = std.text.from_utf8_slice(screen.rx.view_of()[a..a + span.len.to_u64()]) ?? ""
-                for ch in text.chars() { append_input(mut v, ch) }
+                if v.editing == .Destination {
+                    if !v.picker.open { open_picker(mut v) }
+                    for ch in text.chars() { picker_text(mut v.picker, ch) }
+                } else { for ch in text.chars() { append_input(mut v, ch) } }
             }
             if ev is .Key { code, mods, kind, .. } {
                 if kind == terminal.KEY_RELEASE { continue }
                 if mods == terminal.MOD_CTRL && code == 'u' && v.request.is_empty() && !sending(v.reader) {
-                    v.draft = ""
+                    if v.picker.open { v.picker = ProjectPicker { open: true } }
+                    else { v.draft = "" }
                     continue
                 }
                 if (code == 'q' && v.editing == .None) || code == 3 || (code == 'c' && mods == terminal.MOD_CTRL) { return }
+                if picker_key(mut v, data, code) { continue }
                 let current = visible(data, v)
                 input(mut v, data, current, code)
             }
@@ -62,7 +70,7 @@ priv fn check_demo(base: str, data: Snapshot) -> u8 needs { std.sys.Stdio } {
     let v = View {}
     let grid = terminal.new_grid(140, 36)
     draw(mut grid, data, v, visible(data, v), base, false)
-    if terminal.cell_text(grid, 1, 0) != "▟" { return 1 }
+    if terminal.cell_text(grid, 1, 0) != "π" || terminal.cell_text(grid, 3, 0) != "T" { return 1 }
     std.sys.Stdio.eprintln("Tuneiform demo OK")
     0
 }

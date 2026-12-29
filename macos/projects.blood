@@ -1,0 +1,244 @@
+namespace tuneiform
+
+priv struct DestinationSearch {
+    query: str = "",
+    highlight: str = "",
+    offset: Option<f32> = .None
+}
+
+priv fn open_project_menu(mut s: Desktop, mut cmds: ui.Cmds<Event>) {
+    s.projectMenu = true
+    if s.view.editing == .Destination {
+        s.destination = DestinationSearch { highlight: s.view.project.clone() }
+        let menu = ui.key("root").child("body").child("projects").child("anchor").child("picker")
+        cmds.focus(menu.child("search"))
+    }
+}
+
+priv fn project_button(mut v: ui.View<Event>, s: Desktop, width: f32) {
+    let scope = if s.view.project.is_empty() { "All projects" } else { project_name(s.data, s.view) }
+    let label = if width < 620.0 && s.view.project.is_empty() { "Projects" }
+        else { shortened(scope, if width < 620.0 { 8 } else if width < 1000.0 { 14 } else { 34 }) }
+    let open = s.projectMenu && s.view.editing == .None
+    let arrow = if open { "▴" } else { "▾" }
+    control(mut v, "project", "$label  $arrow", 'p', open)
+    v.describe(if open { ui.EXPANDED } else { 0u8 }, scope)
+}
+
+priv fn destination_controls(mut v: ui.View<Event>, s: Desktop) {
+    let queue = will_queue(s.data, s.view)
+    let route = if !queue { "Board only" } else if s.view.orchestrate { "Project orchestrator" } else { "Direct thread" }
+    let title = strong(mut v, 0xeaf1f7, 14.0)
+    v.text("title", "New task    ·    $route", title)
+    v.row("destination", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        let tight = v.width() < 650.0
+        let label = project_name(s.data, s.view)
+        let style = v.style(ui.Style {
+            color: rgb(0xf0f0f4), bg: rgb(0x242428), hover_bg: rgb(0x303035),
+            border_w: 1.0, border: rgb(if s.projectMenu { 0x468ce7 } else { 0x414147 }),
+            pad: ui.Insets { left: 12.0, right: 32.0, top: 6.0, bottom: 6.0 },
+            radius: 8.0, text_align: .Some(.Left), font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
+        })
+        let wide = v.width() >= (if queue { 800.0 } else { 650.0 })
+        let w: ui.Sizing = if wide { .Fixed { pt: 410.0 } } else { .Fill }
+        v.stack("project", ui.Box { w, h: .Fixed { pt: 34.0 } }) { mut v =>
+            v.button_box("toggle", label, .Fill, .Fill, style, .Key { code: 'p' })
+            v.describe(if s.projectMenu { ui.EXPANDED } else { 0u8 }, "Task project")
+            let inset = ui.Insets { top: 0.0, right: 10.0, bottom: 0.0, left: 0.0 }
+            v.row("arrow", ui.Box { h: .Fill, justify: .End, align: .Center, pad: inset }) { mut v =>
+                v.decorative()
+                let icon = type_style(mut v, 0xd2d2d7, 13.0)
+                v.text("icon", if s.projectMenu { "▾" } else { "▴" }, icon)
+            }
+        }
+        if queue {
+            let direct = if tight { "Use direct" } else { "Use direct thread" }
+            control(mut v, "delivery", if s.view.orchestrate { direct } else { "Use orchestrator" }, 'm', false)
+        }
+        if wide { v.spacer("gap", .Fill, .Hug) }
+        control(mut v, "cancel", "Cancel", terminal.KEY_ESCAPE, false)
+        control(mut v, "next", "Continue", terminal.KEY_ENTER, true)
+    }
+}
+
+priv fn choose_project(mut s: Desktop, name: str) {
+    if !s.projectMenu { return }
+    if s.view.editing == .Destination {
+        if choose_destination(mut s.view, s.data, name) { s.projectMenu = false }
+        return
+    }
+    s.projectMenu = false
+    if s.view.editing != .None || !s.view.reader.id.is_empty() { return }
+    // A refresh may reorder the list or retire a project between press and release.
+    if !name.is_empty() {
+        let active = for p in s.data.projects { if p.name == name && p.active { break true } } else { false }
+        if !active { return }
+    }
+    s.view.project = name.clone()
+    s.view.cursor = 0
+}
+
+priv fn project_option(mut v: ui.View<Event>, name: str, title: str, selected: bool, highlighted: bool) {
+    let style = v.style(ui.Style {
+        color: rgb(0xf0f0f4), bg: if highlighted { rgb(0x2669db) } else { rgb(0x1b1b1e) },
+        hover_bg: if highlighted { rgb(0x3888f7) } else { rgb(0x303035) },
+        radius: 6.0, pad: ui.Insets.xy(10.0, 5.0), text_align: .Some(.Left),
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
+    })
+    let mark = if selected { "✓  " } else { "     " }
+    v.button_box("project-$name", "$mark$title", .Fill, .Fixed { pt: 32.0 }, style, .Project { name: name.clone() })
+    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, title)
+}
+
+priv fn highlight_destination(options: Vec<Project>, index: u64, offset: f32, height: f32) -> Event {
+    let top = index.to_f32() * 32.0
+    let y = std.num.max(top + 32.0 - height, std.num.min(offset, top))
+    .HighlightDestination { name: options[index].name.clone(), offset: y }
+}
+
+priv fn destination_results(mut v: ui.View<Event>, s: Desktop) {
+    let options = destination_options(s.data, s.destination.query)
+    let count = options.len()
+    let muted = type_style(mut v, 0xb6b6bf, 13.0)
+    let title = strong(mut v, 0xeaf1f7, 13.0)
+    v.row("heading", ui.Box { pad: ui.Insets.xy(6.0, 2.0), align: .Center }) { mut v =>
+        v.text("label", "New task project", title)
+        v.spacer("gap", .Fill, .Hug)
+        v.text("count", if count == 1 { "1 result" } else { "$count results" }, muted)
+    }
+    let search = v.style(ui.Style {
+        color: rgb(if s.destination.query.is_empty() { 0xacacb5 } else { 0xf0f0f4 }),
+        bg: rgb(0x101012), pad: ui.Insets.xy(10.0, 6.0),
+        border_w: 1.0, border: rgb(0x468ce7), radius: 7.0, font: ui.Font { size_pt: 14.0 }
+    })
+    v.field("search", "Search projects or machines", s.destination.query, ui.FieldSpec { style: search },
+        { move query => Event.SearchDestinations { query: move query } })
+    if count == 0 {
+        v.text_box("empty", "   No matching projects", .Fill, .Fixed { pt: 32.0 }, muted)
+        return
+    }
+    // Keep the focused search field while the keyboard highlight moves through live results.
+    let chrome: f32 = if v.height() < 470.0 { 232.0 } else { 268.0 }
+    let capacity = std.num.min(8, (std.num.max(32.0, v.height() - chrome) / 32.0).to_u64())
+    let rows = std.num.min(count, capacity)
+    let height = rows.to_f32() * 32.0
+    let index = for i in 0..count { if options[i].name == s.destination.highlight { break i } } else { 0 }
+    let limit = (count - rows).to_f32() * 32.0
+    let offset = std.num.min(limit, s.destination.offset ?? index.to_f32() * 32.0)
+    let first = (offset / 32.0).to_u64()
+    // Enter must always select a visible choice, including after wheel scrolling.
+    let current = std.num.min(first + rows - 1, std.num.max(index, std.f32.ceil(offset / 32.0).to_u64()))
+    let prev = if current == 0 { count - 1 } else { current - 1 }
+    v.on_key(.Up, ui.Mods {}, highlight_destination(options, prev, offset, height))
+    v.on_key(.Down, ui.Mods {}, highlight_destination(options, (current + 1) % count, offset, height))
+    v.on_key(.Enter, ui.Mods {}, .Project { name: options[current].name.clone() })
+    let end = std.num.min(count, first + rows + 1)
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * 32.0 - offset, count, sticky: .None }
+    v.list("results", ui.Box { h: .Fixed { pt: height } }, at) { mut v =>
+        for i in first..end {
+            let p = options[i]
+            project_option(mut v, p.name, destination_label(p), p.name == s.view.project, i == current)
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+        match ev.kind {
+            .Wheel { dy, .. } => .Send(.ScrollDestinations { offset: std.num.min(limit, std.num.max(0.0, offset + dy)) }),
+            _ => .Pass,
+        }
+    }
+}
+
+priv fn project_menu(mut v: ui.View<Event>, s: Desktop) {
+    let overlay = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("projects", ui.Box { h: .Fill, style: overlay }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .DismissProjects)
+        v.rect("backdrop", ui.Box.fill())
+        v.on_click(.DismissProjects)
+        v.decorative()
+        let panel = v.style(ui.Style {
+            bg: rgb(0x1b1b1e), radius: 10.0, border_w: 1.0, border: rgb(0x414147),
+            pad: ui.Insets.all(6.0), shadow_blur: 14.0, shadow_dy: 6.0, shadow_alpha: 0.4
+        })
+        if s.view.editing == .Destination {
+            // Align with the editor's 12pt inset and leave the 34pt trigger visible below.
+            let pad = ui.Insets { left: 12.0, right: 12.0, top: 0.0, bottom: 52.0 }
+            v.col("anchor", ui.Box { h: .Fill, justify: .End, pad }) { mut v =>
+                v.col("picker", ui.Box { style: panel, max_w: 410.0, gap: 6.0 }) { mut v =>
+                    destination_results(mut v, s)
+                }
+            }
+            return
+        }
+        let rows: u64 = 1
+        for p in s.data.projects { if p.active { rows += 1 } }
+        let max_h = std.num.min(rows, 10).to_f32() * 32.0 + 14.0
+        v.scroll("choices", ui.Box { style: panel, max_w: 340.0, h: .Fill, max_h }) { mut v =>
+            let all = s.view.project.is_empty()
+            project_option(mut v, "", "All projects", all, all)
+            for p in s.data.projects {
+                let selected = p.name == s.view.project
+                if p.active { project_option(mut v, p.name, p.title, selected, selected) }
+            }
+        }
+    }
+}
+
+test "native project menu follows active identities through refresh and preserves other filters" {
+    let s = Desktop { data: Snapshot { projects: [
+        Project { name: "one", title: "Atlas · east", active: true },
+        Project { name: "two", title: "Atlas · west", target: true, active: true },
+    ] }, view: View { page: .Inbox, query: "fix", cursor: 3 } }
+    let cmds = ui.Cmds.new<Event>()
+    apply_event(mut s, .Key { code: 'p' }, mut cmds)
+    assert s.projectMenu && s.view.project.is_empty() && s.actions.is_empty()
+    apply_event(mut s, .Project { name: "one" }, mut cmds)
+    assert !s.projectMenu && s.view.project == "one" && s.view.cursor == 0
+    apply_event(mut s, .Key { code: 'p' }, mut cmds)
+    s.data.projects[1].active = false
+    apply_event(mut s, .Project { name: "two" }, mut cmds)
+    assert !s.projectMenu && s.view.project == "one"
+    apply_event(mut s, .Key { code: 'p' }, mut cmds)
+    apply_event(mut s, .DismissProjects, mut cmds)
+    assert !s.projectMenu && s.view.project == "one"
+    apply_event(mut s, .Key { code: 'p' }, mut cmds)
+    apply_event(mut s, .Project { name: "" }, mut cmds)
+    assert !s.projectMenu && s.view.project.is_empty() && s.view.query == "fix" && s.view.page == .Inbox
+    s.view.reader.id = "thread"
+    apply_event(mut s, .Key { code: 'p' }, mut cmds)
+    assert !s.projectMenu && s.actions[0] == 'p'
+}
+
+test "native destination search takes focus and handles arrows, Enter and Escape before the editor" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>()
+        defer r.close()
+        let s = Desktop { compact: true, view: View { editing: .Destination, query: "bugs" } }
+        s.data.projects.push(Project { name: "one", title: "One", active: true })
+        s.data.projects.push(Project { name: "new", title: "One · Studio", target: true })
+        assert r.next(mut s, window, paint, apply_event)
+        let host = r.window_handle(1)
+        assert ui.WindowHost.post_event(host, ui.engine.EV_DOWN.to_u64(), 0, 60 * 16, 458 * 16) == 1
+        assert ui.WindowHost.post_event(host, ui.engine.EV_UP.to_u64(), 0, 60 * 16, 458 * 16) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert s.projectMenu
+        let keys: Vec<u32> = ['o', 'n', 'e']
+        for ch in keys {
+            assert ui.WindowHost.post_event(host, ui.engine.EV_TEXT.to_u64(), 0, 0, ch.to_i64()) == 1
+        }
+        assert r.next(mut s, window, paint, apply_event)
+        assert s.destination.query == "one" && s.view.query == "bugs" && s.view.draft.is_empty()
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 63233, 0) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert s.destination.highlight == "new"
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 13, 0) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert !s.projectMenu && s.view.project == "new" && s.view.editing == .Destination && s.actions.is_empty()
+        assert ui.WindowHost.post_event(host, ui.engine.EV_DOWN.to_u64(), 0, 60 * 16, 458 * 16) == 1
+        assert ui.WindowHost.post_event(host, ui.engine.EV_UP.to_u64(), 0, 60 * 16, 458 * 16) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert s.projectMenu && s.destination.query.is_empty()
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 27, 0) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert !s.projectMenu && s.view.project == "new" && s.view.editing == .Destination && s.actions.is_empty()
+    }
+}

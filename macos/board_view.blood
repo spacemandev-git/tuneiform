@@ -1,7 +1,7 @@
 namespace tuneiform
 
 priv fn lane_color(lane: str) -> u32 {
-    if lane == "Waiting" { 0xffbb72 } else if lane == "Review" { 0xc2a4ff }
+    if lane == "Backlog" { 0xd5dae3 } else if lane == "Waiting" { 0xffbb72 } else if lane == "Review" { 0xc2a4ff }
     else if lane == "Running" { 0x6ab4ff } else if lane == "Done" { 0x70ddba } else { 0xa6b8d2 }
 }
 
@@ -50,31 +50,57 @@ priv fn overview_strip(mut v: ui.View<Event>, s: Desktop, width: f32) {
     }
 }
 
-priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, width: f32) {
+priv fn pool_summary(mut v: ui.View<Event>, data: Snapshot, width: f32) {
+    let pool = fleet_totals(data)
+    let label = type_style(mut v, 0xb2b2bc, 12.0)
+    let value = strong(mut v, 0x75e0c1, if width < 760.0 { 15.0 } else { 19.0 })
+    let style = v.style(ui.Style { bg: rgb(0x161618), radius: 9.0, pad: ui.Insets.all(10.0) })
+    let metrics = [
+        ("Cores used", pool.cores), ("RAM used", pool.ram), ("Disk free", pool.disk),
+        ("Open slots", "${pool.slots}"), ("Online", "${pool.online} / ${pool.hosts}"), ("Running", "${pool.running}")
+    ]
+    let n: u64 = if width >= 940.0 { 6 } else if width >= 720.0 { 5 } else { 3 }
+    v.row("pool", ui.Box { gap: 8.0 }) { mut v =>
+        for i in 0..n {
+            let item = metrics[i]
+            v.col(item.0, ui.Box { gap: 4.0, style }) { mut v =>
+                v.text("label", item.0, label)
+                v.text_box("value", item.1, .Fill, .Hug, value)
+            }
+        }
+    }
+}
+
+priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<StageRow>, width: f32) {
     let title = strong(mut v, 0xf0f4fb, 15.0)
     let dim = type_style(mut v, 0xadadb5, 12.0)
     let alert = strong(mut v, 0xffb96b, 12.0)
     let rule = v.style(ui.Style { bg: rgb(0x303033) })
     let across = std.num.max(1, (width / 265.0).to_u64())
     let chars = ((width / across.to_f32() - 58.0) / 8.2).to_u64()
-    let first: u64 = 0
+    let lane_style = v.style(ui.Style { hover_bg: rgb(0x1b1b1e), radius: 6.0, pad: ui.Insets.xy(6.0, 4.0) })
     v.scroll("board", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
-        for name in lanes() {
-            let start = first
-            while first < rows.len() && s.data.cards[rows[first]].lane == name { first += 1 }
-            if start == first { continue }
+        for band in groups {
+            let name = band.name
+            let start = band.first
+            let end = start + band.count
             let accent = strong(mut v, lane_color(name), 14.0)
             let project = strong(mut v, lane_color(name), 12.0)
-            v.row("lane-$name", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                v.text("name", "●   $name", accent)
-                v.text("count", "${first - start}", dim)
+            v.row("lane-$name", ui.Box { gap: 10.0, align: .Center, style: lane_style }) { mut v =>
+                v.on_click(.Key { code: band.code })
+                v.describe(if band.folded { 0u8 } else { ui.EXPANDED }, "$name, ${band.count}")
+                let arrow = if band.folded { "▸" } else { "▾" }
+                v.text("name", "$arrow   $name", accent)
+                v.text("count", "${band.count}", dim)
+                if name == "Backlog" { v.text("hint", "Awaiting pickup", dim) }
                 v.rect("line", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
             }
-            for line in 0..((first - start + across - 1) / across) {
+            if band.folded { continue }
+            for line in 0..((band.count + across - 1) / across) {
                 v.row("$name-$line", ui.Box { gap: 10.0 }) { mut v =>
                     for col in 0..across {
                         let i = start + line * across + col
-                        if i >= first { v.spacer("space-$col", .Fill, .Hug); continue }
+                        if i >= end { v.spacer("space-$col", .Fill, .Hug); continue }
                         let c = s.data.cards[rows[i]]
                         let style = tile_style(mut v, s.view.cursor == i)
                         v.col(c.id, ui.Box { style, gap: 5.0, h: .Fixed { pt: 111.0 } }) { mut v =>

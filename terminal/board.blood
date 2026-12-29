@@ -92,8 +92,16 @@ priv fn target_of(data: Snapshot, key: str) -> Option<Project> {
     .None
 }
 
+priv fn active_thread(t: Card) -> bool {
+    if t.kind != "thread" || t.settled { return false }
+    if t.activeChildren > 0 || t.pendingChildren || t.lane == "Running" || t.lane == "Review" { return true }
+    if t.lane == "Waiting" { return t.status != "failed" && t.status != "interrupted" }
+    t.lane == "Queued" && t.status != "idle"
+}
+
 priv fn snapshot(e: Engine, now: u64) -> Snapshot {
     let s = e.data.clone()
+    s.boardTools = e.boardTools.clone()
     s.swarm = !e.demo && e.ledger.enabled
     s.notes.push(Note { id: "guide", project: "", label: "Agent instructions", text: e.ledger.guidance.clone() })
     for i in 0..e.ledger.decisions.len() { s.notes.push(e.ledger.decisions[e.ledger.decisions.len() - i - 1].clone()) }
@@ -135,13 +143,28 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
         s.cards[i].children = kids
         s.cards[i].activeChildren = active
         if !agent.is_empty() { s.cards[i].agent = agent }
-        if s.cards[i].lane == "Running" && s.cards[source].lane == "Waiting" { s.cards[i].lane = "Waiting" }
+        if s.cards[i].lane == "Running" && (s.cards[source].lane == "Waiting" || s.cards[source].status == "queued") {
+            s.cards[i].lane = s.cards[source].lane.clone()
+        }
     }
+    // Keep every destination available to New task. Browsing follows T3
+    // activity, including covered direct threads and read-only subagents.
+    let active: Set<str> = Set.new()
     for t in mut s.cards {
+        if active_thread(t) { let _ = active.insert(t.project.clone()) }
         if now >= t.touched { t.age = (now - t.touched) / 60000 }
         t.dispatch = dispatchable(t) && target_of(e.data, t.target).is_some()
-        if t.lane == "Running" && t.age >= 120 && t.reason.is_empty() { t.reason = "Quiet" }
-        if t.reason.is_empty() { t.inbox = ""; continue }
+        // Keep stored statuses compatible with existing ledgers. A task without
+        // a dispatch target is available for pickup, not in the scheduler queue.
+        if t.kind != "thread" && t.status == "open" && t.lane == "Queued" && t.target.is_empty() &&
+            t.linked.is_empty() && t.agent.is_empty() && t.reason.is_empty() {
+            t.lane = "Backlog"
+        } else if t.reserved { t.lane = "Queued" }
+        if t.lane == "Running" && t.age >= 120 && t.reason.is_empty() && t.status != "waiting" &&
+            !t.pendingChildren && t.activeChildren == 0 {
+            t.reason = "Quiet"
+        }
+        if t.reason.is_empty() || t.reason == "Interrupted" || t.settled { t.inbox = ""; continue }
         t.inbox = "Open"
         for mark in e.ledger.marks {
             if mark.id == t.id && mark.version == t.version && (mark.until == 0 || now < mark.until) {
@@ -149,6 +172,7 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
             }
         }
     }
+    for p in mut s.projects { p.active = active.contains(p.name) }
     s
 }
 
@@ -167,7 +191,7 @@ priv fn instruction(board: Ledger, t: Card) -> str {
     for d in board.decisions {
         if d.project.is_empty() || d.project == t.project { note.push("\n- ${d.text}") }
     }
-    note.push("\n\nUse the task board as the record of work. Read task_show before starting and before handoff. Move this card using task_update with progress while working, ask for an operator decision, blocked for dependencies, review for a handoff, or done for verified completion. Include verification and any remaining risks. Only the operator decides or drops work. If board tools are unavailable, ask questions in T3 and submit a final report for review.")
+    note.push("\n\nUse the tuneiform MCP server as the record of work. Read task_show for ${t.id} before starting and before handoff. Pass the task ID to delegated agents. Move this card using task_update with progress while working, ask for an operator decision, blocked for dependencies, review for a handoff, or done for verified completion. Include verification and any remaining risks. Only the operator decides or drops work. If board tools are unavailable, ask questions in T3 and submit a final report for review.")
     note
 }
 
@@ -176,7 +200,12 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
     let now = clock_ms()
     let kind = str_field(cmd, "type")
     if kind == "thread" || kind == "message" { return conversation(mut e, cmd, now) }
-    if kind == "connect" { return connect(mut e, str_field(cmd, "url")) }
+    if kind == "connect" { return connect(mut e, str_field(cmd, "url"), bool_field(cmd, "registerBoard")) }
+    if kind == "registerBoard" {
+        if e.demo || e.data.connection != "connected" { return error_reply("Connect T3 first.") }
+        e.boardTools = REGISTERING
+        return json_reply(200, "{}")
+    }
     if kind == "disconnect" {
         if e.demo { return error_reply("Demo mode.") }
         let path = std.path.join(e.home, "connection.json")
@@ -184,6 +213,7 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
             return error_reply("Cannot clear saved sign-in.")
         }
         e.t3 = Session {}
+        e.boardTools = ""
         e.generation += 1
         e.next = 0
         e.data = Snapshot { connection: "disconnected" }
@@ -252,6 +282,17 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
         for i in 0..b.tasks.len() {
             if b.tasks[i].id != id { continue }
             if t.reserved { return error_reply("T3 launch in progress. Wait for its result.") }
+            if kind == "claim" {
+                let agent = str_field(cmd, "agent").trim()
+                if agent.is_empty() || agent.len() > 120 { return error_reply("Enter a short agent name.") }
+                if t.lane != "Backlog" || t.status != "open" || !t.agent.is_empty() ||
+                    !t.linked.is_empty() || !t.target.is_empty() || !t.reason.is_empty() {
+                    return error_reply("Only an open, unassigned local backlog task can be claimed.")
+                }
+                b.tasks[i].agent = agent.clone()
+                record(mut b.tasks[i], "doing", "Picked up by $agent.", "agent", now)
+                return commit_board(mut e, move b)
+            }
             if kind == "dispatch" && t.dispatch { return dispatch_one(mut e, i) }
             if text.is_empty() { return error_reply("Enter an update.") }
             if kind == "update" {
@@ -262,6 +303,7 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
                     (agent && (status == "open" || status == "dropped" || t.lane == "Done" || t.reason == "Question")) {
                     return error_reply("The operator must resolve questions, reopen or drop work.")
                 }
+                if status == "open" && t.linked.is_empty() { b.tasks[i].agent = "" }
                 record(mut b.tasks[i], status, text, if agent { "agent" } else { "operator" }, now, status == "waiting" && bool_field(cmd, "asks"))
             } else if kind == "reply" {
                 let status = if t.reason == "Question" { "doing" } else { t.status.clone() }

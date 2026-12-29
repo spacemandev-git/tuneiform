@@ -3,7 +3,7 @@ namespace tuneiform
 @derive(std.Json)
 priv struct Swarm { type: str = "swarm", enabled: bool }
 @derive(std.Json)
-priv struct Connect { type: str = "connect", url: str }
+priv struct Connect { type: str = "connect", url: str, registerBoard: bool = false }
 @derive(std.Json)
 priv struct Guide { type: str = "guide", text: str }
 @derive(std.Json)
@@ -66,6 +66,7 @@ priv fn editor_title(s: Snapshot, v: View) -> str {
     match v.editing {
         .Search => "Search",
         .Connect => "T3 Code MCP URL · Settings → Sharing & access",
+        .BoardTools => "Allow agents in all T3 projects to read and update the board? Enable only if T3 runs on this machine.",
         .Disconnect => "Type disconnect to clear the saved T3 sign-in",
         .Guide => "Agent instructions · Ctrl+U clears",
         .Decision => "Record decision for $scope",
@@ -179,7 +180,16 @@ priv fn submit(mut v: View, s: Snapshot) {
     }
     let scope: Option<str> = if v.project.is_empty() { .None } else { .Some(v.project.clone()) }
     let data = ""
-    if v.editing == .Connect { data = std.json.encode(Connect { url: value.clone() }) }
+    if v.editing == .Connect {
+        if !permitted(value) || value.contains("?") || value.contains("#") {
+            v.message = "Use the T3 HTTPS or loopback MCP URL without credentials."
+            return
+        }
+        v.title = value.clone()
+        v.draft = ""
+        v.editing = .BoardTools
+        return
+    }
     else if v.editing == .Disconnect && value == "disconnect" { data = "{\"type\":\"disconnect\"}" }
     else if v.editing == .Guide { data = std.json.encode(Guide { text: value.clone() }) }
     else if v.editing == .Decision { data = std.json.encode(Decision { type: "decision", project: scope, text: value.clone() }) }
@@ -220,7 +230,7 @@ priv fn submit(mut v: View, s: Snapshot) {
         return
     }
     v.request = move data
-    v.message = if v.editing == .Connect { "Connecting to T3…    Esc hide" } else { "Updating board…    Esc hide" }
+    v.message = "Updating board…    Esc hide"
 }
 
 priv fn submitted(mut v: View, message: str) {
@@ -236,11 +246,34 @@ priv fn submitted(mut v: View, message: str) {
 }
 
 priv fn edit(mut v: View, s: Snapshot, code: u32) {
+    if v.editing == .BoardTools {
+        if code == terminal.KEY_ESCAPE { finish_edit(mut v); return }
+        if code != 'y' && code != 'n' && code != terminal.KEY_ENTER { return }
+        if v.title.is_empty() {
+            finish_edit(mut v)
+            if code == 'y' {
+                v.request = "{\"type\":\"registerBoard\"}"
+                v.message = "Registering board tools…"
+            }
+        } else {
+            v.editing = .Connect
+            v.draft = v.title.clone()
+            v.request = std.json.encode(Connect { url: v.title.clone(), registerBoard: code == 'y' })
+            v.message = "Connecting to T3…    Esc hide"
+        }
+        return
+    }
+    if code == terminal.KEY_ESCAPE && (v.editing == .Destination || v.editing == .Title || v.editing == .Brief) {
+        v.project = v.previousProject.clone()
+        v.cursor = 0
+        finish_edit(mut v)
+        retain_project(mut v, s)
+        return
+    }
     if v.editing == .Destination {
-        if code == terminal.KEY_ESCAPE { v.project = v.previousProject.clone(); v.cursor = 0; finish_edit(mut v) }
-        else if code == 'p' || code == terminal.KEY_RIGHT || code == terminal.KEY_DOWN { cycle_project(mut v, s) }
-        else if code == ' ' || code == 'm' { v.orchestrate = !v.orchestrate }
+        if code == ' ' || code == 'm' { v.orchestrate = !v.orchestrate }
         else if code == terminal.KEY_ENTER {
+            if !valid_destination(s, v.project) { v.message = "Project unavailable. Choose another destination."; return }
             v.revision = if will_queue(s, v) { v.project.clone() } else { "" }
             v.editing = .Title
         }

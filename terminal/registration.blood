@@ -1,0 +1,62 @@
+namespace tuneiform
+
+priv const REGISTERING: str = "Registering…"
+priv const ENABLED: str = "Enabled for all projects on this T3 server."
+priv const CONFLICT: str = "Conflict. Check the existing tuneiform server in T3. Its settings were left unchanged."
+priv const MANUAL_SETUP: str = "T3 cannot configure board tools here. Register tuneiform --mcp in T3 on this machine."
+
+// Never accept a path, arguments or an environment ID from the UI. The stdio
+// bridge runs beside the board, on the primary server the operator confirmed.
+priv struct Registration {
+    session: Session, generation: u64, path: str, port: str
+}
+
+priv fn registered(servers: std.json.Value, job: Registration) -> str {
+    if servers is .Object { keys, .. } {
+        let exists = for i in 0..keys.len() { if keys[i] == "tuneiform" { break true } } else { false }
+        if !exists { return "" }
+        let config = field(servers, "tuneiform")
+        let args = list_field(config, "args")
+        let port = str_field(field(config, "env"), "PORT")
+        if str_field(config, "command") == job.path && (field(config, "enabled").as_bool() ?? true) &&
+            args.len() == 1 && (args[0].as_str() ?? "") == "--mcp" &&
+            (port == job.port || (port.is_empty() && job.port == "7400")) { return ENABLED }
+        return CONFLICT
+    }
+    MANUAL_SETUP
+}
+
+priv fn register_tools(mut job: Registration, current: () -> bool) -> str needs { http.Client } {
+    if job.path.is_empty() { return MANUAL_SETUP }
+    let before = call_tool(mut job.session, "t3_mcp_servers_read", "{}")
+    let state = registered(field(before, "servers"), job)
+    if !state.is_empty() { return state }
+    if !job.session.tools.contains("t3_mcp_server_update") || !current() { return MANUAL_SETUP }
+    let options = "{\"command\":${quote(job.path)},\"args\":[\"--mcp\"],\"env\":{\"PORT\":${quote(job.port)}},\"enabled\":true}"
+    let _ = call_tool(mut job.session, "t3_mcp_server_update", "{\"name\":\"tuneiform\",\"server\":$options}")
+    // Check the actual configuration even if the update receipt got lost.
+    let after = call_tool(mut job.session, "t3_mcp_servers_read", "{}")
+    let result = registered(field(after, "servers"), job)
+    if result.is_empty() { MANUAL_SETUP } else { result }
+}
+
+// Use the scan worker's session lane. No T3 request runs under the board mutex.
+priv fn setup_board_tools(store: std.sync.Mutex<Engine>) needs { http.Client } {
+    let pending: Option<Registration> = store.with { mut e =>
+        if e.boardTools == REGISTERING && e.data.connection == "connected" && !e.demo {
+            .Some(Registration { session: e.t3.clone(), generation: e.generation, path: e.executable.clone(), port: "${e.port}" })
+        } else { .None }
+    }
+    let .Some(job) = pending else { return }
+    job.session.lane = 1
+    let generation = job.generation
+    let result = register_tools(mut job) { =>
+        store.with { mut e => e.generation == generation && e.boardTools == REGISTERING }
+    }
+    store.with { mut e =>
+        if e.generation != generation { return }
+        e.t3.serial = std.num.max(e.t3.serial, job.session.serial)
+        e.boardTools = result.clone()
+        e.next = 0
+    }
+}

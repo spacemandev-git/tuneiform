@@ -1,0 +1,47 @@
+namespace tuneiform
+
+// Blood's standard window draws through the title bar. Give that area back to
+// AppKit so resizing, dragging, and double-clicking stay outside board input.
+@repr(transparent) @derive(Copy)
+priv struct CocoaHandle { priv raw: u64 }
+
+priv extern service AppKit {
+    fn window(host: u64) -> Option<CocoaHandle> = "blood_mac_nswindow"
+    @objc("styleMask") fn style(win: CocoaHandle) -> u64
+    @objc("setStyleMask:") fn set_style(win: CocoaHandle, mask: u64)
+    @objc("setTitlebarAppearsTransparent:") fn set_transparent(win: CocoaHandle, flag: bool)
+    @objc("setTitleVisibility:") fn set_title_visibility(win: CocoaHandle, mode: i64)
+    @objc("standardWindowButton:") fn button(win: CocoaHandle, kind: u64) -> Option<CocoaHandle>
+    @objc("superview") fn superview(button: CocoaHandle) -> Option<CocoaHandle>
+    @objc_class("NSClickGestureRecognizer") fn click_class() -> CocoaHandle
+    @objc("alloc") fn alloc(cls: CocoaHandle) -> CocoaHandle
+    fn selector(name: std.ffi.CStr) -> CocoaHandle = "sel_registerName"
+    @objc("initWithTarget:action:") fn init_click(obj: CocoaHandle, target: CocoaHandle, action: CocoaHandle) -> CocoaHandle
+    @objc("setNumberOfClicksRequired:") fn set_clicks(gesture: CocoaHandle, count: i64)
+    @objc("addGestureRecognizer:") fn add_gesture(bar: CocoaHandle, gesture: CocoaHandle)
+    @objc("release") fn release(obj: CocoaHandle)
+}
+
+priv fn install_titlebar(host: u64) -> bool needs { AppKit } {
+    if AppKit.window(host) is .Some(win) {
+        let full_size_content: u64 = 1 << 15
+        let mask = AppKit.style(win)
+        if mask & full_size_content != 0 {
+            AppKit.set_style(win, mask ^ full_size_content)
+        }
+        AppKit.set_transparent(win, false)
+        AppKit.set_title_visibility(win, 0)
+
+        // The close button's parent is the native title bar. Let the window
+        // remember its previous frame and choose the correct screen.
+        if AppKit.button(win, 0) is .Some(close) && AppKit.superview(close) is .Some(bar) {
+            let zoom = AppKit.selector(c"performZoom:")
+            let gesture = AppKit.init_click(AppKit.alloc(AppKit.click_class()), win, zoom)
+            AppKit.set_clicks(gesture, 2)
+            AppKit.add_gesture(bar, gesture)
+            AppKit.release(gesture) // The view now owns the recognizer.
+        }
+        return true
+    }
+    false
+}

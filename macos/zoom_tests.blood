@@ -1,0 +1,34 @@
+namespace tuneiform
+
+priv fn zoom_key(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, key: u32, shift: bool, expected: u64) needs { ui.WindowHost } {
+    // Blood reports a command chord with the unshifted key and separate modifier bits.
+    let modifiers: u64 = if shift { 3 } else { 1 }
+    assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_KEY.to_u64(), modifiers, key.to_i64(), 0) == 1
+    assert r.next(mut s, window, paint, apply_event)
+    assert s.zoom == expected
+    assert r.with_window(1, { mut win =>
+        assert win.set_ui_scale(s.zoom)
+        assert win.ui_scale() == expected.to_f32() / 1000.0
+    })
+    r.invalidate_all()
+}
+
+test "Command zoom shortcuts reach the board and an open thread" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>()
+        defer r.close()
+        let s = Desktop { data: sample_board(), compact: true }
+        assert r.next(mut s, window, paint, apply_event)
+        zoom_key(mut r, mut s, '=', true, 1100)
+        zoom_key(mut r, mut s, '=', false, 1200)
+        zoom_key(mut r, mut s, '-', false, 1100)
+        pick(mut s, 0)
+        assert !s.view.reader.id.is_empty()
+        r.invalidate_all()
+        assert r.next(mut s, window, paint, apply_event)
+        zoom_key(mut r, mut s, '+', false, 1200)
+        zoom_key(mut r, mut s, '-', false, 1100)
+        zoom_key(mut r, mut s, '0', false, 1000)
+        assert s.view.draft.is_empty() && s.actions.is_empty()
+    }
+}

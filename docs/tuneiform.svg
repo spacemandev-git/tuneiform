@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Tuneiform" width="1024" height="1024" viewBox="0 0 100 100">
+<defs>
+  <linearGradient id="ink" x1="12" x2="84" y1="96" y2="7" gradientUnits="userSpaceOnUse">
+    <stop stop-color="#3986ff"/>
+    <stop offset=".52" stop-color="#5cb5ff"/>
+    <stop offset="1" stop-color="#7bf1d5"/>
+  </linearGradient>
+</defs>
+<g fill="url(#ink)">
+<path d="M3 28 Q7 8 26 8 H97 Q93 28 74 28 H51 L43 72 Q39 92 18 92 L30 28 Z"/>
+<path d="M58 36 H77 L73 58 Q71 70 86 70 Q83 86 68 86 Q49 86 54 58 Z"/>
+</g>
+</svg>

@@ -9,10 +9,12 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parent.parent
 TERMINAL = ROOT / "terminal"
 MACOS = ROOT / "macos"
+MARK = ROOT / "docs/tuneiform.svg"
 SYSTEM = {"Darwin": "macos", "Windows": "windows", "Linux": "linux"}[platform.system()]
 ARCH = {"arm64": "arm64", "aarch64": "arm64", "amd64": "x64", "x86_64": "x64"}[platform.machine().lower()]
 TARGET = f"{SYSTEM}-{ARCH}"
@@ -40,6 +42,33 @@ def build(folder, binary, tests):
     blood("build", "--frozen", "-o", binary)
 
 
+def rasterize(source, size, output):
+    subprocess.run(["sips", "-s", "format", "png", "-z", str(size), str(size), source,
+                    "--out", output], check=True, stdout=subprocess.DEVNULL)
+
+
+def app_icon(work, resources):
+    # Frame the same transparent toolbar mark for Finder and the Dock.
+    ET.register_namespace("", "http://www.w3.org/2000/svg")
+    svg = ET.fromstring('''<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 160 160">
+        <defs><linearGradient id="tile" x2="0" y2="1">
+            <stop stop-color="#24262e"/><stop offset="1" stop-color="#080809"/>
+        </linearGradient></defs>
+        <rect x="14" y="14" width="132" height="132" rx="30" fill="url(#tile)" stroke="#383a43"/>
+        <g transform="translate(30 30)"/>
+    </svg>''')
+    svg[-1].extend(ET.parse(MARK).getroot())
+    source = work / "icon.svg"
+    ET.ElementTree(svg).write(source, encoding="utf-8")
+    icons = work / "Tuneiform.iconset"
+    icons.mkdir()
+    for size in (16, 32, 128, 256, 512):
+        for scale, suffix in ((1, ""), (2, "@2x")):
+            rasterize(source, size * scale, icons / f"icon_{size}x{size}{suffix}.png")
+    resources.mkdir()
+    subprocess.run(["iconutil", "-c", "icns", icons, "-o", resources / "Tuneiform.icns"], check=True)
+
+
 def build_window(tests):
     # The terminal build never links the macOS GUI libraries.
     with tempfile.TemporaryDirectory(prefix="tuneiform-window-") as temp:
@@ -49,6 +78,13 @@ def build_window(tests):
                 shutil.copy2(path, folder)
         for path in [*MACOS.glob("*.blood"), MACOS / "package.lock"]:
             shutil.copy2(path, folder)
+        # Embed the mark so the standalone executable needs no resource path.
+        png = folder / "mark.png"
+        rasterize(MARK, 96, png)
+        data = "".join(f"\\x{byte:02x}" for byte in png.read_bytes())
+        (folder / "mark.blood").write_text(
+            'namespace tuneiform\n\npriv fn brand_image() -> Option<image.Image> {\n'
+            '    (try image.decode(b"' + data + '", image.Caps { max_pixels: 96 * 96 })).ok()\n}\n')
         build(folder, GUI, tests)
 
 
@@ -99,8 +135,10 @@ def package():
             contents = folder / "Tuneiform.app/Contents"
             (contents / "MacOS").mkdir(parents=True)
             shutil.copy2(GUI, contents / "MacOS/Tuneiform")
+            app_icon(work, contents / "Resources")
             info = dict(CFBundleIdentifier="com.github.spacemandev-git.tuneiform",
                         CFBundleExecutable="Tuneiform", CFBundleName="Tuneiform",
+                        CFBundleIconFile="Tuneiform.icns",
                         CFBundlePackageType="APPL", CFBundleVersion=VERSION,
                         CFBundleShortVersionString=VERSION, NSHighResolutionCapable=True)
             (contents / "Info.plist").write_bytes(plistlib.dumps(info))

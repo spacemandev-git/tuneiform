@@ -1,39 +1,31 @@
 namespace tuneiform
 
-priv fn logo(mut v: ui.View<Event>) {
-    let colors: Vec<u32> = [0x4392ff, 0x69baff, 0x7ce1d0]
-    v.row("logo", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 30.0 }, gap: 3.0, align: .End }) { mut v =>
+priv fn logo(mut v: ui.View<Event>, mark: Option<ui.ImageId>) {
+    v.row("logo", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
         v.on_click(.Key { code: 'b' })
-        for i in 0..3 {
-            let style = v.style(ui.Style { bg: rgb(colors[i]), radius: 2.5 })
-            v.rect("bar-$i", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 11.0 + i.to_f32() * 9.0 }, style })
-        }
+        if mark is .Some(id) { v.image("mark", ui.Size { w: 32.0, h: 32.0 }, id) }
     }
 }
 
-priv fn message_panel(mut v: ui.View<Event>, m: Message, i: u64, cols: u64) {
+priv fn message_panel(mut v: ui.View<Event>, m: Message, lines: Vec<MdLine>, i: u64, width: f32) {
     let mine = m.author == "You" || m.author == "operator"
-    let by = strong(mut v, if mine { 0x7ebcff } else { 0x74dbbb }, 13.0)
-    let body = type_style(mut v, 0xe2ebf7, 15.0)
+    let by = strong(mut v, if mine { 0x7ebcff } else if m.literal { 0xf0c288 } else { 0x74dbbb }, 13.0)
     let dim = type_style(mut v, 0xa9a9b1, 12.0)
     let style = v.style(ui.Style { bg: if mine { rgb(0x1e1e24) } else { rgb(0x161618) },
         pad: ui.Insets.all(16.0), radius: 12.0 })
     v.col("post-$i", ui.Box { gap: 8.0, style }) { mut v =>
         v.row("by", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            v.text("author", m.author, by)
-            if !m.time.is_empty() { v.text("time", m.time.replace("T", " ").replace("Z", " UTC"), dim) }
+            v.text("author", author_label(m), by)
+            if !m.time.is_empty() { v.text("time", message_time(m.time), dim) }
         }
-        v.col("content", ui.Box { gap: 3.0 }) { mut v =>
-            lines_of(mut v, m.text, cols, m.text.len(), body)
-        }
+        rich_body(mut v, lines, width, 15.0)
         if m.nextTextOffset.is_some() { v.text("long", "More text available above", dim) }
     }
 }
 
-priv fn summary_panel(mut v: ui.View<Event>, t: Card, r: Reader, cols: u64) {
+priv fn summary_panel(mut v: ui.View<Event>, t: Card, r: Reader, width: f32) {
     let heading = strong(mut v, 0xc3abff, 13.0)
     let title = strong(mut v, 0xe9defe, 16.0)
-    let body = type_style(mut v, 0xe0dff3, 14.0)
     let style = v.style(ui.Style { bg: rgb(0x1c1923), border: rgb(0x3b344a), border_w: 1.0,
         pad: ui.Insets.all(16.0), radius: 12.0 })
     v.col("summary", ui.Box { style, gap: 12.0 }) { mut v =>
@@ -41,9 +33,9 @@ priv fn summary_panel(mut v: ui.View<Event>, t: Card, r: Reader, cols: u64) {
         let notes = briefing(t, r)
         for i in 0..notes.len() {
             let note = notes[i]
-            v.col("note-$i", ui.Box { gap: 4.0 }) { mut v =>
-                v.text("by", note.author, heading)
-                lines_of(mut v, note.text, cols, note.text.len(), body)
+            v.row("note-$i", ui.Box { gap: 12.0, align: .Baseline }) { mut v =>
+                v.text_box("by", note.author, .Fixed { pt: 92.0 }, .Hug, heading)
+                rich_body(mut v, message_lines(note), width - 104.0, 14.0)
             }
         }
     }
@@ -150,14 +142,16 @@ priv fn thread_view(mut v: ui.View<Event>, s: Desktop, width: f32) {
             control(mut v, "open", label, 'm', true)
         }
     }
-    let cols = ((width - 110.0) / 8.5).to_u64()
+    let body_width = width - (if width < 940.0 { 24.0 } else { 40.0 }) - 48.0
     v.scroll("history-${r.id}-${r.view}-${r.positions.len()}-${r.summary}", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
         if s.image is .Some(id) && s.view.preview is .Some(img) {
             let w = std.num.min(img.w.to_f32(), width - 65.0)
             v.image("preview", ui.Size { w, h: w * img.h.to_f32() / img.w.to_f32() }, id)
         }
-        if r.summary { summary_panel(mut v, target, r, cols) }
-        for i in 0..r.page.items.len() { message_panel(mut v, r.page.items[i], i, cols) }
+        if r.summary { summary_panel(mut v, target, r, body_width) }
+        for i in 0..r.page.items.len() {
+            message_panel(mut v, r.page.items[i], r.lines[i], i, body_width)
+        }
         if r.page.items.is_empty() { v.text("empty", if r.query.is_some() { "Loading history…" } else { "No messages yet." }, dim) }
     }
     let notice = type_style(mut v, 0xf6c27c, 13.0)

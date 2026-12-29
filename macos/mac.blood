@@ -1,12 +1,20 @@
 namespace tuneiform
 
-priv enum Event { Key { code: u32 }, Pick { index: u64 }, Text { value: str } }
+priv enum Event {
+    Key { code: u32 }, Pick { index: u64 }, Text { value: str }, ZoomIn, ZoomOut, ZoomReset,
+    Project { name: str }, DismissProjects, SearchDestinations { query: str },
+    HighlightDestination { name: str, offset: f32 }, ScrollDestinations { offset: f32 }
+}
 
 priv struct Desktop {
     data: Snapshot = Snapshot {},
     view: View = View {},
     offline: bool = false,
     compact: bool = false,
+    projectMenu: bool = false,
+    destination: DestinationSearch = DestinationSearch {},
+    zoom: u64 = 1000,
+    mark: Option<ui.ImageId> = .None,
     image: Option<ui.ImageId> = .None,
     actions: Vec<u32> = []
 }
@@ -29,10 +37,27 @@ priv fn pick(mut state: Desktop, index: u64) {
     }
 }
 
-priv fn apply_event(mut state: Desktop, move event: Event, mut _cmds: ui.Cmds<Event>) {
+priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Event>) {
     match move event {
+        .ZoomIn => state.zoom = std.num.min(1500, state.zoom + 100),
+        .ZoomOut => state.zoom = std.num.max(800, state.zoom - 100),
+        .ZoomReset => state.zoom = 1000,
+        .Project { name } => choose_project(mut state, name),
+        .DismissProjects => state.projectMenu = false,
+        .SearchDestinations { query } => state.destination = DestinationSearch { query: move query },
+        .HighlightDestination { name, offset } => {
+            state.destination.highlight = move name
+            state.destination.offset = .Some(offset)
+        },
+        .ScrollDestinations { offset } => state.destination.offset = .Some(offset),
         .Key { code } => {
-            if state.view.editing == .None || state.view.editing == .Destination || code == terminal.KEY_ENTER || code == terminal.KEY_ESCAPE {
+            if state.projectMenu { state.projectMenu = false; return }
+            if code == 'p' && state.view.reader.id.is_empty() && (state.view.editing == .None || state.view.editing == .Destination) {
+                open_project_menu(mut state, mut cmds)
+                return
+            }
+            if state.view.editing == .None || state.view.editing == .Destination || state.view.editing == .BoardTools ||
+                code == terminal.KEY_ENTER || code == terminal.KEY_ESCAPE {
                 state.actions.push(code)
             }
         },
@@ -57,11 +82,12 @@ priv fn strong(mut v: ui.View<Event>, color: u32, size: f32) -> ui.StyleId {
 }
 
 priv fn control(mut v: ui.View<Event>, key: str, label: str, code: u32, active: bool) {
+    let pad: f32 = if v.width() < 620.0 { 6.0 } else { 12.0 }
     let style = v.style(ui.Style {
         color: if active { rgb(0xf5faff) } else { rgb(0xd2d2d7) },
         bg: if active { rgb(0x2669db) } else { rgb(0x1b1b1e) },
         hover_bg: if active { rgb(0x3888f7) } else { rgb(0x2f2f33) },
-        pad: ui.Insets { left: 12.0, right: 12.0, top: 8.0, bottom: 8.0 },
+        pad: ui.Insets { left: pad, right: pad, top: 8.0, bottom: 8.0 },
         radius: 8.0, font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
     })
     v.button_styled(key, label, style, .Key { code })
@@ -128,48 +154,57 @@ priv fn list_page(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
 priv fn toolbar(mut v: ui.View<Event>, s: Desktop) {
     let page = s.view.page
     let width = v.width()
+    let tight = width < 650.0
     let status = type_style(mut v, 0xb6b6bf, 13.0)
     let count: u64 = 0
     for c in s.data.cards { if c.inbox == "Open" { count += 1 } }
-    v.row("navigation", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-        logo(mut v)
+    v.row("navigation", ui.Box { align: .Center, gap: if tight { 4.0 } else { 8.0 } }) { mut v =>
+        if width >= 550.0 { logo(mut v, s.mark) }
         control(mut v, "board", "Board", 'b', page == .Board)
-        control(mut v, "inbox", "Inbox   $count", 'i', page == .Inbox)
-        control(mut v, "fleet", "Fleet   ${s.data.hosts.len()}", 'f', page == .Fleet)
+        control(mut v, "inbox", if tight { "Inbox" } else { "Inbox   $count" }, 'i', page == .Inbox)
+        control(mut v, "fleet", if tight { "Fleet" } else { "Fleet   ${s.data.hosts.len()}" }, 'f', page == .Fleet)
         control(mut v, "services", "Services", 's', page == .Services)
         control(mut v, "workspace", "Workspace", 'w', page == .Workspace)
         v.spacer("gap", .Fill, .Hug)
         let connection = connection_label(s.data, s.offline)
-        if width >= 840.0 || s.data.demo { v.text("status", "●   $connection", status) }
+        if (width >= 840.0 || (s.data.demo && !tight)) && (s.offline || !loading_fleet(s.data)) {
+            v.text("status", "●   $connection", status)
+        }
         if !s.data.demo {
-            if s.data.connection == "connected" { control(mut v, "disconnect", "Disconnect", 'u', false) }
+            if s.data.connection == "connected" || s.data.connection == "connecting" { control(mut v, "disconnect", "Disconnect", 'u', false) }
             else { control(mut v, "connect", "Connect T3", 'c', true) }
         }
     }
     v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
         if page == .Board || page == .Inbox || page == .Workspace {
-            let scope = if s.view.project.is_empty() { "All projects" } else { project_name(s.data, s.view) }
-            control(mut v, "project", "${shortened(scope, if width < 1000.0 { 14 } else { 34 })}   ›", 'p', false)
+            project_button(mut v, s, width)
             if page == .Workspace {
-                control(mut v, "guide", "Edit instructions", 'g', false)
-                control(mut v, "decision", "Record decision", 'd', false)
+                control(mut v, "guide", if width < 820.0 { "Rules" } else { "Edit instructions" }, 'g', false)
+                control(mut v, "decision", if width < 820.0 { "Decision" } else { "Record decision" }, 'd', false)
                 if !s.data.demo {
-                    control(mut v, "swarm", if s.data.swarm { "Pause swarm" } else { "Resume swarm" }, 'y', false)
+                    let swarm = if s.data.swarm { "Pause" } else { "Resume" }
+                    control(mut v, "swarm", if tight { swarm } else { "$swarm swarm" }, 'y', false)
                 }
             } else {
-                let search = if s.view.query.is_empty() { "Search" } else { shortened(s.view.query, 26) }
+                let search = if s.view.query.is_empty() { "Search" } else { shortened(s.view.query, if tight { 8 } else { 22 }) }
                 control(mut v, "search", search, '/', false)
                 if page == .Inbox { control(mut v, "filter", "${s.view.box}   ›", 'a', false) }
                 else {
                     control(mut v, "scope", "${scope_name(s.view.scope)}  ›", 'g', s.view.scope != .All)
-                    control(mut v, "done", if s.view.done { "Hide done" } else { "Show done" }, 'a', false)
                 }
             }
             v.spacer("gap", .Fill, .Hug)
             if width >= 1020.0 { v.text("state", swarm_label(s.data), status) }
-            control(mut v, "new", "+  New task", 'n', true)
+            control(mut v, "new", if tight { "+ New" } else { "+  New task" }, 'n', true)
         } else if page == .Fleet { control(mut v, "history", "History    ${s.view.minutes} min   ›", 'h', false) }
-        else { v.text("services", "T3 MCP servers", status) }
+        else {
+            v.text("services", "T3 MCP servers", status)
+            if !s.data.demo && s.data.connection == "connected" {
+                v.spacer("gap", .Fill, .Hug)
+                if s.data.boardTools == REGISTERING { v.text("registering", REGISTERING, status) }
+                else { control(mut v, "register", "Set up board tools", 'r', false) }
+            }
+        }
     }
 }
 
@@ -179,67 +214,105 @@ priv fn inspector(mut v: ui.View<Event>, s: Desktop) {
     let style = v.style(ui.Style { bg: rgb(0x171719), radius: 9.0, pad: ui.Insets.all(12.0) })
     if s.view.editing != .None {
         v.col("editor", ui.Box { style, gap: 10.0 }) { mut v =>
-            lines_of(mut v, prompt(s.data, s.view), cols, 5, body)
-            if s.view.editing == .Destination {
-                v.row("destination", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    control(mut v, "project", "Next project ›", 'p', false)
-                    if will_queue(s.data, s.view) {
-                        control(mut v, "delivery", if s.view.orchestrate { "Use direct thread" } else { "Use orchestrator" }, 'm', false)
-                    }
-                    v.spacer("gap", .Fill, .Hug)
+            if s.view.editing != .Destination { lines_of(mut v, prompt(s.data, s.view), cols, 5, body) }
+            if s.view.editing == .BoardTools {
+                v.row("permissions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                     control(mut v, "cancel", "Cancel", terminal.KEY_ESCAPE, false)
-                    control(mut v, "next", "Continue", terminal.KEY_ENTER, true)
+                    v.spacer("gap", .Fill, .Hug)
+                    if !s.view.title.is_empty() { control(mut v, "skip", "Connect only", 'n', false) }
+                    control(mut v, "enable", "Enable board tools", 'y', true)
                 }
+            } else if s.view.editing == .Destination {
+                destination_controls(mut v, s)
             } else if !s.view.request.is_empty() { control(mut v, "hide", "Hide", terminal.KEY_ESCAPE, false) }
             else {
                 v.row("input", ui.Box { gap: 10.0, align: .Center }) { mut v =>
                     v.field("draft", "Type here", s.view.draft, ui.FieldSpec {}, { move text => Event.Text { value: move text } })
                     control(mut v, "cancel", "Cancel", terminal.KEY_ESCAPE, false)
-                    control(mut v, "save", if s.view.editing == .Title { "Next" } else { "Submit" }, terminal.KEY_ENTER, true)
+                    control(mut v, "save", if s.view.editing == .Title || s.view.editing == .Connect { "Next" } else { "Submit" }, terminal.KEY_ENTER, true)
                 }
             }
         }
-        v.key(.Enter, ui.Mods {}, .Key { code: terminal.KEY_ENTER })
-        v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
+        if !s.projectMenu {
+            v.key(.Enter, ui.Mods {}, .Key { code: terminal.KEY_ENTER })
+            v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
+        }
     }
 }
 
 priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
+    // AppKit reports Cmd-Plus on the main keyboard as Cmd-Shift-Equals.
+    v.key(.Char { ch: '=' }, ui.Mods { cmd: true, shift: true }, .ZoomIn)
+    v.key(.Char { ch: '=' }, ui.Mods { cmd: true }, .ZoomIn)
+    v.key(.Char { ch: '+' }, ui.Mods { cmd: true }, .ZoomIn)
+    v.key(.Char { ch: '-' }, ui.Mods { cmd: true }, .ZoomOut)
+    v.key(.Char { ch: '0' }, ui.Mods { cmd: true }, .ZoomReset)
     let width = v.width()
     let height = v.height()
     let root = v.style(ui.Style { bg: rgb(0x080809), pad: ui.Insets.all(if width < 940.0 { 12.0 } else { 20.0 }) })
-    let notice = type_style(mut v, 0xface91, 14.0)
-    let rows = visible(s.data, s.view)
-    v.col("root", ui.Box { style: root, h: .Fill, gap: 15.0 }) { mut v =>
+    let gap: f32 = if height < 470.0 { 7.0 } else { 15.0 }
+    v.col("root", ui.Box { style: root, h: .Fill, gap }) { mut v =>
         if !s.view.reader.id.is_empty() {
             thread_view(mut v, s, width)
             return
         }
+        if s.projectMenu { v.on_click(.DismissProjects) }
         toolbar(mut v, s)
-        if s.view.page == .Board && !s.data.hosts.is_empty() && height > 670.0 && s.view.editing == .None {
-            overview_strip(mut v, s, width)
+        v.stack("body", ui.Box.fill()) { mut v =>
+            v.col("content", ui.Box { h: .Fill, gap }) { mut v => content(mut v, s, width, height) }
+            if s.projectMenu { project_menu(mut v, s) }
         }
-        if rows.is_empty() {
-            let help = if s.data.connection == "disconnected" && !s.data.demo { "Connect T3 using the MCP URL in Settings → Sharing & access." }
-                else if loading_fleet(s.data) { "Loading machines, projects and threads from T3…" }
-                else if s.view.page == .Inbox { "This inbox is clear." }
-                else { "No items in this view." }
-            v.text_box("empty", help, .Fill, .Fill, notice)
-        } else if s.view.page == .Board { kanban(mut v, s, rows, width) }
-        else { list_page(mut v, s, rows) }
-        inspector(mut v, s)
-        if !s.view.message.is_empty() { v.text("notice", s.view.message, notice) }
-        else if !s.data.error.is_empty() { v.text("error", s.data.error, notice) }
     }
 }
 
-priv fn desktop(initial: Snapshot, link: Link, capture: str) -> u8 needs { ui.WindowHost, std.sys.Process, std.sys.Env } {
+priv fn content(mut v: ui.View<Event>, s: Desktop, width: f32, height: f32) {
+    let notice = type_style(mut v, 0xface91, 14.0)
+    let rows = visible(s.data, s.view)
+    if !s.offline && loading_fleet(s.data) {
+        let progress = strong(mut v, 0x77dfbc, 14.0)
+        v.text("sync", "Syncing T3    ·    ${sync_count(s.data)}", progress)
+    }
+    if s.view.page == .Board && !s.data.hosts.is_empty() && height > 670.0 && s.view.editing == .None {
+        overview_strip(mut v, s, width)
+    }
+    if s.view.page == .Fleet && !s.data.hosts.is_empty() { pool_summary(mut v, s.data, width) }
+    if s.view.page == .Services && !s.data.boardTools.is_empty() && s.data.boardTools != REGISTERING {
+        let status = type_style(mut v, if s.data.boardTools == ENABLED { 0x77dfbc } else { 0xface91 }, 14.0)
+        v.text_box("tools-status", "Board tools    ·    ${s.data.boardTools}", .Fill, .Hug, status)
+    }
+    let groups: Vec<StageRow> = if s.view.page == .Board { stages(s.data, s.view, rows) } else { [] }
+    if !groups.is_empty() { kanban(mut v, s, rows, groups, width) }
+    else if rows.is_empty() {
+        let help = if s.data.connection == "disconnected" && !s.data.demo { "Connect T3 using the MCP URL in Settings → Sharing & access." }
+            else if loading_fleet(s.data) { "Discovering projects and linked machines…" }
+            else if s.view.page == .Inbox { "This inbox is clear." }
+            else { "No items in this view." }
+        v.text_box("empty", help, .Fill, .Fill, notice)
+    } else { list_page(mut v, s, rows) }
+    if s.view.editing != .Destination { inspector(mut v, s) }
+    if !s.view.message.is_empty() && !(s.view.page == .Services && s.view.message.starts_with("Board tools")) {
+        v.text_box("notice", s.view.message, .Fill, .Hug, notice)
+    }
+    else if !s.data.error.is_empty() { v.text("error", s.data.error, notice) }
+    if s.view.editing == .Destination { inspector(mut v, s) }
+}
+
+priv fn desktop(initial: Snapshot, link: Link, capture: str) -> u8 needs { ui.WindowHost, AppKit, std.sys.Process, std.sys.Env } {
     let r = if capture.is_empty() { ui.app.Runner.open<u64, Event>() } else { ui.app.Runner.open_headless<u64, Event>() }
     defer r.close()
     let s = Desktop { data: initial.clone() }
     let rendered: u64 = 0
+    let titlebar = false
+    let .Some(mark) = brand_image() else { return 1 }
     if !capture.is_empty() && initial.demo {
         s.compact = (std.sys.Env.var("TUNEIFORM_DEMO_COMPACT") ?? "") == "1"
+        let page = std.sys.Env.var("TUNEIFORM_DEMO_PAGE") ?? ""
+        if page == "fleet" { s.view.page = .Fleet }
+        if page == "new" {
+            s.view.editing = .Destination
+            s.projectMenu = true
+            s.destination.query = std.sys.Env.var("TUNEIFORM_DEMO_SEARCH") ?? ""
+        }
         let card = std.sys.Env.var("TUNEIFORM_DEMO_CARD") ?? ""
         if !card.is_empty() {
             let rows = visible(s.data, s.view)
@@ -250,7 +323,7 @@ priv fn desktop(initial: Snapshot, link: Link, capture: str) -> u8 needs { ui.Wi
             s.view.reader.summary = true
         }
     }
-    let poll = Poll { next: std.perf.now_ns() + 2_000_000_000 }
+    let poll = Poll { next: std.perf.now_ns() + overview_interval(s.data) }
     while true {
         if poll_board(link, mut poll, mut s.data, mut s.view, std.perf.now_ns()) {
             s.offline = poll.misses >= 2
@@ -267,8 +340,23 @@ priv fn desktop(initial: Snapshot, link: Link, capture: str) -> u8 needs { ui.Wi
             rendered = s.view.pictureRev
             r.invalidate_all()
         }
-        r.set_idle_wait_ms(if poll.pending || s.view.reader.query.is_some() { 40 } else { 200 })
+        r.set_idle_wait_ms(if poll.pending || loading_fleet(s.data) || s.view.reader.query.is_some() { 40 } else { 200 })
+        let old_zoom = s.zoom
         if !r.next(mut s, window, paint, apply_event) { break }
+        if !titlebar && capture.is_empty() { titlebar = install_titlebar(r.window_handle(1)) }
+        if s.mark.is_none() {
+            let _ = r.with_window(1, { mut win =>
+                s.mark = .Some(win.upload_image(mark.pixels.view_of(), mark.w.to_u64(), mark.h.to_u64()))
+            })
+            r.invalidate_all()
+            if !capture.is_empty() { continue }
+        }
+        if s.zoom != old_zoom {
+            let _ = r.with_window(1, { mut win =>
+                if !win.set_ui_scale(s.zoom) { s.zoom = old_zoom }
+            })
+            r.invalidate_all()
+        }
         if !capture.is_empty() {
             if !s.data.demo { return 1 }
             if s.view.reader.query.is_some() { continue }
@@ -288,7 +376,7 @@ priv fn desktop(initial: Snapshot, link: Link, capture: str) -> u8 needs { ui.Wi
 }
 
 priv fn window_ui(base: str, data: Snapshot) -> u8
-needs { ui.WindowHost, std.sys.Env, std.sys.Process, http.Client, std.sys.Fs, std.tasks.Tasks } {
+needs { ui.WindowHost, AppKit, std.sys.Env, std.sys.Process, http.Client, std.sys.Fs, std.tasks.Tasks } {
     let requests = std.sync.Channel.new<Fetch>(1)
     defer std.sync.Channel.release(move requests)
     let replies = std.sync.Channel.new<Received>(1)
@@ -303,7 +391,7 @@ needs { ui.WindowHost, std.sys.Env, std.sys.Process, http.Client, std.sys.Fs, st
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup,
+    provide { ui.WindowHost, AppKit, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         launch { base, data, _check =>
             window_ui(base, data)

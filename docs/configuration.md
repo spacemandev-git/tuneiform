@@ -28,7 +28,13 @@ Direct tasks each request a new worktree. Use Git projects that support T3 workt
 
 ## Agent access
 
-Register the native executable as a stdio MCP server with T3 on the same machine. Keep the Tuneiform backend running. For clients accepting an `mcpServers` object, use the absolute path to your own executable.
+If T3 and Tuneiform run on the same machine, choose **Enable board tools** in the connection wizard. This grants T3 agents across all projects access to the shared board, including local task history, workspace instructions and applicable decisions. Choose **Connect only** to skip it. You can return to **Services → Set up board tools** at any time, or press **s**, then **r**, then **y** in the terminal.
+
+Tuneiform asks the primary T3 server to register `tuneiform` using `t3_mcp_server_update`. It supplies the absolute path of the executable that started the backend, the argument `--mcp`, and the current `PORT`. It checks the existing entry before writing and verifies the result. Linked environments, other MCP servers and conflicting or disabled entries are left alone. A saved login never reinstalls a removed entry. Disconnecting clears the T3 login and leaves the board server registration in T3. Disable or remove that entry in T3 to revoke access.
+
+Keep the app, terminal interface or a standalone `tuneiform --server` running while agents work. Start a new T3 session to pick up newly registered tools. If you move the executable, update the path in T3 or remove the old entry and repeat setup.
+
+If the connection lacks permission to manage servers, ask a full-access T3 session on the same machine to register the executable. For clients accepting an `mcpServers` object, substitute the absolute path to your own executable.
 
 ```json
 {
@@ -44,7 +50,9 @@ Register the native executable as a stdio MCP server with T3 on the same machine
 
 On Windows set `command` to the absolute path of `tuneiform.exe` and keep the same arguments. The stdio server connects to Tuneiform on loopback. A remote environment needs its own authorized path to the same board. Keep the local HTTP API off the public network.
 
-- `tasks_list` lists local tasks and stages.
+- `board_overview` lists local, imported and T3 cards. Optional `project` and `lane` filters use exact keys. Results include up to 50 cards by default. Pass `nextOffset` as `offset` to continue. The maximum `limit` is 100.
+- `tasks_list` lists local tasks, agents, stages and versions.
+- `task_claim` takes an `id` and an `agent` name. It moves an open local Backlog task to Running for an existing agent. The first claim wins and does not launch additional T3 work. If a claim fails, refresh before choosing another task.
 - `task_show` returns the task history, workspace instructions and applicable decisions.
 - `task_update` moves a card to Running with `progress`, Waiting with `ask` or `blocked`, Review with `review` and Done with `done`. Include verification in the completion text. An agent cannot bypass a pending operator question, drop a task or reopen completed work.
 

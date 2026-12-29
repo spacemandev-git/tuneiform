@@ -6,27 +6,74 @@ priv fn tool_result(text: str, error: bool = false) -> str {
 }
 
 priv fn tool_catalog() -> str {
-    let catalog = [
-        r#"{"name":"tasks_list","description":"List local Tuneiform tasks and stages.","inputSchema":{"type":"object","properties":{"project":{"type":"string"}}}}"#,
+    let catalog: Vec<str> = [
+        r#"{"name":"board_overview","description":"List visible local, T3 and external cards without transcripts. Filter by project key and lane. Pass nextOffset as offset for the next page.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"project":{"type":"string"},"lane":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":100,"default":50}}}}"#,
+        r#"{"name":"tasks_list","description":"List local Tuneiform tasks, lanes, versions and assigned agents.","inputSchema":{"type":"object","properties":{"project":{"type":"string"}}}}"#,
         r#"{"name":"task_show","description":"Read a task, history, instructions and decisions before work or handoff.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}"#,
+        r#"{"name":"task_claim","description":"Claim an unassigned local Backlog card for an agent already running. No T3 work is launched. Read task_show before starting.","inputSchema":{"type":"object","properties":{"id":{"type":"string","minLength":1},"agent":{"type":"string","minLength":1}},"required":["id","agent"]}}"#,
         r#"{"name":"task_update","description":"Move a task through the board. Report progress, ask the operator, flag a blocker, request review or mark verified work done. Include evidence for completion.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"kind":{"enum":["progress","ask","blocked","review","done"],"type":"string"},"text":{"type":"string"}},"required":["id","kind","text"]}}"#
     ]
-    "{\"tools\":[${catalog[0]},${catalog[1]},${catalog[2]}]}"
+    "{\"tools\":[${std.text.join(catalog, ",")}]}"
+}
+
+// Explicit list fields keep briefs, private activity and operator decisions out of discovery.
+@derive(std.Json)
+priv struct AgentCard {
+    id: str, title: str, project: str, kind: str, role: str, lane: str,
+    state: str, agent: str, version: str, linkedThread: str, parent: str, urgent: bool
+}
+
+priv fn agent_card(t: Card) -> AgentCard {
+    AgentCard {
+        id: t.id.clone(), title: t.title.clone(), project: t.project.clone(), kind: t.kind.clone(),
+        role: card_role(t), lane: t.lane.clone(), state: t.status.clone(), agent: t.agent.clone(),
+        version: t.version.clone(), linkedThread: t.threadId.clone(), parent: t.parent.clone(), urgent: t.urgent
+    }
+}
+
+@derive(std.Json)
+priv struct BoardQuery { project: str = "", lane: str = "", offset: u64 = 0, limit: u64 = 50 }
+
+@derive(std.Json)
+priv struct BoardPage { cards: Vec<AgentCard> = [], total: u64 = 0, nextOffset: Option<u64> = .None }
+
+priv fn board_overview(data: Snapshot, args: std.json.Value) -> str {
+    let .Ok(query) = try std.json.decode<BoardQuery>(if args.is_null() { "{}" } else { args.encode() }) else {
+        return tool_result("Use string filters and nonnegative integer pagination.", true)
+    }
+    if query.limit == 0 || query.limit > 100 { return tool_result("Limit must be between 1 and 100.", true) }
+    let page = BoardPage {}
+    for t in data.cards {
+        if t.covered || (!query.project.is_empty() && t.project != query.project) ||
+            (!query.lane.is_empty() && t.lane != query.lane) { continue }
+        if page.total >= query.offset && page.cards.len() < query.limit { page.cards.push(agent_card(t)) }
+        page.total += 1
+    }
+    let next = query.offset + page.cards.len()
+    if next < page.total { page.nextOffset = .Some(next) }
+    tool_result(std.json.encode(page))
+}
+
+priv fn task_command(base: str, body: str) -> str needs { http.Client } {
+    let .Ok(result) = try http.Client.post("$base/api/v1/command", .Json { data: body.clone() }, http.RequestOptions {
+        headers: [("Origin", base.clone()), ("X-Tuneiform", "1")], timeout: .Some(http.ClientTimeout { total_ms: 10000 })
+    }) else { return tool_result("Update unconfirmed. Check task_show.", true) }
+    tool_result(result.text() ?? "", !result.is_ok())
 }
 
 priv fn board_tool(base: str, params: std.json.Value) -> str needs { http.Client } {
     let name = str_field(params, "name")
     let args = field(params, "arguments")
     let .Some(data) = load_board(base) else { return tool_result("Start Tuneiform on this port.", true) }
+    if name == "board_overview" { return board_overview(data, args) }
     if name == "tasks_list" {
         let project = str_field(args, "project")
-        let items: Vec<str> = []
+        let items: Vec<AgentCard> = []
         for t in data.cards {
             if t.kind != "local" || (!project.is_empty() && project != t.project) { continue }
-            items.push("{\"id\":${quote(t.id)},\"title\":${quote(t.title)},\"project\":${quote(t.project)},\"state\":${quote(t.status)},\"linkedThread\":${quote(t.threadId)}}")
+            items.push(agent_card(t))
         }
-        let content = std.text.join(items, ",")
-        return tool_result("[$content]")
+        return tool_result(std.json.encode(items))
     }
     for t in data.cards {
         if t.kind != "local" || t.id != str_field(args, "id") { continue }
@@ -39,6 +86,11 @@ priv fn board_tool(base: str, params: std.json.Value) -> str needs { http.Client
             }
             return tool_result("{\"task\":${std.json.encode(t)},\"guidance\":${quote(guidance)},\"decisions\":${std.json.encode(decisions)}}")
         }
+        if name == "task_claim" {
+            let agent_name = str_field(args, "agent").trim()
+            if agent_name.is_empty() { return tool_result("Enter an agent name.", true) }
+            return task_command(base, "{\"type\":\"claim\",\"id\":${quote(t.id)},\"version\":${quote(t.version)},\"agent\":${quote(agent_name)}}")
+        }
         if name == "task_update" {
             let kind = str_field(args, "kind")
             let state = if kind == "review" { "review" } else if kind == "ask" || kind == "blocked" { "waiting" }
@@ -47,10 +99,7 @@ priv fn board_tool(base: str, params: std.json.Value) -> str needs { http.Client
             let text = str_field(args, "text")
             let ask = kind == "ask"
             let body = "{\"type\":\"update\",\"id\":${quote(t.id)},\"version\":${quote(t.version)},\"text\":${quote(text)},\"state\":\"$state\",\"agent\":true,\"asks\":$ask}"
-            let .Ok(result) = try http.Client.post("$base/api/v1/command", .Json { data: body }, http.RequestOptions {
-                headers: [("Origin", base.clone()), ("X-Tuneiform", "1")], timeout: .Some(http.ClientTimeout { total_ms: 10000 })
-            }) else { return tool_result("Update unconfirmed. Check task_show.", true) }
-            return tool_result(result.text() ?? "", !result.is_ok())
+            return task_command(base, body)
         }
     }
     tool_result("Unknown local task or tool.", true)

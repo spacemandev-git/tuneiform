@@ -6,15 +6,25 @@ priv fn scoped(s: Session, host: str, fields: str = "") -> str {
     "{\"environmentId\":${quote(host)}$sep$fields}"
 }
 
-priv fn page_items(mut s: Session, host: str, name: str, fields: str) -> Option<Vec<std.json.Value>> needs { http.Client } {
+priv fn page_items(mut s: Session, host: str, name: str, fields: str, progress: u64 -> (),
+    include_settled: bool = true) -> Option<Vec<std.json.Value>> needs { http.Client } {
     let result: Vec<std.json.Value> = []
+    let seen: Set<str> = Set.new()
     let cursor: u64 = 0
     let tool = if name == "projects" { "t3_project_list" } else { "t3_thread_list" }
     while true {
         let args = scoped(s, host, "$fields\"cursor\":$cursor,\"limit\":100")
         let page = call_tool(mut s, tool, args)
         if !field(page, name).is_array() { return .None }
-        for row in list_field(page, name) { result.push(row.clone()) }
+        for row in list_field(page, name) {
+            if name == "threads" {
+                let id = str_field(row, "threadId")
+                if id.is_empty() || !field(row, "movedTo").is_null() || !field(row, "archivedAt").is_null() ||
+                    (!include_settled && bool_field(row, "settled")) || !seen.insert(id) { continue }
+            }
+            result.push(row.clone())
+        }
+        progress(result.len())
         if field(page, "nextCursor").is_null() { break }
         let next = uint_field(page, "nextCursor")
         if next <= cursor { return .None }
@@ -43,9 +53,9 @@ priv fn questions(mut s: Session, mut t: Card) needs { http.Client } {
     if id.is_empty() { return }
     let read = scoped(s, t.machine, "\"threadId\":${quote(t.threadId)},\"action\":\"read\",\"requestId\":${quote(id)}")
     let result = call_tool(mut s, "t3_pending_request", read)
-    t.requestId = id.clone()
     let lines: Vec<str> = []
     for item in list_field(result, "questions") {
+        if str_field(item, "id").is_empty() || str_field(item, "question").is_empty() { continue }
         let options: Vec<str> = []
         for raw in list_field(item, "options") {
             let value = str_field(raw, "value")
@@ -57,7 +67,50 @@ priv fn questions(mut s: Session, mut t: Card) needs { http.Client } {
             options, custom: field(item, "allowCustomAnswer").as_bool() ?? true,
             minimum: std.num.max(1, uint_field(item, "minSelections")) })
     }
-    if !lines.is_empty() { t.detail = std.text.join(lines, "  /  ") }
+    if !lines.is_empty() {
+        t.requestId = id.clone()
+        t.detail = std.text.join(lines, "  /  ")
+    }
+}
+
+// A T3 run can be waiting on a command, monitor or another thread. Its run
+// status alone never establishes that the operator has a decision to make.
+priv fn thread_attention(mut s: Session, mut t: Card, raw: std.json.Value, locked: bool) needs { http.Client } {
+    let background = t.pendingChildren || !list_field(raw, "pendingBackgroundTasks").is_empty()
+    let input = bool_field(raw, "waitingForInput")
+    let count = field(raw, "pendingRequestCount").as_u64()
+    let requested = !t.settled && (count is .Some(n) && n > 0 || (input && count.is_none()))
+    if !t.settled && count != .Some(0) && (requested || (t.status == "waiting" && !background)) {
+        questions(mut s, mut t)
+    }
+    if !t.questions.is_empty() || requested {
+        t.reply = false
+        t.attachments = false
+        t.lane = "Waiting"
+        if !t.questions.is_empty() {
+            t.reason = "Question"
+            if locked { t.questions.clear() }
+        } else {
+            // Approvals are not returned by t3_pending_request.
+            t.reason = "T3 request"
+            t.detail = "Check the pending request in T3."
+        }
+    } else if t.status == "interrupted" {
+        t.lane = "Done"
+        t.reason = "Interrupted"
+        t.detail = "Run interrupted in T3."
+    } else if t.status == "failed" {
+        t.reason = "Failed"
+        t.detail = "T3 thread failed."
+    } else if !t.settled && (t.status == "waiting" || (background && (t.status == "completed" || t.status == "idle"))) {
+        t.lane = "Running"
+        t.detail = if t.pendingChildren { "Waiting for delegated work." }
+            else if background { "Waiting for background work in T3." }
+            else { "Waiting in T3." }
+    } else if (t.lane == "Done" || t.status == "idle") && uint_field(raw, "openPullRequestCount") > 0 {
+        t.lane = "Review"
+        t.reason = "Review"
+    }
 }
 
 priv fn from_thread(mut s: Session, data: Snapshot, h: Node, raw: std.json.Value) -> Card needs { http.Client } {
@@ -74,6 +127,7 @@ priv fn from_thread(mut s: Session, data: Snapshot, h: Node, raw: std.json.Value
     t.agent = str_field(raw, "model")
     if t.agent.is_empty() { t.agent = str_field(raw, "providerInstanceId") }
     t.status = str_field(raw, "status")
+    t.settled = bool_field(raw, "settled")
     t.runId = str_field(raw, "latestRunId")
     t.itemCount = uint_field(raw, "itemCount")
     t.lane = stage(t.status)
@@ -95,24 +149,8 @@ priv fn from_thread(mut s: Session, data: Snapshot, h: Node, raw: std.json.Value
     t.reply = !locked && s.tools.contains("t3_thread_send")
     t.attachments = t.reply && h.id == s.primary && s.tools.contains("t3_thread_send_attachments") &&
         s.tools.contains("t3_attachment_prepare_upload")
-    if t.pendingChildren && !bool_field(raw, "waitingForInput") && (t.status == "waiting" || t.status == "completed" || t.status == "idle") {
-        t.lane = "Running"
-        t.detail = "Waiting for delegated work."
-    } else if bool_field(raw, "waitingForInput") || t.status == "waiting" {
-        t.reply = false
-        t.lane = "Waiting"
-        t.detail = "Open T3 to resolve this request."
-        if !bool_field(raw, "blockedOnThreadWait") { questions(mut s, mut t) }
-        t.reason = if !t.questions.is_empty() || bool_field(raw, "waitingForInput") { "Question" } else { "Blocked" }
-        if locked { t.questions.clear() }
-    } else if t.lane == "Waiting" {
-        t.reason = if t.status == "failed" { "Failed" } else { "Blocked" }
-        t.detail = "T3 thread ${t.status}"
-    } else if (t.lane == "Done" || t.status == "idle") && uint_field(raw, "openPullRequestCount") > 0 {
-        t.lane = "Review"
-        t.reason = "Review"
-    }
-    t.version = "$touched-${t.status}-${t.requestId}-${t.pendingChildren}"
+    thread_attention(mut s, mut t, raw, locked)
+    t.version = "$touched-${t.status}-${t.requestId}-${t.pendingChildren}-${t.reason}"
     t
 }
 
@@ -124,6 +162,7 @@ priv fn completed_children(mut s: Session, mut data: Snapshot, h: Node, mut seen
     for raw in list_field(page, "threads") {
         let id = str_field(raw, "threadId")
         if id.is_empty() || seen.contains(id) || !bool_field(raw, "settled") || !field(raw, "movedTo").is_null() ||
+            !field(raw, "archivedAt").is_null() ||
             str_field(raw, "relationshipToParent") == "fork" || (str_field(raw, "parentThreadId").is_empty() &&
             str_field(field(raw, "delegatedFrom"), "threadId").is_empty()) { continue }
         let at = std.num.max(time_of(str_field(raw, "settledAt")), time_of(str_field(raw, "updatedAt")))
@@ -148,8 +187,7 @@ priv fn link_children(mut data: Snapshot) {
         let name = data.cards[parent].title.clone()
         data.cards[i].parentTitle = name
         data.cards[parent].children += 1
-        let lane = data.cards[i].lane
-        if lane == "Running" || lane == "Queued" || lane == "Waiting" {
+        if data.cards[i].lane != "Review" && active_thread(data.cards[i]) {
             data.cards[parent].activeChildren += 1
         }
     }
@@ -207,13 +245,17 @@ priv fn machine_reading(raw: std.json.Value, label: str, id: str, previous: Snap
     n.cores = std.num.min(uint_field(m, "cpuCount"), 65536)
     let busy = field(m, "cpuUsedPercent").as_f64() ?? -1.0
     let total = field(m, "memoryTotalGb").as_f64() ?? 0.0
-    let free = field(m, "memoryAvailableGb").as_f64() ?? 0.0
+    let available = field(m, "memoryAvailableGb").as_f64()
+    let free = available ?? 0.0
     let disk = field(m, "diskFreeGb").as_f64() ?? -1.0
+    n.telemetry = .Some(Telemetry { cpuUsedPercent: busy, memoryTotalGb: total, memoryAvailableGb: available ?? -1.0, diskFreeGb: disk })
     if disk >= 0.0 && disk < 1.0e12 { n.free = std.f64.round(disk).to_i64() }
     if busy >= 0.0 && busy <= 100.0 { n.cpu = std.f64.round(busy).to_i64() }
-    if total > 0.0 && total <= 1.0e9 && free >= 0.0 && free <= total {
+    if total > 0.0 && total <= 1.0e9 {
         n.ram = std.f64.round(total).to_u64()
-        n.memory = std.f64.round(100.0 * (total - free) / total).to_i64()
+        if available.is_some() && free >= 0.0 && free <= total {
+            n.memory = std.f64.round(100.0 * (total - free) / total).to_i64()
+        }
     }
     let pressure = field(m, "pressure")
     for key in ["cpu", "memory", "disk", "io"] {
@@ -249,11 +291,11 @@ priv fn inventory(mut s: Session, mut data: Snapshot, h: Node) needs { http.Clie
 }
 
 priv fn inspect_host(mut s: Session, mut data: Snapshot, previous: Snapshot, raw: std.json.Value,
-    id: str, name: str, locked: bool, include_settled: bool, running: Vec<Card>, now: u64) needs { http.Client } {
+    id: str, name: str, locked: bool, include_settled: bool, running: Vec<Card>, now: u64, progress: u64 -> ()) needs { http.Client } {
     let h = machine_reading(raw, name, id, previous, now, locked)
     if h.status != "live" { data.hosts.push(move h); return }
     let writable = !locked && s.tools.contains("t3_thread_launch")
-    if page_items(mut s, id, "projects", "") is .Some(projects) {
+    if page_items(mut s, id, "projects", "", { _ => }) is .Some(projects) {
         for item in projects {
             if !field(item, "deletedAt").is_null() || !field(item, "archivedAt").is_null() { continue }
             let pid = str_field(item, "id")
@@ -271,12 +313,10 @@ priv fn inspect_host(mut s: Session, mut data: Snapshot, previous: Snapshot, raw
     if !include_settled { flags.push("\"settled\":false,") }
     let active: u64 = 0
     let seen: Vec<str> = []
-    if page_items(mut s, id, "threads", flags) is .Some(threads) {
+    let prior = data.cards.len()
+    if page_items(mut s, id, "threads", flags, { n => progress(prior + n) }, include_settled) is .Some(threads) {
         for item in threads {
-            let tid = str_field(item, "threadId")
-            if tid.is_empty() || seen.contains(tid) || !field(item, "movedTo").is_null() { continue }
-            if !include_settled && bool_field(item, "settled") { continue }
-            seen.push(tid.clone())
+            seen.push(str_field(item, "threadId"))
             let t = from_thread(mut s, data, h, item)
             if t.lane == "Running" || t.status == "queued" { active += 1 }
             data.cards.push(move t)
@@ -285,17 +325,20 @@ priv fn inspect_host(mut s: Session, mut data: Snapshot, previous: Snapshot, raw
         pending_cards(mut data, h, threads, mut seen)
         active += seen.len() - initial
         if !include_settled { completed_children(mut s, mut data, h, mut seen, now) }
+        progress(data.cards.len())
         // A run may settle before the next poll. Resolve its original request ID.
         for t in running {
-            if t.machine != id || (t.lane != "Running" && !t.orchestrator) || t.threadId.is_empty() || seen.contains(t.threadId) { continue }
+            if t.machine != id || (t.lane != "Running" && t.status != "queued" && !t.orchestrator) ||
+                t.threadId.is_empty() || seen.contains(t.threadId) { continue }
             let query = "\"allProjects\":true,\"clientRequestId\":${quote(t.id)},"
             let matched = false
-            if page_items(mut s, id, "threads", query) is .Some(rows) {
+            if page_items(mut s, id, "threads", query, { _ => }) is .Some(rows) {
                 for item in rows {
                     if str_field(item, "threadId") != t.threadId || !field(item, "movedTo").is_null() { continue }
                     let row = from_thread(mut s, data, h, item)
                     if row.lane == "Running" || row.status == "queued" { active += 1 }
                     data.cards.push(move row)
+                    progress(data.cards.len())
                     seen.push(t.threadId.clone())
                     matched = true
                     break
@@ -303,7 +346,7 @@ priv fn inspect_host(mut s: Session, mut data: Snapshot, previous: Snapshot, raw
             }
             if !matched && h.slots > 0 { h.slots -= 1 }
         }
-    } else { h.error = "Cannot read threads" }
+    } else { h.error = "Cannot read threads"; progress(prior) }
     if !writable || !h.error.is_empty() || active >= h.cores { h.slots = 0 }
     else { h.slots = std.num.min(h.slots, h.cores - active) }
     inventory(mut s, mut data, h)
@@ -311,7 +354,8 @@ priv fn inspect_host(mut s: Session, mut data: Snapshot, previous: Snapshot, raw
     data.hosts.push(move h)
 }
 
-priv fn discover(mut s: Session, previous: Snapshot, settled: bool, running: Vec<Card>, now: u64) -> Option<Snapshot> needs { http.Client } {
+priv fn discover(mut s: Session, previous: Snapshot, settled: bool, running: Vec<Card>, now: u64,
+    progress: u64 -> ()) -> Option<Snapshot> needs { http.Client } {
     let main = call_tool(mut s, "t3_environment_read", "{}")
     let primary = str_field(main, "environmentId")
     if primary.is_empty() { return .None }
@@ -319,7 +363,7 @@ priv fn discover(mut s: Session, previous: Snapshot, settled: bool, running: Vec
     let data = Snapshot { connection: "connected" }
     let links = call_tool(mut s, "t3_environment_links", "{}")
     if links.is_null() { data.error = "Linked environments unavailable. Check T3 access." }
-    inspect_host(mut s, mut data, previous, main, primary, str_field(main, "label"), false, settled, running, now)
+    inspect_host(mut s, mut data, previous, main, primary, str_field(main, "label"), false, settled, running, now, progress)
     let visited: Vec<str> = [primary.clone()]
     for item in list_field(links, "links") {
         let id = str_field(item, "environmentId")
@@ -327,8 +371,9 @@ priv fn discover(mut s: Session, previous: Snapshot, settled: bool, running: Vec
         visited.push(id.clone())
         let args = scoped(s, id)
         let raw = if str_field(item, "status") == "reachable" { call_tool(mut s, "t3_environment_read", args) } else { std.json.Value.Null }
-        inspect_host(mut s, mut data, previous, raw, id, str_field(item, "label"), str_field(item, "access") == "read-only", settled, running, now)
+        inspect_host(mut s, mut data, previous, raw, id, str_field(item, "label"), str_field(item, "access") == "read-only", settled, running, now, progress)
     }
     link_children(mut data)
+    data.loadedThreads = data.cards.len()
     .Some(move data)
 }
