@@ -10,25 +10,7 @@ on:
 permissions:
   contents: read
 
-env:
-  NODE_VERSION: '24.24.0'
-
 jobs:
-  test:
-    name: T3 integration and scheduler
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-      - run: npm ci
-      - run: npm run check
-      - run: npm test
-
   package:
     name: Package ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
@@ -46,6 +28,7 @@ jobs:
           - target: linux-arm64
             runner: ubuntu-24.04-arm
     env:
+      TARGET: ${{ matrix.target }}
       BLOOD_TOOLCHAIN: local
       BLOOD_TOOLCHAIN_AUTO: '0'
       BLOOD_CPU: generic
@@ -53,10 +36,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-      - run: npm ci
+      - name: Select the Python interpreter for build tooling
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            echo 'PYTHON=python' >> "$GITHUB_ENV"
+          else
+            echo 'PYTHON=python3' >> "$GITHUB_ENV"
+          fi
       - name: Set up Visual C++ and LLVM
         if: runner.os == 'Windows'
         shell: pwsh
@@ -73,9 +60,11 @@ jobs:
           "BLOOD_CPU=x86-64" >> $env:GITHUB_ENV
           git config --global core.longpaths true
       - name: Install pinned Blood compiler and verify its checksum
-        run: node scripts/install-blood.mjs
+        run: ${{ env.PYTHON }} scripts/install-blood.py
       - name: Compile, test, archive and run the extracted application
-        run: npm run package
+        run: ${{ env.PYTHON }} scripts/build.py --package
+      - name: Exercise OAuth, discovery, swarm scheduling and board tools
+        run: ${{ env.PYTHON }} tests/integration.py
       - name: Exercise keyboard input and terminal restoration
         if: runner.os != 'Windows'
         run: python3 tests/terminal_smoke.py
@@ -89,7 +78,7 @@ jobs:
 
   publish:
     name: Publish all platforms
-    needs: [test, package]
+    needs: package
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -119,9 +108,9 @@ jobs:
           sha256sum "${files[@]}" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat > notes.md <<'NOTES'
-          Extract the archive for your operating system and CPU. Run `./tuneiform --demo` on macOS or Linux, or `.\tuneiform.cmd --demo` in Windows PowerShell.
+          Extract the archive for your operating system and CPU. Run `./tuneiform --demo` on macOS or Linux, or `.\tuneiform.exe --demo` in Windows PowerShell.
 
-          For your own workspace, run without `--demo`. Press **c** and paste your T3 Code MCP URL. On Apple Silicon you can also open Tuneiform.app. Selecting a writable T3 project and creating a task queues real work automatically. Pause dispatch in Workspace. The archives include Node.js and the compiled Blood client. Windows support is experimental. These builds are unsigned.
+          For your own workspace, run without `--demo`. Press **c** and paste your T3 Code MCP URL. On Apple Silicon you can also open Tuneiform.app. Selecting a writable T3 project and creating a task queues real work automatically. Pause dispatch in Workspace. The native Blood executables are self-contained. Windows support is experimental. These builds are unsigned.
           NOTES
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "Tuneiform $TAG" --notes-file notes.md --generate-notes "${files[@]}" SHA256SUMS.txt

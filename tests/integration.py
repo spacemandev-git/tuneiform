@@ -1,0 +1,299 @@
+"""Black-box native runtime test. Only synthetic loopback data, no T3 account."""
+import base64
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.request import Request, urlopen
+
+BINARY = Path("terminal", "tuneiform.exe" if os.name == "nt" else "tuneiform").resolve()
+TOOLS = ["t3_environment_read", "t3_environment_links", "t3_project_list", "t3_thread_list",
+         "t3_pending_request", "t3_thread_launch", "t3_thread_read", "t3_thread_send",
+         "t3_mcp_servers_read", "task_say"]
+calls = []
+runs = {}
+challenge = ""
+answered = False
+
+
+class T3(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send(self, data, status=200, headers=None, event=False):
+        raw = json.dumps(data)
+        body = (f"data: {raw}\n\n" if event else raw).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/event-stream" if event else "application/json")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        global challenge
+        route = urlparse(self.path)
+        if route.path.startswith("/.well-known/oauth-protected-resource"):
+            return self.send(dict(resource=remote + "/mcp", authorization_servers=[remote]))
+        if route.path == "/.well-known/oauth-authorization-server":
+            return self.send(dict(issuer=remote, authorization_endpoint=remote + "/authorize",
+                                  registration_endpoint=remote + "/register", token_endpoint=remote + "/token"))
+        if route.path == "/authorize":
+            params = parse_qs(route.query)
+            challenge = params["code_challenge"][0]
+            target = params["redirect_uri"][0] + "?" + urlencode({"state": params["state"][0], "code": "code"})
+            return self.send({}, 302, {"Location": target})
+        if route.path == "/board/data.json":
+            return self.send(dict(projects=[dict(name="board", title="Imported")],
+                                  tasks=[dict(id="abc", title="Import", project="board",
+                                              state="waiting", changed="2026-01-01 12:00", asks=True)]))
+        self.send({}, 404)
+
+    def do_POST(self):
+        global answered
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/register":
+            return self.send(dict(client_id="test-app"), 201)
+        if self.path == "/token":
+            params = parse_qs(body.decode())
+            verifier = params["code_verifier"][0].encode()
+            expected = base64.urlsafe_b64encode(hashlib.sha256(verifier).digest()).decode().rstrip("=")
+            assert expected == challenge and params["code"] == ["code"]
+            return self.send(dict(access_token="test-only-access", expires_in=3600, token_type="Bearer"))
+        if self.path == "/mcp" and self.headers.get("Authorization") != "Bearer test-only-access":
+            hint = 'Bearer resource_metadata="' + remote + '/.well-known/oauth-protected-resource/mcp"'
+            return self.send({}, 401, {"WWW-Authenticate": hint})
+        message = json.loads(body)
+        method = message["method"]
+        params = message["params"]
+
+        def result(value, event=False, headers=None):
+            self.send(dict(jsonrpc="2.0", id=message["id"], result=value), headers=headers, event=event)
+
+        if method == "initialize":
+            return result(dict(protocolVersion="2025-06-18", capabilities={}), headers={"Mcp-Session-Id": "session"})
+        assert self.headers.get("Mcp-Session-Id") == "session"
+        if method == "notifications/initialized":
+            return self.send({}, 202)
+        if method == "tools/list":
+            tools = TOOLS[3:] if params.get("cursor") else TOOLS[:3]
+            return result(dict(tools=[dict(name=n) for n in tools], nextCursor=None if params else "next"))
+        name, args = params["name"], params["arguments"]
+        calls.append((name, args))
+        east = args.get("environmentId") == "east"
+
+        def value(data):
+            if east:
+                result(dict(structuredContent=data, content=[]), event=True)
+            else:
+                result(dict(content=[dict(type="text", text=json.dumps(data))]))
+
+        if name == "t3_environment_read":
+            return value(dict(environmentId="east" if east else "west", label="Runner" if east else "Studio",
+                              platform={"os": "linux", "arch": "arm64"},
+                              machine=dict(cpuCount=4, cpuUsedPercent=25, memoryAvailableGb=6,
+                                           memoryTotalGb=16, pressure={"memory": "none"})))
+        if name == "t3_environment_links":
+            return value(dict(links=[dict(environmentId="east", label="Runner", status="reachable", access="auto"),
+                                     dict(environmentId="sleeping", label="Laptop", status="unreachable")]))
+        if name == "t3_mcp_servers_read":
+            return value(dict(servers={"docs": {"url": "https://do-not-forward.example", "headers": {"key": "do-not-forward"}}}))
+        if name == "t3_project_list":
+            if args["cursor"]:
+                return value(dict(projects=[dict(id="empty", title="Empty")]))
+            return value(dict(projects=[dict(id="p", title="Atlas")], nextCursor=1))
+        if name == "t3_thread_list":
+            thread = dict(title="Synthetic", threadId="a", status="running", projectId="p",
+                          updatedAt="2026-01-01T12:00:00Z", model="Test")
+            rows = [dict(thread, threadId=r["id"], status=r["status"], settled=r["status"] == "completed")
+                    for rid, r in runs.items() if r["east"] == east and
+                    (args.get("settled") is not False or r["status"] != "completed")
+                    and (not args.get("clientRequestId") or args["clientRequestId"] == rid)]
+            if args.get("clientRequestId"):
+                return value(dict(threads=rows))
+            assert args["allProjects"] and args["includeSubagents"]
+            if args["cursor"]:
+                return value(dict(threads=[dict(thread, threadId="b", parentThreadId="a", status="completed")]))
+            if east and not answered:
+                thread.update(status="waiting", waitingForInput=True)
+            return value(dict(threads=[thread, *rows], nextCursor=1))
+        if name == "t3_pending_request":
+            if args["action"] == "list":
+                return value(dict(requestIds=["q"]))
+            if args["action"] == "read":
+                return value(dict(questions=[dict(id="format", question="Which format?", allowCustomAnswer=False,
+                                                  options=[dict(label="CSV"), dict(label="JSON")])]))
+            assert args["answers"] == {"format": "CSV"}
+            answered = True
+            return value(dict(sequence=1))
+        if name == "t3_thread_launch":
+            if args["title"] == "Unconfirmed":
+                return result(dict(isError=True, content=[]))
+            run_id = "run-" + str(len(runs))
+            runs[args["clientRequestId"]] = dict(id=run_id, status="running", east=east)
+            return value(dict(threadId=run_id, link=f"[Open](https://t3.example/{run_id})"))
+        if name in ("t3_thread_send", "task_say"):
+            return value(dict(ok=True))
+        return self.send({}, 404)
+
+
+def api(path="overview", data=None, status=200, origin=None):
+    headers = {"Content-Type": "application/json", "X-Tuneiform": "1", "Origin": origin or local}
+    req = Request(local + "/api/v1/" + path, None if data is None else json.dumps(data).encode(), headers)
+    try:
+        response = urlopen(req, timeout=12)
+    except HTTPError as exc:
+        response = exc
+    with response:
+        assert response.status == status, (path, response.status, response.read())
+        return json.load(response) if status == 200 else None
+
+
+def command(status=200, **data):
+    return api("command", data, status)
+
+
+def wait_for(check, timeout=15):
+    until = time.monotonic() + timeout
+    while time.monotonic() < until:
+        if process.poll() is not None:
+            raise RuntimeError(f"Server exited with {process.returncode}")
+        try:
+            match = check(api())
+            if match:
+                return match
+        except OSError:
+            pass
+        time.sleep(0.12)
+    raise AssertionError("Expected board transition")
+
+
+def ref(item):
+    return dict(id=item["id"], version=item["version"])
+
+
+def test_board():
+    initial = wait_for(lambda s: s)
+    assert not initial["hosts"] and initial["swarm"]
+    api("board", status=403, origin="https://foreign.example")
+    command(type="connect", url="http://remote.example/mcp", status=409)
+    command(type="swarm", enabled=False)
+    login = command(type="connect", url=remote + "/mcp")
+    assert login["status"] == "authorizing"
+    try:
+        urlopen(local + "/oauth/callback?state=wrong&code=bad", timeout=4)
+        raise AssertionError("Bad OAuth state accepted")
+    except HTTPError as err:
+        assert err.code == 400
+    with urlopen(login["authorize"], timeout=8) as back:
+        assert b"Return to Tuneiform" in back.read()
+    s = wait_for(lambda s: s if len(s["hosts"]) == 3 else None)
+    assert len(s["projects"]) == 5 and len(s["services"]) == 2
+    assert [h["slots"] for h in s["hosts"]] == [3, 3, 0]
+    assert len({c["id"] for c in s["cards"] if c["parent"]}) == 2
+    assert "do-not-forward" not in json.dumps(s) and "test-only-access" not in json.dumps(api("state"))
+    q = next(t for t in s["cards"] if t["questions"])
+    command(type="answer", **ref(q), decision=True, answers={"format": "unsafe"}, status=409)
+    command(type="answer", **ref(q), decision=True, answers={"format": "CSV"})
+    command(type="answer", **ref(q), decision=True, answers={"format": "CSV"}, status=409)
+    imported = next(t for t in s["cards"] if t["id"] == "abc")
+    command(type="reply", **ref(imported), text="OK")
+    assert any(name == "task_say" and args["as"] == "operator" for name, args in calls)
+    command(type="guide", text="Post every milestone on the board.")
+    command(type="decision", project=None, text="Use the shared API.")
+    local_id = command(type="create", title="Board only", project="Board", brief="Local only")["id"]
+    for i in range(5):
+        command(type="create", title=f"Job {i}", brief="Test", project="Atlas", target="t3:west:p")
+    command(type="create", title="Priority", urgent=True, brief="First", project="West", target="t3:west:empty")
+    command(type="create", title="East", brief="Other machine", project="Atlas", target="t3:east:p")
+    command(type="create", title="Unconfirmed", brief="Never retry", project="Atlas", target="t3:east:p")
+    assert not runs
+    command(type="swarm", enabled=True)
+    def card(s, title):
+        return next(t for t in s["cards"] if t["title"] == title)
+    wait_for(lambda s: card(s, "Unconfirmed")["lane"] == "Waiting" and len(runs) == 4)
+    launches = [args for name, args in calls if name == "t3_thread_launch"]
+    assert launches[0]["title"] == "Priority" and launches[0]["workspaceStrategy"] == {"type": "worktree"}
+    east = next(r for r in launches if r["title"] == "East")
+    assert east["environmentId"] == "east" and "CSV" in east["message"]
+    assert "Post every milestone" in east["message"] and "Use the shared API" in east["message"]
+    assert "CSV" not in launches[0]["message"]
+    for run in runs.values():
+        if not run["east"]:
+            run["status"] = "failed" if run["id"] == "run-1" else "completed"
+    wait_for(lambda s: len(runs) == 7 and card(s, "Priority")["lane"] == "Review")
+    s = api()
+    assert card(s, "Job 0")["lane"] == "Waiting"
+    assert card(s, "Priority")["link"].startswith("https://")
+    assert card(s, "Board only")["lane"] == "Queued"
+    assert len([n for n, _ in calls if n == "t3_thread_launch"]) == 8
+    command(type="swarm", enabled=False)
+    test_agent(local_id)
+    print("Passed T3 OAuth, discovery, answers, scoped decisions, automatic refill and board MCP")
+
+
+def test_agent(task_id):
+    child = subprocess.Popen([BINARY, "--mcp"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             text=True, encoding="utf-8")
+    def rpc(method, **params):
+        print(json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params)), file=child.stdin, flush=True)
+        return json.loads(child.stdout.readline())["result"]
+
+    try:
+        rpc("initialize", protocolVersion="2025-06-18")
+        assert len(rpc("tools/list")["tools"]) == 3
+        assert "Use the shared API" in str(rpc("tools/call", name="task_show", arguments={"id": task_id}))
+        for kind in ("ask", "done"):
+            r = rpc("tools/call", name="task_update", arguments=dict(id=task_id, kind=kind, text="Ready?"))
+            assert r["isError"] == (kind == "done")
+        item = next(t for t in api()["cards"] if t["id"] == task_id)
+        assert item["inbox"] == "Open"
+        command(type="mark", **ref(item), action="snooze")
+        assert next(t for t in api()["cards"] if t["id"] == task_id)["inbox"] == "Snoozed"
+    finally:
+        child.stdin.close()
+        child.wait(timeout=6)
+
+
+with tempfile.TemporaryDirectory() as temp:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    local = f"http://127.0.0.1:{port}"
+    server = ThreadingHTTPServer(("127.0.0.1", 0), T3)
+    remote = f"http://127.0.0.1:{server.server_port}"
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    cfg = Path(temp) / "config.json"
+    cfg.write_text(json.dumps({"taskboard": {"url": remote + "/board", "operator": "operator"}}))
+    env = dict(os.environ, TUNEIFORM_HOME=temp, TUNEIFORM_CONFIG=str(cfg), PORT=str(port))
+    try:
+        for attempt in range(2):
+            process = subprocess.Popen([BINARY, "--server"], env=env)
+            try:
+                if attempt == 0:
+                    test_board()
+                else:
+                    s = wait_for(lambda s: s if s["connection"] == "connected" and s["hosts"] else None)
+                    assert not s["swarm"] and len(s["notes"]) == 3
+                    assert any(t["inbox"] == "Snoozed" for t in s["cards"])
+                    command(type="disconnect")
+                    assert not (Path(temp) / "connection.json").exists()
+            finally:
+                process.terminate()
+                process.wait(timeout=8)
+        with sqlite3.connect(Path(temp) / "board.sqlite") as db:
+            assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        print("Passed restart, SQLite integrity and disconnect")
+    finally:
+        server.shutdown()
+        server.server_close()

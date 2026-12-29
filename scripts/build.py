@@ -1,0 +1,124 @@
+"""Build-time tooling only. Archives contain native executables with no interpreter."""
+import argparse
+import os
+from pathlib import Path
+import platform
+import plistlib
+import re
+import shutil
+import socket
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+TERMINAL = ROOT / "terminal"
+MACOS = ROOT / "macos"
+SYSTEM = {"Darwin": "macos", "Windows": "windows", "Linux": "linux"}[platform.system()]
+ARCH = {"arm64": "arm64", "aarch64": "arm64", "amd64": "x64", "x86_64": "x64"}[platform.machine().lower()]
+TARGET = f"{SYSTEM}-{ARCH}"
+SUFFIX = ".exe" if SYSTEM == "windows" else ""
+TUI = TERMINAL / ("tuneiform" + SUFFIX)
+GUI = TERMINAL / "tuneiform-mac"
+HOME = Path.home() / ".blood"
+VERSION = re.search(r'version: "([^"]+)"', (TERMINAL / "package.blood").read_text())[1]
+TOOLCHAIN = re.search(r'toolchain: "([^"]+)"', (TERMINAL / "package.blood").read_text())[1]
+BLOOD = os.environ.get("BLOOD") or shutil.which("blood") or HOME / "bin" / ("blood" + SUFFIX)
+
+
+def build(folder, binary, tests):
+    def blood(*args):
+        subprocess.run([BLOOD, *args], cwd=folder, check=True)
+
+    lock = folder / "package.lock"
+    original = lock.read_bytes()
+    blood("pkg", "fetch")
+    if lock.read_bytes() != original:
+        raise RuntimeError("Dependency lock changed during fetch")
+    if tests:
+        for action in ("test", "check", "lint"):
+            blood(action, "--frozen")
+    blood("build", "--frozen", "-o", binary)
+
+
+def build_window(tests):
+    # The terminal build never links the macOS GUI libraries.
+    with tempfile.TemporaryDirectory(prefix="tuneiform-window-") as temp:
+        folder = Path(temp)
+        for path in TERMINAL.glob("*.blood"):
+            if path.name not in ("package.blood", "main.blood"):
+                shutil.copy2(path, folder)
+        for path in [*MACOS.glob("*.blood"), MACOS / "package.lock"]:
+            shutil.copy2(path, folder)
+        build(folder, GUI, tests)
+
+
+def verify(directory):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = str(sock.getsockname()[1])
+    env = dict(os.environ, PORT=port, TUNEIFORM_HOME=str(directory.parent / "data"))
+    env["PATH"] = os.path.join(os.environ["SystemRoot"], "System32") if SUFFIX else "/usr/bin:/bin"
+    binary = directory / TUI.name
+    version = subprocess.check_output([binary, "--version"], cwd=directory, env=env, timeout=20)
+    if version.decode().strip() != "Tuneiform " + VERSION:
+        raise RuntimeError("Unexpected executable version")
+    subprocess.run([binary, "--check"], cwd=directory, env=env, check=True, timeout=45)
+    if SYSTEM == "macos":
+        capture = directory.parent / "demo.png"
+        exe = directory / "Tuneiform.app/Contents/MacOS/Tuneiform"
+        subprocess.run([exe, "--demo"], env=dict(env, TUNEIFORM_DEMO_SCREENSHOT=str(capture)),
+                       cwd=directory, timeout=45, check=True)
+        if capture.stat().st_size < 10000:
+            raise RuntimeError("Native window did not render")
+
+
+def package():
+    if TARGET != os.environ.get("TARGET", TARGET):
+        raise RuntimeError("Runner architecture differs from release target")
+    if os.environ.get("GITHUB_REF_TYPE") == "tag" and os.environ["GITHUB_REF_NAME"] != "v" + VERSION:
+        raise RuntimeError("The tag must match package.blood")
+    name = f"tuneiform-v{VERSION}-{TARGET}"
+    tools = Path(os.environ.get("BLOOD_ROOT", HOME / "toolchains" / ("v" + TOOLCHAIN)))
+    with tempfile.TemporaryDirectory() as temp:
+        work = Path(temp)
+        folder = work / name
+        folder.mkdir()
+        for path in (TUI, ROOT / "README.md", ROOT / "tuneiform.example.json"):
+            shutil.copy2(path, folder)
+        shutil.copytree(ROOT / "docs", folder / "docs", ignore=shutil.ignore_patterns(".*"))
+        for notice in ("LICENSE", "THIRD-PARTY-NOTICES.md", "UNICODE-LICENSE.txt"):
+            shutil.copy2(tools / notice, folder / ("Blood-" + notice))
+        if SYSTEM == "macos":
+            contents = folder / "Tuneiform.app/Contents"
+            (contents / "MacOS").mkdir(parents=True)
+            shutil.copy2(GUI, contents / "MacOS/Tuneiform")
+            info = dict(CFBundleIdentifier="com.github.spacemandev-git.tuneiform",
+                        CFBundleExecutable="Tuneiform", CFBundleName="Tuneiform",
+                        CFBundlePackageType="APPL", CFBundleVersion=VERSION,
+                        CFBundleShortVersionString=VERSION, NSHighResolutionCapable=True)
+            (contents / "Info.plist").write_bytes(plistlib.dumps(info))
+            subprocess.run(["plutil", "-lint", contents / "Info.plist"], check=True)
+        archive = Path(shutil.make_archive(str(folder), "zip" if SUFFIX else "gztar", work, name))
+        install = work / "installed copy"
+        shutil.unpack_archive(archive, install)
+        verify(install / name)
+        release = ROOT / "release"
+        release.mkdir(exist_ok=True)
+        shutil.copy2(archive, release / archive.name)
+        print("Verified", archive.name)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--test", action="store_true")
+    parser.add_argument("--mac", action="store_true", help="Build only the native macOS app executable")
+    parser.add_argument("--package", action="store_true", help="Test, archive, extract and verify the release")
+    options = parser.parse_args()
+    if options.mac and (SYSTEM != "macos" or options.package):
+        parser.error("--mac requires macOS and cannot be combined with --package")
+    if not options.mac:
+        build(TERMINAL, TUI, options.test or options.package)
+    if SYSTEM == "macos" and (options.mac or options.test or options.package):
+        build_window(options.test or options.package)
+    if options.package:
+        package()

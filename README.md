@@ -6,20 +6,20 @@ A terminal and native macOS control board for [T3 Code](https://github.com/pingd
 
 ## Install
 
-Download a [release](https://github.com/spacemandev-git/tuneiform/releases/latest) and extract the archive for your machine. The archives include the compiled [Blood](https://github.com/anomalyco/blood) interface and the Node.js runtime. Keep the extracted folder together.
+Download a [release](https://github.com/spacemandev-git/tuneiform/releases/latest) and extract the archive for your machine. The terminal, native Mac window, T3 MCP client, scheduler, SQLite storage and board tools are written in [Blood](https://github.com/anomalyco/blood). Each executable runs on its own. No language runtime or package manager is required.
 
 | Platform | Download | Try the isolated demo from the extracted folder |
 | --- | --- | --- |
-| macOS 15+ on Apple Silicon | [macOS arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/tuneiform-v0.1.0-macos-arm64.tar.gz) | `./tuneiform --demo` or `./tuneiform --mac --demo` |
+| macOS 15+ on Apple Silicon | [macOS arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/tuneiform-v0.1.0-macos-arm64.tar.gz) | `./tuneiform --demo` or `open Tuneiform.app --args --demo` |
 | Linux on Intel or AMD | [Linux x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/tuneiform-v0.1.0-linux-x64.tar.gz) | `./tuneiform --demo` |
 | Linux on Arm | [Linux arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/tuneiform-v0.1.0-linux-arm64.tar.gz) | `./tuneiform --demo` |
-| Windows on Intel or AMD | [Windows x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/tuneiform-v0.1.0-windows-x64.zip) | `.\tuneiform.cmd --demo` in PowerShell |
+| Windows on Intel or AMD | [Windows x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/tuneiform-v0.1.0-windows-x64.zip) | `.\tuneiform.exe --demo` in PowerShell |
 
 These are unsigned builds. The macOS app is unnotarized. Windows support is experimental. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
 
 ## Connect T3 Code
 
-1. Run `./tuneiform` on macOS or Linux, or `.\tuneiform.cmd` on Windows. You can also open **Tuneiform.app** on macOS.
+1. Run `./tuneiform` on macOS or Linux, or `.\tuneiform.exe` on Windows. You can also open **Tuneiform.app** on macOS.
 2. In T3 Code, copy the MCP URL from **Settings → Sharing & access**. On a headless host, use `t3 mcp url`. See [T3's external client guide](https://github.com/pingdotgg/t3code/blob/main/docs/user/outside-agents.md).
 3. Press **c** or click **Connect T3**, paste the URL and submit. Finish authorization in your browser if prompted.
 4. Press **f** to see linked environments. Use **b** for the board and **p** to cycle through projects, including projects without threads.
@@ -35,7 +35,7 @@ A fresh workspace has no machines, projects or credentials. Tuneiform discovers 
 - Each launch requests a separate Git worktree through T3. T3 chooses the model and provider and enforces permissions. The queue uses CPU and memory availability without a token budget. [Scheduling details](docs/configuration.md#scheduling) explain how slots are estimated.
 - Completed work goes to **Review**. Failures and uncertain launches go to **Waiting**. Check T3 before requeuing an uncertain launch. Only the operator closes a local task.
 
-To keep dispatch running with both interfaces closed, start `./tuneiform --server` or `.\tuneiform.cmd --server` in a separate session first. Both interfaces reuse it. Otherwise closing the interface that started the server also stops polling and dispatch. T3 continues any work it already accepted.
+To keep dispatch running with both interfaces closed, start `./tuneiform --server` or `.\tuneiform.exe --server` in a separate session first. Both interfaces reuse it. Otherwise closing the interface that started the server also stops polling and dispatch. T3 continues any work it already accepted.
 
 ### Operator inbox
 
@@ -53,7 +53,7 @@ Inspect CPU, RAM, free disk and estimated launch slots across T3 environments. O
 
 ![Native Blood window showing Tuneiform's five-column demo board](docs/macos.png)
 
-Open **Tuneiform.app** or run `./tuneiform --mac`. The app can also be copied to Applications. Keep a copy beside the terminal launcher if you use both. Both interfaces use the same workspace, inbox and queue.
+Open **Tuneiform.app** or drag it to Applications. You can move the terminal executable to a directory on your PATH independently. Both interfaces use the same workspace, inbox and queue.
 
 ## Keyboard controls
 
@@ -77,27 +77,34 @@ Edit the shared instructions in Workspace. Record a decision for all projects or
 
 To let agents read and update local tasks, configure the [board MCP tools](docs/configuration.md#agent-access) on the machine running Tuneiform. Agents can report progress, ask questions and request review. Without board access, the launch instructions direct agents to use T3 questions and reports.
 
-The local TypeScript service owns OAuth, SQLite and the queue. Its [versioned API](docs/api.md) exposes snapshots, events and commands for other clients, including a 3D view of the swarm. See [configuration and storage](docs/configuration.md) for data handling and optional external taskboard integration.
+The built-in Blood server owns OAuth, SQLite and the queue. Its [versioned API](docs/api.md) exposes snapshots, events and commands for other clients, including a 3D view of the swarm. See [configuration and storage](docs/configuration.md) for data handling and optional external taskboard integration.
 
 ## Build from source
 
-Install Node.js 24.12 or newer, npm and [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) with the [platform prerequisites](https://github.com/anomalyco/blood#get-started). Set `BLOOD` to the compiler path if it is outside the standard installation and your PATH.
+Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and its [platform prerequisites](https://github.com/anomalyco/blood#get-started). The terminal builds directly with the Blood compiler.
 
 ```sh
 git clone https://github.com/spacemandev-git/tuneiform.git
-cd tuneiform
-npm ci
-npm run demo
+cd tuneiform/terminal
+blood pkg fetch
+blood build --frozen -o tuneiform
+./tuneiform --demo
 ```
 
-Use `npm start` for the live terminal or `npm run mac` for the native macOS window. The first launch builds the selected Blood package. Both clients share the same Blood model and command handling.
+Run `./tuneiform` for your own workspace. Windows users can build with `-o tuneiform.exe` and run `.\tuneiform.exe` in PowerShell. See [Blood's Windows setup](https://github.com/anomalyco/blood/blob/v0.0.26/docs/windows-bootstrap.md).
+
+### Development and release checks
+
+Run these commands from the repository root. Python 3.10+ is used only by the build and test helpers. The macOS build combines the shared Blood sources with the native window manifest, keeping desktop libraries out of the terminal.
 
 ```sh
-npm run check
-npm test
-npm run test:tui
-npm run package
+python3 scripts/build.py --test
+python3 tests/integration.py
+python3 tests/terminal_smoke.py  # macOS and Linux
+python3 scripts/build.py --package
 ```
+
+On macOS, `python3 scripts/build.py --mac` builds only the window. Start it with `./terminal/tuneiform-mac --demo`. Set `BLOOD` to a custom compiler path and `BLOOD_ROOT` to the extracted toolchain directory if necessary.
 
 The [release workflow](.github/workflows/release.yml) builds and verifies extracted archives on all four targets. Version tags publish the full set together after the tests pass.
 

@@ -1,4 +1,4 @@
-"""Exercise the native terminal and its launcher in a Unix pseudo-terminal."""
+"""Exercise the native terminal and its local server in a Unix pseudo-terminal."""
 
 import fcntl
 import json
@@ -54,7 +54,7 @@ def smoke(demo):
     with tempfile.TemporaryDirectory() as data:
         env = dict(os.environ, PORT=str(port), TUNEIFORM_HOME=data, TERM="xterm-256color")
         env["TUNEIFORM_CONFIG"] = "tuneiform.example.json"
-        command = ["npm", "run", "tui"] + (["--", "--demo"] if demo else [])
+        command = ["terminal/tuneiform"] + (["--demo"] if demo else [])
         proc = subprocess.Popen(
             command, stdin=slave, stdout=slave, stderr=slave, start_new_session=True, env=env
         )

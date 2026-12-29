@@ -2,13 +2,13 @@ namespace tuneiform
 
 // The public /api/v1/overview contract. Unknown telemetry is -1.
 @derive(std.Json)
-priv struct Project { name: str, title: str, target: bool = false }
+priv struct Project { name: str, title: str, target: bool = false, machine: str = "", projectId: str = "", group: str = "" }
 
 @derive(std.Json)
 priv struct Node {
     id: str, name: str, status: str, model: str, error: str,
     cpu: i64, memory: i64, ram: u64, cores: u64, free: i64,
-    history: Vec<Vec<i64>>, slots: u64 = 0
+    history: Vec<Vec<i64>>, slots: u64 = 0, pressure: str = "", at: u64 = 0, readonly: bool = false
 }
 
 @derive(std.Json)
@@ -17,14 +17,16 @@ priv struct Endpoint {
 }
 
 @derive(std.Json)
-priv struct Question { id: str, title: str, multiple: bool, options: Vec<str> }
+priv struct Question { id: str, title: str, multiple: bool, options: Vec<str>, custom: bool = true, minimum: u64 = 1 }
 
 @derive(std.Json)
 priv struct Card {
     id: str, version: str, link: str, project: str, group: str, title: str, lane: str,
     inbox: str, reason: str, urgent: bool, host: str, agent: str, branch: str, parent: str,
     detail: str, age: u64, machine: str, kind: str, linked: str,
-    reply: bool = false, dispatch: bool = false, questions: Vec<Question> = []
+    reply: bool = false, dispatch: bool = false, questions: Vec<Question> = [],
+    target: str = "", touched: u64 = 0, threadId: str = "", requestId: str = "", status: str = "",
+    brief: str = "", log: Vec<Note> = [], reserved: bool = false, created: u64 = 0
 }
 
 @derive(std.Json)

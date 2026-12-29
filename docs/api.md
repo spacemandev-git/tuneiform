@@ -7,9 +7,9 @@ The local server owns connections, task identity, instructions and mutations. Th
 | GET endpoint | Response |
 | --- | --- |
 | `/api/v1/overview` | Compact snapshot for polling. Contains projects, cards, hosts, services, notes and connection status. |
-| `/api/v1/state` | Full snapshot of every machine, its history and the board |
-| `/api/v1/board` | Only the board, including its workspace, targets, inbox marks, tasks and T3 status |
-| `/api/v1/events` | Server-sent events. Each connection begins with a full snapshot. |
+| `/api/v1/state` | A snapshot with `machines`, `board` and `overview` |
+| `/api/v1/board` | Tasks, projects, persisted workspace, connection status and demo flag |
+| `/api/v1/events` | One server-sent snapshot per connection with a two-second reconnect delay. |
 
 ### Building a scene
 
@@ -34,21 +34,19 @@ Host CPU and memory are percentages. Missing measurements are -1. History rows c
 
 ### Live updates
 
-Use a native SSE client such as Node.js EventSource for the full stream. The HTTP service accepts loopback clients and disallows browser cross-origin access. The [event types](../src/lib/types.ts) describe the complete payload. Replace the entire model on `snapshot`, replace just the board on `board`, and merge machine metadata on `update`. Keep the previous sample if the event omits it. Append the optional history point and discard samples older than one hour. Ignore `ping` heartbeats. Reconnecting yields a fresh snapshot.
+Use a native client with an EventSource implementation. Each response carries a complete snapshot and the server closes the connection. Honor the two-second retry interval to keep receiving updates. Clients that prefer a compact model can poll `overview`. The [Blood model](../terminal/model.blood) defines the payload.
 
 ```js
 const feed = new EventSource('http://127.0.0.1:7402/api/v1/events');
 feed.onmessage = ({ data }) => {
-  const event = JSON.parse(data);
-  if (event.type === 'snapshot' || event.type === 'board') {
-    console.table(event.board.inbox.filter(item => item.state === 'Open'));
-  }
+  const { overview } = JSON.parse(data);
+  console.table(overview.cards.filter(card => card.inbox === 'Open'));
 };
 ```
 
 ## Commands
 
-Send JSON to `POST /api/v1/command`. Browsers must use the same origin. Native clients also supply `Origin` matching the loopback server. Requests require `Content-Type: application/json` and `X-Tuneiform: 1`. The [command schema](../src/lib/commands.ts) defines the body. Use a card's current ID and version for task-specific commands.
+Send JSON to `POST /api/v1/command`. Browsers must use the same origin. Native clients also supply `Origin` matching the loopback server. Requests require `Content-Type: application/json` and `X-Tuneiform: 1`. The [command definitions](../terminal/commands.blood) defines the body. Use a card's current ID and version for task-specific commands.
 
 ```js
 const origin = 'http://127.0.0.1:7402';
@@ -68,10 +66,10 @@ if (item) {
 ```
 
 - `guide` replaces the shared instructions. `decision` appends a workspace or project decision.
-- `create` accepts `project`, `title`, `brief`, `urgent` and optional `target`. Supplying an ID from `board.workspace.targets` queues paid T3 work. Omit `target` for a board-only task.
+- `create` accepts `project`, `title`, `brief`, `urgent` and optional `target`. Supplying the `name` of an `overview.projects` entry with `target: true` queues paid T3 work. Omit `target` for a board-only task.
 - `{ "type": "swarm", "enabled": false }` persists a pause. Set `enabled` to true to resume. The overview exposes `swarm`, `queued`, total `slots` and `hosts[].slots`. The scheduler uses only writable T3 projects. A manual `dispatch` overrides automatic scheduling and can incur charges.
 - `update` changes a local task and records the update. `reply` writes to the selected source. A local reply can explicitly notify its linked T3 thread.
 - `answer` responds to a supported pending T3 question. `report` requests recent assistant text. Reading a child result can mark it delivered in T3. Fetch a report only on user action.
 - `mark` handles, snoozes for an hour or reopens an inbox item. It does not resolve the underlying T3 request.
 
-Refresh before handling a 409 conflict. For a timeout or 502, inspect the source before retrying a launch, answer or message. The operation may have completed. Use the terminal or Mac window for OAuth and never copy connection credentials into a frontend.
+Refresh before handling a 409 conflict. For a timeout or server error, inspect the source before retrying a launch, answer or message. The operation may have completed. Use the terminal or Mac window for OAuth and never copy connection credentials into a frontend.

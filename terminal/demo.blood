@@ -1,0 +1,175 @@
+namespace tuneiform
+
+// A synthetic workspace. The demo never loads the live board or credentials.
+priv fn demo_snapshot(now: u64) -> Snapshot {
+    let s = Snapshot { demo: true }
+    for name in ["Atlas", "Orbit", "Prism", "Relay"] {
+        s.projects.push(Project { name: name.clone(), title: name.clone() })
+    }
+    s.hosts.push(Node { id: "studio", name: "studio", model: "Apple M4 Pro", status: "live", cpu: 38, memory: 33, cores: 12, ram: 32, free: 670, slots: 7, error: "", history: [] })
+    s.hosts.push(Node { id: "forge-01", name: "forge-01", model: "AMD Ryzen 9", status: "live", cpu: 45, memory: 39, cores: 32, ram: 128, free: 570, slots: 17, error: "", history: [] })
+    s.hosts.push(Node { id: "nova", name: "nova", model: "Apple M3 Max", status: "live", cpu: 8, memory: 49, cores: 16, ram: 64, free: 470, slots: 14, error: "", history: [] })
+    s.hosts.push(Node { id: "edge-02", name: "edge-02", model: "Intel Core i7", status: "live", cpu: 14, memory: 60, cores: 8, ram: 16, free: 370, slots: 6, error: "", history: [] })
+    for h in mut s.hosts {
+        for i in 0..240 {
+            let delta = (i * 37 + i * i * 7 + h.cores) % 25
+            h.history.push([i.to_i64(), h.cpu + delta.to_i64() - 12, h.memory + delta.to_i64() / 5 - 2])
+        }
+        s.services.push(Endpoint { id: "docs/${h.id}", name: "docs", host: h.name.clone(), machine: h.id.clone(), transport: "HTTP", enabled: true })
+    }
+    s.cards.push(Card {
+        id: "REL-188", title: "Choose a retry policy for failed jobs", group: "Relay", project: "Relay",
+        lane: "Waiting", inbox: "Open", reason: "Question", agent: "coordinator",
+        host: "nova", branch: "work/rel-188", machine: "nova", kind: "external",
+        urgent: false, parent: "", detail: "Should we cap retries at five attempts or keep the existing ten?", age: 2,
+        version: "1", link: "", linked: "", touched: now - 120000
+    })
+    s.cards.push(Card {
+        id: "t3:studio:run-0-1", title: "Set retention limits for run logs", group: "Orbit", project: "Orbit",
+        lane: "Waiting", inbox: "Open", reason: "Question", agent: "Claude Opus",
+        host: "studio", branch: "agent/run-0-1", machine: "studio", kind: "thread",
+        urgent: false, parent: "", detail: "Should we store full logs for 7 days or 30 days?", age: 7,
+        version: "1", link: "", linked: "", touched: now - 420000
+    })
+    s.cards.push(Card {
+        id: "PRI-189", title: "Connect the component registry", group: "Prism", project: "Prism",
+        lane: "Waiting", inbox: "Open", reason: "Blocked", agent: "builder-2",
+        host: "edge-02", branch: "work/pri-189", machine: "edge-02", kind: "external",
+        urgent: false, parent: "", detail: "Waiting for the registry to finish publishing the new icon pack.", age: 22,
+        version: "1", link: "", linked: "", touched: now - 1320000
+    })
+    s.cards.push(Card {
+        id: "ATL-182", title: "Add cursor pagination to the search API", group: "Atlas", project: "Atlas",
+        lane: "Queued", inbox: "", reason: "", agent: "",
+        host: "", branch: "", machine: "", kind: "external",
+        urgent: true, parent: "", detail: "", age: 4,
+        version: "1", link: "", linked: "", touched: now - 240000
+    })
+    s.cards.push(Card {
+        id: "t3:forge-01:run-1-0", title: "Rebuild the vector indexing pipeline", group: "Atlas", project: "Atlas",
+        lane: "Running", inbox: "", reason: "", agent: "GPT-5.4",
+        host: "forge-01", branch: "agent/run-1-0", machine: "forge-01", kind: "thread",
+        urgent: false, parent: "", detail: "", age: 0,
+        version: "1", link: "", linked: "", touched: now - 0
+    })
+    s.cards.push(Card {
+        id: "t3:studio:run-0-0", title: "Implement the new color picker", group: "Prism", project: "Prism",
+        lane: "Running", inbox: "", reason: "", agent: "Claude Opus",
+        host: "studio", branch: "agent/run-0-0", machine: "studio", kind: "thread",
+        urgent: false, parent: "", detail: "", age: 1,
+        version: "1", link: "", linked: "", touched: now - 60000
+    })
+    s.cards.push(Card {
+        id: "t3:nova:run-2-0", title: "Reduce cold start latency", group: "Relay", project: "Relay",
+        lane: "Running", inbox: "", reason: "", agent: "GPT-5.4",
+        host: "nova", branch: "agent/run-2-0", machine: "nova", kind: "thread",
+        urgent: false, parent: "", detail: "", age: 3,
+        version: "1", link: "", linked: "", touched: now - 180000
+    })
+    s.cards.push(Card {
+        id: "ORB-190", title: "Verify the new session refresh flow", group: "Orbit", project: "Orbit",
+        lane: "Review", inbox: "Open", reason: "Review", agent: "reviewer",
+        host: "studio", branch: "work/orb-190", machine: "studio", kind: "external",
+        urgent: false, parent: "", detail: "Session rotation and the expiry tests passed. Ready for review.", age: 5,
+        version: "1", link: "", linked: "", touched: now - 300000
+    })
+    s.cards.push(Card {
+        id: "t3:edge-02:run-3-0", title: "Stream logs from remote workers", group: "Orbit", project: "Orbit",
+        lane: "Running", inbox: "", reason: "", agent: "Gemini Pro",
+        host: "edge-02", branch: "agent/run-3-0", machine: "edge-02", kind: "thread",
+        urgent: false, parent: "", detail: "", age: 6,
+        version: "1", link: "", linked: "", touched: now - 360000
+    })
+    s.cards.push(Card {
+        id: "t3:forge-01:run-1-1", title: "Benchmark index writes under load", group: "Atlas", project: "Atlas",
+        lane: "Running", inbox: "", reason: "", agent: "Codex",
+        host: "forge-01", branch: "agent/run-1-1", machine: "forge-01", kind: "thread",
+        urgent: false, parent: "t3:forge-01:run-1-0", detail: "", age: 8,
+        version: "1", link: "", linked: "", touched: now - 480000
+    })
+    s.cards.push(Card {
+        id: "PRI-193", title: "Update empty states in the editor", group: "Prism", project: "Prism",
+        lane: "Done", inbox: "", reason: "", agent: "designer",
+        host: "edge-02", branch: "work/pri-193", machine: "edge-02", kind: "external",
+        urgent: false, parent: "", detail: "All ten states now include a next action.", age: 9,
+        version: "1", link: "", linked: "", touched: now - 540000
+    })
+    s.cards.push(Card {
+        id: "ATL-187", title: "Backfill historical embeddings", group: "Atlas", project: "Atlas",
+        lane: "Running", inbox: "", reason: "", agent: "builder-3",
+        host: "forge-01", branch: "work/atl-187", machine: "forge-01", kind: "external",
+        urgent: false, parent: "", detail: "Backfill is at 62%. No errors so far.", age: 10,
+        version: "1", link: "", linked: "", touched: now - 600000
+    })
+    s.cards.push(Card {
+        id: "PRI-183", title: "Audit keyboard navigation in dialogs", group: "Prism", project: "Prism",
+        lane: "Queued", inbox: "", reason: "", agent: "",
+        host: "", branch: "", machine: "", kind: "external",
+        urgent: false, parent: "", detail: "", age: 12,
+        version: "1", link: "", linked: "", touched: now - 720000
+    })
+    s.cards.push(Card {
+        id: "ATL-191", title: "Split ingestion into smaller jobs", group: "Atlas", project: "Atlas",
+        lane: "Review", inbox: "Open", reason: "Review", agent: "builder-1",
+        host: "forge-01", branch: "work/atl-191", machine: "forge-01", kind: "external",
+        urgent: false, parent: "", detail: "All 38 tests passed. The queue drains in under a minute.", age: 15,
+        version: "1", link: "", linked: "", touched: now - 900000
+    })
+    s.cards.push(Card {
+        id: "t3:nova:run-2-1", title: "Generate component snapshots", group: "Prism", project: "Prism",
+        lane: "Running", inbox: "", reason: "", agent: "Claude Sonnet",
+        host: "nova", branch: "agent/run-2-1", machine: "nova", kind: "thread",
+        urgent: false, parent: "", detail: "", age: 16,
+        version: "1", link: "", linked: "", touched: now - 960000
+    })
+    s.cards.push(Card {
+        id: "t3:forge-01:run-1-2", title: "Fix duplicate records on reindex", group: "Atlas", project: "Atlas",
+        lane: "Done", inbox: "", reason: "", agent: "Codex",
+        host: "forge-01", branch: "agent/run-1-2", machine: "forge-01", kind: "thread",
+        urgent: false, parent: "", detail: "", age: 18,
+        version: "1", link: "", linked: "", touched: now - 1080000
+    })
+    s.cards.push(Card {
+        id: "REL-184", title: "Batch webhook delivery retries", group: "Relay", project: "Relay",
+        lane: "Queued", inbox: "", reason: "", agent: "",
+        host: "", branch: "", machine: "", kind: "external",
+        urgent: false, parent: "", detail: "", age: 19,
+        version: "1", link: "", linked: "", touched: now - 1140000
+    })
+    s.cards.push(Card {
+        id: "ORB-194", title: "Add a health check to the worker", group: "Orbit", project: "Orbit",
+        lane: "Done", inbox: "", reason: "", agent: "builder-4",
+        host: "studio", branch: "work/orb-194", machine: "studio", kind: "external",
+        urgent: false, parent: "", detail: "Health checks deployed.", age: 25,
+        version: "1", link: "", linked: "", touched: now - 1500000
+    })
+    s.cards.push(Card {
+        id: "REL-192", title: "Migrate delivery metrics to OpenTelemetry", group: "Relay", project: "Relay",
+        lane: "Review", inbox: "Open", reason: "Review", agent: "reviewer",
+        host: "nova", branch: "work/rel-192", machine: "nova", kind: "external",
+        urgent: false, parent: "", detail: "The new exporter is ready to merge.", age: 31,
+        version: "1", link: "", linked: "", touched: now - 1860000
+    })
+    s.cards.push(Card {
+        id: "ORB-185", title: "Scope team permissions by workspace", group: "Orbit", project: "Orbit",
+        lane: "Queued", inbox: "", reason: "", agent: "",
+        host: "", branch: "", machine: "", kind: "external",
+        urgent: false, parent: "", detail: "", age: 36,
+        version: "1", link: "", linked: "", touched: now - 2160000
+    })
+    s.cards.push(Card {
+        id: "REL-195", title: "Remove legacy webhook routes", group: "Relay", project: "Relay",
+        lane: "Done", inbox: "", reason: "", agent: "builder-2",
+        host: "forge-01", branch: "work/rel-195", machine: "forge-01", kind: "external",
+        urgent: false, parent: "", detail: "", age: 45,
+        version: "1", link: "", linked: "", touched: now - 2700000
+    })
+    s.cards.push(Card {
+        id: "PRI-186", title: "Document design token aliases", group: "Prism", project: "Prism",
+        lane: "Queued", inbox: "", reason: "", agent: "",
+        host: "", branch: "", machine: "", kind: "external",
+        urgent: false, parent: "", detail: "", age: 72,
+        version: "1", link: "", linked: "", touched: now - 4320000
+    })
+    s
+}

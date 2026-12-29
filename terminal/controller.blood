@@ -10,7 +10,7 @@ priv fn load_board(base: str) -> Option<Snapshot> needs { http.Client } {
 }
 
 priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32, base: str) -> bool
-needs { http.Client, std.sys.Process, std.sys.Env } {
+needs { http.Client, std.sys.Process } {
     v.message = ""
     if v.editing != .None { return edit(mut v, s, code, base) }
     if code == 'c' && !s.demo { v.editing = .Connect }

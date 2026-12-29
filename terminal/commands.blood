@@ -20,12 +20,11 @@ priv struct Update { type: str = "update", id: str, version: str, text: str, sta
 @derive(std.Json)
 priv struct Answer { type: str = "answer", id: str, version: str, answers: Map<str, std.json.Value>, decision: bool = true }
 
-priv fn open_link(link: str) -> str needs { std.sys.Process, std.sys.Env } {
+priv fn open_link(link: str) -> str needs { std.sys.Process } {
     if !(link.starts_with("https://") || link.starts_with("http://") || link.starts_with("t3-thread://")) {
         return "No source link for this card"
     }
-    let platform = std.sys.Env.var("TUNEIFORM_PLATFORM") ?? ""
-    let command = if platform == "darwin" { "open" } else if platform == "win32" { "explorer.exe" } else { "xdg-open" }
+    let command = if std.os.target() is .MacOs { "open" } else if std.os.target() is .Windows { "explorer.exe" } else { "xdg-open" }
     let cmd = std.sys.command(command)
     cmd.args.push(link.clone())
     cmd.timeout_ns = 3_000_000_000
@@ -33,7 +32,7 @@ priv fn open_link(link: str) -> str needs { std.sys.Process, std.sys.Env } {
     if result.is_some() { "Opened in browser" } else { "Could not open browser. Check the default browser." }
 }
 
-priv fn post(base: str, move data: str) -> str needs { http.Client, std.sys.Env, std.sys.Process } {
+priv fn post(base: str, move data: str) -> str needs { http.Client, std.sys.Process } {
     let .Ok(result) = try http.Client.post("$base/api/v1/command", .Json { data }, http.RequestOptions {
         headers: [("Origin", base.clone()), ("X-Tuneiform", "1")],
         timeout: .Some(http.ClientTimeout { total_ms: 30000 })
@@ -46,7 +45,7 @@ priv fn post(base: str, move data: str) -> str needs { http.Client, std.sys.Env,
     json.str_or("warning", "Saved") ?? "Saved"
 }
 
-priv fn mark(base: str, card: Card, action: str) -> str needs { http.Client, std.sys.Env, std.sys.Process } {
+priv fn mark(base: str, card: Card, action: str) -> str needs { http.Client, std.sys.Process } {
     post(base, std.json.encode(Mark {
         type: "mark", id: card.id.clone(), version: card.version.clone(), action: action.clone()
     }))
@@ -140,7 +139,7 @@ priv fn answer_data(card: Card, answers: Vec<str>) -> str {
     std.json.encode(Answer { id: card.id.clone(), version: card.version.clone(), answers: move values })
 }
 
-priv fn submit(mut v: View, s: Snapshot, base: str) -> bool needs { http.Client, std.sys.Process, std.sys.Env } {
+priv fn submit(mut v: View, s: Snapshot, base: str) -> bool needs { http.Client, std.sys.Process } {
     let value = v.draft.trim()
     if v.editing == .Search {
         v.query = std.text.lower(value)
@@ -199,7 +198,7 @@ priv fn submit(mut v: View, s: Snapshot, base: str) -> bool needs { http.Client,
     true
 }
 
-priv fn edit(mut v: View, s: Snapshot, code: u32, base: str) -> bool needs { http.Client, std.sys.Process, std.sys.Env } {
+priv fn edit(mut v: View, s: Snapshot, code: u32, base: str) -> bool needs { http.Client, std.sys.Process } {
     if code == terminal.KEY_ESCAPE { finish_edit(mut v) }
     else if code == terminal.KEY_ENTER { return submit(mut v, s, base) }
     else if code == terminal.KEY_BACKSPACE {

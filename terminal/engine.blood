@@ -1,0 +1,162 @@
+namespace tuneiform
+
+priv service ClientWindow {
+    fn open(base: str, check: bool) -> u8
+}
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    b.into_vec()
+}
+
+priv fn clock_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() / 1_000_000 }
+
+priv fn out(text: str) needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out(bytes_of("$text\n"))).is_err() { std.sys.Stdio.eprintln("Could not write output") }
+}
+
+priv fn json_reply(code: u16, text: str) -> http.Response {
+    http.Response.text(code, text.clone()).with_content_type("application/json").with_header("Cache-Control", "no-store")
+}
+
+priv struct Engine {
+    demo: bool, port: u16, data: Snapshot = Snapshot {}, next: u64 = 0, home: str = "", ledger: Ledger = Ledger {}, t3: Session = Session {}, settled: bool = false, interval: u64 = 5000, sent: Vec<str> = [], board_url: str = "", operator: str = "", external: Vec<Card> = [], board_next: u64 = 0
+}
+
+priv service Worker { fn tick() }
+
+priv layer Backend(store: view std.sync.Mutex<Engine>): http.App, Worker
+needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/v1/overview", 1)?
+        b.add(.Get, "/api/v1/state", 2)?
+        b.add(.Get, "/api/v1/board", 3)?
+        b.add(.Get, "/api/v1/events", 4)?
+        b.add(.Post, "/api/v1/command", 5)?
+        b.add(.Get, "/oauth/callback", 6)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        store.with { mut state => route(mut state, req) }
+    }
+    fn tick() {
+        store.with { mut state => tick_engine(mut state) }
+    }
+}
+
+priv fn route(mut e: Engine, req: http.Request) -> http.Response
+needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let host = req.header("host") ?? ""
+    let origin = req.header("origin") ?? ""
+    let id = req.route_id()
+    if (host != "127.0.0.1:${e.port}" && host != "localhost:${e.port}") ||
+       (id != 6 && ((!origin.is_empty() && origin != "http://$host") || (req.header("sec-fetch-site") ?? "") == "cross-site")) {
+        return json_reply(403, "{}")
+    }
+    if id == 6 { return authorize(mut e, std.text.from_utf8_slice(req.query()) ?? "") }
+    if id == 5 {
+        if origin.is_empty() || (req.header("content-type") ?? "") != "application/json" ||
+            (req.header("x-tuneiform") ?? "") != "1" || req.body_bytes().len() > 64000 { return json_reply(403, "{}") }
+        let .Ok(cmd) = try std.json.Value.parse_bytes(req.body_bytes()) else { return error_reply("Invalid JSON", 400) }
+        return change(mut e, cmd)
+    }
+    let data = snapshot(e, clock_ms())
+    if id == 1 { return http.Response.json(200, data).with_header("Cache-Control", "no-store") }
+    let payload = std.json.encode(data)
+    let board = "{\"tasks\":${std.json.encode(data.cards)},\"projects\":${std.json.encode(data.projects)},\"workspace\":${std.json.encode(e.ledger)},\"connection\":${quote(data.connection)},\"demo\":${data.demo}}"
+    if id == 3 { return json_reply(200, board) }
+    let state = "{\"type\":\"snapshot\",\"machines\":${std.json.encode(data.hosts)},\"board\":$board,\"overview\":$payload}"
+    if id == 2 { return json_reply(200, state) }
+    if id == 4 { return http.Response.text(200, "retry: 2000\ndata: $state\n\n").with_content_type("text/event-stream").with_header("Cache-Control", "no-store") }
+    json_reply(404, "{}")
+}
+
+priv fn serve(port: u16, demo: bool) -> u8
+needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+    let e = Engine { demo, port }
+    if demo { e.data = demo_snapshot(clock_ms()) }
+    else {
+        e.home = config_home()
+        if !(std.sys.Fs.exists(e.home) ?? false) {
+            if (try std.sys.Fs.create_dir_mode(e.home, 448)).is_err() { std.sys.Stdio.eprintln("Cannot create Tuneiform home"); return 1 }
+        }
+        let .Some(board) = load_ledger(e.home) else { std.sys.Stdio.eprintln("Cannot read board.sqlite"); return 1 }
+        e.ledger = board
+        e.data.connection = "disconnected"
+        let config_file = std.sys.Env.var("TUNEIFORM_CONFIG") ?? std.path.join(e.home, "config.json")
+        if std.sys.Fs.exists(config_file) ?? false {
+            let raw = std.sys.Fs.read_text(config_file) ?? ""
+            let .Ok(config) = try std.json.Value.parse(raw) else { std.sys.Stdio.eprintln("Invalid configuration"); return 1 }
+            let opts = field(config, "t3")
+            let board_config = field(config, "taskboard")
+            e.board_url = str_field(board_config, "url")
+            if e.board_url.ends_with("/") { e.board_url = e.board_url[0..e.board_url.len() - 1].clone() }
+            if !e.board_url.is_empty() && (try http.parse_url(e.board_url)).is_err() { return 1 }
+            e.operator = str_field(board_config, "operator")
+            e.settled = bool_field(opts, "includeSettled")
+            e.interval = std.num.min(600, std.num.max(5, uint_field(opts, "refreshSeconds"))) * 1000
+        }
+        reconcile(mut e, clock_ms())
+        let raw = std.sys.Fs.read_text(std.path.join(e.home, "connection.json")) ?? ""
+        if !raw.is_empty() {
+            let .Ok(login) = try std.json.decode<Login>(raw) else { std.sys.Stdio.eprintln("Invalid connection.json"); return 1 }
+            e.t3.login = login
+        }
+    }
+    let store = std.sync.Mutex.new<Engine>(move e)
+    defer { let _ = store.into_inner() }
+    provide { Backend(store) } {
+        let result: Option<()> = try http.serve_with(port, http.ServeOptions { tick_ms: .Some(50) }, { _now =>
+            Worker.tick()
+            http.TickAction.Continue
+        })
+        if result.is_none() {
+            std.sys.Stdio.eprintln("Could not listen on 127.0.0.1:$port. Check PORT.")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn launch() -> u8
+needs { ClientWindow, http.Client, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs,
+    std.sys.Random, std.sys.Net, std.sys.Poll } {
+    let args = std.os.args()
+    if args.contains("--version") { out("Tuneiform 0.1.0"); return 0 }
+    if args.contains("--help") { out("tuneiform [--server] [--demo] | --mcp | --check | --version"); return 0 }
+    let check = args.contains("--check")
+    let demo = args.contains("--demo") || check
+    let default_port = if demo { "7402" } else { "7400" }
+    let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? default_port) ?? 0
+    if port == 0 || port > 65535 { std.sys.Stdio.eprintln("Invalid PORT"); return 1 }
+    let base = "http://127.0.0.1:$port"
+    if args.contains("--mcp") { return agent(base) }
+    if args.contains("--server") { return serve(port.to_u16(), demo) }
+    for arg in args {
+        if arg != "--demo" && arg != "--check" && !arg.starts_with("-psn_") {
+            std.sys.Stdio.eprintln("Unknown argument. See --help.")
+            return 1
+        }
+    }
+    if load_board(base) is .Some(data) {
+        if data.demo != demo { std.sys.Stdio.eprintln("PORT is in use by another mode."); return 1 }
+        return ClientWindow.open(base, check)
+    }
+    let .Ok(path) = try std.sys.Process.self_path() else { return 1 }
+    let cmd = std.sys.command(path)
+    cmd.args.push("--server")
+    if demo { cmd.args.push("--demo") }
+    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true
+    }) else { std.sys.Stdio.eprintln("Cannot start Tuneiform server."); return 1 }
+    defer child.abort()
+    for _ in 0..150 {
+        std.sys.Clock.sleep(std.time.Duration { ns: 40_000_000 })
+        if load_board(base) is .Some(data) {
+            if data.demo != demo { return 1 }
+            return ClientWindow.open(base, check)
+        }
+    }
+    std.sys.Stdio.eprintln("Could not reach Tuneiform on $base")
+    1
+}

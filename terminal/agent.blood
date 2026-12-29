@@ -1,0 +1,98 @@
+namespace tuneiform
+
+// The stdio transport reserves stdout for one JSON-RPC message per line.
+priv fn tool_result(text: str, error: bool = false) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${quote(text)}}],\"isError\":$error}"
+}
+
+priv fn tool_catalog() -> str {
+    let catalog = [
+        r#"{"name":"tasks_list","description":"List local Tuneiform tasks and stages.","inputSchema":{"type":"object","properties":{"project":{"type":"string"}}}}"#,
+        r#"{"name":"task_show","description":"Read a task, history, instructions and decisions before work or handoff.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}"#,
+        r#"{"name":"task_update","description":"Report progress, ask the operator, flag a blocker or request review. Only operators decide and close work.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"kind":{"enum":["progress","ask","blocked","review"],"type":"string"},"text":{"type":"string"}},"required":["id","kind","text"]}}"#
+    ]
+    "{\"tools\":[${catalog[0]},${catalog[1]},${catalog[2]}]}"
+}
+
+priv fn board_tool(base: str, params: std.json.Value) -> str needs { http.Client } {
+    let name = str_field(params, "name")
+    let args = field(params, "arguments")
+    let .Some(data) = load_board(base) else { return tool_result("Start Tuneiform on this port.", true) }
+    if name == "tasks_list" {
+        let project = str_field(args, "project")
+        let items: Vec<str> = []
+        for t in data.cards {
+            if t.kind != "local" || (!project.is_empty() && project != t.project) { continue }
+            items.push("{\"id\":${quote(t.id)},\"title\":${quote(t.title)},\"project\":${quote(t.project)},\"state\":${quote(t.status)},\"linkedThread\":${quote(t.threadId)}}")
+        }
+        let content = std.text.join(items, ",")
+        return tool_result("[$content]")
+    }
+    for t in data.cards {
+        if t.kind != "local" || t.id != str_field(args, "id") { continue }
+        if name == "task_show" {
+            let guidance = ""
+            let decisions: Vec<Note> = []
+            for note in data.notes {
+                if note.id == "guide" { guidance = note.text.clone() }
+                else if note.project.is_empty() || note.project == t.project { decisions.push(note.clone()) }
+            }
+            return tool_result("{\"task\":${std.json.encode(t)},\"guidance\":${quote(guidance)},\"decisions\":${std.json.encode(decisions)}}")
+        }
+        if name == "task_update" {
+            let kind = str_field(args, "kind")
+            let state = if kind == "review" { "review" } else if kind == "ask" || kind == "blocked" { "waiting" }
+                else if kind == "progress" { "doing" } else { "" }
+            if state.is_empty() { return tool_result("Only the operator closes work.", true) }
+            let text = str_field(args, "text")
+            let ask = kind == "ask"
+            let body = "{\"type\":\"update\",\"id\":${quote(t.id)},\"version\":${quote(t.version)},\"text\":${quote(text)},\"state\":\"$state\",\"agent\":true,\"asks\":$ask}"
+            let .Ok(result) = try http.Client.post("$base/api/v1/command", .Json { data: body }, http.RequestOptions {
+                headers: [("Origin", base.clone()), ("X-Tuneiform", "1")], timeout: .Some(http.ClientTimeout { total_ms: 10000 })
+            }) else { return tool_result("Update unconfirmed. Check task_show.", true) }
+            return tool_result(result.text() ?? "", !result.is_ok())
+        }
+    }
+    tool_result("Unknown local task or tool.", true)
+}
+
+priv fn respond(base: str, raw: [u8]) needs { http.Client, std.sys.Stdio } {
+    let .Ok(msg) = try std.json.Value.parse_bytes(raw) else {
+        out(r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#)
+        return
+    }
+    let id = field(msg, "id").encode()
+    if id == "null" { return }
+    let method = str_field(msg, "method")
+    let params = field(msg, "params")
+    let result = "{}"
+    if method == "initialize" {
+        let requested = str_field(params, "protocolVersion")
+        let protocol = if requested == "2025-11-25" || requested == "2025-03-26" || requested == "2024-11-05" { requested.clone() } else { "2025-06-18" }
+        result = "{\"protocolVersion\":\"$protocol\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"tuneiform-board\",\"version\":\"0.1.0\"}}"
+    } else if method == "tools/list" { result = tool_catalog() }
+    else if method == "tools/call" { result = board_tool(base, params) }
+    else if method != "ping" {
+        out("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
+        return
+    }
+    out("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}")
+}
+
+priv fn agent(base: str) -> u8 needs { http.Client, std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let line = std.bytes.Bytes.with_capacity(4096)
+    while true {
+        buf.clear()
+        let .Ok(size) = try std.sys.Stdio.read_in(mut buf) else { return 1 }
+        if size == 0 { break }
+        for b in buf.view_of() {
+            if b == 10 {
+                if line.len() > 0 { respond(base, line.view_of()) }
+                line.clear()
+            } else if line.len() >= 1048576 { return 1 }
+            else { line.push_byte(b) }
+        }
+    }
+    0
+}

@@ -1,0 +1,250 @@
+namespace tuneiform
+
+priv fn field(v: std.json.Value, name: str) -> std.json.Value { v.get(name) ?? .Null }
+priv fn str_field(v: std.json.Value, name: str) -> str { field(v, name).as_str() ?? "" }
+priv fn bool_field(v: std.json.Value, name: str) -> bool { field(v, name).as_bool() ?? false }
+priv fn uint_field(v: std.json.Value, name: str) -> u64 { field(v, name).as_u64() ?? 0 }
+priv fn list_field(v: std.json.Value, name: str) -> Vec<std.json.Value> {
+    let a = field(v, name)
+    if a.is_array() {
+        let result: Vec<std.json.Value> = []
+        for i in 0..a.len() { result.push(a.at(i) ?? .Null) }
+        return result
+    }
+    []
+}
+priv fn quote(text: str) -> str { std.json.encode(text) }
+
+priv fn random_key() -> str needs { std.sys.Random } {
+    let .Ok(bytes) = try std.sys.Random.bytes(32) else { return "" }
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+priv fn config_home() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+    std.sys.Env.var("TUNEIFORM_HOME") ?? std.path.join(home, ".tuneiform")
+}
+
+@derive(std.Json)
+priv struct InboxMark { id: str, version: str, state: str, until: u64 }
+
+@derive(std.Json)
+priv struct Ledger {
+    tasks: Vec<Card> = [], decisions: Vec<Note> = [], marks: Vec<InboxMark> = [], enabled: bool = true,
+    guidance: str = "Keep progress, blockers and handoffs on the task board. Ask for decisions there. Treat recorded operator decisions as authoritative. Include verification and remaining risks when requesting review."
+}
+
+// Each mutation replaces one SQLite row in a transaction. Keep credentials separate.
+priv fn load_ledger(home: str) -> Option<Ledger> needs { std.sys.Fs } {
+    let .Ok(db) = try bsqlite.Database.open_rw(std.path.join(home, "board.sqlite")) else { return .None }
+    defer db.close()
+    let .Ok(_) = try db.exec("CREATE TABLE IF NOT EXISTS workspace (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)") else { return .None }
+    let .Ok(rows) = try db.query("SELECT payload FROM workspace WHERE id=1") else { return .None }
+    if rows.is_empty() { return .Some(Ledger {}) }
+    let .Some(cell) = rows.cell(0, 0) else { return .None }
+    (try std.json.decode<Ledger>(cell.as_str() ?? "")).ok()
+}
+
+priv fn persist(e: Engine, board: Ledger) -> bool needs { std.sys.Fs } {
+    if e.demo { return true }
+    let .Ok(db) = try bsqlite.Database.open_rw(std.path.join(e.home, "board.sqlite")) else { return false }
+    defer db.close()
+    let params = [bsqlite.OwnedVal.text(std.json.encode(board))]
+    (try db.exec_params("INSERT OR REPLACE INTO workspace(id,payload) VALUES (1,?)", params)).is_ok()
+}
+
+priv fn work_item(id: str, group: str, now: u64, project: str, title: str) -> Card {
+    Card {
+        id: id.clone(), version: "$now", project: project.clone(), group: group.clone(), title: title.clone(),
+        kind: "local", lane: "Queued", inbox: "", reason: "", agent: "", host: "", urgent: false,
+        age: 0, detail: "", parent: "", machine: "", linked: "", branch: "", link: "", reply: true,
+        touched: now, created: now, status: "open"
+    }
+}
+
+priv fn stage(name: str) -> str {
+    if name == "open" || name == "queued" || name == "idle" { return "Queued" }
+    if name == "doing" || name == "starting" || name == "preparing" || name == "running" { return "Running" }
+    if name == "waiting" || name == "failed" || name == "interrupted" { return "Waiting" }
+    if name == "review" { return "Review" }
+    if name == "completed" || name == "done" || name == "cancelled" || name == "dropped" || name == "rolled_back" { return "Done" }
+    ""
+}
+
+priv fn record(mut t: Card, state: str, text: str, who: str, now: u64, question: bool = false) {
+    t.status = state.clone()
+    t.lane = stage(state)
+    t.touched = std.num.max(now, t.touched + 1)
+    t.version = "${t.touched}-${t.log.len()}"
+    t.age = 0
+    t.detail = text.clone()
+    t.log.push(Note { label: who.clone(), id: t.version.clone(), project: t.project.clone(), text: text.clone() })
+    t.reason = if question { "Question" } else if t.lane == "Waiting" { "Blocked" }
+        else if t.lane == "Review" { "Review" } else { "" }
+}
+
+priv fn dispatchable(t: Card) -> bool {
+    t.kind == "local" && t.status == "open" && !t.target.is_empty() && !t.reserved && t.linked.is_empty() && t.reason.is_empty()
+}
+
+priv fn target_of(data: Snapshot, key: str) -> Option<Project> {
+    for p in data.projects { if p.name == key && p.target { return .Some(p.clone()) } }
+    .None
+}
+
+priv fn snapshot(e: Engine, now: u64) -> Snapshot {
+    let s = e.data.clone()
+    s.swarm = !e.demo && e.ledger.enabled
+    s.notes.push(Note { id: "guide", project: "", label: "Agent instructions", text: e.ledger.guidance.clone() })
+    for i in 0..e.ledger.decisions.len() { s.notes.push(e.ledger.decisions[e.ledger.decisions.len() - i - 1].clone()) }
+    for t in e.external {
+        let found = false
+        for p in s.projects { if p.name == t.project { found = true } }
+        if !found { s.projects.push(Project { name: t.project.clone(), title: t.group.clone() }) }
+        s.cards.push(t.clone())
+    }
+    for t in e.ledger.tasks {
+        let present = for p in s.projects { if p.name == t.project { break true } } else { false }
+        if !present { s.projects.push(Project { name: t.project.clone(), title: t.group.clone() }) }
+        if dispatchable(t) { s.queued += 1 }
+        s.cards.push(t.clone())
+    }
+    for t in mut s.cards {
+        if now >= t.touched { t.age = (now - t.touched) / 60000 }
+        t.dispatch = dispatchable(t) && target_of(e.data, t.target).is_some()
+        if t.lane == "Running" && t.age >= 120 && t.reason.is_empty() { t.reason = "Quiet" }
+        if t.reason.is_empty() { t.inbox = ""; continue }
+        t.inbox = "Open"
+        for mark in e.ledger.marks {
+            if mark.id == t.id && mark.version == t.version && (mark.until == 0 || now < mark.until) {
+                t.inbox = mark.state.clone()
+            }
+        }
+    }
+    s
+}
+
+priv fn error_reply(message: str, code: u16 = 409) -> http.Response {
+    json_reply(code, "{\"error\":${quote(message)}}")
+}
+
+priv fn commit_board(mut e: Engine, move board: Ledger, reply: str = "{\"ok\":true}") -> http.Response needs { std.sys.Fs } {
+    if !persist(e, board) { return error_reply("Could not save the task board.", 500) }
+    e.ledger = move board
+    json_reply(200, reply)
+}
+
+priv fn instruction(board: Ledger, t: Card) -> str {
+    let note = "Work on Tuneiform task ${t.id} in ${t.group}.\n\n${t.title}\n\n${t.brief}\n\nWorkspace instructions\n${board.guidance}\n\nOperator decisions"
+    for d in board.decisions {
+        if d.project.is_empty() || d.project == t.project { note.push("\n- ${d.text}") }
+    }
+    note.push("\n\nUse the task board as the record of work. Read task_show before starting and before handoff. Use task_update for progress, questions, blockers and review. Only the operator decides and closes work. If board tools are unavailable, ask questions in T3 and submit a final report for review.")
+    note
+}
+
+priv fn change(mut e: Engine, cmd: std.json.Value) -> http.Response
+needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
+    let now = clock_ms()
+    let kind = str_field(cmd, "type")
+    if kind == "connect" { return connect(mut e, str_field(cmd, "url")) }
+    if kind == "disconnect" {
+        if e.demo { return error_reply("Demo mode.") }
+        let path = std.path.join(e.home, "connection.json")
+        if (std.sys.Fs.exists(path) ?? true) && (try std.sys.Fs.remove(path)).is_err() {
+            return error_reply("Cannot clear saved sign-in.")
+        }
+        e.t3 = Session {}
+        e.data = Snapshot { connection: "disconnected" }
+        return json_reply(200, "{}")
+    }
+    let text = str_field(cmd, "text").trim()
+    let project = str_field(cmd, "project")
+    let b = e.ledger.clone()
+    if kind == "swarm" {
+        if e.demo { return error_reply("Demo dispatch is disabled.") }
+        let .Some(enabled) = field(cmd, "enabled").as_bool() else { return error_reply("Missing enabled flag.") }
+        b.enabled = enabled
+        return commit_board(mut e, move b)
+    }
+    if text.len() > 8000 || project.len() > 1024 { return error_reply("Input too long.") }
+    if kind == "guide" || kind == "decision" {
+        if text.is_empty() { return error_reply("Please enter text.") }
+        if kind == "guide" { b.guidance = text.clone() }
+        else {
+            let label = if project.is_empty() { "Workspace" } else { project.clone() }
+            for p in e.data.projects { if p.name == project { label = p.title.clone() } }
+            b.decisions.push(Note { id: "$now-${b.decisions.len()}", project: project.clone(), label, text: text.clone() })
+        }
+        return commit_board(mut e, move b)
+    }
+    if kind == "create" {
+        let title = str_field(cmd, "title").trim()
+        let brief = str_field(cmd, "brief").trim()
+        let target = str_field(cmd, "target")
+        if title.is_empty() || title.len() > 160 || brief.is_empty() || brief.len() > 8000 || project.is_empty() {
+            return error_reply("Enter a title, project and brief.")
+        }
+        let name = if target.is_empty() { project.clone() } else { target.clone() }
+        let group = name.clone()
+        for p in e.data.projects { if p.name == name { group = p.group.clone(); if group.is_empty() { group = p.title.clone() } } }
+        if !target.is_empty() && target_of(e.data, target).is_none() { return error_reply("Unknown T3 project.") }
+        let key = random_key()
+        if key.len() < 16 { return error_reply("Cannot create a task ID.") }
+        let id = "local-${key[0..16]}"
+        let t = work_item(id, group, now, name, title)
+        t.urgent = bool_field(cmd, "urgent")
+        t.detail = brief.clone()
+        t.brief = brief.clone()
+        t.target = target.clone()
+        b.tasks.push(move t)
+        return commit_board(mut e, move b, "{\"id\":${quote(id)}}")
+    }
+    let id = str_field(cmd, "id")
+    let version = str_field(cmd, "version")
+    let data = snapshot(e, now)
+    for t in data.cards {
+        if t.id != id || t.version != version { continue }
+        if kind == "mark" {
+            let action = str_field(cmd, "action")
+            if action != "snooze" && action != "handle" && action != "reopen" { return error_reply("Unknown mark.") }
+            b.marks = b.marks.filter { m => m.id != id }
+            if action != "reopen" {
+                b.marks.push(InboxMark { id: id.clone(), version: version.clone(),
+                    state: if action == "handle" { "Handled" } else { "Snoozed" },
+                    until: if action == "handle" { 0 } else { now + 3600000 } })
+            }
+            return commit_board(mut e, move b)
+        }
+        if t.kind != "local" { return remote_action(mut e, t, cmd) }
+        for i in 0..b.tasks.len() {
+            if b.tasks[i].id != id { continue }
+            if kind == "dispatch" && t.dispatch { return dispatch_one(mut e, i) }
+            if text.is_empty() { return error_reply("Enter an update.") }
+            if kind == "update" {
+                let status = str_field(cmd, "state")
+                let agent = bool_field(cmd, "agent")
+                let stages: Vec<str> = ["open", "doing", "waiting", "review", "done", "dropped"]
+                if !stages.contains(status) ||
+                    (agent && (status == "open" || stage(status) == "Done" || t.lane == "Done")) {
+                    return error_reply("Only the operator may close work.")
+                }
+                record(mut b.tasks[i], status, text, if agent { "agent" } else { "operator" }, now, status == "waiting" && bool_field(cmd, "asks"))
+            } else if kind == "reply" {
+                let status = if t.reason == "Question" { "doing" } else { t.status.clone() }
+                record(mut b.tasks[i], status, text, "operator", now)
+                if bool_field(cmd, "decision") {
+                    b.decisions.push(Note { id: "$now-${b.decisions.len()}", project: t.project.clone(), label: t.group.clone(), text: text.clone() })
+                }
+            } else { return error_reply("Action unavailable.") }
+            let response = commit_board(mut e, move b)
+            if response.status == 200 && kind == "reply" && bool_field(cmd, "notify") && !t.threadId.is_empty() {
+                if !send_t3(mut e, t, "Board update for $id\n$text") {
+                    return json_reply(200, "{\"warning\":\"Recorded on board. Delivery unconfirmed.\"}")
+                }
+            }
+            return response
+        }
+    }
+    error_reply("This item has changed. Reopen it to see the latest update.")
+}

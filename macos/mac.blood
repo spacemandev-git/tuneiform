@@ -238,7 +238,7 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
     }
 }
 
-priv fn desktop(base: str, capture: str) -> u8 needs { ui.WindowHost, http.Client, std.sys.Env, std.sys.Process } {
+priv fn desktop(base: str, capture: str) -> u8 needs { ui.WindowHost, http.Client, std.sys.Process } {
     let r = if capture.is_empty() { ui.app.Runner.open<u64, Event>() } else { ui.app.Runner.open_headless<u64, Event>() }
     defer r.close()
     r.set_idle_wait_ms(200)
@@ -274,14 +274,15 @@ priv fn desktop(base: str, capture: str) -> u8 needs { ui.WindowHost, http.Clien
     if r.open_error_count() > 0 { 2 } else { 0 }
 }
 
+priv layer Frontend: ClientWindow needs { ui.WindowHost, http.Client, std.sys.Process, std.sys.Env } {
+    fn open(base: str, _check: bool) -> u8 {
+        desktop(base, std.sys.Env.var("TUNEIFORM_DEMO_SCREENSHOT") ?? "")
+    }
+}
+
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.Host } {
-        provide { http.LiteralLookup } {
-            provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-                let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "7400") ?? 0
-                if port == 0 || port > 65535 { return 1 }
-                desktop("http://127.0.0.1:$port", std.sys.Env.var("TUNEIFORM_DEMO_SCREENSHOT") ?? "")
-            }
-        }
+    provide { ui.WindowHost, std.sys.Host, http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), Frontend } {
+        launch()
     }
 }

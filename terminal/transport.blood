@@ -1,0 +1,241 @@
+namespace tuneiform
+
+@derive(std.Json)
+priv struct Login {
+    endpoint: str = "", callback: str = "", client: str = "", access: str = "", refresh: str = "",
+    token_url: str = "", resource: str = "", expires: u64 = 0
+}
+
+priv struct Session {
+    login: Login = Login {}, nonce: str = "", verifier: str = "", session: str = "", protocol: str = "",
+    serial: u64 = 0, tools: Vec<str> = [], code: u16 = 0, challenge: str = "", primary: str = ""
+}
+
+priv fn encoded(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}
+
+priv fn permitted(url: str) -> bool {
+    let .Ok(u) = try http.parse_url(url) else { return false }
+    u.scheme is .Https || (u.scheme is .Http && (u.host == "127.0.0.1" || u.host == "localhost" || u.host == "::1" || u.host == "[::1]"))
+}
+
+priv fn url_root(url: str) -> str {
+    let .Ok(u) = try http.parse_url(url) else { return "" }
+    let scheme = if u.scheme is .Https { "https" } else { "http" }
+    let port = if (u.port == 443 && u.scheme is .Https) || (u.port == 80 && u.scheme is .Http) { "" } else { ":${u.port}" }
+    "$scheme://${u.host}$port"
+}
+
+priv fn get_doc(url: str) -> std.json.Value needs { http.Client } {
+    if !permitted(url) { return .Null }
+    let .Ok(r) = try http.Client.get(url, http.RequestOptions { timeout: .Some(http.ClientTimeout { total_ms: 10000 }) }) else { return .Null }
+    if !r.is_ok() { return .Null }
+    std.json.Value.parse_bytes(r.body) ?? .Null
+}
+
+priv fn save_login(e: Engine) -> bool needs { std.sys.Fs } {
+    if e.demo { return false }
+    (try std.sys.Fs.write_atomic(std.path.join(e.home, "connection.json"), bytes_of(std.json.encode(e.t3.login)))).is_ok()
+}
+
+priv fn begin_auth(mut s: Session) -> Option<str> needs { http.Client, std.sys.Random } {
+    let url = s.login.endpoint.clone()
+    let origin = url_root(url)
+    let .Ok(u) = try http.parse_url(url) else { return .None }
+    let metadata = "$origin/.well-known/oauth-protected-resource${u.target}"
+    let parts = s.challenge.split("resource_metadata=\"")
+    if parts.len() > 1 {
+        let supplied = parts[1].split("\"")[0]
+        if permitted(supplied) { metadata = supplied.clone() }
+    }
+    let doc = get_doc(metadata)
+    if doc.is_null() { doc = get_doc("$origin/.well-known/oauth-protected-resource") }
+    let resource = str_field(doc, "resource")
+    if !resource.is_empty() && url_root(resource) != origin { return .None }
+    s.login.resource = if resource.is_empty() { url.clone() } else { resource.clone() }
+    let servers = list_field(doc, "authorization_servers")
+    let issuer = if servers.is_empty() { origin.clone() } else { servers[0].as_str() ?? "" }
+    if !permitted(issuer) { return .None }
+    let base = url_root(issuer)
+    let .Ok(parsed) = try http.parse_url(issuer) else { return .None }
+    let suffix = if parsed.target == "/" { "" } else { parsed.target.clone() }
+    let info = get_doc("$base/.well-known/oauth-authorization-server$suffix")
+    if info.is_null() { info = get_doc("$base$suffix/.well-known/openid-configuration") }
+    if str_field(info, "issuer") != issuer { return .None }
+    let register = str_field(info, "registration_endpoint")
+    let auth = str_field(info, "authorization_endpoint")
+    let token = str_field(info, "token_endpoint")
+    if !permitted(register) || !permitted(auth) || !permitted(token) { return .None }
+    let data = "{\"client_name\":\"Tuneiform\",\"redirect_uris\":[${quote(s.login.callback)}],\"response_types\":[\"code\"],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"token_endpoint_auth_method\":\"none\"}"
+    let .Ok(reg) = try http.Client.post(register, .Json { data }) else { return .None }
+    if !reg.is_ok() { return .None }
+    let client = str_field(std.json.Value.parse_bytes(reg.body) ?? .Null, "client_id")
+    if client.is_empty() { return .None }
+    s.login.client = client.clone()
+    s.login.token_url = token.clone()
+    s.nonce = random_key()
+    s.verifier = random_key()
+    if s.nonce.is_empty() || s.verifier.is_empty() { return .None }
+    let challenge = std.enc.base64_str(std.crypto.sha256(bytes_of(s.verifier)), .UrlNoPad)
+    let joiner = if auth.contains("?") { "&" } else { "?" }
+    let redirect = "$auth${joiner}response_type=code&client_id=${encoded(client)}&redirect_uri=${encoded(s.login.callback)}&state=${s.nonce}&code_challenge=$challenge&code_challenge_method=S256&resource=${encoded(s.login.resource)}"
+    let scopes: Vec<str> = []
+    for scope in list_field(doc, "scopes_supported") {
+        if scope.as_str() is .Some(name) { scopes.push(name.clone()) }
+    }
+    if !scopes.is_empty() {
+        let scope = encoded(std.text.join(scopes, " "))
+        redirect.push("&scope=$scope")
+    }
+    .Some(move redirect)
+}
+
+priv fn exchange_token(mut s: Session, code: str, now: u64) -> bool needs { http.Client } {
+    if !permitted(s.login.token_url) { return false }
+    let form = "client_id=${encoded(s.login.client)}&resource=${encoded(s.login.resource)}"
+    if code.is_empty() {
+        if s.login.refresh.is_empty() { return false }
+        form.push("&grant_type=refresh_token&refresh_token=${encoded(s.login.refresh)}")
+    } else {
+        form.push("&grant_type=authorization_code&code=${encoded(code)}&code_verifier=${s.verifier}&redirect_uri=${encoded(s.login.callback)}")
+    }
+    let .Ok(reply) = try http.Client.post(s.login.token_url, .Bytes { data: bytes_of(form) }, http.RequestOptions {
+        headers: [("Content-Type", "application/x-www-form-urlencoded")], timeout: .Some(http.ClientTimeout { total_ms: 15000 })
+    }) else { return false }
+    if !reply.is_ok() { return false }
+    let tokens = std.json.Value.parse_bytes(reply.body) ?? std.json.Value.Null
+    let access = str_field(tokens, "access_token")
+    if access.is_empty() { return false }
+    s.login.access = access.clone()
+    let refresh = str_field(tokens, "refresh_token")
+    if !refresh.is_empty() { s.login.refresh = refresh.clone() }
+    let lifetime = std.num.min(uint_field(tokens, "expires_in"), 31536000)
+    s.login.expires = if lifetime == 0 { 0 } else { now + lifetime * 1000 }
+    s.verifier = ""
+    true
+}
+
+priv fn rpc_payload(body: str, id: u64) -> std.json.Value {
+    let message = std.json.Value.parse(body) ?? std.json.Value.Null
+    if uint_field(message, "id") == id { return field(message, "result") }
+    for line in body.lines() {
+        if !line.starts_with("data:") { continue }
+        let event = std.json.Value.parse(line[5..line.len()].trim()) ?? std.json.Value.Null
+        if uint_field(event, "id") == id { return field(event, "result") }
+    }
+    .Null
+}
+
+priv fn rpc(mut s: Session, method: str, params: str) -> std.json.Value needs { http.Client } {
+    s.serial += 1
+    let notification = method == "notifications/initialized"
+    let id = if notification { "" } else { "\"id\":${s.serial}," }
+    let data = "{\"jsonrpc\":\"2.0\",${id}\"method\":${quote(method)},\"params\":$params}"
+    let opts = http.RequestOptions {
+        headers: [("Accept", "application/json, text/event-stream")],
+        timeout: .Some(http.ClientTimeout { total_ms: 20000 }), max_response_bytes: .Some(16777216)
+    }
+    if !s.login.access.is_empty() { opts.bearer = .Some(s.login.access.clone()) }
+    if !s.session.is_empty() { opts.headers.push(("Mcp-Session-Id", s.session.clone())) }
+    if !s.protocol.is_empty() { opts.headers.push(("MCP-Protocol-Version", s.protocol.clone())) }
+    s.code = 0
+    let .Ok(r) = try http.Client.post(s.login.endpoint, .Json { data }, opts) else { return .Null }
+    s.code = r.status
+    if r.status == 401 { s.challenge = r.header("www-authenticate") ?? "" }
+    if !r.is_ok() { return .Null }
+    if r.header("mcp-session-id") is .Some(session) { s.session = session.clone() }
+    if notification { return .Bool { value: true } }
+    rpc_payload(r.text() ?? "", s.serial)
+}
+
+priv fn handshake(mut s: Session) -> bool needs { http.Client } {
+    s.session = ""
+    s.protocol = ""
+    s.tools.clear()
+    let init = rpc(mut s, "initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Tuneiform\",\"version\":\"0.1.0\"}}")
+    if init.is_null() { return false }
+    s.protocol = str_field(init, "protocolVersion")
+    if rpc(mut s, "notifications/initialized", "{}").is_null() { return false }
+    let params = "{}"
+    let seen: Vec<str> = []
+    while true {
+        let page = rpc(mut s, "tools/list", params)
+        if page.is_null() { return false }
+        for t in list_field(page, "tools") { s.tools.push(str_field(t, "name")) }
+        let next = str_field(page, "nextCursor")
+        if next.is_empty() { break }
+        if seen.contains(next) { return false }
+        seen.push(next.clone())
+        params = "{\"cursor\":${quote(next)}}"
+    }
+    true
+}
+
+priv fn call_tool(mut s: Session, name: str, args: str) -> std.json.Value needs { http.Client } {
+    if !s.tools.contains(name) { return .Null }
+    let params = "{\"name\":${quote(name)},\"arguments\":$args}"
+    let result = rpc(mut s, "tools/call", params)
+    if bool_field(result, "isError") { return .Null }
+    let data = field(result, "structuredContent")
+    if !data.is_null() { return data }
+    for block in list_field(result, "content") {
+        if str_field(block, "type") == "text" { return std.json.Value.parse(str_field(block, "text")) ?? .Null }
+    }
+    .Null
+}
+
+priv fn connect(mut e: Engine, url: str) -> http.Response
+needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if e.demo || !permitted(url) || url.contains("?") || url.contains("#") {
+        return error_reply("Use the T3 HTTPS or loopback MCP URL without credentials.")
+    }
+    let callback = "http://127.0.0.1:${e.port}/oauth/callback"
+    if url != e.t3.login.endpoint || callback != e.t3.login.callback {
+        e.t3 = Session { login: Login { endpoint: url.clone(), callback } }
+    }
+    e.data = Snapshot { connection: "connecting" }
+    if !handshake(mut e.t3) {
+        if e.t3.code == 401 {
+            if exchange_token(mut e.t3, "", clock_ms()) && handshake(mut e.t3) { return connected(mut e) }
+            if begin_auth(mut e.t3) is .Some(link) {
+                e.data.connection = "authorizing"
+                return json_reply(200, "{\"status\":\"authorizing\",\"authorize\":${quote(link)}}")
+            }
+        }
+        e.data.connection = "error"
+        e.data.error = "Cannot connect to T3. Check the MCP URL and access."
+        return error_reply(e.data.error)
+    }
+    connected(mut e)
+}
+
+priv fn connected(mut e: Engine) -> http.Response needs { std.sys.Fs } {
+    if !e.t3.tools.contains("t3_environment_read") || !e.t3.tools.contains("t3_thread_list") {
+        e.data.connection = "error"
+        return error_reply("Endpoint does not expose the required T3 tools.")
+    }
+    if !save_login(e) { return error_reply("Cannot save T3 connection.") }
+    e.data.connection = "connected"
+    e.next = 0
+    json_reply(200, "{\"status\":\"connected\"}")
+}
+
+priv fn authorize(mut e: Engine, query: str) -> http.Response needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let params = http.parse_query_pairs(query) ?? []
+    let state = ""
+    let code = ""
+    for pair in params {
+        if pair.0 == "state" { state = pair.1.clone() }
+        if pair.0 == "code" { code = pair.1.clone() }
+    }
+    if e.demo || state.is_empty() || state != e.t3.nonce || code.is_empty() { return error_reply("Restart T3 sign-in.", 400) }
+    e.t3.nonce = ""
+    if !exchange_token(mut e.t3, code, clock_ms()) || !handshake(mut e.t3) || connected(mut e).status != 200 {
+        e.data.connection = "error"
+        return error_reply("T3 sign-in failed. Retry in Tuneiform.", 400)
+    }
+    http.Response.text(200, "Sign-in complete. Return to Tuneiform.")
+}

@@ -1,13 +1,12 @@
 # Configuration and data handling
 
-Press **c** in the terminal or choose **Connect T3** in the Mac window. No configuration file is required. You can copy [the example](../tuneiform.example.json) to `tuneiform.local.json` in the repository root and restart the server after changes. The local file is ignored by Git. For packaged installs set `TUNEIFORM_CONFIG` to an absolute path outside the install. Use separate data directories when running multiple independent instances.
+Press **c** in the terminal or choose **Connect T3** in the Mac window. No configuration file is required. You can copy [the example](../tuneiform.example.json) to `~/.tuneiform/config.json` and restart the server after changes. For packaged installs set `TUNEIFORM_CONFIG` to an absolute path outside the install. Use separate data directories when running multiple independent instances.
 
 | Variable | Meaning |
 | --- | --- |
-| `TUNEIFORM_CONFIG` | Path to a JSON configuration file. An explicitly supplied path must exist. |
+| `TUNEIFORM_CONFIG` | Path to a JSON configuration file. The default path is `config.json` under the data directory. |
 | `TUNEIFORM_HOME` | Data directory, normally `~/.tuneiform` |
 | `PORT` | Loopback port. Defaults are 7400 for live work and 7402 for the isolated demo. Use the same port for the server, TUI and board MCP tools. |
-| `BLOOD` | Optional path to the Blood compiler for the terminal launcher |
 
 The `t3` object accepts `refreshSeconds` from 5 to 600 and `includeSettled` as a boolean. A shorter interval or a large history increases MCP traffic. T3 permissions determine whether a thread can be read, messaged or launched. Tuneiform can display only the resources returned by the selected server and its links.
 
@@ -23,7 +22,7 @@ Tuneiform reserves each task in SQLite before asking `t3_thread_launch` for a wo
 
 ## Agent access
 
-Register the extracted launcher as a stdio MCP server with T3 on the same machine. Keep the Tuneiform backend running. For clients accepting an `mcpServers` object, use the absolute path to your own launcher.
+Register the native executable as a stdio MCP server with T3 on the same machine. Keep the Tuneiform backend running. For clients accepting an `mcpServers` object, use the absolute path to your own executable.
 
 ```json
 {
@@ -37,15 +36,19 @@ Register the extracted launcher as a stdio MCP server with T3 on the same machin
 }
 ```
 
-On Windows use the bundled `runtime/node.exe` as the command and the absolute path to `scripts/launch.mjs` followed by `--mcp` as arguments. For a checkout, use `node` with the absolute path to `src/agent.ts`. The stdio server connects to Tuneiform on loopback. A remote environment needs its own authorized path to the same board. Keep the local HTTP API off the public network.
+On Windows set `command` to the absolute path of `tuneiform.exe` and keep the same arguments. The stdio server connects to Tuneiform on loopback. A remote environment needs its own authorized path to the same board. Keep the local HTTP API off the public network.
 
 - `tasks_list` lists local tasks and stages.
 - `task_show` returns the task history, workspace instructions and applicable decisions.
 - `task_update` accepts progress, questions, blockers and review requests. Decisions and closure stay with the operator.
 
+## Connection security
+
+Use only trusted MCP endpoints. Blood 0.0.26 is pre-alpha, including its native HTTP and TLS libraries. The connection flow uses browser authorization with PKCE and requires an HTTPS or loopback HTTP URL. Tuneiform requests a public OAuth client through dynamic registration when the server requires sign-in.
+
 ## Storage
 
-- `connection.json` contains the selected endpoint, OAuth client registration and tokens. Treat it as a credential. New files use mode 0600 on Unix. Changing the callback port can require a fresh sign-in.
+- `connection.json` contains the selected endpoint, OAuth client registration and tokens. Treat it as a credential. Keep the data directory private. New data directories use mode 0700 on Unix. Changing the callback port can require a fresh sign-in.
 - `board.sqlite` stores local tasks, their updates, decisions, instructions and inbox marks. The directory is private by default on Unix. The database contains plaintext. Keep it out of source control and back it up with the service stopped.
 - Discovery results and up to one hour of telemetry live in server memory. Individual agent reports are fetched on demand. A decision or handoff you choose to save can include information from a thread.
 - Programs on this computer can start T3 work. Keep the loopback server on a trusted host. Origin checks protect browser writes. They do not authenticate local programs. Run isolated demo mode to explore without loading your connections.
@@ -60,4 +63,4 @@ To import tasks from an existing compatible board, add the following section to 
 }
 ```
 
-Tuneiform reads `/data.json` and listens for commit notifications on `/events`. The expected task schema is in [taskboard.ts](../src/server/taskboard.ts). Add an `operator` string to this object only if you intend to send explicit replies through the board's `task_say` tool on `/mcp`. This adapter assumes the board is reachable from your private network and accepts that identity. Use a trusted transport. The built-in board works independently.
+Tuneiform polls `/data.json` at the configured refresh interval. The adapter in [t3.blood](../terminal/t3.blood) reads projects and tasks. Add an `operator` string to this object only if you intend to send explicit replies through the board's `task_say` tool on `/mcp`. This adapter assumes the board is reachable from your private network and accepts that identity. Use a trusted transport. The built-in board works independently.

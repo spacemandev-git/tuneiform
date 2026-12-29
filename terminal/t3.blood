@@ -1,0 +1,227 @@
+namespace tuneiform
+
+priv fn dispatch_one(mut e: Engine, i: u64) -> http.Response needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    if e.demo || e.data.connection != "connected" || i >= e.ledger.tasks.len() || !dispatchable(e.ledger.tasks[i]) {
+        return error_reply("Select an open local task and a writable T3 project.")
+    }
+    let item = e.ledger.tasks[i]
+    let .Some(p) = target_of(e.data, item.target) else { return error_reply("Project unavailable.") }
+    let message = instruction(e.ledger, item)
+    let request = "\"projectId\":${quote(p.projectId)},\"title\":${quote(item.title)},\"message\":${quote(message)},\"clientRequestId\":${quote(item.id)},\"workspaceStrategy\":{\"type\":\"worktree\"}"
+    let args = scoped(e.t3, p.machine, request)
+    let b = e.ledger.clone()
+    b.tasks[i].reserved = true
+    b.tasks[i].agent = "T3"
+    b.tasks[i].machine = p.machine.clone()
+    for h in mut e.data.hosts {
+        if h.id == p.machine {
+            b.tasks[i].host = h.name.clone()
+            if h.slots > 0 { h.slots -= 1; if e.data.slots > 0 { e.data.slots -= 1 } }
+        }
+    }
+    record(mut b.tasks[i], "doing", "Requesting a T3 thread.", "operator", clock_ms())
+    if !persist(e, b) { return error_reply("Could not reserve work.", 500) }
+    e.ledger = b.clone()
+    let result = call_tool(mut e.t3, "t3_thread_launch", args)
+    let id = str_field(result, "threadId")
+    b.tasks[i].reserved = false
+    if id.is_empty() {
+        record(mut b.tasks[i], "waiting", "Launch unconfirmed. Check T3 before requeuing.", "T3", clock_ms())
+        if persist(e, b) { e.ledger = move b }
+        return error_reply("Launch unconfirmed. Check T3 before requeuing.")
+    }
+    b.tasks[i].threadId = id.clone()
+    b.tasks[i].linked = "t3:${p.machine}:$id"
+    b.tasks[i].link = thread_link(str_field(result, "link"))
+    record(mut b.tasks[i], "doing", "T3 thread started.", "T3", clock_ms())
+    if !persist(e, b) { return error_reply("T3 started work. Check T3 before retrying.", 500) }
+    e.ledger = move b
+    json_reply(200, "{\"threadId\":${quote(id)}}")
+}
+
+priv fn reconcile(mut e: Engine, now: u64) needs { std.sys.Fs } {
+    let b = e.ledger.clone()
+    let changed = false
+    for t in mut b.tasks {
+        if t.reserved {
+            t.reserved = false
+            record(mut t, "waiting", "Launch interrupted. Check T3 before requeuing.", "T3", now)
+            changed = true
+            continue
+        }
+        if t.linked.is_empty() || t.lane != "Running" { continue }
+        for row in e.data.cards {
+            if row.id != t.linked { continue }
+            if t.link.is_empty() { t.link = row.link.clone(); changed = true }
+            if row.status == "completed" {
+                record(mut t, "review", "T3 finished. Review the linked thread.", "T3", now)
+                changed = true
+            } else if row.status == "failed" || row.status == "cancelled" || row.status == "interrupted" || row.status == "rolled_back" {
+                record(mut t, "waiting", "T3 reported ${row.status}. Check the linked thread.", "T3", now)
+                changed = true
+            }
+            break
+        }
+    }
+    if changed && persist(e, b) { e.ledger = move b }
+}
+
+priv fn candidate(e: Engine, now: u64) -> Option<u64> {
+    if e.demo || !e.ledger.enabled || e.data.connection != "connected" || e.data.slots == 0 { return .None }
+    let best: Option<u64> = .None
+    for i in 0..e.ledger.tasks.len() {
+        let t = e.ledger.tasks[i]
+        if !dispatchable(t) { continue }
+        let .Some(p) = target_of(e.data, t.target) else { continue }
+        for h in e.data.hosts {
+            if h.id != p.machine || h.slots == 0 || h.readonly || h.status != "live" || h.pressure == "severe" ||
+                now < h.at || now - h.at > 30000 { continue }
+            if t.urgent { return .Some(i) }
+            if best.is_none() { best = .Some(i) }
+        }
+    }
+    best
+}
+
+// Submit a ready item per event-loop turn so the operator can pause a large backlog.
+priv fn tick_engine(mut e: Engine) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if e.demo { return }
+    let now = clock_ms()
+    import_tasks(mut e, now)
+    if now >= e.next {
+        e.next = now + e.interval
+        if !e.t3.login.endpoint.is_empty() && e.data.connection != "authorizing" {
+            if e.t3.login.expires > 0 && now + 30000 >= e.t3.login.expires {
+                if exchange_token(mut e.t3, "", now) { let _ = save_login(e) }
+            }
+            if e.data.connection != "connected" {
+                let url = e.t3.login.endpoint.clone()
+                let _ = connect(mut e, url)
+                e.next = now + e.interval
+            }
+            if e.data.connection == "connected" {
+                if discover(mut e, now) { reconcile(mut e, now) }
+                else {
+                    e.data.connection = "error"
+                    e.data.error = "T3 update failed. Check the connection."
+                    e.data.slots = 0
+                    for h in mut e.data.hosts { h.slots = 0; h.status = "down" }
+                }
+            }
+        }
+    }
+    if candidate(e, now) is .Some(i) { let _ = dispatch_one(mut e, i) }
+}
+
+priv fn send_t3(mut e: Engine, t: Card, text: str) -> bool needs { http.Client } {
+    if e.demo || e.data.connection != "connected" || t.threadId.is_empty() { return false }
+    let args = scoped(e.t3, t.machine, "\"threadId\":${quote(t.threadId)},\"message\":${quote(text)},\"mode\":\"auto\"")
+    !call_tool(mut e.t3, "t3_thread_send", args).is_null()
+}
+
+
+priv fn remote_action(mut e: Engine, t: Card, cmd: std.json.Value) -> http.Response
+needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    if e.demo { return error_reply("Use a local task in demo mode.") }
+    let kind = str_field(cmd, "type")
+    let key = "${t.id}:${t.version}"
+    let text = str_field(cmd, "text").trim()
+    if e.sent.contains(key) { return error_reply("An update has already been submitted.") }
+    if t.kind == "thread" && e.data.connection != "connected" { return error_reply("T3 is offline.") }
+    if kind == "answer" && t.kind == "thread" && !t.questions.is_empty() {
+        let answers = field(cmd, "answers")
+        if !answers.is_object() || answers.len() != t.questions.len() { return error_reply("Answer each question.") }
+        let notes: Vec<str> = []
+        for q in t.questions {
+            let a = field(answers, q.id)
+            let values: Vec<str> = []
+            if q.multiple {
+                for v in list_field(answers, q.id) {
+                    let choice = v.as_str() ?? ""
+                    if !values.contains(choice) { values.push(choice.clone()) }
+                }
+            } else { values.push(a.as_str() ?? "") }
+            if values.len() < q.minimum { return error_reply("Choose more options.") }
+            for v in values {
+                if v.trim().is_empty() || (!q.custom && !q.options.contains(v)) { return error_reply("Check the answer choices.") }
+            }
+            let answer = std.text.join(values, ", ")
+            notes.push("${q.title} — $answer")
+        }
+        let args = scoped(e.t3, t.machine, "\"action\":\"respond\",\"requestId\":${quote(t.requestId)},\"threadId\":${quote(t.threadId)},\"answers\":${answers.encode()}")
+        if call_tool(mut e.t3, "t3_pending_request", args).is_null() { return error_reply("Check the question in T3.") }
+        text = std.text.join(notes, "\n")
+    } else if kind == "reply" && t.reply && !text.is_empty() {
+        if t.kind == "external" {
+            let s = Session { login: Login { endpoint: "${e.board_url}/mcp" } }
+            let args = "{\"id\":${quote(t.id)},\"as\":${quote(e.operator)},\"text\":${quote(text)}}"
+            if e.operator.is_empty() || !handshake(mut s) || call_tool(mut s, "task_say", args).is_null() {
+                return error_reply("Check the reply on the external board.")
+            }
+            e.board_next = 0
+        } else if !send_t3(mut e, t, text) { return error_reply("Check the reply in T3.") }
+    } else if kind == "report" && t.kind == "thread" {
+        let args = scoped(e.t3, t.machine, "\"threadId\":${quote(t.threadId)},\"view\":\"messages\",\"limit\":6,\"maxCharsPerItem\":12000")
+        let result = call_tool(mut e.t3, "t3_thread_read", args)
+        for item in list_field(result, "items") {
+            if str_field(item, "type").contains("assistant") {
+                let report = str_field(item, "text")
+                return json_reply(200, "{\"report\":${quote(report)}}")
+            }
+        }
+        return json_reply(200, "{\"report\":null}")
+    } else { return error_reply("Resolve this item in T3.") }
+    e.sent.push(key.clone())
+    e.next = 0
+    if bool_field(cmd, "decision") {
+        let b = e.ledger.clone()
+        b.decisions.push(Note { id: "${clock_ms()}-${b.decisions.len()}", project: t.project.clone(), label: t.group.clone(), text: text.clone() })
+        return commit_board(mut e, move b)
+    }
+    json_reply(200, "{\"ok\":true}")
+}
+
+priv fn import_tasks(mut e: Engine, now: u64) needs { http.Client } {
+    if e.board_url.is_empty() || now < e.board_next { return }
+    e.board_next = now + e.interval
+    let .Ok(res) = try http.Client.get("${e.board_url}/data.json", http.RequestOptions {
+        timeout: .Some(http.ClientTimeout { total_ms: 8000 }), max_response_bytes: .Some(16777216)
+    }) else { return }
+    let .Ok(doc) = try std.json.Value.parse_bytes(res.body) else { return }
+    if !res.is_ok() || !field(doc, "tasks").is_array() { return }
+    let tasks: Vec<Card> = []
+    let ids: Vec<str> = []
+    let projects = list_field(doc, "projects")
+    for item in list_field(doc, "tasks") {
+        let id = str_field(item, "id")
+        if id.is_empty() || id.starts_with("t3:") || id.starts_with("local-") || ids.contains(id) { continue }
+        ids.push(id.clone())
+        let project = str_field(item, "project")
+        let title = project.clone()
+        for p in projects { if str_field(p, "name") == project { title = str_field(p, "title") } }
+        let stamp = str_field(item, "changed")
+        if stamp.len() == 16 && stamp.contains(" ") { stamp = "${stamp.replace(" ", "T")}:00Z" }
+        let time = time_of(stamp)
+        let t = work_item(id, title, time, project, str_field(item, "title"))
+        t.kind = "external"
+        t.status = str_field(item, "state")
+        t.lane = stage(t.status)
+        if t.lane.is_empty() { continue }
+        t.agent = str_field(item, "who")
+        t.host = str_field(item, "on")
+        t.branch = str_field(item, "branch")
+        t.urgent = uint_field(item, "prio") == 1
+        t.detail = str_field(item, "why")
+        if !t.detail.is_empty() && t.lane == "Queued" { t.lane = "Waiting" }
+        t.reason = if bool_field(item, "asks") { "Question" } else if t.lane == "Review" { "Review" }
+            else if t.lane == "Waiting" { "Blocked" } else { "" }
+        let replies = list_field(item, "replies")
+        if t.detail.is_empty() && !replies.is_empty() { t.detail = str_field(replies[replies.len() - 1], "text") }
+        if t.detail.is_empty() { t.detail = str_field(item, "brief") }
+        t.version = "$time-${replies.len()}-${t.status}"
+        t.reply = !e.operator.is_empty() && t.lane != "Done"
+        t.link = "${e.board_url}/#${encoded(id)}"
+        tasks.push(move t)
+    }
+    e.external = move tasks
+}
