@@ -1,8 +1,12 @@
 # Tuneiform
 
-A terminal and native macOS control board for [T3 Code](https://github.com/pingdotgg/t3code) swarms. Connect one T3 MCP endpoint to see work across projects, answer questions in one inbox, and keep idle compute busy with queued tasks.
+A terminal and native macOS control board for [T3 Code](https://github.com/pingdotgg/t3code) swarms. Follow each task and subagent on a Kanban board across projects and machines. Open a card to read its thread, answer questions in one inbox, and send queued work to available compute through T3.
 
-![Tuneiform terminal showing the fleet and five Kanban lanes across four demo projects](docs/terminal.png)
+[Install](#install) · [Connect T3](#connect-t3-code) · [Subagents](#run-a-swarm) · [Threads](#work-inside-a-card) · [Mac app](#native-macos-window) · [Controls](#keyboard-controls)
+
+![Terminal board with the Atlas orchestrator selected, one of two subagents active, and cards across all five stages](docs/terminal.png)
+
+All screenshots use the isolated demo. Run `./tuneiform --demo` to explore the same projects without a T3 account.
 
 ## Install
 
@@ -34,9 +38,13 @@ During initial discovery, **Syncing T3** means the first fleet snapshot is loadi
 
 ## Run a swarm
 
-Each task or subagent has its own card. Choose **All work** or press **g** on the board to cycle between all work, subagents and tasks. A direct task keeps its original card when T3 assigns an agent. A shared orchestrator shows its active subagent count. Open a subagent to see who delegated it and use **Parent** or **u** to jump to that thread. This is also how to steer a read-only subagent.
+Each task or subagent has its own card. Choose **All work** or press **g** on the board to cycle between all work, subagents and tasks. A direct task keeps its original card when T3 assigns an agent. A shared orchestrator shows its active subagent count.
 
-Cards move with T3 status and agent reports. Work waiting on live subagents stays in **Running**. Questions and blockers move to **Waiting**. Agents can request **Review** or report verified work as **Done**. The default view includes recent settled subagents so you can see completed work. Other settled threads and archived threads stay hidden. [Configuration](docs/configuration.md) explains how to include older history.
+![Subagents filter showing three running cards across projects and one completed card, with the Atlas benchmark selected](docs/subagents.png)
+
+In the demo, open **Benchmark index writes under load** and choose **Parent** or press **u** to reach the Atlas project orchestrator. The same shortcut lets you steer a read-only subagent through its parent.
+
+Cards move with T3 status and agent reports. Work waiting on live subagents stays in **Running**. Questions and blockers move to **Waiting**. [Register the board tools in T3](docs/configuration.md#agent-access) so agents can request **Review** or report verified work as **Done**. The default view includes recent settled subagents so you can see completed work. Other settled threads and archived threads stay hidden. [Configuration](docs/configuration.md) explains how to include older history.
 
 **Automatic dispatch is on by default. Creating a task in a writable T3 project can start paid work immediately.** Press **w**, then **y** to pause or resume. Pausing keeps existing threads running. Tasks created under **All projects** stay on the local board.
 
@@ -51,7 +59,7 @@ To keep dispatch running with both interfaces closed, start `./tuneiform --serve
 
 ### Work inside a card
 
-![Tuneiform terminal showing a local catch-up summary and thread messages](docs/reader.png)
+![Orbit thread in the terminal with the latest reply above the agent's question about log retention](docs/reader.png)
 
 Click a card on the board or in the inbox. In the terminal you can also select it with the arrows and press **Enter**. Use **Esc** to return to the same view.
 
@@ -67,7 +75,7 @@ Use **View image** or **Play video** to inspect media on the current page. Image
 
 ### Operator inbox
 
-![Demo inbox with questions, blocked work and items ready for review](docs/inbox.png)
+![Demo inbox with the log retention question selected alongside blocked work and review requests](docs/inbox.png)
 
 The inbox collects questions, blocked tasks, reviews and work quiet for two hours. Answer a supported T3 question with **e**. The answer becomes a project decision. Handle or snooze items to organize your inbox. New activity brings them back. Use **o** for the source thread, including approvals that need T3.
 
@@ -79,9 +87,13 @@ Inspect CPU, RAM, free disk and estimated launch slots across T3 environments. O
 
 ### Native macOS window
 
-![Native Blood window showing fleet charts and the demo board](docs/macos.png)
+![Native Mac window showing the fleet, task cards, project orchestrator and delegated agents](docs/macos.png)
 
 Open **Tuneiform.app** or drag it to Applications. Resize the window to change how many cards fit across each stage. The compact layout keeps the board and conversation controls available. You can move the terminal executable to a directory on your PATH independently. Both interfaces use the same workspace, inbox and queue.
+
+| Compact board | Atlas subagent and its parent |
+| --- | --- |
+| ![Two-column board in a narrow Mac window](docs/mac-compact.png) | ![Atlas benchmark with Catch up and a Parent button in the compact Mac window](docs/mac-agent.png) |
 
 ![Native Tuneiform window showing a thread, Catch up and the reply composer](docs/mac-thread.png)
 
