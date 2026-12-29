@@ -1,0 +1,212 @@
+namespace tuneiform
+
+@derive(std.Json)
+priv struct Swarm { type: str = "swarm", enabled: bool }
+@derive(std.Json)
+priv struct Connect { type: str = "connect", url: str }
+@derive(std.Json)
+priv struct Guide { type: str = "guide", text: str }
+@derive(std.Json)
+priv struct Create {
+    type: str = "create", project: str, title: str, brief: str, urgent: bool = false,
+    @std.Json(omit_empty) target: Option<str> = .None
+}
+@derive(std.Json)
+priv struct Dispatch { type: str = "dispatch", id: str, version: str }
+@derive(std.Json)
+priv struct Reply { type: str = "reply", id: str, version: str, text: str, decision: bool, notify: bool = false }
+@derive(std.Json)
+priv struct Update { type: str = "update", id: str, version: str, text: str, state: str }
+@derive(std.Json)
+priv struct Answer { type: str = "answer", id: str, version: str, answers: Map<str, std.json.Value>, decision: bool = true }
+
+priv fn open_link(link: str) -> str needs { std.sys.Process, std.sys.Env } {
+    if !(link.starts_with("https://") || link.starts_with("http://") || link.starts_with("t3-thread://")) {
+        return "No source link for this card"
+    }
+    let platform = std.sys.Env.var("TUNEIFORM_PLATFORM") ?? ""
+    let command = if platform == "darwin" { "open" } else if platform == "win32" { "explorer.exe" } else { "xdg-open" }
+    let cmd = std.sys.command(command)
+    cmd.args.push(link.clone())
+    cmd.timeout_ns = 3_000_000_000
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if result.is_some() { "Opened in browser" } else { "Could not open browser. Check the default browser." }
+}
+
+priv fn post(base: str, move data: str) -> str needs { http.Client, std.sys.Env, std.sys.Process } {
+    let .Ok(result) = try http.Client.post("$base/api/v1/command", .Json { data }, http.RequestOptions {
+        headers: [("Origin", base.clone()), ("X-Tuneiform", "1")],
+        timeout: .Some(http.ClientTimeout { total_ms: 30000 })
+    }) else { return "Request unconfirmed. Check the source before retrying." }
+    let json = std.json.Cursor.new(result.body)
+    if result.status != 200 { return json.str_or("error", "Request failed") ?? "Request failed" }
+    let authorize = json.str_or("authorize", "") ?? ""
+    if !authorize.is_empty() { return open_link(authorize) }
+    if (json.str_or("status", "") ?? "") == "error" { return "Check your T3 MCP URL and access." }
+    json.str_or("warning", "Saved") ?? "Saved"
+}
+
+priv fn mark(base: str, card: Card, action: str) -> str needs { http.Client, std.sys.Env, std.sys.Process } {
+    post(base, std.json.encode(Mark {
+        type: "mark", id: card.id.clone(), version: card.version.clone(), action: action.clone()
+    }))
+}
+
+priv fn project_name(s: Snapshot, v: View) -> str {
+    for p in s.projects { if p.name == v.project { return p.title.clone() } }
+    "Workspace"
+}
+
+priv fn will_queue(s: Snapshot, v: View) -> bool {
+    for p in s.projects { if p.name == v.project { return p.target } }
+    false
+}
+
+priv fn swarm_label(s: Snapshot) -> str {
+    if s.demo { return "Demo · dispatch off" }
+    let state = if s.swarm { "Swarm on" } else { "Swarm paused" }
+    "$state   ·   ${s.queued} queued   ·   ${s.slots} slots"
+}
+
+priv fn editor_title(s: Snapshot, v: View) -> str {
+    let scope = project_name(s, v)
+    match v.editing {
+        .Search => "Search",
+        .Connect => "T3 Code MCP URL · Settings → Sharing & access",
+        .Disconnect => "Type disconnect to clear the saved T3 sign-in",
+        .Guide => "Agent instructions · Ctrl+U clears",
+        .Decision => "Record decision for $scope",
+        .Title => "New task in $scope · title",
+        .Brief => if will_queue(s, v) {
+            if s.swarm { "Queue paid T3 work in $scope · enter brief" } else { "Queue for T3 in $scope · paused · enter brief" }
+        } else { "Brief for ${v.title}" },
+        .Dispatch => "Start a paid T3 thread for this task? Type launch to confirm",
+        .Update => "Stage: open / doing / waiting / review / done / dropped",
+        .Reply => "Write a reply",
+        .Answer => "Answer and record decision",
+        .None => "",
+    }
+}
+
+priv fn prompt(s: Snapshot, v: View) -> str {
+    if v.editing == .Reply || v.editing == .Dispatch || v.editing == .Answer {
+        for c in s.cards {
+            if c.id != v.selected { continue }
+            if v.editing == .Dispatch { return "Type launch to start T3 (may incur charges) · ${c.group} / ${c.title}" }
+            if v.editing == .Reply {
+                if c.kind == "thread" { return "Send to T3 · ${c.title}" }
+                if c.kind == "external" { return "Post to external board · ${c.title}" }
+                if c.kind == "local" && c.reason == "Question" { return "Record decision + notify linked agent · ${c.title}" }
+                return "Post to task board · ${c.title}"
+            }
+            if v.answers.len() < c.questions.len() {
+                let q = c.questions[v.answers.len()]
+                let choices = std.text.join(q.options, " / ")
+                let hint = if q.multiple { " (comma separated)" } else { "" }
+                return "Answer + record · ${q.title}$hint   $choices"
+            }
+        }
+    }
+    editor_title(s, v)
+}
+
+priv fn finish_edit(mut v: View) {
+    v.draft = ""
+    v.title = ""
+    v.editing = .None
+    v.selected = ""
+    v.revision = ""
+    v.answers.clear()
+}
+
+priv fn append_input(mut v: View, code: u32) {
+    if !std.text.is_term_hazard(code) && (code < 0xE000 || code > 0xF8FF)
+        && code <= 0x10FFFF && v.draft.len() < 7997 {
+        std.text.push_scalar(mut v.draft, code)
+    }
+}
+
+priv fn answer_data(card: Card, answers: Vec<str>) -> str {
+    let values: Map<str, std.json.Value> = Map.new()
+    for i in 0..card.questions.len() {
+        let q = card.questions[i]
+        if q.multiple {
+            let choices: Vec<str> = []
+            for raw in answers[i].split(",") { choices.push(raw.trim()) }
+            let json = std.json.Value.parse(std.json.encode(choices)) ?? std.json.Value.Null
+            values.insert(q.id.clone(), move json)
+        } else { values.insert(q.id.clone(), .Str { value: answers[i].clone() }) }
+    }
+    std.json.encode(Answer { id: card.id.clone(), version: card.version.clone(), answers: move values })
+}
+
+priv fn submit(mut v: View, s: Snapshot, base: str) -> bool needs { http.Client, std.sys.Process, std.sys.Env } {
+    let value = v.draft.trim()
+    if v.editing == .Search {
+        v.query = std.text.lower(value)
+        v.cursor = 0
+        finish_edit(mut v)
+        return false
+    }
+    if value.is_empty() { return false }
+    let scope: Option<str> = if v.project.is_empty() { .None } else { .Some(v.project.clone()) }
+    let data = ""
+    if v.editing == .Connect { data = std.json.encode(Connect { url: value.clone() }) }
+    else if v.editing == .Disconnect && value == "disconnect" { data = "{\"type\":\"disconnect\"}" }
+    else if v.editing == .Guide { data = std.json.encode(Guide { text: value.clone() }) }
+    else if v.editing == .Decision { data = std.json.encode(Decision { type: "decision", project: scope, text: value.clone() }) }
+    else if v.editing == .Title {
+        v.title = value.clone()
+        v.editing = .Brief
+        v.draft = ""
+        return false
+    } else if v.editing == .Brief {
+        let target: Option<str> = .None
+        for p in s.projects { if p.name == v.project && p.target { target = .Some(p.name.clone()) } }
+        data = std.json.encode(Create { project: scope ?? "Workspace", title: v.title.clone(), brief: value.clone(), target })
+    } else {
+        for c in s.cards {
+            if c.id != v.selected || c.version != v.revision { continue }
+            if v.editing == .Dispatch && value == "launch" {
+                data = std.json.encode(Dispatch { id: c.id.clone(), version: c.version.clone() })
+            } else if v.editing == .Update {
+                data = std.json.encode(Update { id: c.id.clone(), version: c.version.clone(), state: value.clone(), text: "Stage changed to $value" })
+            } else if v.editing == .Reply {
+                data = std.json.encode(Reply { id: c.id.clone(), version: c.version.clone(), text: value.clone(), decision: c.kind == "local" && c.reason == "Question", notify: !c.linked.is_empty() && c.reason == "Question" })
+            } else if v.editing == .Answer && !c.questions.is_empty() {
+                v.answers.push(value.clone())
+                if v.answers.len() < c.questions.len() {
+                    v.draft = ""
+                    return false
+                }
+                data = answer_data(c, v.answers)
+                v.answers.clear()
+            }
+            break
+        }
+    }
+    if data.is_empty() {
+        v.message = "Check the confirmation text or reopen the card."
+        return false
+    }
+    v.message = post(base, move data)
+    if v.message != "Saved" && v.message != "Opened in browser" { return false }
+    if v.editing == .Brief {
+        v.query = ""
+        turn(mut v, .Board)
+    }
+    finish_edit(mut v)
+    true
+}
+
+priv fn edit(mut v: View, s: Snapshot, code: u32, base: str) -> bool needs { http.Client, std.sys.Process, std.sys.Env } {
+    if code == terminal.KEY_ESCAPE { finish_edit(mut v) }
+    else if code == terminal.KEY_ENTER { return submit(mut v, s, base) }
+    else if code == terminal.KEY_BACKSPACE {
+        if !v.draft.is_empty() {
+            let end = v.draft.floor_char_boundary(v.draft.len() - 1)
+            v.draft = v.draft[0..end].clone()
+        }
+    } else { append_input(mut v, code) }
+    false
+}

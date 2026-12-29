@@ -1,0 +1,285 @@
+namespace tuneiform
+
+priv fn ink() -> terminal.Color { terminal.rgb(222, 230, 239) }
+priv fn muted() -> terminal.Color { terminal.rgb(150, 163, 181) }
+priv fn mint() -> terminal.Color { terminal.rgb(113, 227, 174) }
+priv fn amber() -> terminal.Color { terminal.rgb(250, 191, 105) }
+priv fn lilac() -> terminal.Color { terminal.rgb(188, 163, 249) }
+priv fn blue() -> terminal.Color { terminal.rgb(123, 185, 247) }
+priv fn panel() -> terminal.Color { terminal.rgb(26, 34, 45) }
+priv fn focus() -> terminal.Color { terminal.rgb(26, 64, 58) }
+
+priv fn tone(lane: str) -> terminal.Color {
+    if lane == "Waiting" { amber() } else if lane == "Running" { blue() }
+    else if lane == "Review" { lilac() } else if lane == "Done" { mint() } else { muted() }
+}
+
+priv fn shade(mut g: terminal.Grid, x: u64, y: u64, w: u64, h: u64, bg: terminal.Color) {
+    terminal.clear_rect(mut g, terminal.rect(x, y, w, h), terminal.style_fg_bg(ink(), bg))
+}
+
+priv fn label(mut g: terminal.Grid, x: u64, y: u64, w: u64, text: str, color: terminal.Color) {
+    if x >= g.cols || y >= g.rows || w == 0 { return }
+    let style = terminal.style_fg_bg(color, terminal.cell_style(g, x, y).bg)
+    let safe = terminal.sanitize_visible(text)
+    let width = std.num.min(w, g.cols - x)
+    let _ = terminal.put_str_fit(mut g, x, y, width, safe, style, .Right)
+}
+
+priv fn age(minutes: u64) -> str {
+    if minutes == 0 { "now" } else if minutes < 60 { "${minutes}m" }
+    else if minutes < 1440 { "${minutes / 60}h" } else { "${minutes / 1440}d" }
+}
+
+priv fn usage(pct: i64) -> str {
+    if pct < 0 { "  — " } else if pct < 10 { "  $pct%" }
+    else if pct < 100 { " $pct%" } else { "$pct%" }
+}
+
+priv fn load_color(pct: i64) -> terminal.Color {
+    if pct >= 85 { amber() } else if pct < 0 { muted() } else { mint() }
+}
+
+priv fn spark(host: Node, field: u64, minutes: u64, width: u64) -> str {
+    let window = minutes * 4
+    let cells = std.num.min(width, window)
+    if cells == 0 { return "" }
+    let values = Vec.filled<i64>(cells, -1)
+    for p in host.history {
+        if p.len() <= field || p[0] < 0 || p[0].to_u64() >= window { continue }
+        let slot = cells - 1 - p[0].to_u64() * cells / window
+        values[slot] = std.num.max(values[slot], p[field])
+    }
+    let levels: Vec<str> = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let out = ""
+    for n in values {
+        if n < 0 { out.push("·") }
+        else { out.push(levels[std.num.min(n.to_u64() * 8 / 101, 7)]) }
+    }
+    out
+}
+
+priv fn machine(mut g: terminal.Grid, n: Node, y: u64, minutes: u64, active: bool) {
+    let w = g.cols
+    if active { shade(mut g, 0, y, w, 1, focus()) }
+    let dot = if n.status == "live" { mint() } else { amber() }
+    label(mut g, 1, y, 1, "●", dot)
+    let width: u64 = if w >= 95 { 20 } else { 14 }
+    label(mut g, 3, y, width - 4, n.name, ink())
+    if n.status != "live" {
+        label(mut g, width, y, w, "${n.status}   ${n.error}", amber())
+        return
+    }
+    label(mut g, width, y, 3, "CPU", muted())
+    label(mut g, width + 4, y, 4, usage(n.cpu), load_color(n.cpu))
+    let chart = if w >= 95 { std.num.min(w - 72, 52) } else if w >= 70 { 10 } else { 0 }
+    if chart > 0 { label(mut g, width + 9, y, chart, spark(n, 1, minutes, chart), mint()) }
+    let x = width + chart + 10
+    label(mut g, x, y, 3, "RAM", muted())
+    label(mut g, x + 4, y, 4, usage(n.memory), load_color(n.memory))
+    if w >= x + 19 {
+        label(mut g, x + 10, y, 9, "${n.slots} slots", mint())
+    }
+    if n.free >= 0 && w >= x + 32 { label(mut g, x + 20, y, 14, "${n.free} GB free", muted()) }
+    if w > x + 38 { label(mut g, x + 36, y, w, n.model, muted()) }
+}
+
+priv fn offset(cursor: u64, count: u64, slots: u64) -> u64 {
+    if count <= slots || cursor < slots / 2 { 0 }
+    else { std.num.min(cursor - slots / 2, count - slots) }
+}
+
+priv fn columns(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u64, bottom: u64) {
+    let width = g.cols / (if v.done { 5 } else { 4 })
+    let slots = (bottom - top - 1) / 3
+    let first: u64 = 0
+    let x: u64 = 0
+    for name in lanes() {
+        if name == "Done" && !v.done { continue }
+        let end = first
+        while end < rows.len() && s.cards[rows[end]].lane == name { end += 1 }
+        let count = end - first
+        let selected = v.cursor >= first && v.cursor < end
+        let start = if selected { offset(v.cursor - first, count, slots) } else { 0 }
+        let accent = tone(name)
+        let count_text = if count > slots { "${start + 1}–${start + slots}/$count" } else { "$count" }
+        label(mut g, x + 1, top, width - 2, "●  $name  $count_text", accent)
+        for i in start..std.num.min(count, start + slots) {
+            let y = top + 1 + (i - start) * 3
+            let c = s.cards[rows[first + i]]
+            let active = v.cursor == first + i
+            shade(mut g, x + 1, y, width - 1, 2, if active { focus() } else { panel() })
+            let flag = if active { "▌" } else if c.urgent || c.inbox == "Open" { "!" } else { " " }
+            label(mut g, x + 1, y, 1, flag, if active { mint() } else { amber() })
+            label(mut g, x + 3, y, width - 4, c.title, ink())
+            label(mut g, x + 3, y + 1, width - 10, c.group, if active { mint() } else { muted() })
+            label(mut g, x + width - 6, y + 1, 5, age(c.age), muted())
+        }
+        first = end
+        x += width
+    }
+}
+
+priv fn lines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u64, bottom: u64) {
+    let w = g.cols
+    let slots = bottom - top
+    let start = offset(v.cursor, rows.len(), slots)
+    for i in start..std.num.min(rows.len(), start + slots) {
+        let y = top + i - start
+        let active = i == v.cursor
+        if active { shade(mut g, 0, y, w, 1, focus()) }
+        let index = rows[i]
+        if v.page == .Fleet {
+            machine(mut g, s.hosts[index], y, v.minutes, active)
+        } else if v.page == .Workspace {
+            let note = s.notes[index]
+            label(mut g, 1, y, 20, note.label, if index == 0 { mint() } else { blue() })
+            label(mut g, 23, y, w - 24, note.text, ink())
+        } else if v.page == .Services {
+            let svc = s.services[index]
+            label(mut g, 1, y, 1, "●", if svc.enabled { mint() } else { amber() })
+            label(mut g, 3, y, 14, svc.host, ink())
+            label(mut g, 18, y, 6, svc.transport, blue())
+            label(mut g, 25, y, 29, svc.name, ink())
+            label(mut g, 56, y, w, if svc.enabled { "Enabled" } else { "Disabled" }, muted())
+        } else {
+            let c = s.cards[index]
+            let state = if v.page == .Inbox { c.reason.clone() } else { c.lane.clone() }
+            let badge = if active { "▌" } else if c.urgent || c.inbox == "Open" { "!" } else { " " }
+            label(mut g, 1, y, 1, badge, if active { mint() } else { amber() })
+            label(mut g, 3, y, 10, state, tone(c.lane))
+            let title: u64 = if w >= 74 { 31 } else { 14 }
+            if w >= 74 { label(mut g, 15, y, 15, c.group, muted()) }
+            let tail: u64 = if w >= 105 { 26 } else { 7 }
+            label(mut g, title, y, w - title - tail, c.title, ink())
+            if w >= 105 { label(mut g, w - tail + 1, y, 17, c.host, muted()) }
+            label(mut g, w - 6, y, 5, age(c.age), muted())
+        }
+    }
+}
+
+priv fn wrap(mut g: terminal.Grid, y: u64, bottom: u64, text: str) {
+    let at: u64 = 0
+    let cols = g.cols - 4
+    for line in y..bottom {
+        if at >= text.len() { break }
+        let row = ui.tokens.next_wrapped_line(text, g.cols - 4, mut at)
+        label(mut g, 2, line, cols, text[row.start..row.end], ink())
+    }
+}
+
+priv fn details(mut g: terminal.Grid, s: Snapshot, v: View, index: u64, top: u64, bottom: u64) {
+    let w = g.cols
+    shade(mut g, 0, top, w, bottom - top, panel())
+    if v.page == .Fleet {
+        let n = s.hosts[index]
+        let hardware = if n.status == "live" { "${n.model}    ${n.cores} cores    ${n.ram} GB RAM    ${n.slots} slots" } else { n.status.clone() }
+        label(mut g, 2, top, w - 4, "${n.name}    $hardware    ${n.error}", mint())
+        if n.status != "live" { return }
+        let titles: Vec<str> = ["CPU", "RAM"]
+        for i in 0..2 {
+            if top + i + 1 >= bottom { break }
+            label(mut g, 2, top + 1 + i, 3, titles[i], muted())
+            label(mut g, 7, top + 1 + i, w - 10, spark(n, i + 1, v.minutes, w - 10), blue())
+        }
+    } else if v.page == .Workspace {
+        let note = s.notes[index]
+        label(mut g, 2, top, w - 4, note.label, mint())
+        wrap(mut g, top + 1, bottom, note.text)
+    } else if v.page == .Services {
+        let svc = s.services[index]
+        label(mut g, 2, top, w - 4, "${svc.host} / ${svc.name}    ${svc.transport}", mint())
+        wrap(mut g, top + 1, bottom, if svc.enabled { "Enabled in T3" } else { "Disabled in T3" })
+    } else {
+        let c = s.cards[index]
+        let owner = if c.agent.is_empty() { "Unassigned" } else { c.agent.clone() }
+        let child = if !c.parent.is_empty() { "  ↳ subagent" } else if !c.linked.is_empty() { "  ↗ linked" } else { "" }
+        label(mut g, 2, top, w - 4, "${c.group}  /  ${c.title}", mint())
+        label(mut g, 2, top + 1, w - 4, "${c.lane}   $owner$child   ${c.host}   ${c.branch}   ${c.reason}", muted())
+        wrap(mut g, top + 2, bottom, c.detail)
+    }
+}
+
+priv fn draw(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, base: str, offline: bool) {
+    terminal.clear(mut g)
+    let w = g.cols
+    let h = g.rows
+    if w < 40 || h < 12 {
+        label(mut g, 0, 0, w, "Tuneiform · resize to 40×12 · q quit", mint())
+        return
+    }
+    let count: u64 = 0
+    for c in s.cards { if c.inbox == "Open" { count += 1 } }
+    let status = if offline { "OFFLINE" } else if s.demo { "DEMO" } else { s.connection.clone() }
+    let names = ["[b] Board", "[i] Inbox $count", "[f] Fleet ${s.hosts.len()}", "[s] Services", "[w] Workspace"]
+    let pages: Vec<Page> = [.Board, .Inbox, .Fleet, .Services, .Workspace]
+    shade(mut g, 0, 0, w, 1, panel())
+    label(mut g, 1, 0, 12, "▟ TUNEIFORM", mint())
+    let x: u64 = 15
+    for i in 0..names.len() {
+        if w < 102 && v.page != pages[i] { continue }
+        label(mut g, x, 0, names[i].len(), names[i], if pages[i] == v.page { mint() } else { muted() })
+        x += names[i].len() + 3
+    }
+    if w > 48 { label(mut g, w - 14, 0, 14, status, if offline { amber() } else { muted() }) }
+    let top: u64 = 2
+    if v.page == .Board && h >= 24 && !s.hosts.is_empty() {
+        let total = std.num.min(s.hosts.len(), std.num.min(6, h / 6))
+        for i in 0..total { machine(mut g, s.hosts[i], top + i, v.minutes, false) }
+        top += total + 1
+    }
+    let project = "All projects"
+    for p in s.projects { if v.project == p.name { project = p.title.clone() } }
+    let header = match v.page {
+        .Workspace => "Workspace   /   $project    /    ${swarm_label(s)}",
+        .Inbox => "${v.box} inbox    /    $project",
+        .Board => "$project    /    ${s.projects.len()} projects    /    ${swarm_label(s)}",
+        .Fleet => "Fleet    /    ${v.minutes} min history",
+        .Services => "Services    /    T3 MCP servers",
+    }
+    let position = if rows.is_empty() { 0 } else { v.cursor + 1 }
+    let title = if !v.query.is_empty() && (v.page == .Board || v.page == .Inbox) {
+        "$header    /    Search · ${v.query}"
+    } else { header.clone() }
+    label(mut g, 1, top, w - 14, title, ink())
+    label(mut g, w - 12, top, 11, "$position / ${rows.len()}", muted())
+    top += 1
+    let footer = h - 2
+    let height: u64 = if v.detail { std.num.min((footer - top) / 2, 12) } else { 3 }
+    let bottom = footer - height
+    if rows.is_empty() {
+        let prompt = if offline { "Reconnecting to $base" }
+            else if !s.error.is_empty() { s.error.clone() }
+            else if s.connection == "disconnected" && !s.demo && s.cards.is_empty() { "Connect T3 with [c] and paste your MCP URL. Find it in T3 Code → Settings → Sharing & access." }
+            else if v.page == .Inbox { "No items in this inbox." }
+            else if v.page == .Services { "No services reported. Service telemetry is optional." }
+            else { "No work in this view. Esc clears filters." }
+        wrap(mut g, top + 1, footer, prompt)
+    } else {
+        if v.page == .Board && !v.list && w >= 110 && bottom >= top + 4 {
+            columns(mut g, s, v, rows, top, bottom)
+        } else { lines(mut g, s, v, rows, top, bottom) }
+        details(mut g, s, v, rows[v.cursor], bottom, footer)
+    }
+    let keys = match v.page {
+        .Workspace => "y pause/resume swarm  d record decision  p project  g instructions  c connect  u disconnect",
+        .Inbox => "e reply  x handle  z snooze  r reopen  a change inbox  p project",
+        .Board => "/ search  p project  n new  t dispatch  e reply  v stage  m layout  a done  ←→ lane",
+        .Fleet => "h history   Enter charts",
+        .Services => "Enter details",
+    }
+    if v.editing != .None {
+        let prompt = prompt(s, v)
+        let help = if v.message.is_empty() { "$prompt    Enter save    Esc cancel" } else { v.message.clone() }
+        label(mut g, 1, footer, w - 2, help, mint())
+        let line = ui.tokens.fit("${v.draft}▏", w - 2, .Left)
+        label(mut g, 1, footer + 1, w - 2, line, ink())
+        return
+    }
+    let hint = if s.connection == "authorizing" { "Complete T3 sign-in in your browser. Press c to reconnect." }
+        else if offline { "Reconnecting · showing last known state" }
+        else if !v.message.is_empty() { v.message.clone() }
+        else if !s.error.is_empty() { s.error.clone() } else { keys.clone() }
+    label(mut g, 1, footer, w - 2, hint, if offline || !s.error.is_empty() { amber() } else { mint() })
+    label(mut g, 1, footer + 1, w - 2, "q quit  ↑↓ move  b board  i inbox  f fleet  s services  w workspace  c connect  o source  Enter details", muted())
+}

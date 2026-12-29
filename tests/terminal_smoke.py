@@ -1,0 +1,136 @@
+"""Exercise the native terminal and its launcher in a Unix pseudo-terminal."""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import socket
+import struct
+import subprocess
+import tempfile
+import termios
+import time
+import urllib.request
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def smoke(demo):
+    port = free_port()
+
+    def snapshot():
+        url = f"http://127.0.0.1:{port}/api/v1/overview"
+        with urllib.request.urlopen(url, timeout=2) as response:
+            return json.load(response)
+
+    master, slave = pty.openpty()
+
+    def resize(rows, cols):
+        size = struct.pack("HHHH", rows, cols, 0, 0)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, size)
+
+    def expect(text, timeout=5):
+        output = b""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if select.select([master], [], [], 0.05)[0]:
+                output += os.read(master, 65536)
+                if text in output:
+                    return output
+        raise AssertionError(f"Missing {text!r} in terminal output. Last bytes {output[-350:]!r}")
+
+    def send(keys):
+        os.write(master, keys.encode("utf-8"))
+
+    resize(34, 145)
+    before = termios.tcgetattr(slave)
+    with tempfile.TemporaryDirectory() as data:
+        env = dict(os.environ, PORT=str(port), TUNEIFORM_HOME=data, TERM="xterm-256color")
+        env["TUNEIFORM_CONFIG"] = "tuneiform.example.json"
+        command = ["npm", "run", "tui"] + (["--", "--demo"] if demo else [])
+        proc = subprocess.Popen(
+            command, stdin=slave, stdout=slave, stderr=slave, start_new_session=True, env=env
+        )
+        try:
+            frame = expect(b"q quit", timeout=90)
+            assert b"TUNEIFORM" in frame
+            model = snapshot()
+            assert model["demo"] == demo
+            if demo:
+                assert model["hosts"] and model["cards"]
+                assert b"Waiting" in frame and b"Running" in frame
+                first = next(t["id"] for t in model["cards"] if t["inbox"] == "Open")
+
+                def current_mark():
+                    return next(t["inbox"] for t in snapshot()["cards"] if t["id"] == first)
+
+                send("iz")
+                expect(b"Saved")
+                assert current_mark() == "Snoozed"
+                send("a")
+                expect(b"Snoozed")
+                send("r")
+                expect(b"Saved")
+                assert current_mark() == "Open"
+                send("wpdUse the queue é\x7fonly\r")
+                expect(b"Use the queue only")
+                note = snapshot()["notes"][1]
+                assert note["text"] == "Use the queue only"
+                assert note["project"] == model["projects"][0]["name"]
+                send("\x1b")
+                expect(b"All projects")
+                send("/color picker\r")
+                expect(b"color picker")
+                resize(16, 68)
+                os.killpg(proc.pid, signal.SIGWINCH)
+                send("f")
+                expect(b"min history")
+                send("s")
+                expect(b"Services")
+                assert not list(Path(data).iterdir())
+            else:
+                assert model["connection"] == "disconnected"
+                assert not any(model[k] for k in ["hosts", "cards", "projects", "services"])
+                assert b"Connect T3" in frame
+                send("wdLocal test only\r")
+                expect(b"Saved")
+                assert snapshot()["notes"][1]["text"] == "Local test only"
+                assert not (Path(data) / "connection.json").exists()
+                send("bnPrepare export\r")
+                expect(b"Brief for")
+                send("\x1b[200~Check the output\x1b[201~\r")
+                expect(b"Check the output")
+                assert snapshot()["cards"][0]["title"] == "Prepare export"
+                send("eReady for review\r")
+                expect(b"Ready for review")
+                send("vdone\r")
+                expect(b"Stage changed to done")
+                assert snapshot()["cards"][0]["lane"] == "Done"
+
+            send("q")
+            expect(b"\x1b[?1049l")
+            assert proc.wait(timeout=6) == 0
+            after = termios.tcgetattr(slave)
+            # macOS sets PENDIN until the first read after leaving raw mode.
+            pending = getattr(termios, "PENDIN", 0)
+            assert (after[3] & ~pending) == (before[3] & ~pending)
+            assert after[:3] == before[:3] and after[4:] == before[4:]
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=5)
+            os.close(master)
+            os.close(slave)
+
+
+if __name__ == "__main__":
+    for sample in (True, False):
+        smoke(sample)
+        print("Passed", "isolated demo" if sample else "empty workspace")

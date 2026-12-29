@@ -1,0 +1,128 @@
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '24.24.0'
+
+jobs:
+  test:
+    name: T3 integration and scheduler
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+
+  package:
+    name: Package ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x64
+            runner: windows-2025
+          - target: macos-arm64
+            runner: macos-15
+          - target: linux-x64
+            runner: ubuntu-24.04
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+    env:
+      BLOOD_TOOLCHAIN: local
+      BLOOD_TOOLCHAIN_AUTO: '0'
+      BLOOD_CPU: generic
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - run: npm ci
+      - name: Set up Visual C++ and LLVM
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          foreach ($name in 'INCLUDE','LIB','LIBPATH','WindowsSdkDir','WindowsSDKVersion','VCToolsInstallDir') {
+            "$name=$([Environment]::GetEnvironmentVariable($name))" >> $env:GITHUB_ENV
+          }
+          "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
+          "BLOOD_WIN_DIRECT_LLD=1" >> $env:GITHUB_ENV
+          "BLOOD_CPU=x86-64" >> $env:GITHUB_ENV
+          git config --global core.longpaths true
+      - name: Install pinned Blood compiler and verify its checksum
+        run: node scripts/install-blood.mjs
+      - name: Compile, test, archive and run the extracted application
+        run: npm run package
+      - name: Exercise keyboard input and terminal restoration
+        if: runner.os != 'Windows'
+        run: python3 tests/terminal_smoke.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ matrix.target }}
+          path: release/tuneiform-*-${{ matrix.target }}.*
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  publish:
+    name: Publish all platforms
+    needs: [test, package]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          path: release
+          merge-multiple: true
+      - name: Verify the complete set and publish together
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=(
+            "tuneiform-$TAG-windows-x64.zip"
+            "tuneiform-$TAG-macos-arm64.tar.gz"
+            "tuneiform-$TAG-linux-x64.tar.gz"
+            "tuneiform-$TAG-linux-arm64.tar.gz"
+          )
+          for file in "${files[@]}"; do test -s "$file"; done
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat > notes.md <<'NOTES'
+          Extract the archive for your operating system and CPU. Run `./tuneiform --demo` on macOS or Linux, or `.\tuneiform.cmd --demo` in Windows PowerShell.
+
+          For your own workspace, run without `--demo`. Press **c** and paste your T3 Code MCP URL. On Apple Silicon you can also open Tuneiform.app. Selecting a writable T3 project and creating a task queues real work automatically. Pause dispatch in Workspace. The archives include Node.js and the compiled Blood client. Windows support is experimental. These builds are unsigned.
+          NOTES
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "Tuneiform $TAG" --notes-file notes.md --generate-notes "${files[@]}" SHA256SUMS.txt
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false

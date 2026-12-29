@@ -1,0 +1,16 @@
+{
+	"compilerOptions": {
+		"allowImportingTsExtensions": true,
+		"module": "ESNext",
+		"moduleResolution": "Bundler",
+		"target": "ES2024",
+		"strict": true,
+		"verbatimModuleSyntax": true,
+		"noEmit": true,
+		"erasableSyntaxOnly": true,
+		"skipLibCheck": true,
+		"types": ["node"],
+		"lib": ["ESNext", "DOM", "DOM.Iterable"]
+	},
+	"include": ["src", "tests"]
+}

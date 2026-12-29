@@ -1,0 +1,17 @@
+Package {
+    name: "tuneiform"
+    version: "0.1.0"
+    entry: "tuneiform.main"
+    toolchain: "0.0.26"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

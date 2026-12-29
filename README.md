@@ -1,0 +1,104 @@
+# Tuneiform
+
+A terminal and native macOS control board for [T3 Code](https://github.com/pingdotgg/t3code) swarms. Connect one T3 MCP endpoint to see work across projects, answer questions in one inbox, and keep idle compute busy with queued tasks.
+
+![Tuneiform terminal showing the fleet and five Kanban lanes across four demo projects](docs/terminal.png)
+
+## Install
+
+Download a [release](https://github.com/spacemandev-git/tuneiform/releases/latest) and extract the archive for your machine. The archives include the compiled [Blood](https://github.com/anomalyco/blood) interface and the Node.js runtime. Keep the extracted folder together.
+
+| Platform | Download | Try the isolated demo from the extracted folder |
+| --- | --- | --- |
+| macOS on Apple Silicon | [macOS arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/tuneiform-v0.1.0-macos-arm64.tar.gz) | `./tuneiform --demo` or `./tuneiform --mac --demo` |
+| Linux on Intel or AMD | [Linux x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/tuneiform-v0.1.0-linux-x64.tar.gz) | `./tuneiform --demo` |
+| Linux on Arm | [Linux arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/tuneiform-v0.1.0-linux-arm64.tar.gz) | `./tuneiform --demo` |
+| Windows on Intel or AMD | [Windows x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/tuneiform-v0.1.0-windows-x64.zip) | `.\tuneiform.cmd --demo` in PowerShell |
+
+These are unsigned builds. The macOS app is unnotarized. Windows support is experimental. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
+
+## Connect T3 Code
+
+1. Run `./tuneiform` on macOS or Linux, or `.\tuneiform.cmd` on Windows. You can also open **Tuneiform.app** on macOS.
+2. In T3 Code, copy the MCP URL from **Settings → Sharing & access**. On a headless host, use `t3 mcp url`. See [T3's external client guide](https://github.com/pingdotgg/t3code/blob/main/docs/user/outside-agents.md).
+3. Press **c** or click **Connect T3**, paste the URL and submit. Finish authorization in your browser if prompted.
+4. Press **f** to see linked environments. Use **b** for the board and **p** to cycle through projects, including projects without threads.
+
+A fresh workspace has no machines, projects or credentials. Tuneiform discovers them through your T3 server, subject to its access rules. It includes subagents and hides archived and settled threads by default. The demo uses synthetic data in memory and never connects to your T3 account.
+
+## Run a swarm
+
+**Automatic dispatch is on by default. Creating a task in a writable T3 project can start paid work immediately.** Press **w**, then **y** to pause or resume. Pausing keeps existing threads running. Tasks created under **All projects** stay on the local board.
+
+- Choose a T3 project with **p**. Press **n**, enter a title, then enter the brief. The prompt identifies the destination before you submit.
+- Tuneiform checks T3 load and thread state every five seconds by default. When a slot opens, it offers queued work to that project's T3 environment. Urgent work goes first, then the oldest tasks. Projects with the same title on different machines stay distinct.
+- Each launch requests a separate Git worktree through T3. T3 chooses the model and provider and enforces permissions. The queue uses CPU and memory availability without a token budget. [Scheduling details](docs/configuration.md#scheduling) explain how slots are estimated.
+- Completed work goes to **Review**. Failures and uncertain launches go to **Waiting**. Check T3 before requeuing an uncertain launch. Only the operator closes a local task.
+
+To keep dispatch running with both interfaces closed, start `./tuneiform --server` or `.\tuneiform.cmd --server` in a separate session first. Both interfaces reuse it. Otherwise closing the interface that started the server also stops polling and dispatch. T3 continues any work it already accepted.
+
+### Operator inbox
+
+![Demo inbox with questions, blocked work and items ready for review](docs/inbox.png)
+
+The inbox collects questions, blocked tasks, reviews and work quiet for two hours. Answer a supported T3 question with **e**. The answer becomes a project decision. Handle or snooze items to organize your inbox. New activity brings them back. Use **o** for the source thread, including approvals that need T3.
+
+### Fleet
+
+![CPU and memory history with available slots on four simulated hosts](docs/fleet.png)
+
+Inspect CPU, RAM, free disk and estimated launch slots across T3 environments. Offline machines stay visible. The Services view lists environment MCP servers by name, transport and enabled state when T3 allows it. It excludes URLs, commands, credentials and arguments.
+
+### Native macOS window
+
+![Native Blood window showing Tuneiform's five-column demo board](docs/macos.png)
+
+Open **Tuneiform.app** or run `./tuneiform --mac`. The app can also be copied to Applications. Keep a copy beside the terminal launcher if you use both. Both interfaces use the same workspace, inbox and queue.
+
+## Keyboard controls
+
+| Keys | Action |
+| --- | --- |
+| `b` `i` `f` `s` `w` | Board, inbox, fleet, services, workspace |
+| Arrows, `j` `k`, Home, End, Page Up / Down | Navigate |
+| `p` · `/` · Esc | Cycle project · search · back or clear filters |
+| `m` · `a` on board | List or columns · toggle completed work |
+| `n` · `v` · `t` | New task · change local stage · manually launch eligible work after confirmation |
+| `e` · `o` | Reply or answer · open the source |
+| `a` in inbox | Cycle open, snoozed and handled items |
+| `x` · `z` · `r` in inbox | Handle · snooze for an hour · reopen |
+| `g` · `d` · `y` in workspace | Edit launch instructions · record a decision · pause or resume dispatch |
+| `h` · Enter | Cycle 5, 15 and 60 minute histories · expand details |
+| `c` · `u` · `q` | Connect · disconnect · quit |
+
+## Keep decisions on the board
+
+Edit the shared instructions in Workspace. Record a decision for all projects or select a project to scope it. New T3 threads receive the brief, instructions and relevant decisions. Existing threads keep their original instructions.
+
+To let agents read and update local tasks, configure the [board MCP tools](docs/configuration.md#agent-access) on the machine running Tuneiform. Agents can report progress, ask questions and request review. Without board access, the launch instructions direct agents to use T3 questions and reports.
+
+The local TypeScript service owns OAuth, SQLite and the queue. Its [versioned API](docs/api.md) exposes snapshots, events and commands for other clients, including a 3D view of the swarm. See [configuration and storage](docs/configuration.md) for data handling and optional external taskboard integration.
+
+## Build from source
+
+Install Node.js 24.12 or newer, npm and [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) with the [platform prerequisites](https://github.com/anomalyco/blood#get-started). Set `BLOOD` to the compiler path if it is outside the standard installation and your PATH.
+
+```sh
+git clone https://github.com/spacemandev-git/tuneiform.git
+cd tuneiform
+npm ci
+npm run demo
+```
+
+Use `npm start` for the live terminal or `npm run mac` for the native macOS window. The first launch builds the selected Blood package. Both clients share the same Blood model and command handling.
+
+```sh
+npm run check
+npm test
+npm run test:tui
+npm run package
+```
+
+The [release workflow](.github/workflows/release.yml) builds and verifies extracted archives on all four targets. Version tags publish the full set together after the tests pass.
+
+The board and fleet views grew out of t3-util. The operator inbox draws inspiration from [Cairn Harness](https://rune.fast/harness).

@@ -1,0 +1,13 @@
+node_modules/
+/release/
+.env
+.env.*
+!.env.example
+tuneiform.local.json
+*.local.json
+.tuneiform/
+*.log
+__pycache__/
+.DS_Store
+connection.json
+board.sqlite*

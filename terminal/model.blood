@@ -1,0 +1,170 @@
+namespace tuneiform
+
+// The public /api/v1/overview contract. Unknown telemetry is -1.
+@derive(std.Json)
+priv struct Project { name: str, title: str, target: bool = false }
+
+@derive(std.Json)
+priv struct Node {
+    id: str, name: str, status: str, model: str, error: str,
+    cpu: i64, memory: i64, ram: u64, cores: u64, free: i64,
+    history: Vec<Vec<i64>>, slots: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Endpoint {
+    id: str, host: str, machine: str, name: str, transport: str, enabled: bool
+}
+
+@derive(std.Json)
+priv struct Question { id: str, title: str, multiple: bool, options: Vec<str> }
+
+@derive(std.Json)
+priv struct Card {
+    id: str, version: str, link: str, project: str, group: str, title: str, lane: str,
+    inbox: str, reason: str, urgent: bool, host: str, agent: str, branch: str, parent: str,
+    detail: str, age: u64, machine: str, kind: str, linked: str,
+    reply: bool = false, dispatch: bool = false, questions: Vec<Question> = []
+}
+
+@derive(std.Json)
+priv struct Note { id: str, project: str, label: str, text: str }
+
+@derive(std.Json)
+priv struct Decision { type: str, project: Option<str>, text: str }
+
+@derive(std.Json)
+priv struct Snapshot {
+    demo: bool = false, swarm: bool = false, queued: u64 = 0, slots: u64 = 0, connection: str = "", error: str = "",
+    projects: Vec<Project> = [], cards: Vec<Card> = [], hosts: Vec<Node> = [], services: Vec<Endpoint> = [],
+    notes: Vec<Note> = []
+}
+
+@derive(std.Json)
+priv struct Mark { type: str, id: str, version: str, action: str }
+
+@derive(Copy, Eq)
+priv enum Page { Board, Inbox, Fleet, Services, Workspace }
+
+@derive(Copy, Eq)
+priv enum Editing { None, Search, Decision, Guide, Connect, Disconnect, Title, Brief, Dispatch, Reply, Answer, Update }
+
+priv struct View {
+    page: Page = .Board,
+    cursor: u64 = 0,
+    project: str = "",
+    box: str = "Open",
+    minutes: u64 = 15,
+    detail: bool = false,
+    list: bool = false,
+    done: bool = true,
+    message: str = "",
+    editing: Editing = .None,
+    query: str = "",
+    draft: str = "",
+    title: str = "",
+    selected: str = "",
+    revision: str = "",
+    answers: Vec<str> = []
+}
+
+priv fn lanes() -> Vec<str> { ["Queued", "Running", "Waiting", "Review", "Done"] }
+
+priv fn matches(c: Card, v: View) -> bool {
+    if !v.project.is_empty() && c.project != v.project { return false }
+    v.query.is_empty() || std.text.lower("${c.title} ${c.agent} ${c.host} ${c.group} ${c.detail}").contains(v.query)
+}
+
+priv fn visible(s: Snapshot, v: View) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    if v.page == .Fleet || v.page == .Services {
+        let n = if v.page == .Fleet { s.hosts.len() } else { s.services.len() }
+        for i in 0..n { rows.push(i) }
+    } else if v.page == .Workspace {
+        for i in 0..s.notes.len() {
+            let scope = s.notes[i].project
+            if scope.is_empty() || v.project.is_empty() || v.project == scope { rows.push(i) }
+        }
+    } else if v.page == .Inbox {
+        for i in 0..s.cards.len() {
+            let c = s.cards[i]
+            if c.inbox == v.box && matches(c, v) { rows.push(i) }
+        }
+    } else {
+        for name in lanes() {
+            if name == "Done" && !v.done { continue }
+            for i in 0..s.cards.len() {
+                let c = s.cards[i]
+                if c.lane == name && matches(c, v) { rows.push(i) }
+            }
+        }
+    }
+    rows
+}
+
+priv fn row_id(s: Snapshot, page: Page, i: u64) -> str {
+    match page {
+        .Workspace => s.notes[i].id.clone(),
+        .Fleet => s.hosts[i].id.clone(),
+        .Services => s.services[i].id.clone(),
+        _ => s.cards[i].id.clone(),
+    }
+}
+
+// Retain the selected item when new data changes the order.
+priv fn relocate(mut v: View, s: Snapshot, rows: Vec<u64>, id: str) {
+    for i in 0..rows.len() {
+        if row_id(s, v.page, rows[i]) == id {
+            v.cursor = i
+            return
+        }
+    }
+    v.cursor = if rows.is_empty() { 0 } else { std.num.min(v.cursor, rows.len() - 1) }
+}
+
+priv fn turn(mut v: View, page: Page) {
+    v.page = page
+    v.cursor = 0
+    v.detail = false
+}
+
+priv fn cycle_project(mut v: View, s: Snapshot) {
+    let next: u64 = 0
+    for i in 0..s.projects.len() {
+        if s.projects[i].name == v.project { next = i + 1 }
+    }
+    v.project = if next < s.projects.len() { s.projects[next].name.clone() } else { "" }
+    v.cursor = 0
+}
+
+priv fn side(mut v: View, s: Snapshot, rows: Vec<u64>, forward: bool) {
+    if rows.is_empty() || v.page != .Board { return }
+    let lane = s.cards[rows[v.cursor]].lane
+    let start = v.cursor
+    while start > 0 && s.cards[rows[start - 1]].lane == lane { start -= 1 }
+    let offset = v.cursor - start
+    if forward {
+        while start < rows.len() && s.cards[rows[start]].lane == lane { start += 1 }
+        if start == rows.len() { return }
+    } else {
+        if start == 0 { return }
+        start -= 1
+        while start > 0 && s.cards[rows[start - 1]].lane == s.cards[rows[start]].lane { start -= 1 }
+    }
+    let end = start
+    while end + 1 < rows.len() && s.cards[rows[end + 1]].lane == s.cards[rows[start]].lane { end += 1 }
+    v.cursor = std.num.min(end, start + offset)
+}
+
+test "losing the final machine and project leaves a valid empty selection" {
+    let view = View { page: .Fleet, cursor: 4 }
+    let data = Snapshot {}
+    let rows = visible(data, view)
+    relocate(mut view, data, rows, "gone")
+    assert view.cursor == 0
+    cycle_project(mut view, data)
+    assert view.project == ""
+    turn(mut view, .Board)
+    side(mut view, data, rows, true)
+    assert rows.is_empty()
+}

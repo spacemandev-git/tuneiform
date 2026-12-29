@@ -1,0 +1,6 @@
+{
+	"t3": {
+		"includeSettled": false,
+		"refreshSeconds": 5
+	}
+}

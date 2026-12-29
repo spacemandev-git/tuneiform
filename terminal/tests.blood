@@ -1,0 +1,110 @@
+namespace tuneiform
+
+priv fn test_card(id: str, lane: str, project: str) -> Card {
+    Card {
+        id: id.clone(), version: "1", link: id.clone(), project: project.clone(),
+        group: project.clone(), title: "Work $id", lane: lane.clone(),
+        inbox: if lane == "Waiting" { "Open" } else { "" },
+        reason: "", urgent: false, host: "Demo", agent: "", branch: "",
+        parent: "", detail: "Inspect this task", age: 3, machine: "demo", kind: "thread", linked: ""
+    }
+}
+
+priv fn sample_board() -> Snapshot {
+    Snapshot {
+        demo: true,
+        projects: [Project { name: "one", title: "One" }, Project { name: "two", title: "Two" }],
+        cards: [test_card("C", "Waiting", "two"), test_card("B", "Running", "one"),
+                test_card("A", "Running", "two"), test_card("D", "Done", "one")],
+        notes: [Note { id: "guide", project: "", label: "Guidance", text: "Ask before deployment" }]
+    }
+}
+
+test "move between unequal lanes and keep the same card after a refresh" {
+    let s = sample_board()
+    let v = View { cursor: 1 }
+    let rows = visible(s, v)
+    assert rows.len() == 4
+    assert rows[1] == 2
+    side(mut v, s, rows, true)
+    assert v.cursor == 2
+    side(mut v, s, rows, false)
+    assert v.cursor == 0
+    s.cards.push(test_card("E", "Queued", "two"))
+    let updated = visible(s, v)
+    relocate(mut v, s, updated, "B")
+    assert v.cursor == 1
+    v.done = false
+    assert visible(s, v).len() == 4
+}
+
+test "project and text filters apply to the board and inbox" {
+    let s = sample_board()
+    let v = View { query: "work c" }
+    assert visible(s, v).len() == 1
+    turn(mut v, .Inbox)
+    cycle_project(mut v, s)
+    assert visible(s, v).is_empty()
+    cycle_project(mut v, s)
+    assert visible(s, v).len() == 1
+    v.box = "Handled"
+    assert visible(s, v).is_empty()
+    cycle_project(mut v, s)
+    assert v.project.is_empty()
+}
+
+test "workspace decisions encode an explicit null scope" {
+    let value = std.json.encode(Decision { type: "decision", project: .None, text: "Review first" })
+    assert value.contains("\"project\":null")
+}
+
+test "snapshot and command schema round trip" {
+    let source = sample_board()
+    let data = std.json.decode<Snapshot>(std.json.encode(source)) ?? Snapshot {}
+    assert data.cards.len() == 4
+    assert data.notes.len() == 1
+    assert data.projects[1].name == "two"
+    let action = Mark { type: "mark", id: "t3:host:id", version: "[\"a\"]", action: "handle" }
+    assert (try std.json.decode<Mark>(std.json.encode(action))).is_ok()
+}
+
+test "charts retain missing samples and clamp values" {
+    let n = Node {
+        id: "one", name: "One", status: "live", model: "", error: "", cpu: 42,
+        cores: 4, memory: 50, ram: 16, free: 200,
+        history: [[20, 12, -1], [19, 0, -1], [0, 101, -1]]
+    }
+    assert spark(n, 1, 5, 4) == "▁··█"
+    assert spark(n, 2, 5, 4) == "····"
+    assert usage(-1) == "  — "
+}
+
+test "render tiny, list and Kanban layouts with untrusted text" {
+    let s = sample_board()
+    s.cards[1] = test_card("團隊\x1b[2J", "Running", "one")
+    let v = View {}
+    let rows = visible(s, v)
+    let widths: Vec<u64> = [1, 40, 79, 110, 168]
+    let heights: Vec<u64> = [1, 12, 24, 44]
+    for w in widths {
+        for h in heights {
+            let grid = terminal.new_grid(w, h)
+            draw(mut grid, s, v, rows, "localhost", false)
+            if w >= 40 && h >= 12 { assert terminal.cell_text(grid, 1, 0) == "▟" }
+        }
+    }
+    assert !terminal.sanitize_visible(s.cards[1].title).contains("\x1b")
+}
+
+test "board-only tasks omit a dispatch destination" {
+    let payload = std.json.encode(Create { project: "One", title: "T", brief: "Test" })
+    assert !payload.contains("target")
+    assert payload.contains("create")
+}
+
+test "responses preserve multiple selections" {
+    let c = test_card("A", "Waiting", "One")
+    c.questions.push(Question { id: "format", title: "Format?", multiple: true, options: ["CSV", "PDF"] })
+    let payload = answer_data(c, ["CSV, PDF"])
+    assert payload.contains("[\"CSV\",\"PDF\"]")
+}

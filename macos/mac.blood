@@ -1,0 +1,283 @@
+namespace tuneiform
+
+priv enum Event { Key { code: u32 }, Pick { index: u64 }, Text { value: str } }
+
+priv struct Desktop {
+    data: Snapshot = Snapshot {},
+    view: View = View {},
+    offline: bool = false,
+    actions: Vec<u32> = []
+}
+
+priv fn window(_state: Desktop, mut shell: ui.app.Shell<u64, Event>) {
+    shell.window(1, "Tuneiform", 1280.0, 824.0)
+}
+
+priv fn apply_event(mut state: Desktop, move event: Event, mut _cmds: ui.Cmds<Event>) {
+    match move event {
+        .Key { code } => state.actions.push(code),
+        .Pick { index } => {
+            if state.view.editing == .None { state.view.cursor = index }
+        },
+        .Text { value } => state.view.draft = move value,
+    }
+}
+
+priv fn rgb(n: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(n, 1.0)) }
+
+priv fn type_style(mut v: ui.View<Event>, color: u32, size: f32) -> ui.StyleId {
+    v.style(ui.Style { color: rgb(color), font: ui.Font { size_pt: size } })
+}
+
+priv fn control(mut v: ui.View<Event>, key: str, label: str, code: u32, active: bool) {
+    let style = v.style(ui.Style {
+        color: if active { rgb(0x102320) } else { rgb(0xc6d1da) },
+        bg: if active { rgb(0x80e4c5) } else { rgb(0x252e39) },
+        hover_bg: if active { rgb(0xb7f9df) } else { rgb(0x394759) },
+        pad: ui.Insets.all(9.0), radius: 7.0, font: ui.Font { size_pt: 13.0 }
+    })
+    v.button_styled(key, label, style, .Key { code })
+}
+
+priv fn shortened(text: str, n: u64) -> str {
+    if text.len() <= n { return text.clone() }
+    "${text[0..text.floor_char_boundary(n)]}…"
+}
+
+priv fn lines_of(mut v: ui.View<Event>, text: str, cols: u64, limit: u64, style: ui.StyleId) {
+    let pos: u64 = 0
+    for i in 0..limit {
+        if pos >= text.len() { break }
+        let line = ui.tokens.next_wrapped_line(text, cols, mut pos)
+        let suffix = if i + 1 == limit && pos < text.len() { "…" } else { "" }
+        v.text_box("line-$i", "${text[line.start..line.end]}$suffix", .Fill, .Hug, style)
+    }
+}
+
+priv fn tile_style(mut v: ui.View<Event>, selected: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: if selected { rgb(0x233b3b) } else { rgb(0x202934) },
+        hover_bg: rgb(0x2b3946), radius: 9.0, border_w: 1.0,
+        border: if selected { rgb(0x73d9be) } else { rgb(0x303a46) }, pad: ui.Insets.all(12.0)
+    })
+}
+
+priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
+    let title = type_style(mut v, 0xf0f4fa, 15.0)
+    let dim = type_style(mut v, 0xa4b4c6, 12.0)
+    let bg = v.style(ui.Style { bg: rgb(0x171f29), radius: 10.0, pad: ui.Insets.all(9.0) })
+    let colors: Vec<u32> = [0x90b8fc, 0x7ee1bf, 0xffbc7a, 0xc1a6fb, 0x97aab9]
+    let names = lanes()
+    v.row("board", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        for j in 0..names.len() {
+            if !s.view.done && names[j] == "Done" { continue }
+            let lane = names[j]
+            let accent = type_style(mut v, colors[j], 13.0)
+            let stripe = v.style(ui.Style { bg: rgb(colors[j]), radius: 2.0 })
+            let count: u64 = 0
+            for index in rows { if s.data.cards[index].lane == lane { count += 1 } }
+            v.col(lane, ui.Box { style: bg, h: .Fill, gap: 12.0 }) { mut v =>
+                v.rect("stripe", ui.Box { h: .Fixed { pt: 3.0 }, style: stripe })
+                v.text("name", "  $lane    $count", accent)
+                v.scroll("cards", ui.Box { h: .Fill, gap: 9.0 }) { mut v =>
+                    for i in 0..rows.len() {
+                        let c = s.data.cards[rows[i]]
+                        if c.lane != lane { continue }
+                        let style = tile_style(mut v, i == s.view.cursor)
+                        v.col(c.id, ui.Box { style, gap: 8.0 }) { mut v =>
+                            v.on_click(.Pick { index: i })
+                            let prefix = if c.urgent { "!  " } else { "" }
+                            v.text_box("project", "$prefix${shortened(c.group, 22)}", .Fill, .Hug, accent)
+                            lines_of(mut v, c.title, 23, 3, title)
+                            let agent = if c.agent.is_empty() { "Unassigned" } else { c.agent.clone() }
+                            let host = if c.host.is_empty() { "" } else { " · ${c.host}" }
+                            v.text_box("agent", shortened("$agent$host", 27), .Fill, .Hug, dim)
+                            if !c.reason.is_empty() { v.text("reason", "${c.reason}    ·    ${age(c.age)}", accent) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn list_page(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
+    let heading = type_style(mut v, 0x83e7c7, 14.0)
+    let body = type_style(mut v, 0xe6edf3, 15.0)
+    let muted_text = type_style(mut v, 0xa5b6c8, 13.0)
+    v.scroll("items", ui.Box { h: .Fill, gap: 9.0 }) { mut v =>
+        for i in 0..rows.len() {
+            let index = rows[i]
+            let style = tile_style(mut v, s.view.cursor == i)
+            v.col(row_id(s.data, s.view.page, index), ui.Box { gap: 7.0, style }) { mut v =>
+                v.on_click(.Pick { index: i })
+                if s.view.page == .Fleet {
+                    let h = s.data.hosts[index]
+                    v.text("name", "${h.name}     ·     ${h.model}     ·     ${h.status}     ·     ${h.slots} slots", heading)
+                    v.text("metrics", "CPU   ${usage(h.cpu)}      ${h.cores} cores           RAM   ${usage(h.memory)}      ${h.ram} GB           Disk   ${h.free} GB free      ${h.error}", body)
+                    v.text("history", "CPU    ${spark(h, 1, s.view.minutes, 58)}      ${s.view.minutes} min", muted_text)
+                } else if s.view.page == .Services {
+                    let service = s.data.services[index]
+                    v.text("name", "${service.name}     ·     ${service.host}     ·     ${service.transport}", heading)
+                    lines_of(mut v, if service.enabled { "Enabled in T3" } else { "Disabled in T3" }, 110, 4, body)
+                } else if s.view.page == .Workspace {
+                    let note = s.data.notes[index]
+                    v.text("scope", note.label, heading)
+                    lines_of(mut v, note.text, 115, 1000, body)
+                } else {
+                    let c = s.data.cards[index]
+                    v.text("heading", "${c.reason}     ·     ${c.group}     ·     ${c.host}     ·     ${age(c.age)}", heading)
+                    v.text_box("title", c.title, .Fill, .Hug, body)
+                    lines_of(mut v, c.detail, 124, 3, muted_text)
+                }
+            }
+        }
+    }
+}
+
+priv fn toolbar(mut v: ui.View<Event>, s: Desktop) {
+    let page = s.view.page
+    let brand = type_style(mut v, 0x84e5c8, 18.0)
+    let status = type_style(mut v, 0xaec2d2, 13.0)
+    let count: u64 = 0
+    for c in s.data.cards { if c.inbox == "Open" { count += 1 } }
+    v.row("navigation", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.text("brand", "TUNEIFORM     ", brand)
+        control(mut v, "board", "Board", 'b', page == .Board)
+        control(mut v, "inbox", "Inbox   $count", 'i', page == .Inbox)
+        control(mut v, "fleet", "Fleet   ${s.data.hosts.len()}", 'f', page == .Fleet)
+        control(mut v, "services", "Services", 's', page == .Services)
+        control(mut v, "workspace", "Workspace", 'w', page == .Workspace)
+        v.spacer("gap", .Fill, .Hug)
+        let connection = if s.offline { "Offline" } else if s.data.demo { "DEMO" } else { s.data.connection.clone() }
+        v.text("status", connection, status)
+        if !s.data.demo {
+            if s.data.connection == "connected" { control(mut v, "disconnect", "Disconnect", 'u', false) }
+            else { control(mut v, "connect", "Connect T3", 'c', true) }
+        }
+    }
+    v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        if page == .Board || page == .Inbox || page == .Workspace {
+            let scope = if s.view.project.is_empty() { "All projects" } else { project_name(s.data, s.view) }
+            control(mut v, "project", "${shortened(scope, 35)}   ›", 'p', false)
+            if page == .Workspace {
+                control(mut v, "guide", "Edit instructions", 'g', false)
+                control(mut v, "decision", "Record decision", 'd', false)
+                if !s.data.demo {
+                    control(mut v, "swarm", if s.data.swarm { "Pause swarm" } else { "Resume swarm" }, 'y', false)
+                }
+            } else {
+                let search = if s.view.query.is_empty() { "Search" } else { shortened(s.view.query, 26) }
+                control(mut v, "search", search, '/', false)
+                if page == .Inbox { control(mut v, "filter", "${s.view.box}   ›", 'a', false) }
+                else { control(mut v, "done", if s.view.done { "Hide done" } else { "Show done" }, 'a', false) }
+            }
+            v.spacer("gap", .Fill, .Hug)
+            v.text("state", swarm_label(s.data), status)
+            control(mut v, "new", "+  New task", 'n', true)
+        } else if page == .Fleet { control(mut v, "history", "History    ${s.view.minutes} min   ›", 'h', false) }
+        else { v.text("services", "T3 MCP servers", status) }
+    }
+}
+
+priv fn inspector(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
+    let body = type_style(mut v, 0xeaf1f7, 15.0)
+    let secondary = type_style(mut v, 0xb6c7d3, 14.0)
+    let style = v.style(ui.Style { bg: rgb(0x19232d), radius: 9.0, pad: ui.Insets.all(12.0) })
+    if s.view.editing != .None {
+        v.col("editor", ui.Box { style, gap: 10.0 }) { mut v =>
+            lines_of(mut v, prompt(s.data, s.view), 120, 8, body)
+            v.row("input", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.field("draft", "Type here", s.view.draft, ui.FieldSpec {}, { move text => Event.Text { value: move text } })
+                control(mut v, "cancel", "Cancel", terminal.KEY_ESCAPE, false)
+                control(mut v, "save", if s.view.editing == .Title { "Next" } else { "Submit" }, terminal.KEY_ENTER, true)
+            }
+        }
+        v.key(.Enter, ui.Mods {}, .Key { code: terminal.KEY_ENTER })
+        v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
+    } else if !rows.is_empty() && (s.view.page == .Board || s.view.page == .Inbox) {
+        let c = s.data.cards[rows[s.view.cursor]]
+        v.col("inspector", ui.Box { style, gap: 8.0 }) { mut v =>
+            v.row("actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text_box("title", "${c.group}    /    ${c.title}", .Fill, .Hug, body)
+                if s.view.page == .Inbox {
+                    control(mut v, "handle", "Handle", 'x', false)
+                    control(mut v, "snooze", "Snooze", 'z', false)
+                    control(mut v, "reopen", "Reopen", 'r', false)
+                }
+                if !c.link.is_empty() { control(mut v, "source", "Open source", 'o', false) }
+                if c.dispatch { control(mut v, "dispatch", "Launch", 't', false) }
+                if c.kind == "local" { control(mut v, "stage", "Change stage", 'v', false) }
+                if c.reply || !c.questions.is_empty() { control(mut v, "reply", "Reply", 'e', true) }
+            }
+            lines_of(mut v, c.detail, 115, 5, secondary)
+        }
+    }
+}
+
+priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
+    let root = v.style(ui.Style { bg: rgb(0x111820), pad: ui.Insets.all(18.0) })
+    let notice = type_style(mut v, 0xface91, 14.0)
+    let rows = visible(s.data, s.view)
+    v.col("root", ui.Box { style: root, h: .Fill, gap: 15.0 }) { mut v =>
+        toolbar(mut v, s)
+        if rows.is_empty() {
+            let help = if s.data.connection == "disconnected" && !s.data.demo { "Connect T3 using the MCP URL in Settings → Sharing & access." }
+                else if s.view.page == .Inbox { "This inbox is clear." }
+                else { "No items in this view." }
+            v.text_box("empty", help, .Fill, .Fill, notice)
+        } else if s.view.page == .Board { kanban(mut v, s, rows) }
+        else { list_page(mut v, s, rows) }
+        inspector(mut v, s, rows)
+        if !s.view.message.is_empty() { v.text("notice", s.view.message, notice) }
+        else if !s.data.error.is_empty() { v.text("error", s.data.error, notice) }
+    }
+}
+
+priv fn desktop(base: str, capture: str) -> u8 needs { ui.WindowHost, http.Client, std.sys.Env, std.sys.Process } {
+    let r = if capture.is_empty() { ui.app.Runner.open<u64, Event>() } else { ui.app.Runner.open_headless<u64, Event>() }
+    defer r.close()
+    r.set_idle_wait_ms(200)
+    let s = Desktop {}
+    let next: u64 = 0
+    while true {
+        if std.perf.now_ns() >= next {
+            let old = visible(s.data, s.view)
+            let id = if s.view.cursor < old.len() { row_id(s.data, s.view.page, old[s.view.cursor]) } else { "" }
+            if load_board(base) is .Some(snapshot) {
+                s.data = snapshot
+                let rows = visible(s.data, s.view)
+                relocate(mut s.view, s.data, rows, id)
+                s.offline = false
+            } else { s.offline = true }
+            next = std.perf.now_ns() + 2_000_000_000
+            r.invalidate_all()
+        }
+        if !r.next(mut s, window, paint, apply_event) { break }
+        if !capture.is_empty() {
+            if !s.data.demo { return 1 }
+            let path = ui.engine.shell_bytes(capture)
+            if ui.WindowHost.screenshot(r.window_handle(1), path.view_of()) == 1 { return 0 }
+            return 2
+        }
+        for code in s.actions {
+            let rows = visible(s.data, s.view)
+            if input(mut s.view, s.data, rows, code, base) { next = 0 }
+            r.invalidate_all()
+        }
+        s.actions.clear()
+    }
+    if r.open_error_count() > 0 { 2 } else { 0 }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host } {
+        provide { http.LiteralLookup } {
+            provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "7400") ?? 0
+                if port == 0 || port > 65535 { return 1 }
+                desktop("http://127.0.0.1:$port", std.sys.Env.var("TUNEIFORM_DEMO_SCREENSHOT") ?? "")
+            }
+        }
+    }
+}
