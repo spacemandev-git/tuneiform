@@ -15,7 +15,9 @@ Download a [release](https://github.com/spacemandev-git/tuneiform/releases/lates
 | Linux on Arm | [Linux arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/tuneiform-v0.1.0-linux-arm64.tar.gz) | `./tuneiform --demo` |
 | Windows on Intel or AMD | [Windows x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/tuneiform-v0.1.0-windows-x64.zip) | `.\tuneiform.exe --demo` in PowerShell |
 
-These are unsigned builds. The macOS app is unnotarized. Windows support is experimental. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
+Linux downloads require glibc 2.34 or newer, available on Debian 12 and Ubuntu 22.04 or later. Windows support is experimental.
+
+These builds are unsigned and the macOS app is unnotarized. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
 
 ## Connect T3 Code
 
