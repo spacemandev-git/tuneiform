@@ -9,7 +9,7 @@ priv struct Guide { type: str = "guide", text: str }
 @derive(std.Json)
 priv struct Create {
     type: str = "create", project: str, title: str, brief: str, urgent: bool = false,
-    @std.Json(omit_empty) target: Option<str> = .None
+    @std.Json(omit_empty) target: Option<str> = .None, orchestrate: bool = false
 }
 @derive(std.Json)
 priv struct Dispatch { type: str = "dispatch", id: str, version: str }
@@ -69,19 +69,30 @@ priv fn editor_title(s: Snapshot, v: View) -> str {
         .Disconnect => "Type disconnect to clear the saved T3 sign-in",
         .Guide => "Agent instructions · Ctrl+U clears",
         .Decision => "Record decision for $scope",
-        .Title => "New task in $scope · title",
+        .Destination => if will_queue(s, v) {
+            let route = if v.orchestrate { "Project orchestrator" } else { "Direct thread" }
+            "New task    /    $scope    /    $route"
+        } else { "New task    /    $scope    /    Board only" },
+        .Title => if will_queue(s, v) && v.orchestrate { "New task · $scope · Project orchestrator · title" } else { "New task in $scope · title" },
         .Brief => if will_queue(s, v) {
-            if s.swarm { "Queue paid T3 work in $scope · enter brief" } else { "Queue for T3 in $scope · paused · enter brief" }
+            let how = if v.orchestrate { "Orchestrator" } else { "Direct thread" }
+            if s.swarm { "$how · queue paid T3 work in $scope · enter brief" } else { "$how · queue in $scope · paused · enter brief" }
         } else { "Brief for ${v.title}" },
         .Dispatch => "Start a paid T3 thread for this task? Type launch to confirm",
         .Update => "Stage: open / doing / waiting / review / done / dropped",
         .Reply => "Write a reply",
+        .Message => if s.demo { "Demo message · stays in memory" } else { "Message T3 · may start paid work" },
+        .Attach => "Image or video · paste a local file path, then Enter to add",
         .Answer => "Answer and record decision",
         .None => "",
     }
 }
 
 priv fn prompt(s: Snapshot, v: View) -> str {
+    if v.editing == .Message && !v.attachment.is_empty() {
+        let dest = if s.demo { "Demo only" } else { "Send to T3 · may start paid work" }
+        return "$dest   /   ${file_name(v.attachment)}   /   optional caption"
+    }
     if v.editing == .Reply || v.editing == .Dispatch || v.editing == .Answer {
         for c in s.cards {
             if c.id != v.selected { continue }
@@ -105,6 +116,7 @@ priv fn prompt(s: Snapshot, v: View) -> str {
 
 priv fn finish_edit(mut v: View) {
     v.draft = ""
+    v.attachment = ""
     v.title = ""
     v.editing = .None
     v.selected = ""
@@ -141,7 +153,30 @@ priv fn submit(mut v: View, s: Snapshot) {
         finish_edit(mut v)
         return
     }
-    if value.is_empty() { return }
+    if v.editing == .Attach {
+        let path = value.replace("\\ ", " ")
+        if path.len() >= 2 && ((path.starts_with("\"") && path.ends_with("\"")) || (path.starts_with("'") && path.ends_with("'"))) {
+            path = path[1..path.len() - 1].clone()
+        }
+        if media_type(path).is_empty() || path.contains("://") { v.message = "Choose a local image or video file."; return }
+        v.attachment = path.clone()
+        v.editing = .Message
+        v.draft = ""
+        v.message = ""
+        return
+    }
+    if value.is_empty() && v.attachment.is_empty() { return }
+    if v.editing == .Message {
+        let .Some(target) = recipient(s, v.reader) else { v.message = "Thread unavailable."; return }
+        if !target.reply || target.id != v.selected || target.threadId != v.revision {
+            v.message = "Destination changed. Check the thread before sending."
+            return
+        }
+        let file = if v.attachment.is_empty() { "" } else { file_name(v.attachment) }
+        begin_read(mut v, ThreadQuery { type: "message", id: target.id.clone(), version: target.version.clone(), text: value.clone(), fileName: file })
+        v.message = "Sending…"
+        return
+    }
     let scope: Option<str> = if v.project.is_empty() { .None } else { .Some(v.project.clone()) }
     let data = ""
     if v.editing == .Connect { data = std.json.encode(Connect { url: value.clone() }) }
@@ -155,8 +190,10 @@ priv fn submit(mut v: View, s: Snapshot) {
         return
     } else if v.editing == .Brief {
         let target: Option<str> = .None
-        for p in s.projects { if p.name == v.project && p.target { target = .Some(p.name.clone()) } }
-        data = std.json.encode(Create { project: scope ?? "Workspace", title: v.title.clone(), brief: value.clone(), target })
+        for p in s.projects { if p.name == v.project && p.target && v.revision == p.name { target = .Some(p.name.clone()) } }
+        if !v.revision.is_empty() && target.is_none() { v.message = "Project access changed. Reopen New task."; return }
+        data = std.json.encode(Create { project: scope ?? "Workspace", title: v.title.clone(), brief: value.clone(), target,
+            orchestrate: v.orchestrate && will_queue(s, v) })
     } else {
         for c in s.cards {
             if c.id != v.selected || c.version != v.revision { continue }
@@ -198,6 +235,16 @@ priv fn submitted(mut v: View, message: str) {
 }
 
 priv fn edit(mut v: View, s: Snapshot, code: u32) {
+    if v.editing == .Destination {
+        if code == terminal.KEY_ESCAPE { v.project = v.previousProject.clone(); v.cursor = 0; finish_edit(mut v) }
+        else if code == 'p' || code == terminal.KEY_RIGHT || code == terminal.KEY_DOWN { cycle_project(mut v, s) }
+        else if code == ' ' || code == 'm' { v.orchestrate = !v.orchestrate }
+        else if code == terminal.KEY_ENTER {
+            v.revision = if will_queue(s, v) { v.project.clone() } else { "" }
+            v.editing = .Title
+        }
+        return
+    }
     if code == terminal.KEY_ESCAPE { finish_edit(mut v) }
     else if code == terminal.KEY_ENTER { submit(mut v, s) }
     else if code == terminal.KEY_BACKSPACE {

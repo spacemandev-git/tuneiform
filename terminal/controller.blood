@@ -10,17 +10,31 @@ priv fn load_board(base: str) -> Option<Snapshot> needs { http.Client } {
 }
 
 priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.sys.Process } {
+    if sending(v.reader) { return }
     if v.request.is_empty() { v.message = "" }
     if v.editing != .None {
         if v.request.is_empty() { edit(mut v, s, code) }
         else if code == terminal.KEY_ESCAPE { finish_edit(mut v); v.message = "Request in progress…" }
         return
     }
+    if !v.reader.id.is_empty() { reader_key(mut v, s, code); return }
+    if (code == terminal.KEY_ENTER || code == ' ') && (v.page == .Board || v.page == .Inbox) && v.cursor < rows.len() {
+        open_card(mut v, s.cards[rows[v.cursor]])
+        return
+    }
     // Navigation stays available, but never queue a second write.
     if navigate(mut v, s, rows, code) || !v.request.is_empty() { return }
     if code == 'c' && !s.demo { v.editing = .Connect }
     else if code == 'u' && !s.demo && s.connection != "disconnected" { v.editing = .Disconnect }
-    else if code == 'n' { v.editing = .Title }
+    else if code == 'n' {
+        v.orchestrate = true
+        v.previousProject = v.project.clone()
+        v.revision = ""
+        v.editing = .Title
+        for p in s.projects {
+            if p.target { v.editing = .Destination; break }
+        }
+    }
     else if code == 'y' && v.page == .Workspace && !s.demo {
         v.request = std.json.encode(Swarm { enabled: !s.swarm })
         v.message = "Updating board…"
@@ -35,6 +49,11 @@ priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.s
     } else if code == 'd' && v.page == .Workspace { v.editing = .Decision }
     else if !rows.is_empty() && (v.page == .Board || v.page == .Inbox) {
         let c = s.cards[rows[v.cursor]]
+        if code == 'e' && (c.kind == "thread" || (s.demo && c.kind == "external")) {
+            open_card(mut v, c)
+            start_reply(mut v, s)
+            return
+        }
         if code == 'e' || code == 't' || code == 'o' || code == 'v' {
             v.selected = c.id.clone()
             v.revision = c.version.clone()
@@ -77,7 +96,14 @@ priv fn navigate(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) -> bool {
     } else if code == 'p' && (v.page == .Board || v.page == .Inbox || v.page == .Workspace) { cycle_project(mut v, s) }
     else if !rows.is_empty() {
         let last = rows.len() - 1
-        if code == terminal.KEY_DOWN || code == 'j' { v.cursor = std.num.min(last, v.cursor + 1) }
+        if v.page == .Board && !v.list && v.across > 0 &&
+            (code == terminal.KEY_DOWN || code == terminal.KEY_UP || code == 'j' || code == 'k') {
+            vertical(mut v, s, rows, code == terminal.KEY_DOWN || code == 'j')
+        } else if v.page == .Board && !v.list && v.across > 0 && (code == terminal.KEY_RIGHT || code == 'l') {
+            v.cursor = std.num.min(last, v.cursor + 1)
+        } else if v.page == .Board && !v.list && v.across > 0 && code == terminal.KEY_LEFT {
+            if v.cursor > 0 { v.cursor -= 1 }
+        } else if code == terminal.KEY_DOWN || code == 'j' { v.cursor = std.num.min(last, v.cursor + 1) }
         else if code == terminal.KEY_UP || code == 'k' { if v.cursor > 0 { v.cursor -= 1 } }
         else if code == terminal.KEY_RIGHT || code == 'l' { side(mut v, s, rows, true) }
         else if code == terminal.KEY_LEFT { side(mut v, s, rows, false) }

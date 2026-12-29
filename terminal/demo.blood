@@ -171,5 +171,22 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
         urgent: false, parent: "", detail: "", age: 72,
         version: "1", link: "", linked: "", touched: now - 4320000
     })
+    for t in mut s.cards {
+        t.reply = true
+        t.brief = t.title.clone()
+        if t.kind == "thread" { t.threadId = t.id.clone(); t.attachments = true }
+        if t.id == "t3:forge-01:run-1-0" { t.title = "Project orchestrator · Atlas"; t.orchestrator = true }
+        if t.id == "t3:studio:run-0-1" {
+            t.brief = "Set a default retention period for full run logs. Keep the history useful for debugging, and check storage costs before changing the policy."
+            t.log.push(Note { id: "1", project: "Orbit", label: "Agent", text: "I checked the last month of runs. Most reports arrive within two days. The longest investigation took six days." })
+            t.log.push(Note { id: "2", project: "Orbit", label: "You", text: "Can we keep summaries longer than the raw logs?" })
+            t.log.push(Note { id: "3", project: "Orbit", label: "Agent", text: "Yes. Summaries can stay for 90 days. Keeping full logs for a week would reduce storage by about 77% compared with a month. Both policies passed the cleanup tests." })
+        }
+        if !t.detail.is_empty() {
+            t.log.push(Note { id: "4", project: t.group.clone(), label: "Agent", text: t.detail.clone() })
+        } else if t.kind == "thread" {
+            t.log.push(Note { id: "1", project: t.group.clone(), label: "Agent", text: "The implementation is ready for verification. I’m running the project tests and checking for regressions." })
+        }
+    }
     s
 }

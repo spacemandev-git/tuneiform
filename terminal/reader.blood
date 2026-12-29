@@ -1,0 +1,227 @@
+namespace tuneiform
+
+@derive(std.Json)
+priv struct ThreadQuery {
+    type: str = "thread", id: str, view: str = "messages", ticket: str = "",
+    version: str = "", text: str = "", beforePosition: Option<u64> = .None,
+    itemId: str = "", textOffset: u64 = 0, fileName: str = ""
+}
+
+priv struct Reader {
+    id: str = "", view: str = "messages", page: Transcript = Transcript {},
+    positions: Vec<u64> = [], query: Option<ThreadQuery> = .None, due: u64 = 0,
+    scroll: u64 = 0, summary: bool = false, error: str = "", revision: str = "",
+    recent: Vec<Media> = [], mediaIndex: u64 = 0
+}
+
+priv fn sending(r: Reader) -> bool {
+    r.query is .Some(q) && q.type == "message"
+}
+
+// Keep the selected task and the T3 recipient distinct. A filtered or
+// reordered inbox must never redirect an operator message to the next card.
+priv fn recipient(s: Snapshot, r: Reader) -> Option<Card> {
+    let .Some(t) = card_by_id(s, r.id) else { return .None }
+    if r.view != "board" && !t.linked.is_empty() { return card_by_id(s, t.linked) }
+    .Some(t.clone())
+}
+
+priv fn begin_read(mut v: View, move query: ThreadQuery) {
+    v.serial += 1
+    v.reader.query = .Some(move query)
+    v.reader.error = ""
+    v.reader.due = 0
+}
+
+priv fn reload(mut v: View) {
+    let r = v.reader
+    let n = r.positions.len()
+    let before: Option<u64> = if n > 0 { .Some(r.positions[n - 1]) } else { .None }
+    let query = ThreadQuery { id: r.id.clone(), view: r.view.clone(), beforePosition: before }
+    begin_read(mut v, move query)
+}
+
+priv fn open_card(mut v: View, t: Card) {
+    if v.editing != .None || !v.request.is_empty() { return }
+    let view = if t.kind == "thread" || !t.linked.is_empty() { "messages" } else { "board" }
+    v.message = ""
+    v.reader = Reader { id: t.id.clone(), view, revision: "${t.version}/${t.version}" }
+    reload(mut v)
+}
+
+priv fn reset_page(mut v: View) {
+    clear_picture(mut v)
+    v.reader.mediaIndex = 0
+    v.reader.page = Transcript {}
+    v.reader.scroll = 0
+    reload(mut v)
+}
+
+priv fn accept_page(mut v: View, move page: Transcript, now: u64) {
+    let .Some(query) = v.reader.query else { return }
+    if !page.ticket.is_empty() {
+        let next = query.clone()
+        next.ticket = page.ticket.clone()
+        next.text = ""
+        v.reader.query = .Some(move next)
+        v.reader.due = now + 150_000_000
+        return
+    }
+    let sent = query.type == "message"
+    let item = query.itemId.clone()
+    let offset = query.textOffset
+    v.reader.query = .None
+    v.reader.due = now + 6_000_000_000
+    if !page.error.is_empty() {
+        v.reader.error = page.error.clone()
+        if sent { v.message = page.error.clone() }
+        return
+    }
+    if sent {
+        if !v.attachment.is_empty() {
+            v.reader.recent.push(Media { name: file_name(v.attachment), source: v.attachment.clone(), mime: media_type(v.attachment) })
+            v.reader.mediaIndex = 0
+        }
+        finish_edit(mut v)
+        v.message = if page.delivery == "demo" { "Saved in demo only" } else { "T3 · ${page.delivery}" }
+        v.reader.positions.clear()
+        v.reader.scroll = 0
+        reload(mut v)
+        return
+    }
+    if !item.is_empty() {
+        for part in page.items {
+            if part.itemId != item || (part.nextTextOffset is .Some(next) && next <= offset) { continue }
+            for m in mut v.reader.page.items {
+                if m.itemId != item { continue }
+                m.text.push(part.text)
+                m.nextTextOffset = part.nextTextOffset
+                return
+            }
+        }
+        v.reader.error = "T3 could not return the next part. Refresh and try again."
+        return
+    }
+    v.reader.page = move page
+}
+
+priv fn has_continuation(r: Reader) -> bool {
+    for m in r.page.items { if m.nextTextOffset.is_some() { return true } }
+    false
+}
+
+priv fn read_more(mut v: View) {
+    for m in v.reader.page.items {
+        if m.nextTextOffset is .Some(offset) {
+            let q = ThreadQuery { id: v.reader.id.clone(), view: v.reader.view.clone(), itemId: m.itemId.clone(), textOffset: offset }
+            begin_read(mut v, move q)
+            return
+        }
+    }
+}
+
+priv fn start_reply(mut v: View, s: Snapshot) {
+    let .Some(t) = recipient(s, v.reader) else { v.message = "Open the source to continue this thread."; return }
+    v.selected = t.id.clone()
+    v.revision = t.version.clone()
+    if !t.questions.is_empty() { v.editing = .Answer }
+    else if !t.reply { v.message = "Read-only here. Open the source to continue." }
+    else if t.kind == "thread" || (s.demo && t.kind != "local") {
+        v.editing = .Message
+        v.revision = t.threadId.clone()
+    } else { v.editing = .Reply }
+}
+
+priv fn reader_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process } {
+    if code == terminal.KEY_ESCAPE {
+        if !v.picture.is_empty() || v.preview.is_some() { clear_picture(mut v); return }
+        v.serial += 1
+        v.reader = Reader {}
+        return
+    }
+    if code == 'm' || code == '>' || code == '<' { choose_media(mut v, code); return }
+    if code == 'p' && v.request.is_empty() {
+        if recipient(s, v.reader) is .Some(dest) && dest.kind == "thread" && dest.reply && dest.attachments {
+            start_reply(mut v, s)
+            if v.editing == .Message { v.editing = .Attach }
+        } else { v.message = "Use Open in T3 or connect directly to this machine to attach files." }
+        return
+    }
+    if code == terminal.KEY_UP || code == 'k' { v.reader.scroll -= std.num.min(1, v.reader.scroll) }
+    else if code == terminal.KEY_DOWN || code == 'j' { v.reader.scroll += 1 }
+    else if code == terminal.KEY_PAGE_UP { v.reader.scroll -= std.num.min(10, v.reader.scroll) }
+    else if code == terminal.KEY_PAGE_DOWN { v.reader.scroll += 10 }
+    else if code == terminal.KEY_HOME { v.reader.scroll = 0 }
+    else if code == terminal.KEY_END { v.reader.scroll = 1_000_000_000 }
+    else if code == 'c' {
+        v.reader.summary = !v.reader.summary
+        v.reader.scroll = 0
+        if v.reader.summary && (!v.reader.positions.is_empty() || v.reader.view == "activity") {
+            if v.reader.view == "activity" { v.reader.view = "messages" }
+            v.reader.positions.clear()
+            reset_page(mut v)
+        }
+    } else if code == 'r' { reload(mut v) }
+    else if code == '+' { read_more(mut v) }
+    else if code == '[' && v.reader.page.earlierPosition is .Some(pos) {
+        v.reader.positions.push(pos)
+        v.reader.summary = false
+        reset_page(mut v)
+    } else if code == ']' && !v.reader.positions.is_empty() {
+        if (try v.reader.positions.pop()).is_err() { return }
+        reset_page(mut v)
+    } else if code == '0' {
+        v.reader.positions.clear()
+        reset_page(mut v)
+    } else if !v.request.is_empty() { return }
+    else if code == 'e' || code == terminal.KEY_ENTER { start_reply(mut v, s) }
+    else if card_by_id(s, v.reader.id) is .Some(t) {
+        if (code == 'a' && v.reader.view != "board") || (code == 'l' && !t.linked.is_empty()) {
+            v.reader.view = if code == 'l' && v.reader.view != "board" { "board" }
+                else if code == 'a' && v.reader.view == "messages" { "activity" } else { "messages" }
+            v.reader.positions.clear()
+            v.reader.summary = false
+            reset_page(mut v)
+        } else if code == 'o' { v.message = open_link(t.link) }
+        else if code == 't' && t.dispatch || code == 'v' && t.kind == "local" {
+            v.selected = t.id.clone()
+            v.revision = t.version.clone()
+            v.editing = if code == 't' { .Dispatch } else { .Update }
+        } else if !t.inbox.is_empty() && (code == 'x' || code == 'z' || code == 'R') {
+            let action = if code == 'R' { "reopen" } else if code == 'z' { "snooze" } else { "handle" }
+            v.request = std.json.encode(Mark { type: "mark", id: t.id.clone(), version: t.version.clone(), action })
+            v.message = "Updating inbox…"
+        }
+    }
+}
+
+priv fn excerpt(text: str) -> str {
+    let clean = text.trim().replace("\n", " ")
+    if clean.len() <= 220 { return clean }
+    "${clean[0..clean.floor_char_boundary(217)]}…"
+}
+
+// An extractive briefing, assembled locally from the newest messages.
+priv fn briefing(t: Card, r: Reader) -> Vec<Message> {
+    let goal = if t.brief.is_empty() { t.title.clone() } else { t.brief.clone() }
+    let update = ""
+    let request = ""
+    for m in r.page.items {
+        if m.author == "You" || m.author == "operator" {
+            if request.is_empty() { request = excerpt(m.text) }
+        } else if m.author == "Brief" { goal = m.text.clone() }
+        else if update.is_empty() && m.text != t.detail { update = excerpt(m.text) }
+    }
+    let notes: Vec<Message> = [Message { author: "Goal", text: excerpt(goal) }]
+    if !request.is_empty() && request != goal { notes.push(Message { author: "Last request", text: request }) }
+    if !update.is_empty() { notes.push(Message { author: "Progress", text: update }) }
+    let state = if t.reason.is_empty() { t.lane.clone() } else { t.reason.clone() }
+    let next = if !t.detail.is_empty() { excerpt(t.detail) }
+        else if t.lane == "Review" { "Review the result and record your decision." }
+        else if t.lane == "Running" { "Work is in progress." }
+        else if t.lane == "Queued" { "Waiting for work to start." }
+        else if t.lane == "Done" { "Work has finished." }
+        else { "Check the latest update before continuing." }
+    notes.push(Message { author: state, text: next })
+    notes
+}

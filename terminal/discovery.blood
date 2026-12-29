@@ -74,6 +74,7 @@ priv fn from_thread(mut s: Session, data: Snapshot, h: Node, raw: std.json.Value
     t.agent = str_field(raw, "model")
     if t.agent.is_empty() { t.agent = str_field(raw, "providerInstanceId") }
     t.status = str_field(raw, "status")
+    t.runId = str_field(raw, "latestRunId")
     t.lane = stage(t.status)
     if t.lane.is_empty() { t.lane = "Queued" }
     t.link = thread_link(str_field(raw, "link"))
@@ -86,6 +87,8 @@ priv fn from_thread(mut s: Session, data: Snapshot, h: Node, raw: std.json.Value
     }
     let locked = h.readonly || bool_field(raw, "readOnly")
     t.reply = !locked && s.tools.contains("t3_thread_send")
+    t.attachments = t.reply && h.id == s.primary && s.tools.contains("t3_thread_send_attachments") &&
+        s.tools.contains("t3_attachment_prepare_upload")
     if bool_field(raw, "waitingForInput") || t.status == "waiting" {
         t.reply = false
         t.lane = "Waiting"
@@ -193,7 +196,7 @@ priv fn inspect_host(mut s: Session, mut data: Snapshot, previous: Snapshot, raw
         }
         // A run may settle before the next poll. Resolve its original request ID.
         for t in running {
-            if t.machine != id || t.lane != "Running" || t.threadId.is_empty() || seen.contains(t.threadId) { continue }
+            if t.machine != id || (t.lane != "Running" && !t.orchestrator) || t.threadId.is_empty() || seen.contains(t.threadId) { continue }
             let query = "\"allProjects\":true,\"clientRequestId\":${quote(t.id)},"
             let matched = false
             if page_items(mut s, id, "threads", query) is .Some(rows) {
@@ -202,6 +205,7 @@ priv fn inspect_host(mut s: Session, mut data: Snapshot, previous: Snapshot, raw
                     let row = from_thread(mut s, data, h, item)
                     if row.lane == "Running" || row.status == "queued" { active += 1 }
                     data.cards.push(move row)
+                    seen.push(t.threadId.clone())
                     matched = true
                     break
                 }

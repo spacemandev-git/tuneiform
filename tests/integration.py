@@ -19,8 +19,10 @@ from urllib.request import Request, urlopen
 BINARY = Path("terminal", "tuneiform.exe" if os.name == "nt" else "tuneiform").resolve()
 TOOLS = ["t3_environment_read", "t3_environment_links", "t3_project_list", "t3_thread_list",
          "t3_pending_request", "t3_thread_launch", "t3_thread_read", "t3_thread_send",
-         "t3_mcp_servers_read", "task_say"]
+         "t3_mcp_servers_read", "task_say", "t3_attachment_prepare_upload", "t3_attachment_discard",
+         "t3_thread_send_attachments"]
 calls = []
+uploads = []
 runs = {}
 challenge = ""
 answered = False
@@ -84,12 +86,17 @@ class T3(BaseHTTPRequestHandler):
             board_fetched.set()
             return self.send(dict(projects=[dict(name="board", title="Imported")],
                                   tasks=[dict(id="abc", title="Import", project="board",
-                                              state="waiting", changed="2026-01-01 12:00", asks=True)]))
+                                              state="waiting", changed="2026-01-01 12:00", asks=True,
+                                              brief="Export logs", replies=[dict(who="Ops", text="Which format?")])]))
         self.send({}, 404)
 
     def do_POST(self):
         global answered
         body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/api/attachments/upload/demo":
+            assert not self.headers.get("Authorization")
+            uploads.append(body)
+            return self.send({}, 503 if body == b"fail" else 200)
         if self.path == "/register":
             return self.send(dict(client_id="test-app"), 201)
         if self.path == "/token":
@@ -157,7 +164,7 @@ class T3(BaseHTTPRequestHandler):
                 return value(dict(threads=rows))
             assert args["allProjects"] and args["includeSubagents"]
             if args["cursor"]:
-                return value(dict(threads=[dict(thread, threadId="b", parentThreadId="a", status="completed")]))
+                return value(dict(threads=[dict(thread, threadId="b", parentThreadId="a", readOnly=True, status="completed")]))
             if east and not answered:
                 thread.update(status="waiting", waitingForInput=True)
             return value(dict(threads=[thread, *rows], nextCursor=1))
@@ -175,8 +182,33 @@ class T3(BaseHTTPRequestHandler):
                 return result(dict(isError=True, content=[]))
             run_id = "run-" + str(len(runs))
             runs[args["clientRequestId"]] = dict(id=run_id, status="running", east=east)
-            return value(dict(threadId=run_id, link=f"[Open](https://t3.example/{run_id})"))
-        if name in ("t3_thread_send", "task_say"):
+            return value(dict(threadId=run_id, runId=run_id + "-first", link=f"[Open](https://t3.example/{run_id})"))
+        if name == "t3_attachment_prepare_upload":
+            return value(dict(attachmentId="pending", relativeUrl="/api/attachments/upload/demo"))
+        if name == "t3_attachment_discard":
+            assert args["attachmentId"] == "pending"
+            return value({})
+        if name == "t3_thread_send_attachments":
+            assert args["attachments"][0]["id"] == "pending"
+            return value(dict(messageId="m", runId="r", threadId=args["threadId"]))
+        if name == "t3_thread_read":
+            assert args["maxCharsPerItem"] == 20000
+            if args["view"] == "activity":
+                return value(dict(items=[dict(type="command", commandInput="run tests", commandOutput="pass")]))
+            if "beforePosition" in args:
+                assert args["beforePosition"] == 1
+                return value(dict(items=[dict(type="user_message", itemId="u", text="Original goal")]))
+            if "itemId" in args:
+                assert args["itemId"] == "a1" and args["textOffset"] == 20000
+                return value(dict(items=[dict(type="assistant_message", itemId="a1", text=" end")]))
+            return value(dict(items=[dict(type="assistant_message", text="x"*20000, itemId="a1",
+                                          attachments=[dict(name="Result", mimeType="image/png", url="https://example.com/demo.png")],
+                                          textTruncated=True, nextTextOffset=20000)],
+                              earlierPosition=1, hasMore=True))
+        if name == "t3_thread_send":
+            assert args["mode"] == "auto"
+            return value(dict(delivery="steered", threadId=args["threadId"], runId="next"))
+        if name == "task_say":
             return value(dict(ok=True))
         return self.send({}, 404)
 
@@ -216,6 +248,107 @@ def ref(item):
     return dict(id=item["id"], version=item["version"])
 
 
+def history(item, **args):
+    page = command(type="thread", id=item["id"], **args)
+    if not page.get("ticket"):
+        return page
+    def ready(_):
+        result = command(type="thread", id=item["id"], ticket=page["ticket"])
+        return result if not result.get("ticket") else None
+    return wait_for(ready)
+
+
+def attach(item, name, payload, expected=200):
+    meta = dict(**ref(item), fileName=name, text="Test media")
+    data = json.dumps(meta).encode() + b"\n" + payload
+    headers = {"Content-Type": "application/octet-stream", "X-Tuneiform": "1", "Origin": local}
+    try:
+        response = urlopen(Request(local + "/api/v1/attachment", data, headers), timeout=15)
+    except HTTPError as exc:
+        response = exc
+    with response:
+        assert response.status == expected, (response.status, response.read())
+        if expected == 200:
+            return history(item, ticket=json.load(response)["ticket"])
+
+
+def test_conversations(s):
+    assert not any(name == "t3_thread_read" for name, _ in calls)
+    target = next(t for t in s["cards"] if t["id"] == "t3:east:a")
+    locked = next(t for t in s["cards"] if t["id"] == "t3:west:b")
+    command(type="message", **ref(locked), text="Must not send", status=409)
+    command(type="message", id=target["id"], version="stale", text="Must not send", status=409)
+    command(type="thread", id="unknown", status=409)
+    hold("t3_thread_read")
+    token = command(type="thread", id=target["id"])["ticket"]
+    while_blocked(lambda: command(type="swarm", enabled=False))
+    page = history(target, ticket=token)
+    assert page["earlierPosition"] == 1 and page["items"][0]["author"] == "Agent"
+    assert page["items"][0]["nextTextOffset"] == 20000
+    assert page["items"][0]["media"][0]["name"] == "Result"
+    assert history(target, itemId="a1", textOffset=20000)["items"][0]["text"] == " end"
+    assert history(target, beforePosition=1)["items"][0]["text"] == "Original goal"
+    assert "pass" in history(target, view="activity")["items"][0]["text"]
+    assert all(a["environmentId"] == "east" and a["threadId"] == "a" for n, a in calls if n == "t3_thread_read")
+    assert "x"*20000 not in json.dumps(api("state"))
+    command(type="thread", id=locked["id"], ticket=token, status=409)
+    hold("t3_thread_send")
+    receipt = command(type="message", **ref(target), text="Run the tests")
+    while_blocked(lambda: api())
+    assert history(target, ticket=receipt["ticket"])["delivery"] == "steered"
+    sent = [a for n, a in calls if n == "t3_thread_send"]
+    assert len(sent) == 1 and sent[0]["environmentId"] == "east" and sent[0]["threadId"] == "a"
+    assert sent[0]["message"] == "Run the tests" and sent[0]["clientRequestId"]
+    primary = next(t for t in s["cards"] if t["id"] == "t3:west:a")
+    assert primary["attachments"] and not target["attachments"]
+    attach(target, "wrong-machine.png", b"image", 409)
+    attach(primary, "../../bad.png", b"image", 409)
+    attach(primary, "no.txt", b"file", 409)
+    assert not uploads
+    png = Path("docs/terminal.png").read_bytes()
+    movie = b"\x00\x00\x00\x18ftypmp42" + bytes(range(256))*5000
+    assert attach(primary, "image.png", png)["delivery"] == "attachment sent"
+    assert attach(primary, "recording.mp4", movie)["delivery"] == "attachment sent"
+    assert "upload failed" in attach(primary, "broken.mp4", b"fail")["error"]
+    assert uploads == [png, movie, b"fail"]
+    assert len([n for n, _ in calls if n == "t3_attachment_discard"]) == 1
+    files = [a["attachments"][0] for n, a in calls if n == "t3_thread_send_attachments"]
+    assert [(f["type"], f["mimeType"], f["sizeBytes"]) for f in files] == [
+        ("image", "image/png", len(png)), ("file", "video/mp4", len(movie))]
+    print("Passed byte-for-byte image/video transfers and failed-upload cleanup")
+    print("Passed private history, pagination, long messages, activity, permissions and sending")
+
+
+def orchestrate(title, machine):
+    return command(type="create", title=title, project="Atlas", brief="Run the test suite",
+                   target=f"t3:{machine}:p", orchestrate=True)["id"]
+
+
+def test_orchestrators():
+    for run in runs.values():
+        run["status"] = "completed"
+    west = orchestrate("Prepare tests", "west")
+    other = orchestrate("Run checks", "west")
+    east = orchestrate("East tests", "east")
+    command(type="swarm", enabled=True)
+    def assigned(s):
+        links = {c["id"]: c["linked"] for c in s["cards"] if c["id"] in (west, other, east)}
+        return links if len(links) == 3 and all(links.values()) else None
+    links = wait_for(assigned, timeout=30)
+    assert links[west] == links[other] and links[east] != links[west]
+    launches = [a for n, a in calls if n == "t3_thread_launch" and a["title"].startswith("Project orchestrator")]
+    assert len(launches) == 2 and all("delegate_task" in a["message"] for a in launches)
+    assert {a.get("environmentId") for a in launches} == {None, "east"}
+    messages = [a for n, a in calls if n == "t3_thread_send" and a.get("clientRequestId") == other]
+    assert len(messages) == 1 and other in messages[0]["message"]
+    assert messages[0]["threadId"] == runs[west]["id"] and "environmentId" not in messages[0]
+    command(type="swarm", enabled=False)
+    def labelled(s):
+        return {c["id"] for c in s["cards"] if c["kind"] == "thread" and c["orchestrator"]}
+    wait_for(lambda s: labelled(s) == {links[west], links[east]})
+    print("Passed project orchestrator reuse and separation by T3 environment")
+
+
 def test_board():
     initial = wait_for(lambda s: s)
     assert not initial["hosts"] and initial["swarm"]
@@ -244,6 +377,7 @@ def test_board():
     assert len({c["id"] for c in s["cards"] if c["parent"]}) == 2
     assert "do-not-forward" not in json.dumps(s) and "test-only-access" not in json.dumps(api("state"))
     q = next(t for t in s["cards"] if t["questions"])
+    command(type="message", **ref(q), text="Skip pending request", status=409)
     command(type="answer", **ref(q), decision=True, answers={"format": "unsafe"}, status=409)
     fail_read.set()
     command(type="answer", **ref(q), decision=True, answers={"format": "CSV"})
@@ -253,7 +387,9 @@ def test_board():
     assert all(not h["slots"] for h in stale["hosts"])
     wait_for(lambda data: data["connection"] == "connected" and data["slots"] == 6)
     print("Passed retaining the last board through an MCP error and automatic recovery")
+    test_conversations(api())
     imported = next(t for t in s["cards"] if t["id"] == "abc")
+    assert [m["text"] for m in history(imported)["items"]] == ["Which format?", "Export logs"]
     command(type="reply", **ref(imported), text="OK")
     assert any(name == "task_say" and args["as"] == "operator" for name, args in calls)
     command(type="guide", text="Post every milestone on the board.")
@@ -290,10 +426,14 @@ def test_board():
     s = api()
     assert card(s, "Job 0")["lane"] == "Waiting"
     assert card(s, "Priority")["link"].startswith("https://")
+    history(card(s, "Priority"))
+    assert [a for n, a in calls if n == "t3_thread_read"][-1]["threadId"] == card(s, "Priority")["threadId"]
+    assert history(card(s, "Priority"), view="board")["items"][-1]["text"] == "First"
     assert card(s, "Board only")["lane"] == "Queued"
     assert len([n for n, _ in calls if n == "t3_thread_launch"]) == 8
     command(type="swarm", enabled=False)
     test_agent(local_id)
+    test_orchestrators()
     print("Passed T3 OAuth, discovery, answers, scoped decisions, automatic refill and board MCP")
 
 
@@ -342,6 +482,12 @@ with tempfile.TemporaryDirectory() as temp:
                     s = wait_for(lambda s: s if s["connection"] == "connected" and s["hosts"] else None)
                     assert not s["swarm"] and len(s["notes"]) == 3
                     assert any(t["inbox"] == "Snoozed" for t in s["cards"])
+                    prior = next(c["linked"] for c in s["cards"] if c["title"] == "Prepare tests")
+                    again = orchestrate("After restart", "west")
+                    command(type="swarm", enabled=True)
+                    wait_for(lambda s: any(c["id"] == again and c["linked"] == prior for c in s["cards"]))
+                    command(type="swarm", enabled=False)
+                    s = api()
                     hold("t3_environment_links")
                     thread = next(t for t in s["cards"] if t["kind"] == "thread" and t["reply"])
                     command(type="reply", text="Refresh", **ref(thread))

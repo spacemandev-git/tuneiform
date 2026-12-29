@@ -36,12 +36,28 @@ During initial discovery, **Syncing T3** means the first fleet snapshot is loadi
 
 **Automatic dispatch is on by default. Creating a task in a writable T3 project can start paid work immediately.** Press **w**, then **y** to pause or resume. Pausing keeps existing threads running. Tasks created under **All projects** stay on the local board.
 
-- Choose a T3 project with **p**. Press **n**, enter a title, then enter the brief. The prompt identifies the destination before you submit.
+- Press **n** or click **New task**. Use **p** or **Next project** to choose a project and machine. Check the destination, then continue to the title and brief.
+- **Project orchestrator** is the default for a writable T3 project. The first dispatch creates one persistent thread marked **◆ Project orchestrator**. Later tasks go to the same thread, even after a restart. Each task asks the orchestrator to delegate independent work through T3, verify it and report back on its own board card. Actual delegation depends on the agent and its T3 permissions.
+- Choose **Use direct thread** or press **Space** in the destination step for a dedicated worktree and thread. Choose **Workspace** for a local task. The demo never dispatches.
 - By default, Tuneiform waits five seconds between completed fleet scans and the next poll. When a slot opens, it offers queued work to that project's T3 environment. Urgent work goes first, then the oldest tasks. Projects with the same title on different machines stay distinct.
 - Each launch requests a separate Git worktree through T3. T3 chooses the model and provider and enforces permissions. The queue uses CPU and memory availability without a token budget. [Scheduling details](docs/configuration.md#scheduling) explain how slots are estimated.
 - Completed work goes to **Review**. Failures and uncertain launches go to **Waiting**. Check T3 before requeuing an uncertain launch. Only the operator closes a local task.
 
 To keep dispatch running with both interfaces closed, start `./tuneiform --server` or `.\tuneiform.exe --server` in a separate session first. Both interfaces reuse it. Otherwise closing the interface that started the server also stops polling and dispatch. T3 continues any work it already accepted.
+
+### Work inside a card
+
+![Tuneiform terminal showing a local catch-up summary and thread messages](docs/reader.png)
+
+Click a card on the board or in the inbox. In the terminal you can also select it with the arrows and press **Enter**. Use **Esc** to return to the same view. The thread opens newest first. **Older**, **Newer** and **More text** let you read beyond a single T3 response. **Activity** includes the tool and command details T3 exposes. Opening a child agent's final result can mark it delivered in T3.
+
+**Catch up** builds a short local summary from the goal, recent messages and current status or question. It does not start a model turn. **Reply** sends to the selected thread and can start paid work. For a linked local card, switch to **Task log** to see its brief, updates and board decisions. An unlinked task opens its board history. Read-only cards retain the actions allowed by their source.
+
+### Images and video
+
+In a writable thread on the directly connected T3 server, choose **+ Attach** or press **p**. Paste the file path, confirm it, add an optional caption and send. Images can be PNG, JPEG, GIF or WebP up to 10 MiB. Videos can be MP4, M4V, MOV, WebM or MKV up to 50 MiB. T3 accepts videos as files. Provider support for interpreting them varies.
+
+Use **View image** or **Play video** to inspect media on the current page. Image previews are inline in both interfaces. Local videos open in your system player and web links open in your browser. Tuneiform recognizes media links in messages and attachment metadata when T3 supplies it. Files referenced by local paths must exist on the client. For older files missing from MCP history, or to attach files on a linked machine, use **Open in T3**.
 
 ### Operator inbox
 
@@ -57,9 +73,11 @@ Inspect CPU, RAM, free disk and estimated launch slots across T3 environments. O
 
 ### Native macOS window
 
-![Native Blood window showing Tuneiform's five-column demo board](docs/macos.png)
+![Native Blood window showing fleet charts and the demo board](docs/macos.png)
 
-Open **Tuneiform.app** or drag it to Applications. You can move the terminal executable to a directory on your PATH independently. Both interfaces use the same workspace, inbox and queue.
+Open **Tuneiform.app** or drag it to Applications. Resize the window to change how many cards fit across each stage. The compact layout keeps the board and conversation controls available. You can move the terminal executable to a directory on your PATH independently. Both interfaces use the same workspace, inbox and queue.
+
+![Native Tuneiform window showing a thread, Catch up and the reply composer](docs/mac-thread.png)
 
 ## Keyboard controls
 
@@ -74,8 +92,20 @@ Open **Tuneiform.app** or drag it to Applications. You can move the terminal exe
 | `a` in inbox | Cycle open, snoozed and handled items |
 | `x` · `z` · `r` in inbox | Handle · snooze for an hour · reopen |
 | `g` · `d` · `y` in workspace | Edit launch instructions · record a decision · pause or resume dispatch |
-| `h` · Enter | Cycle 5, 15 and 60 minute histories · expand details |
+| `h` · Enter | Cycle 5, 15 and 60 minute histories · open card or expand details |
 | `c` · `u` · `q` | Connect · disconnect · quit |
+
+Inside a card the keys change.
+
+| Keys | Thread action |
+| --- | --- |
+| `e` or Enter · `c` · `r` | Reply or answer · catch up · refresh |
+| `[` · `]` · `0` · `+` | Older page · newer page · latest · continue long text |
+| Arrows, mouse wheel, Page Up / Down | Scroll the current page |
+| `a` · `l` | Toggle activity · switch between linked thread and task log |
+| `p` · `m` · `<` / `>` | Attach media · view or play · select previous or next file |
+| `x` · `z` · `R` | Handle · snooze · reopen an inbox item |
+| `o` · Esc | Open source · close preview, cancel edit or go back |
 
 ## Keep decisions on the board
 

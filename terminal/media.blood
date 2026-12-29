@@ -1,0 +1,135 @@
+namespace tuneiform
+
+priv const MAX_IMAGE: u64 = 10485760
+priv const MAX_VIDEO: u64 = 52428800
+
+@derive(std.Json)
+priv struct Media { name: str, source: str, mime: str }
+
+priv struct Upload { file: Media, bytes: Vec<u8> }
+
+priv fn file_name(path: str) -> str {
+    let parts = path.split("?")[0].clone().replace("\\", "/").split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn media_type(name: str) -> str {
+    let n = std.text.lower(file_name(name))
+    if n.ends_with(".jpg") || n.ends_with(".jpeg") { "image/jpeg" }
+    else if n.ends_with(".png") { "image/png" }
+    else if n.ends_with(".webp") { "image/webp" }
+    else if n.ends_with(".gif") { "image/gif" }
+    else if n.ends_with(".mp4") || n.ends_with(".m4v") { "video/mp4" }
+    else if n.ends_with(".mov") { "video/quicktime" }
+    else if n.ends_with(".webm") { "video/webm" }
+    else if n.ends_with(".mkv") { "video/x-matroska" }
+    else { "" }
+}
+
+priv fn media_path(path: str) -> bool {
+    if path.contains("\n") || path.contains("\r") || path.contains("\x00") { return false }
+    if path.starts_with("https://") || path.starts_with("http://") { return permitted(path) }
+    if path.starts_with("//") || path.starts_with("\\") || media_type(path).is_empty() || path.contains("?") { return false }
+    path.starts_with("/") || (std.os.target() is .Windows && path.len() > 3 && path.floor_char_boundary(1) == 1 && path[1..path.len()].starts_with(":\\"))
+}
+
+priv fn include_media(mut items: Vec<Media>, path: str, label: str, mime: str) {
+    if items.len() >= 32 { return }
+    let kind = if mime.starts_with("image/") || mime.starts_with("video/") { mime.clone() } else { media_type(path) }
+    if kind.is_empty() || (!path.is_empty() && !media_path(path)) { return }
+    for m in items { if m.source == path && (!path.is_empty() || m.name == label) { return } }
+    let name = if label.is_empty() { file_name(path) } else { label.clone() }
+    items.push(Media { name, source: path.clone(), mime: kind })
+}
+
+// T3 versions differ in whether they include attachment metadata. Also
+// recognize Markdown links to screenshots and recordings in the message.
+priv fn item_media(item: std.json.Value, text: str) -> Vec<Media> {
+    let items: Vec<Media> = []
+    for a in list_field(item, "attachments") {
+        let path = str_field(a, "url")
+        if path.is_empty() { path = str_field(a, "downloadUrl") }
+        include_media(mut items, path, str_field(a, "name"), str_field(a, "mimeType"))
+    }
+    for line in text.split("\n") {
+        let parts = line.split("](")
+        for j in 1..parts.len() {
+            let url = parts[j].split(")")[0].clone()
+            include_media(mut items, url, "", "")
+        }
+        for token in line.split(" ") {
+            if token.starts_with("https://") || token.starts_with("http://") || token.starts_with("/") {
+                include_media(mut items, token, "", "")
+            }
+        }
+    }
+    items
+}
+
+// Only the interface reads a user-selected file. The server accepts bytes,
+// never an instruction to open an arbitrary file on the operator's machine.
+priv fn queue_upload(mut e: Engine, body: [u8], now: u64) -> http.Response needs { std.sys.Random } {
+    let n: u64 = 0
+    while n < body.len() && n < 64000 && body[n] != 10 { n += 1 }
+    if n >= 64000 || n + 1 >= body.len() { return error_reply("Missing attachment data.") }
+    let .Ok(cmd) = try std.json.Value.parse_bytes(body[0..n]) else { return error_reply("Invalid attachment metadata.") }
+    let file = str_field(cmd, "fileName")
+    let mime = media_type(file)
+    let bytes = body[n + 1..body.len()]
+    let limit = if mime.starts_with("image/") { MAX_IMAGE } else { MAX_VIDEO }
+    if file != file_name(file) || file.len() > 255 || mime.is_empty() || bytes.len() > limit {
+        return error_reply("Select an image up to 10 MiB or a video up to 50 MiB.")
+    }
+    let id = str_field(cmd, "id")
+    let .Some(t) = card_by_id(e.data, id) else { return error_reply("Unknown thread.") }
+    if t.kind != "thread" || !t.reply || t.version != str_field(cmd, "version") || !t.questions.is_empty() {
+        return error_reply("Thread changed or read-only. Reopen it before sending.")
+    }
+    if e.demo { return json_reply(200, "{\"delivery\":\"demo\"}") }
+    if t.machine != e.t3.primary || !e.t3.tools.contains("t3_attachment_prepare_upload") ||
+        !e.t3.tools.contains("t3_thread_send_attachments") || e.data.connection != "connected" {
+        return error_reply("Attachments require a direct connection to the thread’s T3 server.")
+    }
+    let text = str_field(cmd, "text").trim()
+    if text.len() > 8000 { return error_reply("Message too long.") }
+    for job in e.conversations {
+        if job.upload.is_some() { return error_reply("Another upload is queued.") }
+    }
+    let ticket = random_key()
+    if ticket.is_empty() { return error_reply("Cannot prepare upload.") }
+    let data = std.bytes.Bytes.with_capacity(bytes.len())
+    data.push_bytes(bytes)
+    let upload = Upload { file: Media { name: file, mime, source: "" }, bytes: data.into_vec() }
+    let args = "\"threadId\":${quote(t.threadId)},\"clientRequestId\":${quote(ticket)}"
+    if !text.is_empty() { args.push(",\"message\":${quote(text)}") }
+    e.conversations.push(ConversationJob { generation: e.generation, ticket: ticket.clone(), id,
+        expires: now + 180000, tool: "t3_thread_send_attachments", args, upload: .Some(move upload) })
+    json_reply(200, "{\"ticket\":${quote(ticket)}}")
+}
+
+priv fn send_media(mut s: Session, fields: str, move file: Upload) -> Transcript needs { http.Client } {
+    let kind = if file.file.mime.starts_with("image/") { "image" } else { "file" }
+    let meta = "\"type\":\"$kind\",\"name\":${quote(file.file.name)},\"mimeType\":${quote(file.file.mime)},\"sizeBytes\":${file.bytes.len()}"
+    let prep = call_tool(mut s, "t3_attachment_prepare_upload", "{\"upload\":{$meta}}")
+    let id = str_field(prep, "attachmentId")
+    let url = str_field(prep, "uploadUrl")
+    let root = url_root(s.login.endpoint)
+    if url.is_empty() { url = "$root${str_field(prep, "relativeUrl")}" }
+    let valid = !id.is_empty() && permitted(url) && url_root(url) == root && url.starts_with("$root/api/attachments/upload/")
+    let ok = false
+    if valid {
+        let payload = std.mem.take(mut file.bytes)
+        let result = try http.Client.post(url, .Bytes { data: move payload }, http.RequestOptions {
+            timeout: .Some(http.ClientTimeout { total_ms: 90000 }), headers: [("Content-Type", file.file.mime.clone())]
+        })
+        if result is .Ok(response) { ok = response.is_ok() }
+    }
+    if !ok {
+        if !id.is_empty() { let _ = call_tool(mut s, "t3_attachment_discard", "{\"attachmentId\":${quote(id)}}") }
+        return Transcript { error: "T3 upload failed. Check the file and MCP server." }
+    }
+    let args = "{$fields,\"attachments\":[{\"id\":${quote(id)},$meta}]}"
+    let result = call_tool(mut s, "t3_thread_send_attachments", args)
+    if result.is_null() { return Transcript { error: "Attachment delivery unconfirmed. Check T3 before retrying." } }
+    Transcript { delivery: "attachment sent" }
+}

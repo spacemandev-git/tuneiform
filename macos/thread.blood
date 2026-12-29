@@ -1,0 +1,179 @@
+namespace tuneiform
+
+priv fn logo(mut v: ui.View<Event>) {
+    let colors: Vec<u32> = [0x4392ff, 0x69baff, 0x7ce1d0]
+    v.row("logo", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 30.0 }, gap: 3.0, align: .End }) { mut v =>
+        v.on_click(.Key { code: 'b' })
+        for i in 0..3 {
+            let style = v.style(ui.Style { bg: rgb(colors[i]), radius: 2.5 })
+            v.rect("bar-$i", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 11.0 + i.to_f32() * 9.0 }, style })
+        }
+    }
+}
+
+priv fn message_panel(mut v: ui.View<Event>, m: Message, i: u64, cols: u64) {
+    let mine = m.author == "You" || m.author == "operator"
+    let by = strong(mut v, if mine { 0x7ebcff } else { 0x74dbbb }, 13.0)
+    let body = type_style(mut v, 0xe2ebf7, 15.0)
+    let dim = type_style(mut v, 0x95a9c4, 12.0)
+    let style = v.style(ui.Style { bg: if mine { rgb(0x172c47) } else { rgb(0x18212f) },
+        pad: ui.Insets.all(16.0), radius: 12.0 })
+    v.col("post-$i", ui.Box { gap: 8.0, style }) { mut v =>
+        v.row("by", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            v.text("author", m.author, by)
+            if !m.time.is_empty() { v.text("time", m.time.replace("T", " ").replace("Z", " UTC"), dim) }
+        }
+        v.col("content", ui.Box { gap: 3.0 }) { mut v =>
+            lines_of(mut v, m.text, cols, m.text.len(), body)
+        }
+        if m.nextTextOffset.is_some() { v.text("long", "More text available above", dim) }
+    }
+}
+
+priv fn summary_panel(mut v: ui.View<Event>, t: Card, r: Reader, cols: u64) {
+    let heading = strong(mut v, 0xc3abff, 13.0)
+    let title = strong(mut v, 0xe9defe, 16.0)
+    let body = type_style(mut v, 0xe0dff3, 14.0)
+    let style = v.style(ui.Style { bg: rgb(0x231f37), border: rgb(0x43385e), border_w: 1.0,
+        pad: ui.Insets.all(16.0), radius: 12.0 })
+    v.col("summary", ui.Box { style, gap: 12.0 }) { mut v =>
+        v.text("title", "Catch up    ·    Local summary", title)
+        let notes = briefing(t, r)
+        for i in 0..notes.len() {
+            let note = notes[i]
+            v.col("note-$i", ui.Box { gap: 4.0 }) { mut v =>
+                v.text("by", note.author, heading)
+                lines_of(mut v, note.text, cols, note.text.len(), body)
+            }
+        }
+    }
+}
+
+priv fn thread_actions(mut v: ui.View<Event>, t: Card, s: Desktop) {
+    let r = s.view.reader
+    let dim = type_style(mut v, 0x99acc6, 13.0)
+    v.row("navigation", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+        control(mut v, "back", if s.view.page == .Inbox { "‹  Inbox" } else { "‹  Board" }, terminal.KEY_ESCAPE, false)
+        v.text_box("project", "  ${t.group}   /   ${t.lane}     ${t.host}    ${t.agent}", .Fill, .Hug, dim)
+        if !t.inbox.is_empty() {
+            if t.inbox == "Open" {
+                control(mut v, "handle", "Handle", 'x', false)
+                control(mut v, "snooze", "Snooze", 'z', false)
+            } else { control(mut v, "reopen", "Reopen", 'R', false) }
+        }
+        if t.dispatch { control(mut v, "dispatch", "Launch", 't', false) }
+        if t.kind == "local" { control(mut v, "stage", "Stage", 'v', false) }
+        if !t.link.is_empty() { control(mut v, "source", if t.kind == "external" { "Source ↗" } else { "Open in T3 ↗" }, 'o', false) }
+    }
+    let title = strong(mut v, 0xf2f6ff, 21.0)
+    v.text_box("subject", t.title, .Fill, .Hug, title)
+    v.row("tools", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        control(mut v, "summary", "Catch up", 'c', r.summary)
+        if r.view != "board" { control(mut v, "activity", if r.view == "activity" { "Messages" } else { "Activity" }, 'a', r.view == "activity") }
+        if !t.linked.is_empty() { control(mut v, "log", if r.view == "board" { "Thread" } else { "Task log" }, 'l', false) }
+        control(mut v, "refresh", "Refresh", 'r', false)
+        if has_continuation(r) { control(mut v, "more", "More text", '+', false) }
+        v.spacer("gap", .Fill, .Hug)
+        if !r.positions.is_empty() {
+            control(mut v, "latest", "Latest", '0', false)
+            control(mut v, "newer", "Newer", ']', false)
+        } else if v.width() > 850.0 {
+            let label = if r.view == "board" { "Task log" } else if r.view == "activity" { "Activity" } else { "Messages" }
+            v.text("order", "$label    ·    newest first", dim)
+        }
+        if r.page.earlierPosition.is_some() { control(mut v, "older", "Older", '[', false) }
+    }
+}
+
+priv fn composer(mut v: ui.View<Event>, s: Desktop) {
+    let edit = s.view.editing
+    let style = type_style(mut v, 0xaec1db, 13.0)
+    let .Some(target) = recipient(s.data, s.view.reader) else {
+        v.text("gone", "This thread is unavailable. Check the source or task log.", style)
+        return
+    }
+    if edit != .None && edit != .Message && edit != .Reply {
+        inspector(mut v, s)
+        return
+    }
+    if !target.questions.is_empty() {
+        v.row("decision", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text_box("ask", target.detail, .Fill, .Hug, style)
+            control(mut v, "answer", "Answer & record", 'e', true)
+        }
+    } else if target.reply {
+        let attached = !s.view.attachment.is_empty()
+        let hint = if attached { prompt(s.data, s.view) }
+            else if s.data.demo { "Demo · replies stay in memory" }
+            else if target.kind == "thread" && !target.attachments { "Message T3 · may start paid work · use Open in T3 for attachments" }
+            else if target.kind == "thread" { "Message T3 · sending may start paid work" }
+            else if target.kind == "external" { "Post to the external board" }
+            else if target.reason == "Question" { "Record decision on the board" }
+            else { "Post to the task log" }
+        v.text("destination", hint, style)
+        v.row("composer", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+            if edit == .None && target.attachments { control(mut v, "attach", "+ Attach", 'p', false) }
+            v.field("message", if attached { "Optional caption" } else { "Write a reply…" }, s.view.draft,
+                ui.FieldSpec {}, { move text => Event.Text { value: move text } })
+            if edit != .None { control(mut v, "cancel", "Cancel", terminal.KEY_ESCAPE, false) }
+            control(mut v, "send", if sending(s.view.reader) { "Sending…" } else { "Send  ↑" }, terminal.KEY_ENTER, true)
+        }
+        v.key(.Enter, ui.Mods {}, .Key { code: terminal.KEY_ENTER })
+    } else { v.text("readonly", "Read-only here. Use the source to continue.", style) }
+    v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
+}
+
+priv fn thread_view(mut v: ui.View<Event>, s: Desktop, width: f32) {
+    let r = s.view.reader
+    let dim = type_style(mut v, 0xa7bad4, 14.0)
+    let .Some(t) = card_by_id(s.data, r.id) else {
+        control(mut v, "back", "‹  Back", terminal.KEY_ESCAPE, false)
+        v.text("gone", "This card has left the board.", dim)
+        v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
+        return
+    }
+    let target = recipient(s.data, r) ?? t.clone()
+    thread_actions(mut v, t, s)
+    let media = available_media(r)
+    if !media.is_empty() {
+        let index = r.mediaIndex % media.len()
+        let m = media[index]
+        v.row("media", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if media.len() > 1 {
+                control(mut v, "prev", "‹", '<', false)
+                control(mut v, "next", "›", '>', false)
+            }
+            v.text_box("file", "${index + 1}/${media.len()}    ${m.name}    ${m.source}", .Fill, .Hug, dim)
+            let label = if m.mime.starts_with("video/") { "Play video" } else if s.image.is_some() { "Close image" } else { "View image" }
+            control(mut v, "open", label, 'm', true)
+        }
+    }
+    let cols = ((width - 110.0) / 8.5).to_u64()
+    v.scroll("history-${r.id}-${r.view}-${r.positions.len()}-${r.summary}", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        if s.image is .Some(id) && s.view.preview is .Some(img) {
+            let w = std.num.min(img.w.to_f32(), width - 65.0)
+            v.image("preview", ui.Size { w, h: w * img.h.to_f32() / img.w.to_f32() }, id)
+        }
+        if r.summary { summary_panel(mut v, target, r, cols) }
+        for i in 0..r.page.items.len() { message_panel(mut v, r.page.items[i], i, cols) }
+        if r.page.items.is_empty() { v.text("empty", if r.query.is_some() { "Loading history…" } else { "No messages yet." }, dim) }
+    }
+    let notice = type_style(mut v, 0xf6c27c, 13.0)
+    if !r.error.is_empty() { v.text("error", r.error, notice) }
+    else if !s.view.message.is_empty() { v.text("notice", s.view.message, dim) }
+    composer(mut v, s)
+}
+
+test "both native card collections open the clicked identity without clearing the filter" {
+    let s = Desktop { data: demo_snapshot(2_000_000_000) }
+    s.view.project = "Orbit"
+    s.view.page = .Inbox
+    let id = s.data.cards[visible(s.data, s.view)[0]].id.clone()
+    pick(mut s, 0)
+    assert s.view.reader.id == id && s.view.project == "Orbit"
+    s.view.reader = Reader {}
+    s.view.page = .Board
+    let rows = visible(s.data, s.view)
+    pick(mut s, rows.len() - 1)
+    assert s.view.reader.id == s.data.cards[rows[rows.len() - 1]].id
+}

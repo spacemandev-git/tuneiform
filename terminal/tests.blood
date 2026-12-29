@@ -110,7 +110,7 @@ test "responses preserve multiple selections" {
 }
 
 test "a missed poll retains the board and a queued write is sent exactly once" {
-    let requests = std.sync.Channel.new<str>(1)
+    let requests = std.sync.Channel.new<Fetch>(1)
     defer std.sync.Channel.release(move requests)
     let replies = std.sync.Channel.new<Received>(1)
     defer std.sync.Channel.release(move replies)
@@ -119,14 +119,14 @@ test "a missed poll retains the board and a queued write is sent exactly once" {
     let data = sample_board()
     let v = View {}
     assert !poll_board(link, mut poll, mut data, mut v, 0)
-    assert requests.try_recv() is .Ok(first) && first.is_empty()
+    assert requests.try_recv() is .Ok(first) && first.body.is_empty()
     v.request = "edit"
     assert !poll_board(link, mut poll, mut data, mut v, 1)
     assert requests.try_recv().is_err()
     assert replies.try_send(Received { board: .None, message: .None }).is_ok()
     assert poll_board(link, mut poll, mut data, mut v, 2)
     assert data.cards.len() == 4 && poll.misses == 1
-    assert requests.try_recv() is .Ok(sent) && sent == "edit"
+    assert requests.try_recv() is .Ok(sent) && sent.body == "edit"
     assert replies.try_send(Received { board: .Some(Snapshot {}), message: .Some("Saved") }).is_ok()
     assert poll_board(link, mut poll, mut data, mut v, 3)
     assert poll.misses == 0 && data.cards.is_empty()
@@ -175,4 +175,68 @@ test "dispatch requires a current, writable and healthy T3 environment" {
     e.data.hosts[0].pressure = ""
     e.ledger.enabled = false
     assert candidate(e, 2000).is_none()
+}
+
+test "the thread reader follows a card through sorting and walks back through long messages" {
+    let s = sample_board()
+    let v = View {}
+    s.cards[1].reply = true
+    s.cards[1].threadId = "T"
+    open_card(mut v, s.cards[1])
+    accept_page(mut v, Transcript {
+        items: [Message { author: "Agent", text: "First", itemId: "P", nextTextOffset: .Some(5) }],
+        earlierPosition: .Some(0)
+    }, 1)
+    read_more(mut v)
+    assert v.reader.query is .Some(q) && q.textOffset == 5 && q.itemId == "P"
+    accept_page(mut v, Transcript { items: [Message { author: "Agent", itemId: "P", text: " part" }] }, 2)
+    assert v.reader.page.items[0].text == "First part"
+    assert !has_continuation(v.reader)
+    s.cards[1].lane = "Done"
+    start_reply(mut v, s)
+    v.draft = "Hello"
+    submit(mut v, s)
+    assert v.reader.query is .Some(next) && next.id == "B" && next.type == "message"
+    accept_page(mut v, Transcript { error: "Offline" }, 3)
+    assert v.draft == "Hello" && !sending(v.reader)
+    finish_edit(mut v)
+    assert !briefing(s.cards[1], v.reader).is_empty()
+}
+
+test "new project work defaults to its orchestrator and board-only tasks stay local" {
+    let s = sample_board()
+    s.projects[0].target = true
+    let v = View { project: "one", editing: .Title, revision: "one", draft: "Schedule" }
+    submit(mut v, s)
+    v.draft = "Run the checks"
+    submit(mut v, s)
+    assert v.request.contains("\"orchestrate\":true") && v.request.contains("\"target\":\"one\"")
+    let w = View { editing: .Brief, title: "Standalone", draft: "Local" }
+    submit(mut w, s)
+    assert !w.request.contains("\"target\"") && w.request.contains("\"orchestrate\":false")
+}
+
+test "thread media recognizes images and videos and refuses executable and non-web links" {
+    let media = item_media(.Null, "![chart](/tmp/chart.png) [clip](https://demo.example/clip.mp4) [bad](file:///tmp/bad.jpg) /tmp/no.sh")
+    assert media.len() == 2
+    assert media[0].mime == "image/png" && media[1].mime == "video/mp4"
+    assert !media_path("javascript:bad.png")
+    assert !media_path("//remote/share.png")
+}
+
+test "clickable stages cover the selected card after wrapping and at the last lane" {
+    let s = demo_snapshot(2_000_000_000)
+    let sizes: Vec<u64> = [40, 64, 100, 170]
+    for width in sizes {
+        let grid = terminal.new_grid(width, 24)
+        let v = View {}
+        let rows = visible(s, v)
+        let hits: Vec<Hit> = []
+        for i in 0..rows.len() {
+            v.cursor = i
+            render(mut grid, s, mut v, rows, "", false, mut hits)
+            let found = for hit in hits { if hit.code == 0 && hit.index == i { break true } } else { false }
+            assert found
+        }
+    }
 }

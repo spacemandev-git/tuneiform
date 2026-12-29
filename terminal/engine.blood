@@ -22,7 +22,8 @@ priv struct Engine {
     demo: bool, port: u16, data: Snapshot = Snapshot {}, next: u64 = 0, home: str = "",
     ledger: Ledger = Ledger {}, t3: Session = Session {}, settled: bool = false,
     interval: u64 = 5000, sent: Vec<str> = [], board_url: str = "", operator: str = "",
-    external: Vec<Card> = [], board_next: u64 = 0, generation: u64 = 0
+    external: Vec<Card> = [], board_next: u64 = 0, generation: u64 = 0,
+    conversations: Vec<ConversationJob> = []
 }
 
 priv layer Backend(store: view std.sync.Mutex<Engine>): http.App
@@ -34,6 +35,7 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
         b.add(.Get, "/api/v1/events", 4)?
         b.add(.Post, "/api/v1/command", 5)?
         b.add(.Get, "/oauth/callback", 6)?
+        b.add(.Post, "/api/v1/attachment", 7)?
     }
     fn handle(mut req: http.Request) -> http.Response {
         store.with { mut state => route(mut state, req) }
@@ -50,6 +52,11 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
         return json_reply(403, "{}")
     }
     if id == 6 { return authorize(mut e, std.text.from_utf8_slice(req.query()) ?? "") }
+    if id == 7 {
+        if origin.is_empty() || (req.header("content-type") ?? "") != "application/octet-stream" ||
+            (req.header("x-tuneiform") ?? "") != "1" { return json_reply(403, "{}") }
+        return queue_upload(mut e, req.body_bytes(), clock_ms())
+    }
     if id == 5 {
         if origin.is_empty() || (req.header("content-type") ?? "") != "application/json" ||
             (req.header("x-tuneiform") ?? "") != "1" || req.body_bytes().len() > 64000 { return json_reply(403, "{}") }
@@ -118,13 +125,15 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
     defer { let _ = store.into_inner() }
     scope {
         let worker = fork { background(store) }
+        let reader = fork { conversations(store) }
         let result: Option<()> = provide { Backend(store) } {
-            try http.serve_on(listener, http.ServeOptions { tick_ms: .Some(100) }, { _now =>
+            try http.serve_on(listener, http.ServeOptions { config: http.Config { max_body: MAX_VIDEO + 64000 }, tick_ms: .Some(100) }, { _now =>
                 // Signal zero only checks existence. Explicit --server runs have no owner.
                 if owner != 0 && (try std.sys.Process.kill(owner, 0)).is_err() { return http.TickAction.Stop }
                 http.TickAction.Continue
             })
         }
+        std.tasks.Task.cancel(move reader)
         std.tasks.Task.cancel(move worker)
         if result.is_none() {
             std.sys.Stdio.eprintln("Tuneiform server stopped unexpectedly on port $port.")

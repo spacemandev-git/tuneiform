@@ -68,10 +68,20 @@ if (item) {
 ```
 
 - `guide` replaces the shared instructions. `decision` appends a workspace or project decision.
-- `create` accepts `project`, `title`, `brief`, `urgent` and optional `target`. Supplying the `name` of an `overview.projects` entry with `target: true` queues paid T3 work. Omit `target` for a board-only task.
+- `create` accepts `project`, `title`, `brief`, `urgent` and optional `target`. Supplying the `name` of an `overview.projects` entry with `target: true` queues paid T3 work. Add `"orchestrate": true` to reuse the project's orchestrator, the default choice in both interfaces. Omitting the flag preserves direct dispatch for existing API clients. Omit `target` for a board-only task. A T3 thread card with `orchestrator: true` is a project orchestrator. Local tasks routed through it have `orchestrated: true`.
 - `{ "type": "swarm", "enabled": false }` persists a pause. Set `enabled` to true to resume. The overview exposes `swarm`, `queued`, total `slots` and `hosts[].slots`. The scheduler uses only writable T3 projects. A manual `dispatch` overrides automatic scheduling and can incur charges.
 - `update` changes a local task and records the update. `reply` writes to the selected source. A local reply can explicitly notify its linked T3 thread.
 - `answer` responds to a supported pending T3 question. `report` requests recent assistant text. Reading a child result can mark it delivered in T3. Fetch a report only on user action.
 - `mark` handles, snoozes for an hour or reopens an inbox item. It does not resolve the underlying T3 request.
 
 Refresh before handling a 409 conflict. For a timeout or server error, inspect the source before retrying a launch, answer or message. The operation may have completed. Use the terminal or Mac window for OAuth and never copy connection credentials into a frontend.
+
+### Conversation requests
+
+Send `{"type":"thread","id":"<card ID>","view":"messages"}` to the command endpoint on explicit selection. Use `activity` for the wider T3 timeline, or `board` to see a linked task’s own log. A response can be a page or a pending ticket. For a nonempty ticket, poll with `{"type":"thread","id":"<same card ID>","ticket":"<ticket>"}` until the ticket is empty. Check `error` before consuming results. Tickets are ephemeral and tied to the connection and card. The overview never contains the fetched T3 transcript.
+
+Pages contain `items` with author, text, time, optional media references and an item ID. Pass `earlierPosition` as `beforePosition` to fetch the next older page. For a truncated item, request its `itemId` and set `textOffset` to its `nextTextOffset`. Reading a child result can mark it delivered.
+
+To message a writable T3 thread use `type: "message"`, its current thread card `id`, `version` and `text`. Resolve a local card’s `linked` ID first. This may start paid work. Poll the returned ticket for `delivery`. Never repeat the original send to poll for its result.
+
+For a thread with `reply` and `attachments` enabled, POST to `/api/v1/attachment` with the same origin and Tuneiform headers and `Content-Type: application/octet-stream`. Send one UTF-8 JSON line with `id`, `version`, `fileName` and optional `text`, then LF and the unmodified file bytes. Use a basename without directories. Poll the receipt through the command endpoint. Only the client reads the selected file.

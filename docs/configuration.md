@@ -20,7 +20,9 @@ Fleet scans run one at a time in the background. The default five-second interva
 
 Only unblocked, open, local tasks with an explicit T3 target can run. A task stays with its selected project and environment. Automatic dispatch starts enabled. Pause it with **w** then **y**. An in-flight launch can still finish. Manual dispatch can still launch an eligible task while paused. Launches can incur provider charges.
 
-Tuneiform reserves each task in SQLite before asking `t3_thread_launch` for a worktree with the task ID as its client request ID. Use Git projects that support T3 worktrees. A launch error sends the task to Waiting for operator inspection. After checking T3, use **v** to change an unlinked task back to `open` if appropriate. Tasks are never relaunched merely because their thread finished.
+Tuneiform reserves each task in SQLite before dispatch. The first orchestrated task for each T3 project and environment uses `t3_thread_launch` with an isolated worktree. The launch receipt stays on the first board task. Subsequent tasks use `t3_thread_send` in automatic mode with their own task IDs as client request IDs. T3 can start, steer or queue the turn. Tuneiform includes instructions to delegate through T3 and report each task separately. Configure the board tools below so agents can update tasks independently, including when several share a thread. Automatic review reconciliation requires a matching run ID on shared threads.
+
+Direct tasks each request a new worktree. Use Git projects that support T3 worktrees. An unconfirmed launch sends the task to Waiting for operator inspection. Further work for a project waits if its first orchestrator launch is unresolved. After checking T3, use **v** to change an unlinked task back to `open` if appropriate. Tasks are never relaunched merely because their thread finished.
 
 ## Agent access
 
@@ -52,7 +54,7 @@ Use only trusted MCP endpoints. Blood 0.0.26 is pre-alpha, including its native 
 
 - `connection.json` contains the selected endpoint, OAuth client registration and tokens. Treat it as a credential. Keep the data directory private. New data directories use mode 0700 on Unix. Changing the callback port can require a fresh sign-in.
 - `board.sqlite` stores local tasks, their updates, decisions, instructions and inbox marks. The directory is private by default on Unix. The database contains plaintext. Keep it out of source control and back it up with the service stopped.
-- Discovery results and up to one hour of telemetry live in server memory. Individual agent reports are fetched on demand. A decision or handoff you choose to save can include information from a thread.
+- Discovery results and up to one hour of telemetry live in server memory. Thread pages and file transfers use a separate worker. Pages expire after 90 seconds and are invalidated when the T3 connection changes. The client remembers files sent while the card is open. Media previews require an explicit action. A decision or handoff you choose to save can include information from a thread.
 - Programs on this computer can start T3 work. Keep the loopback server on a trusted host. Origin checks protect browser writes. They do not authenticate local programs. Run isolated demo mode to explore without loading your connections.
 
 ## Optional external taskboard

@@ -1,0 +1,102 @@
+namespace tuneiform
+
+priv fn lane_color(lane: str) -> u32 {
+    if lane == "Waiting" { 0xffbb72 } else if lane == "Review" { 0xc2a4ff }
+    else if lane == "Running" { 0x6ab4ff } else if lane == "Done" { 0x70ddba } else { 0xa6b8d2 }
+}
+
+priv fn usage_chart(mut v: ui.View<Event>, host: Node, width: u64, minutes: u64) {
+    let busy = v.style(ui.Style { bg: rgb(0x5caaff), radius: 1.0 })
+    let high = v.style(ui.Style { bg: rgb(0xffb96c), radius: 1.0 })
+    let empty = v.style(ui.Style { bg: rgb(0x354153), radius: 1.0 })
+    let levels = Vec.filled<i64>(width, -1)
+    let n = minutes * 4
+    for sample in host.history {
+        if sample.len() < 2 || sample[0] < 0 || sample[0].to_u64() >= n { continue }
+        let x = width - 1 - sample[0].to_u64() * width / n
+        levels[x] = std.num.max(levels[x], sample[1])
+    }
+    v.row("chart", ui.Box { h: .Fixed { pt: 28.0 }, align: .End, gap: 2.0 }) { mut v =>
+        for j in 0..width {
+            let value = levels[j]
+            let style = if value < 0 { empty } else if value > 84 { high } else { busy }
+            let height = if value < 0 { 2.0 } else { 3.0 + std.num.min(100, value).to_f32() * 0.25 }
+            v.rect("sample-$j", ui.Box { h: .Fixed { pt: height }, style })
+        }
+    }
+}
+
+priv fn overview_strip(mut v: ui.View<Event>, s: Desktop, width: f32) {
+    let label = strong(mut v, 0xebf2ff, 14.0)
+    let dim = type_style(mut v, 0xa1b3ca, 12.0)
+    let live = strong(mut v, 0x68d6b0, 12.0)
+    let failed = strong(mut v, 0xffb774, 12.0)
+    let style = v.style(ui.Style { bg: rgb(0x111a27), hover_bg: rgb(0x1a293d), radius: 9.0, pad: ui.Insets.all(12.0) })
+    let limit = std.num.min(s.data.hosts.len(), (width / 258.0).to_u64())
+    v.row("compute", ui.Box { gap: 10.0 }) { mut v =>
+        for i in 0..limit {
+            let h = s.data.hosts[i]
+            v.col(h.id, ui.Box { gap: 5.0, style }) { mut v =>
+                v.on_click(.Key { code: 'f' })
+                v.row("name", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                    v.text_box("host", h.name, .Fill, .Hug, label)
+                    if h.status == "live" { v.text("slots", "●   ${h.slots} slots", live) }
+                    else { v.text("status", h.status, failed) }
+                }
+                usage_chart(mut v, h, 42, s.view.minutes)
+                v.text("stats", "CPU ${usage(h.cpu)}       RAM ${usage(h.memory)}       ${h.cores} cores", dim)
+            }
+        }
+    }
+}
+
+priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, width: f32) {
+    let title = strong(mut v, 0xf0f4fb, 15.0)
+    let dim = type_style(mut v, 0xa3b2c7, 12.0)
+    let alert = strong(mut v, 0xffb96b, 12.0)
+    let rule = v.style(ui.Style { bg: rgb(0x273349) })
+    let across = std.num.max(1, (width / 265.0).to_u64())
+    let chars = ((width / across.to_f32() - 58.0) / 8.2).to_u64()
+    let first: u64 = 0
+    v.scroll("board", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        for name in lanes() {
+            let start = first
+            while first < rows.len() && s.data.cards[rows[first]].lane == name { first += 1 }
+            if start == first { continue }
+            let accent = strong(mut v, lane_color(name), 14.0)
+            let project = strong(mut v, lane_color(name), 12.0)
+            v.row("lane-$name", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.text("name", "●   $name", accent)
+                v.text("count", "${first - start}", dim)
+                v.rect("line", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
+            }
+            for line in 0..((first - start + across - 1) / across) {
+                v.row("$name-$line", ui.Box { gap: 10.0 }) { mut v =>
+                    for col in 0..across {
+                        let i = start + line * across + col
+                        if i >= first { v.spacer("space-$col", .Fill, .Hug); continue }
+                        let c = s.data.cards[rows[i]]
+                        let style = tile_style(mut v, s.view.cursor == i)
+                        v.col(c.id, ui.Box { style, gap: 5.0, h: .Fixed { pt: 111.0 } }) { mut v =>
+                            v.on_click(.Pick { index: i })
+                            v.row("info", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+                                if c.urgent { v.text("priority", "▲", alert) }
+                                if c.kind == "thread" && c.orchestrator { v.text("lead", "◆", project) }
+                                v.text_box("group", c.group, .Fill, .Hug, project)
+                                if !c.reason.is_empty() && c.reason != c.lane { v.text("reason", c.reason, project) }
+                                v.text("age", age(c.age), dim)
+                            }
+                            v.col("subject", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+                                lines_of(mut v, c.title, chars, 2, title)
+                            }
+                            let actor = if c.agent.is_empty() { "Unassigned" } else { c.agent.clone() }
+                            let host = if c.host.is_empty() { "" } else { "    ·    ${c.host}" }
+                            let sub = if c.parent.is_empty() { "" } else { "↳   " }
+                            v.text_box("worker", "$sub$actor$host", .Fill, .Hug, dim)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

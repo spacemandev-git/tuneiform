@@ -136,6 +136,30 @@ def smoke(demo, interrupt=False, stall=False):
                 assert b"Waiting" in frame and b"Running" in frame
                 first = next(t["id"] for t in model["cards"] if t["inbox"] == "Open")
 
+                # Click the first card (SGR mouse coordinates are one-based).
+                send("\x1b[<0;6;11M\x1b[<0;6;11m")
+                expect(b"Esc Back")
+                send("\x1b")
+                expect(b"q quit")
+                send("ij\r")
+                expect(b"Both policies passed")
+                send("c")
+                expect(b"Local summary")
+                send("eKeep summaries for 90 days\r")
+                expect(b"Saved in demo only")
+                send("p" + str(Path("docs/terminal.png").resolve()) + "\r")
+                expect(b"optional caption")
+                send("Screen capture\r")
+                expect(b"Saved in demo only")
+                send("m")
+                expect(b"Image preview", timeout=12)
+                send("\x1b")
+                expect(b"newest first")
+                send("\x1b")
+                expect(b"Open inbox")
+                send("b")
+                expect(b"All projects")
+
                 def current_mark():
                     return next(t["inbox"] for t in snapshot()["cards"] if t["id"] == first)
 

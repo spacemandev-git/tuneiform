@@ -64,12 +64,19 @@ def verify(directory):
         raise RuntimeError("Unexpected executable version")
     subprocess.run([binary, "--check"], cwd=directory, env=env, check=True, timeout=45)
     if SYSTEM == "macos":
-        capture = directory.parent / "demo.png"
         exe = directory / "Tuneiform.app/Contents/MacOS/Tuneiform"
-        subprocess.run([exe, "--demo"], env=dict(env, TUNEIFORM_DEMO_SCREENSHOT=str(capture)),
-                       cwd=directory, timeout=45, check=True)
-        if capture.stat().st_size < 10000:
-            raise RuntimeError("Native window did not render")
+        sizes = []
+        for screen, card, compact in [("board", "", "0"), ("narrow", "", "1"),
+                                      ("thread", "t3:studio:run-0-1", "0")]:
+            capture = directory.parent / (screen + ".png")
+            demo = dict(env, TUNEIFORM_DEMO_SCREENSHOT=str(capture), TUNEIFORM_DEMO_COMPACT=compact,
+                        TUNEIFORM_DEMO_CARD=card)
+            subprocess.run([exe, "--demo"], env=demo, cwd=directory, timeout=45, check=True)
+            if capture.stat().st_size < 10000:
+                raise RuntimeError(f"Native window did not render {screen}")
+            sizes.append(int.from_bytes(capture.read_bytes()[16:20], "big"))
+        if sizes[0] <= sizes[1] or sizes[0] != sizes[2]:
+            raise RuntimeError("Native window did not change width")
 
 
 def package():

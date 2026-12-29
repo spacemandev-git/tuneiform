@@ -1,13 +1,15 @@
 namespace tuneiform
 
-priv fn ink() -> terminal.Color { terminal.rgb(222, 230, 239) }
-priv fn muted() -> terminal.Color { terminal.rgb(150, 163, 181) }
-priv fn mint() -> terminal.Color { terminal.rgb(113, 227, 174) }
+priv fn ink() -> terminal.Color { terminal.rgb(230, 237, 247) }
+priv fn muted() -> terminal.Color { terminal.rgb(149, 164, 186) }
+priv fn mint() -> terminal.Color { terminal.rgb(100, 215, 185) }
 priv fn amber() -> terminal.Color { terminal.rgb(250, 191, 105) }
 priv fn lilac() -> terminal.Color { terminal.rgb(188, 163, 249) }
-priv fn blue() -> terminal.Color { terminal.rgb(123, 185, 247) }
-priv fn panel() -> terminal.Color { terminal.rgb(26, 34, 45) }
-priv fn focus() -> terminal.Color { terminal.rgb(26, 64, 58) }
+priv fn blue() -> terminal.Color { terminal.rgb(97, 178, 255) }
+priv fn panel() -> terminal.Color { terminal.rgb(24, 32, 45) }
+priv fn focus() -> terminal.Color { terminal.rgb(29, 55, 84) }
+priv fn border() -> terminal.Color { terminal.rgb(59, 78, 102) }
+priv fn canvas() -> terminal.Color { terminal.rgb(14, 19, 28) }
 
 priv fn tone(lane: str) -> terminal.Color {
     if lane == "Waiting" { amber() } else if lane == "Running" { blue() }
@@ -18,9 +20,10 @@ priv fn shade(mut g: terminal.Grid, x: u64, y: u64, w: u64, h: u64, bg: terminal
     terminal.clear_rect(mut g, terminal.rect(x, y, w, h), terminal.style_fg_bg(ink(), bg))
 }
 
-priv fn label(mut g: terminal.Grid, x: u64, y: u64, w: u64, text: str, color: terminal.Color) {
+priv fn label(mut g: terminal.Grid, x: u64, y: u64, w: u64, text: str, color: terminal.Color, bold: bool = false) {
     if x >= g.cols || y >= g.rows || w == 0 { return }
     let style = terminal.style_fg_bg(color, terminal.cell_style(g, x, y).bg)
+    if bold { style.attr = terminal.ATTR_BOLD }
     let safe = terminal.sanitize_visible(text)
     let width = std.num.min(w, g.cols - x)
     let _ = terminal.put_str_fit(mut g, x, y, width, safe, style, .Right)
@@ -89,43 +92,13 @@ priv fn offset(cursor: u64, count: u64, slots: u64) -> u64 {
     else { std.num.min(cursor - slots / 2, count - slots) }
 }
 
-priv fn columns(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u64, bottom: u64) {
-    let width = g.cols / (if v.done { 5 } else { 4 })
-    let slots = (bottom - top - 1) / 3
-    let first: u64 = 0
-    let x: u64 = 0
-    for name in lanes() {
-        if name == "Done" && !v.done { continue }
-        let end = first
-        while end < rows.len() && s.cards[rows[end]].lane == name { end += 1 }
-        let count = end - first
-        let selected = v.cursor >= first && v.cursor < end
-        let start = if selected { offset(v.cursor - first, count, slots) } else { 0 }
-        let accent = tone(name)
-        let count_text = if count > slots { "${start + 1}–${start + slots}/$count" } else { "$count" }
-        label(mut g, x + 1, top, width - 2, "●  $name  $count_text", accent)
-        for i in start..std.num.min(count, start + slots) {
-            let y = top + 1 + (i - start) * 3
-            let c = s.cards[rows[first + i]]
-            let active = v.cursor == first + i
-            shade(mut g, x + 1, y, width - 1, 2, if active { focus() } else { panel() })
-            let flag = if active { "▌" } else if c.urgent || c.inbox == "Open" { "!" } else { " " }
-            label(mut g, x + 1, y, 1, flag, if active { mint() } else { amber() })
-            label(mut g, x + 3, y, width - 4, c.title, ink())
-            label(mut g, x + 3, y + 1, width - 10, c.group, if active { mint() } else { muted() })
-            label(mut g, x + width - 6, y + 1, 5, age(c.age), muted())
-        }
-        first = end
-        x += width
-    }
-}
-
-priv fn lines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u64, bottom: u64) {
+priv fn lines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u64, bottom: u64, mut hits: Vec<Hit>) {
     let w = g.cols
     let slots = bottom - top
     let start = offset(v.cursor, rows.len(), slots)
     for i in start..std.num.min(rows.len(), start + slots) {
         let y = top + i - start
+        hits.push(Hit { x: 0, y, w, index: i })
         let active = i == v.cursor
         if active { shade(mut g, 0, y, w, 1, focus()) }
         let index = rows[i]
@@ -201,29 +174,50 @@ priv fn details(mut g: terminal.Grid, s: Snapshot, v: View, index: u64, top: u64
 }
 
 priv fn draw(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, base: str, offline: bool) {
+    let view = v.clone()
+    let hits: Vec<Hit> = []
+    render(mut g, s, mut view, rows, base, offline, mut hits)
+}
+
+priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, base: str, offline: bool, mut hits: Vec<Hit>) {
     terminal.clear(mut g)
+    hits.clear()
+    v.across = 0
+    shade(mut g, 0, 0, g.cols, g.rows, canvas())
     let w = g.cols
     let h = g.rows
     if w < 40 || h < 12 {
         label(mut g, 0, 0, w, "Tuneiform · resize to 40×12 · q quit", mint())
         return
     }
+    if !v.reader.id.is_empty() {
+        draw_reader(mut g, s, mut v, offline, mut hits)
+        return
+    }
     let count: u64 = 0
     for c in s.cards { if c.inbox == "Open" { count += 1 } }
     let status = connection_label(s, offline)
-    let names = ["[b] Board", "[i] Inbox $count", "[f] Fleet ${s.hosts.len()}", "[s] Services", "[w] Workspace"]
+    let names = ["b  Board", "i  Inbox $count", "f  Fleet ${s.hosts.len()}", "s  Services", "w  Workspace"]
+    let codes: Vec<u32> = ['b', 'i', 'f', 's', 'w']
     let pages: Vec<Page> = [.Board, .Inbox, .Fleet, .Services, .Workspace]
     shade(mut g, 0, 0, w, 1, panel())
-    label(mut g, 1, 0, 12, "▟ TUNEIFORM", mint())
+    label(mut g, 1, 0, 12, "▟ TUNEIFORM", blue(), true)
     let x: u64 = 15
     for i in 0..names.len() {
         if w < 102 && v.page != pages[i] { continue }
-        label(mut g, x, 0, names[i].len(), names[i], if pages[i] == v.page { mint() } else { muted() })
+        if v.page == pages[i] { shade(mut g, x - 1, 0, names[i].len() + 2, 1, focus()) }
+        hits.push(Hit { x, y: 0, w: names[i].len(), code: codes[i] })
+        label(mut g, x, 0, names[i].len(), names[i], if pages[i] == v.page { blue() } else { muted() }, pages[i] == v.page)
         x += names[i].len() + 3
     }
-    if w > 48 { label(mut g, w - 14, 0, 14, status, if offline { amber() } else { muted() }) }
+    if w > 48 { label(mut g, w - 16, 0, 16, "●  $status", if offline || s.connection == "error" { amber() } else { mint() }) }
     let top: u64 = 2
-    if v.page == .Board && h >= 24 && !s.hosts.is_empty() {
+    if (v.page == .Board || v.page == .Fleet) && h >= 17 && !s.hosts.is_empty() {
+        label(mut g, 1, top, 12, "COMPUTE", ink(), true)
+        label(mut g, 13, top, w - 14, host_metrics(s), muted())
+        top += 1
+    }
+    if v.page == .Board && h >= 25 && !s.hosts.is_empty() {
         let total = std.num.min(s.hosts.len(), std.num.min(6, h / 6))
         for i in 0..total { machine(mut g, s.hosts[i], top + i, v.minutes, false) }
         top += total + 1
@@ -241,11 +235,11 @@ priv fn draw(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, base: s
     let title = if !v.query.is_empty() && (v.page == .Board || v.page == .Inbox) {
         "$header    /    Search · ${v.query}"
     } else { header.clone() }
-    label(mut g, 1, top, w - 14, title, ink())
+    label(mut g, 1, top, w - 14, title, ink(), true)
     label(mut g, w - 12, top, 11, "$position / ${rows.len()}", muted())
     top += 1
     let footer = h - 2
-    let height: u64 = if v.detail { std.num.min((footer - top) / 2, 12) } else { 3 }
+    let height: u64 = if v.page == .Board && !v.list && w >= 64 && h < 26 { 0 } else if v.detail { std.num.min((footer - top) / 2, 12) } else { 3 }
     let bottom = footer - height
     if rows.is_empty() {
         let prompt = if offline { "Reconnecting to $base" }
@@ -257,20 +251,26 @@ priv fn draw(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, base: s
             else { "No work in this view. Esc clears filters." }
         wrap(mut g, top + 1, footer, prompt)
     } else {
-        if v.page == .Board && !v.list && w >= 110 && bottom >= top + 4 {
-            columns(mut g, s, v, rows, top, bottom)
-        } else { lines(mut g, s, v, rows, top, bottom) }
-        details(mut g, s, v, rows[v.cursor], bottom, footer)
+        if v.page == .Board && !v.list && w >= 64 && bottom >= top + 4 {
+            v.across = std.num.max(2, g.cols / 33)
+            bands(mut g, s, v, rows, top, bottom, mut hits)
+        } else { lines(mut g, s, v, rows, top, bottom, mut hits) }
+        if height > 0 { details(mut g, s, v, rows[v.cursor], bottom, footer) }
     }
     let keys = match v.page {
         .Workspace => "y pause/resume swarm  d record decision  p project  g instructions  c connect  u disconnect",
-        .Inbox => "e reply  x handle  z snooze  r reopen  a change inbox  p project",
-        .Board => "/ search  p project  n new  t dispatch  e reply  v stage  m layout  a done  ←→ lane",
+        .Inbox => "Enter thread   e reply   x handle   z snooze   r reopen   a change inbox   p project",
+        .Board => "Enter thread   / search   p project   n new   t dispatch   e reply   v stage   m layout   a done",
         .Fleet => "h history   Enter charts",
         .Services => "Enter details",
     }
     if v.editing != .None {
         let prompt = prompt(s, v)
+        if v.editing == .Destination {
+            label(mut g, 1, footer, w - 2, prompt, blue(), true)
+            label(mut g, 1, footer + 1, w - 2, "p project   Space orchestrator/direct   Enter continue   Esc cancel", ink())
+            return
+        }
         let help = if v.message.is_empty() { "$prompt    Enter save    Esc cancel" } else { v.message.clone() }
         label(mut g, 1, footer, w - 2, help, mint())
         if !v.request.is_empty() { return }
@@ -278,10 +278,11 @@ priv fn draw(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, base: s
         label(mut g, 1, footer + 1, w - 2, line, ink())
         return
     }
+    shade(mut g, 0, footer, w, 2, panel())
     let hint = if offline { "Reconnecting to the local server · showing last known state" }
         else if s.connection == "authorizing" { "Complete T3 sign-in in your browser. Press c to reconnect." }
         else if !v.message.is_empty() { v.message.clone() }
         else if !s.error.is_empty() { s.error.clone() } else { keys.clone() }
     label(mut g, 1, footer, w - 2, hint, if offline || !s.error.is_empty() { amber() } else { mint() })
-    label(mut g, 1, footer + 1, w - 2, "q quit  ↑↓ move  b board  i inbox  f fleet  s services  w workspace  c connect  o source  Enter details", muted())
+    label(mut g, 1, footer + 1, w - 2, "q quit   ↑↓←→ move   b board   i inbox   f fleet   s services   w workspace   c connect   o source", muted())
 }

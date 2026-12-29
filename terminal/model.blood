@@ -26,7 +26,8 @@ priv struct Card {
     detail: str, age: u64, machine: str, kind: str, linked: str,
     reply: bool = false, dispatch: bool = false, questions: Vec<Question> = [],
     target: str = "", touched: u64 = 0, threadId: str = "", requestId: str = "", status: str = "",
-    brief: str = "", log: Vec<Note> = [], reserved: bool = false, created: u64 = 0
+    brief: str = "", log: Vec<Note> = [], reserved: bool = false, created: u64 = 0,
+    orchestrated: bool = false, orchestrator: bool = false, runId: str = "", attachments: bool = false
 }
 
 @derive(std.Json)
@@ -50,15 +51,20 @@ priv struct Mark { type: str, id: str, version: str, action: str }
 priv enum Page { Board, Inbox, Fleet, Services, Workspace }
 
 @derive(Copy, Eq)
-priv enum Editing { None, Search, Decision, Guide, Connect, Disconnect, Title, Brief, Dispatch, Reply, Answer, Update }
+priv enum Editing { None, Search, Decision, Guide, Connect, Disconnect, Destination, Title, Brief, Dispatch, Reply, Answer, Update, Message, Attach }
 
 priv struct View {
     page: Page = .Board,
     cursor: u64 = 0,
     project: str = "",
+    orchestrate: bool = true,
+    previousProject: str = "",
     box: str = "Open",
     minutes: u64 = 15,
     detail: bool = false,
+    across: u64 = 0,
+    reader: Reader = Reader {},
+    serial: u64 = 0,
     list: bool = false,
     done: bool = true,
     message: str = "",
@@ -66,6 +72,10 @@ priv struct View {
     editing: Editing = .None,
     query: str = "",
     draft: str = "",
+    attachment: str = "",
+    preview: Option<image.Image> = .None,
+    picture: str = "",
+    pictureRev: u64 = 0,
     title: str = "",
     selected: str = "",
     revision: str = "",

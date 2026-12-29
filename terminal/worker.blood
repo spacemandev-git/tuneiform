@@ -12,11 +12,11 @@ priv fn start_scan(mut e: Engine, now: u64) -> Option<Scan> {
     e.next = now + e.interval
     e.data.refreshing = true
     let session = e.t3.clone()
-    session.background = true
+    session.lane = 1
     .Some(Scan {
         generation: e.generation, session, connected: e.data.connection == "connected", settled: e.settled,
         previous: Snapshot { hosts: e.data.hosts.clone() },
-        running: e.ledger.tasks.filter { t => t.lane == "Running" && !t.threadId.is_empty() }
+        running: e.ledger.tasks.filter { t => (t.orchestrator || (t.lane == "Running" && !t.orchestrated)) && !t.threadId.is_empty() }
     })
 }
 
@@ -45,7 +45,7 @@ priv fn publish_scan(mut e: Engine, job: Scan, result: Option<Snapshot>, now: u6
         e.t3.login.expires != job.session.login.expires
     let serial = std.num.max(e.t3.serial, job.session.serial)
     e.t3 = job.session.clone()
-    e.t3.background = false
+    e.t3.lane = 0
     e.t3.serial = serial
     let saved = !rotated || save_login(e)
     // An operator action asked for a newer scan while this one was running.
@@ -71,7 +71,7 @@ priv fn next_launch(mut e: Engine, now: u64) -> Option<Pending> needs { std.sys.
     let .Some(i) = candidate(e, now) else { return .None }
     let .Ok(launch) = reserve_launch(mut e, i) else { return .None }
     let session = e.t3.clone()
-    session.background = true
+    session.lane = 1
     .Some(Pending { launch, session, generation: e.generation })
 }
 
@@ -104,7 +104,7 @@ needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock } {
         if std.tasks.scope_cancelled() { break }
         let pending = store.with { mut e => next_launch(mut e, clock_ms()) }
         if pending is .Some(job) {
-            let outcome = call_tool(mut job.session, "t3_thread_launch", job.launch.args)
+            let outcome = call_tool(mut job.session, job.launch.tool, job.launch.args)
             store.with { mut e =>
                 if job.generation == e.generation { e.t3.serial = std.num.max(e.t3.serial, job.session.serial) }
                 let _ = finish_launch(mut e, job.launch, outcome)

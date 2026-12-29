@@ -9,7 +9,7 @@ priv struct Login {
 priv struct Session {
     login: Login = Login {}, nonce: str = "", verifier: str = "", session: str = "", protocol: str = "",
     serial: u64 = 0, tools: Vec<str> = [], code: u16 = 0, challenge: str = "", primary: str = "",
-    background: bool = false
+    lane: u64 = 0
 }
 
 priv fn encoded(s: str) -> str {
@@ -132,9 +132,8 @@ priv fn rpc_payload(body: str, id: u64) -> std.json.Value {
 
 priv fn rpc(mut s: Session, method: str, params: str) -> std.json.Value needs { http.Client } {
     s.serial += 1
-    // A command can share an MCP session with an in-flight refresh. Give the
-    // worker odd request IDs and the HTTP command handler even ones.
-    let request_id = s.serial * 2 + if s.background { 1 } else { 0 }
+    // Commands, fleet scans and conversations can share an MCP session.
+    let request_id = s.serial * 3 + s.lane
     let notification = method == "notifications/initialized"
     let id = if notification { "" } else { "\"id\":$request_id," }
     let data = "{\"jsonrpc\":\"2.0\",${id}\"method\":${quote(method)},\"params\":$params}"

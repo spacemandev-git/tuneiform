@@ -102,8 +102,17 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
         for p in s.projects { if p.name == t.project { found = true } }
         if !found { s.projects.push(Project { name: t.project.clone(), title: t.group.clone() }) }
         s.cards.push(t.clone())
+        s.cards[s.cards.len() - 1].log.clear()
     }
     for t in e.ledger.tasks {
+        if t.orchestrator && !t.linked.is_empty() {
+            for row in mut s.cards {
+                if row.id == t.linked && row.project == t.project && row.kind == "thread" {
+                    row.orchestrator = true
+                    row.title = "Project orchestrator · ${row.group}"
+                }
+            }
+        }
         let present = for p in s.projects { if p.name == t.project { break true } } else { false }
         if !present { s.projects.push(Project { name: t.project.clone(), title: t.group.clone() }) }
         if dispatchable(t) { s.queued += 1 }
@@ -147,6 +156,7 @@ priv fn change(mut e: Engine, cmd: std.json.Value) -> http.Response
 needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
     let now = clock_ms()
     let kind = str_field(cmd, "type")
+    if kind == "thread" || kind == "message" { return conversation(mut e, cmd, now) }
     if kind == "connect" { return connect(mut e, str_field(cmd, "url")) }
     if kind == "disconnect" {
         if e.demo { return error_reply("Demo mode.") }
@@ -199,6 +209,7 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
         t.detail = brief.clone()
         t.brief = brief.clone()
         t.target = target.clone()
+        t.orchestrated = !target.is_empty() && bool_field(cmd, "orchestrate")
         b.tasks.push(move t)
         return commit_board(mut e, move b, "{\"id\":${quote(id)}}")
     }

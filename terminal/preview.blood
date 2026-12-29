@@ -1,0 +1,87 @@
+namespace tuneiform
+
+priv fn available_media(r: Reader) -> Vec<Media> {
+    let items: Vec<Media> = []
+    if r.positions.is_empty() && r.view != "board" {
+        for i in 0..r.recent.len() { items.push(r.recent[r.recent.len() - 1 - i].clone()) }
+    }
+    for message in r.page.items {
+        for entry in message.media { items.push(entry.clone()) }
+    }
+    items
+}
+
+priv fn clear_picture(mut v: View) {
+    v.picture = ""
+    v.preview = .None
+    v.pictureRev += 1
+}
+
+priv fn choose_media(mut v: View, code: u32) needs { std.sys.Process } {
+    let list = available_media(v.reader)
+    if list.is_empty() { v.message = "No media links on this page. Check the source in T3."; return }
+    let index = v.reader.mediaIndex % list.len()
+    if code == '>' || code == '<' {
+        clear_picture(mut v)
+        v.reader.mediaIndex = if code == '>' { (index + 1) % list.len() } else { (index + list.len() - 1) % list.len() }
+        return
+    }
+    if v.preview.is_some() { clear_picture(mut v); return }
+    let m = list[index]
+    if m.source.is_empty() { v.message = "T3 did not include a download link. Open the source."; return }
+    if m.mime.starts_with("image/") {
+        clear_picture(mut v)
+        v.picture = m.source.clone()
+        v.message = "Loading image…"
+    } else if m.source.starts_with("http://") || m.source.starts_with("https://") {
+        v.message = open_link(m.source)
+    } else if media_path(m.source) && media_type(m.source).starts_with("video/") {
+        let command = if std.os.target() is .MacOs { "open" } else if std.os.target() is .Windows { "explorer.exe" } else { "xdg-open" }
+        let cmd = std.sys.command(command)
+        cmd.args.push(m.source.clone())
+        cmd.timeout_ns = 3_000_000_000
+        let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        v.message = if result.is_some() { "Opened video in system player" } else { "Cannot open video on this machine." }
+    } else { v.message = "Open the source to play this video." }
+}
+
+priv fn picture_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs, http.Client } {
+    if path.starts_with("http://") || path.starts_with("https://") {
+        if !permitted(path) { return .None }
+        let .Ok(res) = try http.Client.get(path, http.RequestOptions {
+            timeout: .Some(http.ClientTimeout { total_ms: 5000 }), max_response_bytes: .Some(MAX_IMAGE)
+        }) else { return .None }
+        if res.is_ok() { return .Some(res.body.clone()) }
+        return .None
+    }
+    if !media_type(path).starts_with("image/") { return .None }
+    let .Ok(b) = try std.sys.Fs.read_regular_bounded(path, MAX_IMAGE) else { return .None }
+    .Some(b.into_vec())
+}
+
+priv fn picture(path: str) -> Option<image.Image> needs { std.sys.Fs, http.Client } {
+    let .Some(bytes) = picture_bytes(path) else { return .None }
+    let .Ok(img) = try image.decode(bytes.view_of(), image.Caps { max_pixels: 24_000_000 }) else { return .None }
+    let size = std.num.max(img.w, img.h)
+    if size <= 1200 { return .Some(move img) }
+    (try image.resize(img, std.num.max(1, img.w * 1200 / size), std.num.max(1, img.h * 1200 / size))).ok()
+}
+
+priv fn image_blocks(mut g: terminal.Grid, img: image.Image, y: u64, room: u64) {
+    let height = img.h.to_u64()
+    let width = img.w.to_u64()
+    if width == 0 || height == 0 || room == 0 { return }
+    let cols = std.num.max(1, std.num.min(g.cols - 4, room * 2 * width / height))
+    let rows = std.num.max(1, std.num.min(room, cols * height / (width * 2)))
+    let x0 = (g.cols - cols) / 2
+    for j in 0..rows {
+        for i in 0..cols {
+            let x = i * width / cols
+            let a = (j * height / rows * width + x) * 4
+            let b = ((j * 2 + 1) * height / (rows * 2) * width + x) * 4
+            let fg = terminal.rgb(img.pixels[a], img.pixels[a + 1], img.pixels[a + 2])
+            let bg = terminal.rgb(img.pixels[b], img.pixels[b + 1], img.pixels[b + 2])
+            let _ = terminal.put_str_fit(mut g, x0 + i, y + j, 1, "▀", terminal.style_fg_bg(fg, bg), .Right)
+        }
+    }
+}

@@ -2,7 +2,7 @@ namespace tuneiform
 
 priv fn run(base: str, initial: Snapshot, link: Link)
 needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Process } {
-    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, probes: false, kitty: false })
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: true, probes: false, kitty: false })
     defer { let _ = host.close() }
     if !host.is_tty() {
         std.sys.Stdio.eprintln("Launch Tuneiform in an interactive terminal.")
@@ -15,10 +15,11 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
     let data = initial.clone()
     let poll = Poll { next: host.now() + 2_000_000_000 }
     let rev: u64 = 0
+    let hits: Vec<Hit> = []
     while true {
         let _ = poll_board(link, mut poll, mut data, mut v, host.now())
         let rows = visible(data, v)
-        draw(mut screen.grid, data, v, rows, base, poll.misses >= 2)
+        render(mut screen.grid, data, mut v, rows, base, poll.misses >= 2, mut hits)
         rev += 1
         let bytes = screen.present(rev)
         if !host.show(mut screen, bytes) { break }
@@ -28,14 +29,22 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
         while true {
             let ev = screen.read_event_at(buf[0..n.to_u64()], host.now())
             if ev is .None { break }
-            if ev is .Paste { span } && v.editing != .None && v.request.is_empty() {
+            if ev is .Mouse { kind, button, col, row, .. } {
+                if kind == terminal.MOUSE_PRESS && button == 0 {
+                    pointer(mut v, data, hits, col.to_u64(), row.to_u64())
+                } else if v.editing == .None && (kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN) {
+                    let direction = if kind == terminal.MOUSE_SCROLL_UP { terminal.KEY_UP } else { terminal.KEY_DOWN }
+                    input(mut v, data, rows, direction)
+                }
+            }
+            if ev is .Paste { span } && v.editing != .None && v.request.is_empty() && !sending(v.reader) {
                 let a = span.off.to_u64()
                 let text = std.text.from_utf8_slice(screen.rx.view_of()[a..a + span.len.to_u64()]) ?? ""
                 for ch in text.chars() { append_input(mut v, ch) }
             }
             if ev is .Key { code, mods, kind, .. } {
                 if kind == terminal.KEY_RELEASE { continue }
-                if mods == terminal.MOD_CTRL && code == 'u' && v.request.is_empty() {
+                if mods == terminal.MOD_CTRL && code == 'u' && v.request.is_empty() && !sending(v.reader) {
                     v.draft = ""
                     continue
                 }
@@ -59,8 +68,8 @@ priv fn check_demo(base: str, data: Snapshot) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn terminal_ui(base: str, data: Snapshot) -> u8
-needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Process, http.Client, std.tasks.Tasks } {
-    let requests = std.sync.Channel.new<str>(1)
+needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Process, http.Client, std.sys.Fs, std.tasks.Tasks } {
+    let requests = std.sync.Channel.new<Fetch>(1)
     defer std.sync.Channel.release(move requests)
     let replies = std.sync.Channel.new<Received>(1)
     defer std.sync.Channel.release(move replies)

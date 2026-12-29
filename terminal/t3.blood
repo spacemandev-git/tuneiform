@@ -1,6 +1,21 @@
 namespace tuneiform
 
-priv struct Launch { id: str, args: str, index: u64 }
+priv struct Launch { id: str, args: str, index: u64, tool: str = "t3_thread_launch", destination: str = "" }
+
+// The first task retains its original T3 launch request ID. Subsequent work
+// reuses that thread, including after a restart or a period of inactivity.
+priv fn project_thread(board: Ledger, t: Card) -> Option<Card> {
+    if t.orchestrated {
+        for item in board.tasks {
+            if item.orchestrator && item.target == t.target && item.id != t.id { return .Some(item.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn orchestrator_prompt(message: str) -> str {
+    "You are the persistent project orchestrator. Each Tuneiform task has its own board ID. Automatically delegate the following task to the T3 swarm using delegate_task. Split independent work across available agents and use isolated worktrees for concurrent edits. Coordinate dependencies, verify the results, and record progress and decisions on the correct task. Never recursively create another orchestrator. If delegation is unavailable, report the blocker. Keep unrelated tasks moving while you wait.\n\n$message"
+}
 
 priv fn reserve_launch(mut e: Engine, i: u64) -> Result<Launch, http.Response> needs { std.sys.Fs, std.sys.Clock } {
     if e.demo || e.data.connection != "connected" || i >= e.ledger.tasks.len() || !dispatchable(e.ledger.tasks[i]) {
@@ -9,16 +24,33 @@ priv fn reserve_launch(mut e: Engine, i: u64) -> Result<Launch, http.Response> n
     let item = e.ledger.tasks[i]
     let .Some(p) = target_of(e.data, item.target) else { return .Err(error_reply("Project unavailable.")) }
     let message = instruction(e.ledger, item)
-    let request = "\"projectId\":${quote(p.projectId)},\"title\":${quote(item.title)},\"message\":${quote(message)},\"clientRequestId\":${quote(item.id)},\"workspaceStrategy\":{\"type\":\"worktree\"}"
+    let title = item.title.clone()
+    let destination = ""
+    if item.orchestrated {
+        if !e.t3.tools.contains("t3_thread_send") { return .Err(error_reply("T3 messaging is required for the orchestrator.")) }
+        title = "Project orchestrator · ${p.group}"
+        message = orchestrator_prompt(message)
+        if project_thread(e.ledger, item) is .Some(root) {
+            if root.threadId.is_empty() || root.machine != p.machine { return .Err(error_reply("Check the first orchestrator launch in T3.")) }
+            destination = root.threadId.clone()
+        }
+    }
+    let fields = "\"message\":${quote(message)},\"clientRequestId\":${quote(item.id)}"
+    let request = if destination.is_empty() {
+        "\"projectId\":${quote(p.projectId)},\"title\":${quote(title)},$fields,\"workspaceStrategy\":{\"type\":\"worktree\"}"
+    } else { "\"threadId\":${quote(destination)},\"mode\":\"auto\",$fields" }
     let args = scoped(e.t3, p.machine, request)
     let b = e.ledger.clone()
     b.tasks[i].reserved = true
-    b.tasks[i].agent = "T3"
+    b.tasks[i].orchestrator = item.orchestrated && destination.is_empty()
+    b.tasks[i].agent = if item.orchestrated { "Project orchestrator" } else { "T3" }
     b.tasks[i].machine = p.machine.clone()
     for h in e.data.hosts { if h.id == p.machine { b.tasks[i].host = h.name.clone() } }
-    record(mut b.tasks[i], "doing", "Requesting a T3 thread.", "operator", clock_ms())
+    let update = if item.orchestrated { "Sending work to the project orchestrator." } else { "Requesting a T3 thread." }
+    record(mut b.tasks[i], "doing", update, "operator", clock_ms())
     if !persist(e, b) { return .Err(error_reply("Could not reserve work.", 500)) }
-    let job = Launch { id: item.id.clone(), args, index: i }
+    let tool = if destination.is_empty() { "t3_thread_launch" } else { "t3_thread_send" }
+    let job = Launch { id: item.id.clone(), args, index: i, tool, destination }
     for h in mut e.data.hosts {
         if h.id == p.machine && h.slots > 0 {
             h.slots -= 1
@@ -39,15 +71,17 @@ priv fn finish_launch(mut e: Engine, job: Launch, result: std.json.Value) -> htt
     let b = e.ledger.clone()
     let id = str_field(result, "threadId")
     b.tasks[i].reserved = false
-    if id.is_empty() {
+    if id.is_empty() || (!job.destination.is_empty() && job.destination != id) {
         record(mut b.tasks[i], "waiting", "Launch unconfirmed. Check T3 before requeuing.", "T3", clock_ms())
         if persist(e, b) { e.ledger = move b }
         return error_reply("Launch unconfirmed. Check T3 before requeuing.")
     }
     b.tasks[i].threadId = id.clone()
+    b.tasks[i].runId = str_field(result, "runId")
     b.tasks[i].linked = "t3:${b.tasks[i].machine}:$id"
     b.tasks[i].link = thread_link(str_field(result, "link"))
-    record(mut b.tasks[i], "doing", "T3 thread started.", "T3", clock_ms())
+    let status = if b.tasks[i].orchestrated { "Submitted to the project orchestrator." } else { "T3 thread started." }
+    record(mut b.tasks[i], "doing", status, "T3", clock_ms())
     if !persist(e, b) { return error_reply("T3 started work. Check T3 before retrying.", 500) }
     e.ledger = move b
     json_reply(200, "{\"threadId\":${quote(id)}}")
@@ -57,7 +91,7 @@ priv fn dispatch_one(mut e: Engine, i: u64) -> http.Response needs { http.Client
     match reserve_launch(mut e, i) {
         .Err(reply) => reply,
         .Ok(job) => {
-            let result = call_tool(mut e.t3, "t3_thread_launch", job.args)
+            let result = call_tool(mut e.t3, job.tool, job.args)
             // Invalidate any scan that predates this manual reservation.
             e.next = 0
             finish_launch(mut e, job, result)
@@ -79,6 +113,9 @@ priv fn reconcile(mut e: Engine, now: u64) needs { std.sys.Fs } {
         for row in e.data.cards {
             if row.id != t.linked { continue }
             if t.link.is_empty() { t.link = row.link.clone(); changed = true }
+            // Only the matching run can advance an orchestrated task. Earlier
+            // delegated tasks also report independently through task_update.
+            if t.orchestrated && (t.runId.is_empty() || t.runId != row.runId) { break }
             if row.status == "completed" {
                 record(mut t, "review", "T3 finished. Review the linked thread.", "T3", now)
                 changed = true
@@ -98,6 +135,8 @@ priv fn candidate(e: Engine, now: u64) -> Option<u64> {
     for i in 0..e.ledger.tasks.len() {
         let t = e.ledger.tasks[i]
         if !dispatchable(t) { continue }
+        if t.orchestrated && (!e.t3.tools.contains("t3_thread_send") ||
+            (project_thread(e.ledger, t) is .Some(root) && root.threadId.is_empty())) { continue }
         let .Some(p) = target_of(e.data, t.target) else { continue }
         for h in e.data.hosts {
             if h.id != p.machine || h.slots == 0 || h.readonly || h.status != "live" || h.pressure == "severe" ||
@@ -210,6 +249,16 @@ priv fn fetch_tasks(url: str, can_reply: bool) -> Option<Vec<Card>> needs { http
         t.reason = if bool_field(item, "asks") { "Question" } else if t.lane == "Review" { "Review" }
             else if t.lane == "Waiting" { "Blocked" } else { "" }
         let replies = list_field(item, "replies")
+        t.brief = str_field(item, "brief")
+        for reply in replies {
+            let who = str_field(reply, "who")
+            if who.is_empty() { who = str_field(reply, "as") }
+            if who.is_empty() { who = str_field(reply, "by") }
+            let body = str_field(reply, "text")
+            if !body.is_empty() {
+                t.log.push(Note { label: who, id: "${t.log.len()}", project: project.clone(), text: body })
+            }
+        }
         if t.detail.is_empty() && !replies.is_empty() { t.detail = str_field(replies[replies.len() - 1], "text") }
         if t.detail.is_empty() { t.detail = str_field(item, "brief") }
         t.version = "$time-${replies.len()}-${t.status}"
