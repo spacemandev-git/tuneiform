@@ -22,7 +22,13 @@ SUFFIX = ".exe" if SYSTEM == "windows" else ""
 TUI = TERMINAL / ("tuneiform" + SUFFIX)
 GUI = TERMINAL / "tuneiform-mac"
 HOME = Path.home() / ".blood"
-VERSION = re.search(r'version: "([^"]+)"', (TERMINAL / "package.blood").read_text())[1]
+VERSION = re.search(r'const VERSION: str = "([^"]+)"', (TERMINAL / "engine.blood").read_text())[1]
+# Blood requires three fields in the Windows VERSIONINFO resource. Keep
+# the release label (including a two-field label like 0.11) on downloads.
+PACKAGE_VERSION = VERSION + ".0" if VERSION.count(".") == 1 else VERSION
+for folder in (TERMINAL, MACOS):
+    if re.search(r'version: "([^"]+)"', (folder / "package.blood").read_text())[1] != PACKAGE_VERSION:
+        raise RuntimeError(f"{folder.name}/package.blood must use version {PACKAGE_VERSION}")
 TOOLCHAIN = re.search(r'toolchain: "([^"]+)"', (TERMINAL / "package.blood").read_text())[1]
 BLOOD = os.environ.get("BLOOD") or shutil.which("blood") or HOME / "bin" / ("blood" + SUFFIX)
 
@@ -119,7 +125,7 @@ def package():
     if TARGET != os.environ.get("TARGET", TARGET):
         raise RuntimeError("Runner architecture differs from release target")
     if os.environ.get("GITHUB_REF_TYPE") == "tag" and os.environ["GITHUB_REF_NAME"] != "v" + VERSION:
-        raise RuntimeError("The tag must match package.blood")
+        raise RuntimeError("The tag must match the Tuneiform release version")
     name = f"tuneiform-v{VERSION}-{TARGET}"
     tools = Path(os.environ.get("BLOOD_ROOT", HOME / "toolchains" / ("v" + TOOLCHAIN)))
     with tempfile.TemporaryDirectory() as temp:

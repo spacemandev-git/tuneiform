@@ -166,7 +166,9 @@ def smoke(demo, interrupt=False, stall=False):
                 # The project control opens by click or keyboard. Search and
                 # paste apply only to the dropdown, never to the task title.
                 send("n")
-                expect(b"p project")
+                # The preceding board frame also contains "p project". Wait
+                # for the editor to draw its click target before sending input.
+                expect(b"p project  Enter continue")
                 send("\x1b[<0;13;33M\x1b[<0;13;33m")
                 expect(b"Search projects")
                 send("missing-project")
