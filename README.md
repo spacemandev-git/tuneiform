@@ -10,14 +10,14 @@ Download a [release](https://github.com/spacemandev-git/tuneiform/releases/lates
 
 | Platform | Download | Try the isolated demo from the extracted folder |
 | --- | --- | --- |
-| macOS 15+ on Apple Silicon | [macOS arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/tuneiform-v0.1.0-macos-arm64.tar.gz) | `./tuneiform --demo` or `open Tuneiform.app --args --demo` |
-| Linux on Intel or AMD | [Linux x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/tuneiform-v0.1.0-linux-x64.tar.gz) | `./tuneiform --demo` |
-| Linux on Arm | [Linux arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/tuneiform-v0.1.0-linux-arm64.tar.gz) | `./tuneiform --demo` |
-| Windows on Intel or AMD | [Windows x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/tuneiform-v0.1.0-windows-x64.zip) | `.\tuneiform.exe --demo` in PowerShell |
+| macOS 15+ on Apple Silicon | [macOS arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.1/tuneiform-v0.1.1-macos-arm64.tar.gz) | `./tuneiform --demo` or `open Tuneiform.app --args --demo` |
+| Linux on Intel or AMD | [Linux x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.1/tuneiform-v0.1.1-linux-x64.tar.gz) | `./tuneiform --demo` |
+| Linux on Arm | [Linux arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.1/tuneiform-v0.1.1-linux-arm64.tar.gz) | `./tuneiform --demo` |
+| Windows on Intel or AMD | [Windows x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.1/tuneiform-v0.1.1-windows-x64.zip) | `.\tuneiform.exe --demo` in PowerShell |
 
 Linux downloads require glibc 2.34 or newer, available on Debian 12 and Ubuntu 22.04 or later. Windows support is experimental.
 
-These builds are unsigned and the macOS app is unnotarized. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
+These builds are unsigned and the macOS app is unnotarized. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.1/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
 
 ## Connect T3 Code
 
@@ -28,12 +28,16 @@ These builds are unsigned and the macOS app is unnotarized. Compare the archive'
 
 A fresh workspace has no machines, projects or credentials. Tuneiform discovers them through your T3 server, subject to its access rules. It includes subagents and hides archived and settled threads by default. The demo uses synthetic data in memory and never connects to your T3 account.
 
+**Upgrading from v0.1.0?** Close both interfaces and stop any separate `tuneiform --server` before starting the new version. Restart a standalone server first if you use one. Keep the same data directory and port to reuse your sign-in and board.
+
+During initial discovery, **Syncing T3** means the first fleet snapshot is loading. Subsequent updates run in the background. **T3 error** means the upstream refresh failed and Tuneiform is retrying. **Local offline** means the interface has repeatedly failed to reach the local server.
+
 ## Run a swarm
 
 **Automatic dispatch is on by default. Creating a task in a writable T3 project can start paid work immediately.** Press **w**, then **y** to pause or resume. Pausing keeps existing threads running. Tasks created under **All projects** stay on the local board.
 
 - Choose a T3 project with **p**. Press **n**, enter a title, then enter the brief. The prompt identifies the destination before you submit.
-- Tuneiform checks T3 load and thread state every five seconds by default. When a slot opens, it offers queued work to that project's T3 environment. Urgent work goes first, then the oldest tasks. Projects with the same title on different machines stay distinct.
+- By default, Tuneiform waits five seconds between completed fleet scans and the next poll. When a slot opens, it offers queued work to that project's T3 environment. Urgent work goes first, then the oldest tasks. Projects with the same title on different machines stay distinct.
 - Each launch requests a separate Git worktree through T3. T3 chooses the model and provider and enforces permissions. The queue uses CPU and memory availability without a token budget. [Scheduling details](docs/configuration.md#scheduling) explain how slots are estimated.
 - Completed work goes to **Review**. Failures and uncertain launches go to **Waiting**. Check T3 before requeuing an uncertain launch. Only the operator closes a local task.
 

@@ -1,0 +1,48 @@
+namespace tuneiform
+
+// One outstanding request per interface. The UI owns selection, text input
+// and render state. Only the worker touches the local HTTP client.
+priv struct Received { board: Option<Snapshot>, message: Option<str> }
+
+@derive(Copy)
+priv struct Link {
+    requests: view std.sync.Channel<str>,
+    replies: view std.sync.Channel<Received>
+}
+
+priv fn exchange(base: str, requests: std.sync.Channel<str>, replies: std.sync.Channel<Received>) needs { http.Client, std.sys.Process } {
+    while !std.tasks.scope_cancelled() {
+        let .Ok(body) = try requests.recv() else { break }
+        let message: Option<str> = if body.is_empty() { .None } else { .Some(post(base, move body)) }
+        let reply = Received { board: load_board(base), message }
+        if replies.send(move reply).is_err() { break }
+    }
+}
+
+@derive(Copy)
+priv struct Poll {
+    next: u64, pending: bool = false, misses: u64 = 0
+}
+
+priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, now: u64) -> bool {
+    let changed = false
+    if poll.pending && link.replies.try_recv() is .Ok(reply) {
+        poll.pending = false
+        if reply.message is .Some(message) { submitted(mut v, message) }
+        if reply.board is .Some(snapshot) {
+            let old = visible(data, v)
+            let id = if v.cursor < old.len() { row_id(data, v.page, old[v.cursor]) } else { "" }
+            data = snapshot
+            let rows = visible(data, v)
+            relocate(mut v, data, rows, id)
+            poll.misses = 0
+        } else { poll.misses += 1 }
+        poll.next = now + if poll.misses > 0 { 500_000_000 } else { 2_000_000_000 }
+        changed = true
+    }
+    if !poll.pending && (now >= poll.next || !v.request.is_empty()) {
+        poll.pending = link.requests.try_send(v.request.clone()).is_ok()
+    }
+    if poll.pending { poll.next = now + 40_000_000 }
+    changed
+}

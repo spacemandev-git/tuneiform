@@ -210,7 +210,7 @@ priv fn draw(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, base: s
     }
     let count: u64 = 0
     for c in s.cards { if c.inbox == "Open" { count += 1 } }
-    let status = if offline { "OFFLINE" } else if s.demo { "DEMO" } else { s.connection.clone() }
+    let status = connection_label(s, offline)
     let names = ["[b] Board", "[i] Inbox $count", "[f] Fleet ${s.hosts.len()}", "[s] Services", "[w] Workspace"]
     let pages: Vec<Page> = [.Board, .Inbox, .Fleet, .Services, .Workspace]
     shade(mut g, 0, 0, w, 1, panel())
@@ -250,6 +250,7 @@ priv fn draw(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, base: s
     if rows.is_empty() {
         let prompt = if offline { "Reconnecting to $base" }
             else if !s.error.is_empty() { s.error.clone() }
+            else if loading_fleet(s) { "Loading machines, projects and threads from T3…" }
             else if s.connection == "disconnected" && !s.demo && s.cards.is_empty() { "Connect T3 with [c] and paste your MCP URL. Find it in T3 Code → Settings → Sharing & access." }
             else if v.page == .Inbox { "No items in this inbox." }
             else if v.page == .Services { "No services reported. Service telemetry is optional." }
@@ -272,12 +273,13 @@ priv fn draw(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, base: s
         let prompt = prompt(s, v)
         let help = if v.message.is_empty() { "$prompt    Enter save    Esc cancel" } else { v.message.clone() }
         label(mut g, 1, footer, w - 2, help, mint())
+        if !v.request.is_empty() { return }
         let line = ui.tokens.fit("${v.draft}▏", w - 2, .Left)
         label(mut g, 1, footer + 1, w - 2, line, ink())
         return
     }
-    let hint = if s.connection == "authorizing" { "Complete T3 sign-in in your browser. Press c to reconnect." }
-        else if offline { "Reconnecting · showing last known state" }
+    let hint = if offline { "Reconnecting to the local server · showing last known state" }
+        else if s.connection == "authorizing" { "Complete T3 sign-in in your browser. Press c to reconnect." }
         else if !v.message.is_empty() { v.message.clone() }
         else if !s.error.is_empty() { s.error.clone() } else { keys.clone() }
     label(mut g, 1, footer, w - 2, hint, if offline || !s.error.is_empty() { amber() } else { mint() })

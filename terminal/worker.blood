@@ -1,0 +1,115 @@
+namespace tuneiform
+
+// One worker polls and dispatches. It releases the board mutex before remote I/O.
+// Copy just the inputs to a scan, leaving the live board editable.
+priv struct Scan {
+    generation: u64, session: Session, connected: bool, settled: bool,
+    previous: Snapshot, running: Vec<Card>
+}
+
+priv fn start_scan(mut e: Engine, now: u64) -> Option<Scan> {
+    if now < e.next || e.t3.login.endpoint.is_empty() || e.data.connection == "authorizing" { return .None }
+    e.next = now + e.interval
+    e.data.refreshing = true
+    let session = e.t3.clone()
+    session.background = true
+    .Some(Scan {
+        generation: e.generation, session, connected: e.data.connection == "connected", settled: e.settled,
+        previous: Snapshot { hosts: e.data.hosts.clone() },
+        running: e.ledger.tasks.filter { t => t.lane == "Running" && !t.threadId.is_empty() }
+    })
+}
+
+priv fn refresh(mut job: Scan, now: u64) -> Option<Snapshot> needs { http.Client } {
+    let renewed = false
+    if job.session.login.expires > 0 && now + 30000 >= job.session.login.expires {
+        renewed = exchange_token(mut job.session, "", now)
+    }
+    if !job.connected {
+        if !handshake(mut job.session) {
+            if renewed || job.session.code != 401 || !exchange_token(mut job.session, "", now) ||
+                !handshake(mut job.session) { return .None }
+        }
+        if !job.session.tools.contains("t3_environment_read") || !job.session.tools.contains("t3_thread_list") {
+            return .None
+        }
+    }
+    discover(mut job.session, job.previous, job.settled, job.running, now)
+}
+
+priv fn publish_scan(mut e: Engine, job: Scan, result: Option<Snapshot>, now: u64) needs { std.sys.Fs } {
+    // A disconnect or explicit sign-in supersedes even a successful token refresh.
+    if e.generation != job.generation { return }
+    e.data.refreshing = false
+    let rotated = e.t3.login.access != job.session.login.access || e.t3.login.refresh != job.session.login.refresh ||
+        e.t3.login.expires != job.session.login.expires
+    let serial = std.num.max(e.t3.serial, job.session.serial)
+    e.t3 = job.session.clone()
+    e.t3.background = false
+    e.t3.serial = serial
+    let saved = !rotated || save_login(e)
+    // An operator action asked for a newer scan while this one was running.
+    if e.next == 0 { return }
+    e.next = now + e.interval
+    if result is .Some(data) {
+        e.data = data.clone()
+        reconcile(mut e, now)
+    } else {
+        e.data.connection = "error"
+        e.data.error = if e.t3.code == 401 { "T3 sign-in expired. Reconnect to T3." }
+            else { "T3 refresh failed. Retrying with the last board visible." }
+        e.data.slots = 0
+        for h in mut e.data.hosts { h.slots = 0; h.status = "down" }
+    }
+    if !saved { e.data.error = "Cannot save refreshed T3 credentials." }
+}
+
+priv struct Pending { launch: Launch, session: Session, generation: u64 }
+
+priv fn next_launch(mut e: Engine, now: u64) -> Option<Pending> needs { std.sys.Clock, std.sys.Fs } {
+    if e.next == 0 { return .None }
+    let .Some(i) = candidate(e, now) else { return .None }
+    let .Ok(launch) = reserve_launch(mut e, i) else { return .None }
+    let session = e.t3.clone()
+    session.background = true
+    .Some(Pending { launch, session, generation: e.generation })
+}
+
+priv fn background(store: std.sync.Mutex<Engine>)
+needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock } {
+    if store.with({ mut e => e.demo }) { return }
+    while !std.tasks.scope_cancelled() {
+        let now = clock_ms()
+        let board: Option<(str, bool)> = store.with { mut e =>
+            if !e.board_url.is_empty() && now >= e.board_next {
+                e.board_next = now + e.interval
+                .Some((e.board_url.clone(), !e.operator.is_empty()))
+            } else { .None }
+        }
+        if board is .Some(dest) {
+            let rows = fetch_tasks(dest.0, dest.1)
+            store.with { mut e =>
+                if e.board_next != 0 {
+                    e.board_next = clock_ms() + e.interval
+                    if rows is .Some(items) { e.external = items.clone() }
+                }
+            }
+        }
+        let started = clock_ms()
+        let scan = store.with { mut e => start_scan(mut e, started) }
+        if scan is .Some(job) {
+            let result = refresh(mut job, started)
+            store.with { mut e => publish_scan(mut e, job, result, clock_ms()) }
+        }
+        if std.tasks.scope_cancelled() { break }
+        let pending = store.with { mut e => next_launch(mut e, clock_ms()) }
+        if pending is .Some(job) {
+            let outcome = call_tool(mut job.session, "t3_thread_launch", job.launch.args)
+            store.with { mut e =>
+                if job.generation == e.generation { e.t3.serial = std.num.max(e.t3.serial, job.session.serial) }
+                let _ = finish_launch(mut e, job.launch, outcome)
+            }
+        }
+        if (try std.tasks.sleep(std.time.Duration { ns: 50_000_000 })).is_err() { break }
+    }
+}

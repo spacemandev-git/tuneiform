@@ -1,7 +1,7 @@
 namespace tuneiform
 
-priv fn run(base: str)
-needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Process, http.Client } {
+priv fn run(base: str, initial: Snapshot, link: Link)
+needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Process } {
     let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, probes: false, kitty: false })
     defer { let _ = host.close() }
     if !host.is_tty() {
@@ -12,55 +12,43 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
     let screen = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor }, size.ws_col, size.ws_row)
     let buf = Vec.filled<u8>(4096, 0)
     let v = View {}
-    let data = Snapshot {}
-    let next: u64 = 0
+    let data = initial.clone()
+    let poll = Poll { next: host.now() + 2_000_000_000 }
     let rev: u64 = 0
-    let offline = false
     while true {
-        if host.now() >= next {
-            let old = visible(data, v)
-            let id = if v.cursor < old.len() { row_id(data, v.page, old[v.cursor]) } else { "" }
-            if load_board(base) is .Some(snapshot) {
-                data = snapshot
-                let updated = visible(data, v)
-                relocate(mut v, data, updated, id)
-                offline = false
-            } else { offline = true }
-            next = host.now() + 2_000_000_000
-        }
+        let _ = poll_board(link, mut poll, mut data, mut v, host.now())
         let rows = visible(data, v)
-        draw(mut screen.grid, data, v, rows, base, offline)
+        draw(mut screen.grid, data, v, rows, base, poll.misses >= 2)
         rev += 1
         let bytes = screen.present(rev)
         if !host.show(mut screen, bytes) { break }
-        let n = host.read(screen.wait_deadline(next), mut buf)
+        let n = host.read(screen.wait_deadline(poll.next), mut buf)
         if n < 0 { break }
         screen.keys_from_host(host)
         while true {
             let ev = screen.read_event_at(buf[0..n.to_u64()], host.now())
             if ev is .None { break }
-            if ev is .Paste { span } && v.editing != .None {
+            if ev is .Paste { span } && v.editing != .None && v.request.is_empty() {
                 let a = span.off.to_u64()
                 let text = std.text.from_utf8_slice(screen.rx.view_of()[a..a + span.len.to_u64()]) ?? ""
                 for ch in text.chars() { append_input(mut v, ch) }
             }
             if ev is .Key { code, mods, kind, .. } {
                 if kind == terminal.KEY_RELEASE { continue }
-                if mods == terminal.MOD_CTRL && code == 'u' {
+                if mods == terminal.MOD_CTRL && code == 'u' && v.request.is_empty() {
                     v.draft = ""
                     continue
                 }
                 if (code == 'q' && v.editing == .None) || code == 3 || (code == 'c' && mods == terminal.MOD_CTRL) { return }
                 let current = visible(data, v)
-                if next != 0 && input(mut v, data, current, code, base) { next = 0 }
+                input(mut v, data, current, code)
             }
         }
     }
 }
 
 // Exercise the real HTTP client and renderer on build runners without a TTY.
-priv fn check_demo(base: str) -> u8 needs { http.Client, std.sys.Stdio } {
-    let .Some(data) = load_board(base) else { return 1 }
+priv fn check_demo(base: str, data: Snapshot) -> u8 needs { std.sys.Stdio } {
     if !data.demo || data.cards.is_empty() || data.hosts.is_empty() { return 1 }
     let v = View {}
     let grid = terminal.new_grid(140, 36)
@@ -70,11 +58,25 @@ priv fn check_demo(base: str) -> u8 needs { http.Client, std.sys.Stdio } {
     0
 }
 
+priv fn terminal_ui(base: str, data: Snapshot) -> u8
+needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Process, http.Client, std.tasks.Tasks } {
+    let requests = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move requests)
+    let replies = std.sync.Channel.new<Received>(1)
+    defer std.sync.Channel.release(move replies)
+    scope {
+        let worker = fork { exchange(base, requests, replies) }
+        run(base, data, Link { requests, replies })
+        std.tasks.Task.cancel(move worker)
+    }
+    0
+}
+
 pub fn main() -> u8 {
-    provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Host, http.DnsLookup,
+    provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        launch { base, check =>
-            if check { check_demo(base) } else { run(base); 0 }
+        launch { base, data, check =>
+            if check { check_demo(base, data) } else { terminal_ui(base, data) }
         }
     }
 }

@@ -109,6 +109,45 @@ test "responses preserve multiple selections" {
     assert payload.contains("[\"CSV\",\"PDF\"]")
 }
 
+test "a missed poll retains the board and a queued write is sent exactly once" {
+    let requests = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move requests)
+    let replies = std.sync.Channel.new<Received>(1)
+    defer std.sync.Channel.release(move replies)
+    let link = Link { requests, replies }
+    let poll = Poll { next: 0 }
+    let data = sample_board()
+    let v = View {}
+    assert !poll_board(link, mut poll, mut data, mut v, 0)
+    assert requests.try_recv() is .Ok(first) && first.is_empty()
+    v.request = "edit"
+    assert !poll_board(link, mut poll, mut data, mut v, 1)
+    assert requests.try_recv().is_err()
+    assert replies.try_send(Received { board: .None, message: .None }).is_ok()
+    assert poll_board(link, mut poll, mut data, mut v, 2)
+    assert data.cards.len() == 4 && poll.misses == 1
+    assert requests.try_recv() is .Ok(sent) && sent == "edit"
+    assert replies.try_send(Received { board: .Some(Snapshot {}), message: .Some("Saved") }).is_ok()
+    assert poll_board(link, mut poll, mut data, mut v, 3)
+    assert poll.misses == 0 && data.cards.is_empty()
+    assert v.request.is_empty() && requests.try_recv().is_err()
+}
+
+test "a slow refresh never rolls back an incompatible login" {
+    provide { std.sys.MemFs } {
+        let e = Engine { demo: false, port: 7400 }
+        e.t3.login.endpoint = "https://t3.example/mcp"
+        e.data.connection = "connected"
+        let .Some(job) = start_scan(mut e, 1000) else { assert false; return }
+        e.generation += 1
+        e.t3 = Session {}
+        e.data = Snapshot { connection: "disconnected" }
+        publish_scan(mut e, job, .Some(sample_board()), 2000)
+        assert e.data.connection == "disconnected" && e.data.cards.is_empty()
+        assert e.t3.login.endpoint.is_empty()
+    }
+}
+
 test "dispatch requires a current, writable and healthy T3 environment" {
     let e = Engine { demo: false, port: 7400 }
     e.data.connection = "connected"

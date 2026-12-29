@@ -9,26 +9,51 @@ priv fn load_board(base: str) -> Option<Snapshot> needs { http.Client } {
     (try reply.json<Snapshot>()).ok()
 }
 
-priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32, base: str) -> bool
-needs { http.Client, std.sys.Process } {
-    v.message = ""
-    if v.editing != .None { return edit(mut v, s, code, base) }
+priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.sys.Process } {
+    if v.request.is_empty() { v.message = "" }
+    if v.editing != .None {
+        if v.request.is_empty() { edit(mut v, s, code) }
+        else if code == terminal.KEY_ESCAPE { finish_edit(mut v); v.message = "Request in progress…" }
+        return
+    }
+    // Navigation stays available, but never queue a second write.
+    if navigate(mut v, s, rows, code) || !v.request.is_empty() { return }
     if code == 'c' && !s.demo { v.editing = .Connect }
     else if code == 'u' && !s.demo && s.connection != "disconnected" { v.editing = .Disconnect }
     else if code == 'n' { v.editing = .Title }
     else if code == 'y' && v.page == .Workspace && !s.demo {
-        v.message = post(base, std.json.encode(Swarm { enabled: !s.swarm }))
-        return true
+        v.request = std.json.encode(Swarm { enabled: !s.swarm })
+        v.message = "Updating board…"
     }
     else if code == 'g' && v.page == .Workspace && !s.notes.is_empty() {
         v.editing = .Guide
         v.draft = s.notes[0].text.clone()
     }
-    else if code == 'w' { turn(mut v, .Workspace) }
     else if code == '/' && (v.page == .Board || v.page == .Inbox) {
         v.draft = v.query.clone()
         v.editing = .Search
     } else if code == 'd' && v.page == .Workspace { v.editing = .Decision }
+    else if !rows.is_empty() && (v.page == .Board || v.page == .Inbox) {
+        let c = s.cards[rows[v.cursor]]
+        if code == 'e' || code == 't' || code == 'o' || code == 'v' {
+            v.selected = c.id.clone()
+            v.revision = c.version.clone()
+            if code == 'o' { v.message = open_link(c.link) }
+            else if code == 't' && c.dispatch { v.editing = .Dispatch }
+            else if code == 'v' && c.kind == "local" { v.editing = .Update }
+            else if code == 'e' && !c.questions.is_empty() { v.editing = .Answer }
+            else if code == 'e' && c.reply { v.editing = .Reply }
+            else { v.message = "Action unavailable for this card" }
+        } else if v.page == .Inbox && (code == 'z' || code == 'x' || code == 'r') {
+            let action = if code == 'r' { "reopen" } else if code == 'z' { "snooze" } else { "handle" }
+            v.request = std.json.encode(Mark { type: "mark", id: c.id.clone(), version: c.version.clone(), action })
+            v.message = "Updating board…"
+        }
+    }
+}
+
+priv fn navigate(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) -> bool {
+    if code == 'w' { turn(mut v, .Workspace) }
     else if code == 'b' { turn(mut v, .Board) }
     else if code == 'i' { turn(mut v, .Inbox) }
     else if code == 'f' { turn(mut v, .Fleet) }
@@ -51,18 +76,6 @@ needs { http.Client, std.sys.Process } {
         }
     } else if code == 'p' && (v.page == .Board || v.page == .Inbox || v.page == .Workspace) { cycle_project(mut v, s) }
     else if !rows.is_empty() {
-        if (v.page == .Board || v.page == .Inbox) && (code == 'e' || code == 't' || code == 'o' || code == 'v') {
-            let c = s.cards[rows[v.cursor]]
-            v.selected = c.id.clone()
-            v.revision = c.version.clone()
-            if code == 'o' { v.message = open_link(c.link) }
-            else if code == 't' && c.dispatch { v.editing = .Dispatch }
-            else if code == 'v' && c.kind == "local" { v.editing = .Update }
-            else if code == 'e' && !c.questions.is_empty() { v.editing = .Answer }
-            else if code == 'e' && c.reply { v.editing = .Reply }
-            else { v.message = "Action unavailable for this card" }
-            return false
-        }
         let last = rows.len() - 1
         if code == terminal.KEY_DOWN || code == 'j' { v.cursor = std.num.min(last, v.cursor + 1) }
         else if code == terminal.KEY_UP || code == 'k' { if v.cursor > 0 { v.cursor -= 1 } }
@@ -73,11 +86,7 @@ needs { http.Client, std.sys.Process } {
         else if code == terminal.KEY_PAGE_DOWN { v.cursor = std.num.min(last, v.cursor + 8) }
         else if code == terminal.KEY_PAGE_UP { v.cursor -= std.num.min(v.cursor, 8) }
         else if code == terminal.KEY_ENTER || code == ' ' { v.detail = !v.detail }
-        else if v.page == .Inbox && (code == 'z' || code == 'x' || code == 'r') {
-            let action = if code == 'r' { "reopen" } else if code == 'z' { "snooze" } else { "handle" }
-            v.message = mark(base, s.cards[rows[v.cursor]], action)
-            return true
-        }
-    }
-    false
+        else { return false }
+    } else { return false }
+    true
 }

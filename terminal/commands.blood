@@ -45,12 +45,6 @@ priv fn post(base: str, move data: str) -> str needs { http.Client, std.sys.Proc
     json.str_or("warning", "Saved") ?? "Saved"
 }
 
-priv fn mark(base: str, card: Card, action: str) -> str needs { http.Client, std.sys.Process } {
-    post(base, std.json.encode(Mark {
-        type: "mark", id: card.id.clone(), version: card.version.clone(), action: action.clone()
-    }))
-}
-
 priv fn project_name(s: Snapshot, v: View) -> str {
     for p in s.projects { if p.name == v.project { return p.title.clone() } }
     "Workspace"
@@ -139,15 +133,15 @@ priv fn answer_data(card: Card, answers: Vec<str>) -> str {
     std.json.encode(Answer { id: card.id.clone(), version: card.version.clone(), answers: move values })
 }
 
-priv fn submit(mut v: View, s: Snapshot, base: str) -> bool needs { http.Client, std.sys.Process } {
+priv fn submit(mut v: View, s: Snapshot) {
     let value = v.draft.trim()
     if v.editing == .Search {
         v.query = std.text.lower(value)
         v.cursor = 0
         finish_edit(mut v)
-        return false
+        return
     }
-    if value.is_empty() { return false }
+    if value.is_empty() { return }
     let scope: Option<str> = if v.project.is_empty() { .None } else { .Some(v.project.clone()) }
     let data = ""
     if v.editing == .Connect { data = std.json.encode(Connect { url: value.clone() }) }
@@ -158,7 +152,7 @@ priv fn submit(mut v: View, s: Snapshot, base: str) -> bool needs { http.Client,
         v.title = value.clone()
         v.editing = .Brief
         v.draft = ""
-        return false
+        return
     } else if v.editing == .Brief {
         let target: Option<str> = .None
         for p in s.projects { if p.name == v.project && p.target { target = .Some(p.name.clone()) } }
@@ -176,7 +170,7 @@ priv fn submit(mut v: View, s: Snapshot, base: str) -> bool needs { http.Client,
                 v.answers.push(value.clone())
                 if v.answers.len() < c.questions.len() {
                     v.draft = ""
-                    return false
+                    return
                 }
                 data = answer_data(c, v.answers)
                 v.answers.clear()
@@ -186,26 +180,30 @@ priv fn submit(mut v: View, s: Snapshot, base: str) -> bool needs { http.Client,
     }
     if data.is_empty() {
         v.message = "Check the confirmation text or reopen the card."
-        return false
+        return
     }
-    v.message = post(base, move data)
-    if v.message != "Saved" && v.message != "Opened in browser" { return false }
+    v.request = move data
+    v.message = if v.editing == .Connect { "Connecting to T3…    Esc hide" } else { "Updating board…    Esc hide" }
+}
+
+priv fn submitted(mut v: View, message: str) {
+    v.request = ""
+    v.message = message.clone()
+    if v.message != "Saved" && v.message != "Opened in browser" { return }
     if v.editing == .Brief {
         v.query = ""
         turn(mut v, .Board)
     }
     finish_edit(mut v)
-    true
 }
 
-priv fn edit(mut v: View, s: Snapshot, code: u32, base: str) -> bool needs { http.Client, std.sys.Process } {
+priv fn edit(mut v: View, s: Snapshot, code: u32) {
     if code == terminal.KEY_ESCAPE { finish_edit(mut v) }
-    else if code == terminal.KEY_ENTER { return submit(mut v, s, base) }
+    else if code == terminal.KEY_ENTER { submit(mut v, s) }
     else if code == terminal.KEY_BACKSPACE {
         if !v.draft.is_empty() {
             let end = v.draft.floor_char_boundary(v.draft.len() - 1)
             v.draft = v.draft[0..end].clone()
         }
     } else { append_input(mut v, code) }
-    false
 }

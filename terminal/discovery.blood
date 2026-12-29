@@ -159,7 +159,7 @@ priv fn inventory(mut s: Session, mut data: Snapshot, h: Node) needs { http.Clie
 }
 
 priv fn inspect_host(mut s: Session, mut data: Snapshot, previous: Snapshot, raw: std.json.Value,
-    id: str, name: str, locked: bool, include_settled: bool, board: Ledger, now: u64) needs { http.Client } {
+    id: str, name: str, locked: bool, include_settled: bool, running: Vec<Card>, now: u64) needs { http.Client } {
     let h = machine_reading(raw, name, id, previous, now, locked)
     if h.status != "live" { data.hosts.push(move h); return }
     let writable = !locked && s.tools.contains("t3_thread_launch")
@@ -192,7 +192,7 @@ priv fn inspect_host(mut s: Session, mut data: Snapshot, previous: Snapshot, raw
             data.cards.push(move t)
         }
         // A run may settle before the next poll. Resolve its original request ID.
-        for t in board.tasks {
+        for t in running {
             if t.machine != id || t.lane != "Running" || t.threadId.is_empty() || seen.contains(t.threadId) { continue }
             let query = "\"allProjects\":true,\"clientRequestId\":${quote(t.id)},"
             let matched = false
@@ -216,24 +216,23 @@ priv fn inspect_host(mut s: Session, mut data: Snapshot, previous: Snapshot, raw
     data.hosts.push(move h)
 }
 
-priv fn discover(mut e: Engine, now: u64) -> bool needs { http.Client } {
-    let main = call_tool(mut e.t3, "t3_environment_read", "{}")
+priv fn discover(mut s: Session, previous: Snapshot, settled: bool, running: Vec<Card>, now: u64) -> Option<Snapshot> needs { http.Client } {
+    let main = call_tool(mut s, "t3_environment_read", "{}")
     let primary = str_field(main, "environmentId")
-    if primary.is_empty() { return false }
-    e.t3.primary = primary.clone()
+    if primary.is_empty() { return .None }
+    s.primary = primary.clone()
     let data = Snapshot { connection: "connected" }
-    let links = call_tool(mut e.t3, "t3_environment_links", "{}")
+    let links = call_tool(mut s, "t3_environment_links", "{}")
     if links.is_null() { data.error = "Linked environments unavailable. Check T3 access." }
-    inspect_host(mut e.t3, mut data, e.data, main, primary, str_field(main, "label"), false, e.settled, e.ledger, now)
+    inspect_host(mut s, mut data, previous, main, primary, str_field(main, "label"), false, settled, running, now)
     let visited: Vec<str> = [primary.clone()]
     for item in list_field(links, "links") {
         let id = str_field(item, "environmentId")
         if visited.contains(id) || id.is_empty() { continue }
         visited.push(id.clone())
-        let args = scoped(e.t3, id)
-        let raw = if str_field(item, "status") == "reachable" { call_tool(mut e.t3, "t3_environment_read", args) } else { std.json.Value.Null }
-        inspect_host(mut e.t3, mut data, e.data, raw, id, str_field(item, "label"), str_field(item, "access") == "read-only", e.settled, e.ledger, now)
+        let args = scoped(s, id)
+        let raw = if str_field(item, "status") == "reachable" { call_tool(mut s, "t3_environment_read", args) } else { std.json.Value.Null }
+        inspect_host(mut s, mut data, previous, raw, id, str_field(item, "label"), str_field(item, "access") == "read-only", settled, running, now)
     }
-    e.data = move data
-    true
+    .Some(move data)
 }

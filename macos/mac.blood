@@ -23,7 +23,7 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut _cmds: ui.Cmds<Ev
         .Pick { index } => {
             if state.view.editing == .None { state.view.cursor = index }
         },
-        .Text { value } => state.view.draft = move value,
+        .Text { value } => { if state.view.request.is_empty() { state.view.draft = move value } },
     }
 }
 
@@ -153,7 +153,7 @@ priv fn toolbar(mut v: ui.View<Event>, s: Desktop) {
         control(mut v, "services", "Services", 's', page == .Services)
         control(mut v, "workspace", "Workspace", 'w', page == .Workspace)
         v.spacer("gap", .Fill, .Hug)
-        let connection = if s.offline { "Offline" } else if s.data.demo { "DEMO" } else { s.data.connection.clone() }
+        let connection = connection_label(s.data, s.offline)
         v.text("status", connection, status)
         if !s.data.demo {
             if s.data.connection == "connected" { control(mut v, "disconnect", "Disconnect", 'u', false) }
@@ -191,10 +191,13 @@ priv fn inspector(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
     if s.view.editing != .None {
         v.col("editor", ui.Box { style, gap: 10.0 }) { mut v =>
             lines_of(mut v, prompt(s.data, s.view), 120, 8, body)
-            v.row("input", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                v.field("draft", "Type here", s.view.draft, ui.FieldSpec {}, { move text => Event.Text { value: move text } })
-                control(mut v, "cancel", "Cancel", terminal.KEY_ESCAPE, false)
-                control(mut v, "save", if s.view.editing == .Title { "Next" } else { "Submit" }, terminal.KEY_ENTER, true)
+            if !s.view.request.is_empty() { control(mut v, "hide", "Hide", terminal.KEY_ESCAPE, false) }
+            else {
+                v.row("input", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    v.field("draft", "Type here", s.view.draft, ui.FieldSpec {}, { move text => Event.Text { value: move text } })
+                    control(mut v, "cancel", "Cancel", terminal.KEY_ESCAPE, false)
+                    control(mut v, "save", if s.view.editing == .Title { "Next" } else { "Submit" }, terminal.KEY_ENTER, true)
+                }
             }
         }
         v.key(.Enter, ui.Mods {}, .Key { code: terminal.KEY_ENTER })
@@ -227,6 +230,7 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
         toolbar(mut v, s)
         if rows.is_empty() {
             let help = if s.data.connection == "disconnected" && !s.data.demo { "Connect T3 using the MCP URL in Settings → Sharing & access." }
+                else if loading_fleet(s.data) { "Loading machines, projects and threads from T3…" }
                 else if s.view.page == .Inbox { "This inbox is clear." }
                 else { "No items in this view." }
             v.text_box("empty", help, .Fill, .Fill, notice)
@@ -238,25 +242,17 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
     }
 }
 
-priv fn desktop(base: str, capture: str) -> u8 needs { ui.WindowHost, http.Client, std.sys.Process } {
+priv fn desktop(initial: Snapshot, link: Link, capture: str) -> u8 needs { ui.WindowHost, std.sys.Process } {
     let r = if capture.is_empty() { ui.app.Runner.open<u64, Event>() } else { ui.app.Runner.open_headless<u64, Event>() }
     defer r.close()
-    r.set_idle_wait_ms(200)
-    let s = Desktop {}
-    let next: u64 = 0
+    let s = Desktop { data: initial.clone() }
+    let poll = Poll { next: std.perf.now_ns() + 2_000_000_000 }
     while true {
-        if std.perf.now_ns() >= next {
-            let old = visible(s.data, s.view)
-            let id = if s.view.cursor < old.len() { row_id(s.data, s.view.page, old[s.view.cursor]) } else { "" }
-            if load_board(base) is .Some(snapshot) {
-                s.data = snapshot
-                let rows = visible(s.data, s.view)
-                relocate(mut s.view, s.data, rows, id)
-                s.offline = false
-            } else { s.offline = true }
-            next = std.perf.now_ns() + 2_000_000_000
+        if poll_board(link, mut poll, mut s.data, mut s.view, std.perf.now_ns()) {
+            s.offline = poll.misses >= 2
             r.invalidate_all()
         }
+        r.set_idle_wait_ms(if poll.pending { 40 } else { 200 })
         if !r.next(mut s, window, paint, apply_event) { break }
         if !capture.is_empty() {
             if !s.data.demo { return 1 }
@@ -266,7 +262,7 @@ priv fn desktop(base: str, capture: str) -> u8 needs { ui.WindowHost, http.Clien
         }
         for code in s.actions {
             let rows = visible(s.data, s.view)
-            if input(mut s.view, s.data, rows, code, base) { next = 0 }
+            input(mut s.view, s.data, rows, code)
             r.invalidate_all()
         }
         s.actions.clear()
@@ -274,11 +270,26 @@ priv fn desktop(base: str, capture: str) -> u8 needs { ui.WindowHost, http.Clien
     if r.open_error_count() > 0 { 2 } else { 0 }
 }
 
+priv fn window_ui(base: str, data: Snapshot) -> u8
+needs { ui.WindowHost, std.sys.Env, std.sys.Process, http.Client, std.tasks.Tasks } {
+    let requests = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move requests)
+    let replies = std.sync.Channel.new<Received>(1)
+    defer std.sync.Channel.release(move replies)
+    let status: u8 = 0
+    scope {
+        let worker = fork { exchange(base, requests, replies) }
+        status = desktop(data, Link { requests, replies }, std.sys.Env.var("TUNEIFORM_DEMO_SCREENSHOT") ?? "")
+        std.tasks.Task.cancel(move worker)
+    }
+    status
+}
+
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.Host, http.DnsLookup,
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        launch { base, _check =>
-            desktop(base, std.sys.Env.var("TUNEIFORM_DEMO_SCREENSHOT") ?? "")
+        launch { base, data, _check =>
+            window_ui(base, data)
         }
     }
 }

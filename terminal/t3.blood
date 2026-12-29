@@ -1,11 +1,13 @@
 namespace tuneiform
 
-priv fn dispatch_one(mut e: Engine, i: u64) -> http.Response needs { http.Client, std.sys.Fs, std.sys.Clock } {
+priv struct Launch { id: str, args: str, index: u64 }
+
+priv fn reserve_launch(mut e: Engine, i: u64) -> Result<Launch, http.Response> needs { std.sys.Fs, std.sys.Clock } {
     if e.demo || e.data.connection != "connected" || i >= e.ledger.tasks.len() || !dispatchable(e.ledger.tasks[i]) {
-        return error_reply("Select an open local task and a writable T3 project.")
+        return .Err(error_reply("Select an open local task and a writable T3 project."))
     }
     let item = e.ledger.tasks[i]
-    let .Some(p) = target_of(e.data, item.target) else { return error_reply("Project unavailable.") }
+    let .Some(p) = target_of(e.data, item.target) else { return .Err(error_reply("Project unavailable.")) }
     let message = instruction(e.ledger, item)
     let request = "\"projectId\":${quote(p.projectId)},\"title\":${quote(item.title)},\"message\":${quote(message)},\"clientRequestId\":${quote(item.id)},\"workspaceStrategy\":{\"type\":\"worktree\"}"
     let args = scoped(e.t3, p.machine, request)
@@ -13,16 +15,28 @@ priv fn dispatch_one(mut e: Engine, i: u64) -> http.Response needs { http.Client
     b.tasks[i].reserved = true
     b.tasks[i].agent = "T3"
     b.tasks[i].machine = p.machine.clone()
+    for h in e.data.hosts { if h.id == p.machine { b.tasks[i].host = h.name.clone() } }
+    record(mut b.tasks[i], "doing", "Requesting a T3 thread.", "operator", clock_ms())
+    if !persist(e, b) { return .Err(error_reply("Could not reserve work.", 500)) }
+    let job = Launch { id: item.id.clone(), args, index: i }
     for h in mut e.data.hosts {
-        if h.id == p.machine {
-            b.tasks[i].host = h.name.clone()
-            if h.slots > 0 { h.slots -= 1; if e.data.slots > 0 { e.data.slots -= 1 } }
+        if h.id == p.machine && h.slots > 0 {
+            h.slots -= 1
+            if e.data.slots > 0 { e.data.slots -= 1 }
         }
     }
-    record(mut b.tasks[i], "doing", "Requesting a T3 thread.", "operator", clock_ms())
-    if !persist(e, b) { return error_reply("Could not reserve work.", 500) }
-    e.ledger = b.clone()
-    let result = call_tool(mut e.t3, "t3_thread_launch", args)
+    e.ledger = move b
+    .Ok(move job)
+}
+
+// Merge the receipt into the current ledger. Operators can edit the board or
+// pause dispatch while T3 is preparing the worktree.
+priv fn finish_launch(mut e: Engine, job: Launch, result: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let i = job.index
+    if i >= e.ledger.tasks.len() || e.ledger.tasks[i].id != job.id || !e.ledger.tasks[i].reserved {
+        return error_reply("Launch reservation changed. Check T3 before retrying.")
+    }
+    let b = e.ledger.clone()
     let id = str_field(result, "threadId")
     b.tasks[i].reserved = false
     if id.is_empty() {
@@ -31,12 +45,24 @@ priv fn dispatch_one(mut e: Engine, i: u64) -> http.Response needs { http.Client
         return error_reply("Launch unconfirmed. Check T3 before requeuing.")
     }
     b.tasks[i].threadId = id.clone()
-    b.tasks[i].linked = "t3:${p.machine}:$id"
+    b.tasks[i].linked = "t3:${b.tasks[i].machine}:$id"
     b.tasks[i].link = thread_link(str_field(result, "link"))
     record(mut b.tasks[i], "doing", "T3 thread started.", "T3", clock_ms())
     if !persist(e, b) { return error_reply("T3 started work. Check T3 before retrying.", 500) }
     e.ledger = move b
     json_reply(200, "{\"threadId\":${quote(id)}}")
+}
+
+priv fn dispatch_one(mut e: Engine, i: u64) -> http.Response needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    match reserve_launch(mut e, i) {
+        .Err(reply) => reply,
+        .Ok(job) => {
+            let result = call_tool(mut e.t3, "t3_thread_launch", job.args)
+            // Invalidate any scan that predates this manual reservation.
+            e.next = 0
+            finish_launch(mut e, job, result)
+        },
+    }
 }
 
 priv fn reconcile(mut e: Engine, now: u64) needs { std.sys.Fs } {
@@ -81,36 +107,6 @@ priv fn candidate(e: Engine, now: u64) -> Option<u64> {
         }
     }
     best
-}
-
-// Submit a ready item per event-loop turn so the operator can pause a large backlog.
-priv fn tick_engine(mut e: Engine) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    if e.demo { return }
-    let now = clock_ms()
-    import_tasks(mut e, now)
-    if now >= e.next {
-        e.next = now + e.interval
-        if !e.t3.login.endpoint.is_empty() && e.data.connection != "authorizing" {
-            if e.t3.login.expires > 0 && now + 30000 >= e.t3.login.expires {
-                if exchange_token(mut e.t3, "", now) { let _ = save_login(e) }
-            }
-            if e.data.connection != "connected" {
-                let url = e.t3.login.endpoint.clone()
-                let _ = connect(mut e, url)
-                e.next = now + e.interval
-            }
-            if e.data.connection == "connected" {
-                if discover(mut e, now) { reconcile(mut e, now) }
-                else {
-                    e.data.connection = "error"
-                    e.data.error = "T3 update failed. Check the connection."
-                    e.data.slots = 0
-                    for h in mut e.data.hosts { h.slots = 0; h.status = "down" }
-                }
-            }
-        }
-    }
-    if candidate(e, now) is .Some(i) { let _ = dispatch_one(mut e, i) }
 }
 
 priv fn send_t3(mut e: Engine, t: Card, text: str) -> bool needs { http.Client } {
@@ -181,14 +177,12 @@ needs { http.Client, std.sys.Fs, std.sys.Clock } {
     json_reply(200, "{\"ok\":true}")
 }
 
-priv fn import_tasks(mut e: Engine, now: u64) needs { http.Client } {
-    if e.board_url.is_empty() || now < e.board_next { return }
-    e.board_next = now + e.interval
-    let .Ok(res) = try http.Client.get("${e.board_url}/data.json", http.RequestOptions {
+priv fn fetch_tasks(url: str, can_reply: bool) -> Option<Vec<Card>> needs { http.Client } {
+    let .Ok(res) = try http.Client.get("$url/data.json", http.RequestOptions {
         timeout: .Some(http.ClientTimeout { total_ms: 8000 }), max_response_bytes: .Some(16777216)
-    }) else { return }
-    let .Ok(doc) = try std.json.Value.parse_bytes(res.body) else { return }
-    if !res.is_ok() || !field(doc, "tasks").is_array() { return }
+    }) else { return .None }
+    let .Ok(doc) = try std.json.Value.parse_bytes(res.body) else { return .None }
+    if !res.is_ok() || !field(doc, "tasks").is_array() { return .None }
     let tasks: Vec<Card> = []
     let ids: Vec<str> = []
     let projects = list_field(doc, "projects")
@@ -219,9 +213,9 @@ priv fn import_tasks(mut e: Engine, now: u64) needs { http.Client } {
         if t.detail.is_empty() && !replies.is_empty() { t.detail = str_field(replies[replies.len() - 1], "text") }
         if t.detail.is_empty() { t.detail = str_field(item, "brief") }
         t.version = "$time-${replies.len()}-${t.status}"
-        t.reply = !e.operator.is_empty() && t.lane != "Done"
-        t.link = "${e.board_url}/#${encoded(id)}"
+        t.reply = can_reply && t.lane != "Done"
+        t.link = "$url/#${encoded(id)}"
         tasks.push(move t)
     }
-    e.external = move tasks
+    .Some(move tasks)
 }

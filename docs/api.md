@@ -34,6 +34,8 @@ Host CPU and memory are percentages. Missing measurements are -1. History rows c
 
 ### Live updates
 
+The overview includes a `refreshing` flag. During a fleet scan the server returns the previous snapshot with `refreshing: true`. Local edits remain available. When `connection` is `error`, retained T3 data may be stale and automatic launches are suspended until discovery succeeds.
+
 Use a native client with an EventSource implementation. Each response carries a complete snapshot and the server closes the connection. Honor the two-second retry interval to keep receiving updates. Clients that prefer a compact model can poll `overview`. The [Blood model](../terminal/model.blood) defines the payload.
 
 ```js

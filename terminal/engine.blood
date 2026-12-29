@@ -1,5 +1,7 @@
 namespace tuneiform
 
+priv const VERSION: str = "0.1.1"
+
 priv fn bytes_of(text: str) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(text.len())
     b.push_str(text)
@@ -17,12 +19,13 @@ priv fn json_reply(code: u16, text: str) -> http.Response {
 }
 
 priv struct Engine {
-    demo: bool, port: u16, data: Snapshot = Snapshot {}, next: u64 = 0, home: str = "", ledger: Ledger = Ledger {}, t3: Session = Session {}, settled: bool = false, interval: u64 = 5000, sent: Vec<str> = [], board_url: str = "", operator: str = "", external: Vec<Card> = [], board_next: u64 = 0
+    demo: bool, port: u16, data: Snapshot = Snapshot {}, next: u64 = 0, home: str = "",
+    ledger: Ledger = Ledger {}, t3: Session = Session {}, settled: bool = false,
+    interval: u64 = 5000, sent: Vec<str> = [], board_url: str = "", operator: str = "",
+    external: Vec<Card> = [], board_next: u64 = 0, generation: u64 = 0
 }
 
-priv service Worker { fn tick() }
-
-priv layer Backend(store: view std.sync.Mutex<Engine>): http.App, Worker
+priv layer Backend(store: view std.sync.Mutex<Engine>): http.App
 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/api/v1/overview", 1)?
@@ -34,9 +37,6 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
     }
     fn handle(mut req: http.Request) -> http.Response {
         store.with { mut state => route(mut state, req) }
-    }
-    fn tick() {
-        store.with { mut state => tick_engine(mut state) }
     }
 }
 
@@ -77,7 +77,7 @@ priv fn bind_local(port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } 
 }
 
 priv fn serve(port: u16, demo: bool, owner: u64) -> u8
-needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Process } {
+needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     let .Ok(listener) = try bind_local(port) else {
         std.sys.Stdio.eprintln("Could not listen on 127.0.0.1:$port. Check PORT.")
         return 1
@@ -111,17 +111,21 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
         if !raw.is_empty() {
             let .Ok(login) = try std.json.decode<Login>(raw) else { std.sys.Stdio.eprintln("Invalid connection.json"); return 1 }
             e.t3.login = login
+            e.data.connection = "connecting"
         }
     }
     let store = std.sync.Mutex.new<Engine>(move e)
     defer { let _ = store.into_inner() }
-    provide { Backend(store) } {
-        let result: Option<()> = try http.serve_on(listener, http.ServeOptions { tick_ms: .Some(50) }, { _now =>
-            // Signal zero only checks existence. Explicit --server runs have no owner.
-            if owner != 0 && (try std.sys.Process.kill(owner, 0)).is_err() { return http.TickAction.Stop }
-            Worker.tick()
-            http.TickAction.Continue
-        })
+    scope {
+        let worker = fork { background(store) }
+        let result: Option<()> = provide { Backend(store) } {
+            try http.serve_on(listener, http.ServeOptions { tick_ms: .Some(100) }, { _now =>
+                // Signal zero only checks existence. Explicit --server runs have no owner.
+                if owner != 0 && (try std.sys.Process.kill(owner, 0)).is_err() { return http.TickAction.Stop }
+                http.TickAction.Continue
+            })
+        }
+        std.tasks.Task.cancel(move worker)
         if result.is_none() {
             std.sys.Stdio.eprintln("Tuneiform server stopped unexpectedly on port $port.")
             return 1
@@ -130,11 +134,19 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
     0
 }
 
-priv fn launch(open: |str, bool| -> u8) -> u8
+priv fn close_owned(move owned: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move owned {
+        .Some(child) => std.sys.IoChild.abort(move child),
+        .None => (),
+    }
+}
+
+@inline
+priv fn launch(open: |str, Snapshot, bool| -> u8) -> u8
 needs { http.Client, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs,
-    std.sys.Random, std.sys.Net, std.sys.Poll } {
+    std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let args = std.os.args()
-    if args.contains("--version") { out("Tuneiform 0.1.0"); return 0 }
+    if args.contains("--version") { out("Tuneiform $VERSION"); return 0 }
     if args.contains("--help") { out("tuneiform [--server] [--demo] | --mcp | --check | --version"); return 0 }
     let check = args.contains("--check")
     let demo = args.contains("--demo") || check
@@ -159,26 +171,28 @@ needs { http.Client, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock,
             return 1
         }
     }
-    if load_board(base) is .Some(data) {
-        if data.demo != demo { std.sys.Stdio.eprintln("PORT is in use by another mode."); return 1 }
-        return open(base, check)
-    }
-    let .Ok(path) = try std.sys.Process.self_path() else { return 1 }
-    let cmd = std.sys.command(path)
-    cmd.args.push("--server")
-    cmd.args.push("--owner=${std.sys.Process.pid()}")
-    if demo { cmd.args.push("--demo") }
-    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true
-    }) else { std.sys.Stdio.eprintln("Cannot start Tuneiform server."); return 1 }
-    defer child.abort()
+    let initial = load_board(base)
+    let owned: Option<std.sys.IoChild> = if initial.is_none() {
+        let .Ok(path) = try std.sys.Process.self_path() else { return 1 }
+        let cmd = std.sys.command(path)
+        cmd.args.push("--server")
+        cmd.args.push("--owner=${std.sys.Process.pid()}")
+        if demo { cmd.args.push("--demo") }
+        let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true
+        }) else { std.sys.Stdio.eprintln("Cannot start Tuneiform server."); return 1 }
+        .Some(move child)
+    } else { .None }
+    defer close_owned(move owned)
     for _ in 0..150 {
+        if initial.is_some() { break }
         std.sys.Clock.sleep(std.time.Duration { ns: 40_000_000 })
-        if load_board(base) is .Some(data) {
-            if data.demo != demo { return 1 }
-            return open(base, check)
-        }
+        initial = load_board(base)
     }
-    std.sys.Stdio.eprintln("Could not reach Tuneiform on $base")
-    1
+    let .Some(data) = initial else {
+        std.sys.Stdio.eprintln("Could not reach Tuneiform on $base")
+        return 1
+    }
+    if data.demo != demo { std.sys.Stdio.eprintln("PORT is in use by another mode."); return 1 }
+    open(base, data, check)
 }

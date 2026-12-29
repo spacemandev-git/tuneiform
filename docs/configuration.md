@@ -16,7 +16,9 @@ Tuneiform calls `t3_environment_read` and `t3_environment_links` for machine loa
 
 For each writable environment the scheduler estimates one slot per idle logical core and per available GB of memory, taking the lower number. It limits concurrency by the number of cores less running, starting, preparing and queued T3 threads, including subagents. It deducts local launches that T3 has yet to list. A missing sample, a sample older than 30 seconds, failed project or thread discovery, or severe resource pressure suspends automatic launches on that machine. These estimates are scheduling hints. They cannot reserve system resources.
 
-The default five-second poll and changes to the board trigger scheduling. Only unblocked, open, local tasks with an explicit T3 target can run. A task stays with its selected project and environment. Automatic dispatch starts enabled. Pause it with **w** then **y**. Manual dispatch can still launch an eligible task while paused. Launches can incur provider charges.
+Fleet scans run one at a time in the background. The default five-second interval starts when a scan finishes. Some commands request an earlier refresh. During a scan the server keeps the last snapshot available and accepts board edits. A failed T3 refresh disables automatic launches until the next successful scan.
+
+Only unblocked, open, local tasks with an explicit T3 target can run. A task stays with its selected project and environment. Automatic dispatch starts enabled. Pause it with **w** then **y**. An in-flight launch can still finish. Manual dispatch can still launch an eligible task while paused. Launches can incur provider charges.
 
 Tuneiform reserves each task in SQLite before asking `t3_thread_launch` for a worktree with the task ID as its client request ID. Use Git projects that support T3 worktrees. A launch error sends the task to Waiting for operator inspection. After checking T3, use **v** to change an unlinked task back to `open` if appropriate. Tasks are never relaunched merely because their thread finished.
 

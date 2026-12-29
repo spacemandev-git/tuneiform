@@ -69,7 +69,7 @@ priv fn respond(base: str, raw: [u8]) needs { http.Client, std.sys.Stdio } {
     if method == "initialize" {
         let requested = str_field(params, "protocolVersion")
         let protocol = if requested == "2025-11-25" || requested == "2025-03-26" || requested == "2024-11-05" { requested.clone() } else { "2025-06-18" }
-        result = "{\"protocolVersion\":\"$protocol\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"tuneiform-board\",\"version\":\"0.1.0\"}}"
+        result = "{\"protocolVersion\":\"$protocol\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"tuneiform-board\",\"version\":\"$VERSION\"}}"
     } else if method == "tools/list" { result = tool_catalog() }
     else if method == "tools/call" { result = board_tool(base, params) }
     else if method != "ping" {

@@ -155,6 +155,8 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
             return error_reply("Cannot clear saved sign-in.")
         }
         e.t3 = Session {}
+        e.generation += 1
+        e.next = 0
         e.data = Snapshot { connection: "disconnected" }
         return json_reply(200, "{}")
     }
@@ -219,6 +221,7 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
         if t.kind != "local" { return remote_action(mut e, t, cmd) }
         for i in 0..b.tasks.len() {
             if b.tasks[i].id != id { continue }
+            if t.reserved { return error_reply("T3 launch in progress. Wait for its result.") }
             if kind == "dispatch" && t.dispatch { return dispatch_one(mut e, i) }
             if text.is_empty() { return error_reply("Enter an update.") }
             if kind == "update" {

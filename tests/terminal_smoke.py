@@ -1,6 +1,7 @@
 """Exercise the native terminal and its local server in a Unix pseudo-terminal."""
 
 import fcntl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import struct
 import subprocess
 import tempfile
 import termios
+import threading
 import time
 import urllib.request
 
@@ -22,7 +24,7 @@ def free_port():
         return sock.getsockname()[1]
 
 
-def smoke(demo, interrupt=False):
+def smoke(demo, interrupt=False, stall=False):
     port = free_port()
 
     def snapshot():
@@ -55,12 +57,67 @@ def smoke(demo, interrupt=False):
         env = dict(os.environ, PORT=str(port), TUNEIFORM_HOME=data, TERM="xterm-256color")
         env["TUNEIFORM_CONFIG"] = "tuneiform.example.json"
         command = ["terminal/tuneiform"] + (["--demo"] if demo else [])
+        if stall:
+            # Hold each request until the terminal proves that input still works.
+            entered = threading.Event()
+            resume = threading.Event()
+            writes = []
+
+            class SlowServer(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def send_json(self, value):
+                    data = json.dumps(value).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(data)
+                    except OSError:
+                        pass  # The terminal can quit with a request in flight.
+
+                def do_GET(self):
+                    if self.server.loaded:
+                        entered.set()
+                        resume.wait(10)
+                    self.server.loaded = True
+                    self.send_json(dict(demo=False, refreshing=False, connection="connected",
+                                        swarm=True, error="", projects=[], hosts=[], cards=[],
+                                        services=[], notes=[], queued=0, slots=0))
+
+                def do_POST(self):
+                    writes.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                    entered.set()
+                    resume.wait(10)
+                    self.send_json({"ok": True})
+
+            server = ThreadingHTTPServer(("127.0.0.1", port), SlowServer)
+            server.loaded = False
+            threading.Thread(target=server.serve_forever, daemon=True).start()
         proc = subprocess.Popen(
             command, stdin=slave, stdout=slave, stderr=slave, start_new_session=True, env=env
         )
         try:
             frame = expect(b"q quit", timeout=90)
             assert b"TUNEIFORM" in frame
+            if stall:
+                assert entered.wait(5)
+                send("f")
+                assert b"OFFLINE" not in expect(b"min history", timeout=1)
+                entered.clear()
+                resume.set()
+                time.sleep(0.2)
+                resume.clear()
+                send("wyy")
+                assert entered.wait(2)
+                send("s")
+                expect(b"T3 MCP servers", timeout=1)
+                assert writes == [dict(type="swarm", enabled=False)]
+                send("q")
+                assert proc.wait(timeout=2) == 0
+                return
             model = snapshot()
             assert model["demo"] == demo
             if interrupt:
@@ -134,6 +191,10 @@ def smoke(demo, interrupt=False):
             assert (after[3] & ~pending) == (before[3] & ~pending)
             assert after[:3] == before[:3] and after[4:] == before[4:]
         finally:
+            if stall:
+                resume.set()
+                server.shutdown()
+                server.server_close()
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGTERM)
                 proc.wait(timeout=5)
@@ -147,3 +208,5 @@ if __name__ == "__main__":
         print("Passed", "isolated demo" if sample else "empty workspace")
     smoke(False, interrupt=True)
     print("Passed scheduler shutdown after forced exit")
+    smoke(False, stall=True)
+    print("Passed navigation, duplicate-submit protection and quit during blocked HTTP")

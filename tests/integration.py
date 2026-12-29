@@ -24,6 +24,32 @@ calls = []
 runs = {}
 challenge = ""
 answered = False
+blocked_call = ""
+started = threading.Event()
+release = threading.Event()
+fail_read = threading.Event()
+board_fetched = threading.Event()
+
+
+def hold(name):
+    global blocked_call
+    started.clear()
+    release.clear()
+    blocked_call = name
+
+
+def while_blocked(check):
+    global blocked_call
+    try:
+        assert started.wait(10), f"Missing {blocked_call}"
+        before = time.monotonic()
+        check()
+        elapsed = time.monotonic() - before
+        assert elapsed < 1.5, f"Local API blocked for {elapsed:.2f}s on {blocked_call}"
+        print(f"Local API responded in {elapsed:.3f}s during {blocked_call}")
+    finally:
+        blocked_call = ""
+        release.set()
 
 
 class T3(BaseHTTPRequestHandler):
@@ -55,6 +81,7 @@ class T3(BaseHTTPRequestHandler):
             target = params["redirect_uri"][0] + "?" + urlencode({"state": params["state"][0], "code": "code"})
             return self.send({}, 302, {"Location": target})
         if route.path == "/board/data.json":
+            board_fetched.set()
             return self.send(dict(projects=[dict(name="board", title="Imported")],
                                   tasks=[dict(id="abc", title="Import", project="board",
                                               state="waiting", changed="2026-01-01 12:00", asks=True)]))
@@ -91,6 +118,9 @@ class T3(BaseHTTPRequestHandler):
             return result(dict(tools=[dict(name=n) for n in tools], nextCursor=None if params else "next"))
         name, args = params["name"], params["arguments"]
         calls.append((name, args))
+        if name == blocked_call:
+            started.set()
+            release.wait(4)
         east = args.get("environmentId") == "east"
 
         def value(data):
@@ -100,6 +130,9 @@ class T3(BaseHTTPRequestHandler):
                 result(dict(content=[dict(type="text", text=json.dumps(data))]))
 
         if name == "t3_environment_read":
+            if fail_read.is_set():
+                fail_read.clear()
+                return self.send({}, 503)
             return value(dict(environmentId="east" if east else "west", label="Runner" if east else "Studio",
                               platform={"os": "linux", "arch": "arm64"},
                               machine=dict(cpuCount=4, cpuUsedPercent=25, memoryAvailableGb=6,
@@ -196,17 +229,30 @@ def test_board():
         raise AssertionError("Bad OAuth state accepted")
     except HTTPError as err:
         assert err.code == 400
+    hold("t3_environment_links")
     with urlopen(login["authorize"], timeout=8) as back:
         assert b"Return to Tuneiform" in back.read()
+    def during_discovery():
+        first = api()
+        assert first["connection"] == "connected" and first["refreshing"]
+        command(type="guide", text="Saved during discovery")
+    while_blocked(during_discovery)
     s = wait_for(lambda s: s if len(s["hosts"]) == 3 else None)
+    assert s["notes"][0]["text"] == "Saved during discovery"
     assert len(s["projects"]) == 5 and len(s["services"]) == 2
     assert [h["slots"] for h in s["hosts"]] == [3, 3, 0]
     assert len({c["id"] for c in s["cards"] if c["parent"]}) == 2
     assert "do-not-forward" not in json.dumps(s) and "test-only-access" not in json.dumps(api("state"))
     q = next(t for t in s["cards"] if t["questions"])
     command(type="answer", **ref(q), decision=True, answers={"format": "unsafe"}, status=409)
+    fail_read.set()
     command(type="answer", **ref(q), decision=True, answers={"format": "CSV"})
     command(type="answer", **ref(q), decision=True, answers={"format": "CSV"}, status=409)
+    stale = wait_for(lambda data: data if data["connection"] == "error" else None)
+    assert stale["projects"] == s["projects"] and stale["slots"] == 0
+    assert all(not h["slots"] for h in stale["hosts"])
+    wait_for(lambda data: data["connection"] == "connected" and data["slots"] == 6)
+    print("Passed retaining the last board through an MCP error and automatic recovery")
     imported = next(t for t in s["cards"] if t["id"] == "abc")
     command(type="reply", **ref(imported), text="OK")
     assert any(name == "task_say" and args["as"] == "operator" for name, args in calls)
@@ -219,6 +265,14 @@ def test_board():
     command(type="create", title="East", brief="Other machine", project="Atlas", target="t3:east:p")
     command(type="create", title="Unconfirmed", brief="Never retry", project="Atlas", target="t3:east:p")
     assert not runs
+    hold("t3_thread_launch")
+    command(type="swarm", enabled=True)
+    def during_launch():
+        command(type="swarm", enabled=False)
+        assert not api()["swarm"]
+    while_blocked(during_launch)
+    wait_for(lambda s: any(c["title"] == "Priority" and c["linked"] for c in s["cards"]))
+    assert not api()["swarm"] and len(runs) == 1
     command(type="swarm", enabled=True)
     def card(s, title):
         return next(t for t in s["cards"] if t["title"] == title)
@@ -288,7 +342,21 @@ with tempfile.TemporaryDirectory() as temp:
                     s = wait_for(lambda s: s if s["connection"] == "connected" and s["hosts"] else None)
                     assert not s["swarm"] and len(s["notes"]) == 3
                     assert any(t["inbox"] == "Snoozed" for t in s["cards"])
-                    command(type="disconnect")
+                    hold("t3_environment_links")
+                    thread = next(t for t in s["cards"] if t["kind"] == "thread" and t["reply"])
+                    command(type="reply", text="Refresh", **ref(thread))
+                    def disconnect_during_refresh():
+                        cached = api()
+                        assert cached["refreshing"] and cached["projects"] == s["projects"]
+                        assert cached["hosts"] == s["hosts"]
+                        command(type="disconnect")
+                        # Ask the same worker to poll the external board after the scan.
+                        board_fetched.clear()
+                        command(type="reply", text="Refresh", **ref(next(t for t in s["cards"] if t["id"] == "abc")))
+                    while_blocked(disconnect_during_refresh)
+                    assert board_fetched.wait(8)
+                    detached = api()
+                    assert detached["connection"] == "disconnected" and not detached["hosts"]
                     assert not (Path(temp) / "connection.json").exists()
             finally:
                 process.terminate()

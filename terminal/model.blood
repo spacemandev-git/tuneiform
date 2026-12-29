@@ -37,6 +37,7 @@ priv struct Decision { type: str, project: Option<str>, text: str }
 
 @derive(std.Json)
 priv struct Snapshot {
+    refreshing: bool = false,
     demo: bool = false, swarm: bool = false, queued: u64 = 0, slots: u64 = 0, connection: str = "", error: str = "",
     projects: Vec<Project> = [], cards: Vec<Card> = [], hosts: Vec<Node> = [], services: Vec<Endpoint> = [],
     notes: Vec<Note> = []
@@ -61,6 +62,7 @@ priv struct View {
     list: bool = false,
     done: bool = true,
     message: str = "",
+    request: str = "",
     editing: Editing = .None,
     query: str = "",
     draft: str = "",
@@ -71,6 +73,18 @@ priv struct View {
 }
 
 priv fn lanes() -> Vec<str> { ["Queued", "Running", "Waiting", "Review", "Done"] }
+
+priv fn loading_fleet(s: Snapshot) -> bool {
+    s.connection == "connecting" || (s.connection == "connected" && s.hosts.is_empty())
+}
+
+priv fn connection_label(s: Snapshot, offline: bool) -> str {
+    if offline { return "Local offline" }
+    if s.demo { return "DEMO" }
+    if loading_fleet(s) { return "Syncing T3" }
+    if s.connection == "error" { return "T3 error" }
+    s.connection.clone()
+}
 
 priv fn matches(c: Card, v: View) -> bool {
     if !v.project.is_empty() && c.project != v.project { return false }

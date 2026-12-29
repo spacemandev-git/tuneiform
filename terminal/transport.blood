@@ -8,7 +8,8 @@ priv struct Login {
 
 priv struct Session {
     login: Login = Login {}, nonce: str = "", verifier: str = "", session: str = "", protocol: str = "",
-    serial: u64 = 0, tools: Vec<str> = [], code: u16 = 0, challenge: str = "", primary: str = ""
+    serial: u64 = 0, tools: Vec<str> = [], code: u16 = 0, challenge: str = "", primary: str = "",
+    background: bool = false
 }
 
 priv fn encoded(s: str) -> str {
@@ -131,8 +132,11 @@ priv fn rpc_payload(body: str, id: u64) -> std.json.Value {
 
 priv fn rpc(mut s: Session, method: str, params: str) -> std.json.Value needs { http.Client } {
     s.serial += 1
+    // A command can share an MCP session with an in-flight refresh. Give the
+    // worker odd request IDs and the HTTP command handler even ones.
+    let request_id = s.serial * 2 + if s.background { 1 } else { 0 }
     let notification = method == "notifications/initialized"
-    let id = if notification { "" } else { "\"id\":${s.serial}," }
+    let id = if notification { "" } else { "\"id\":$request_id," }
     let data = "{\"jsonrpc\":\"2.0\",${id}\"method\":${quote(method)},\"params\":$params}"
     let opts = http.RequestOptions {
         headers: [("Accept", "application/json, text/event-stream")],
@@ -148,14 +152,14 @@ priv fn rpc(mut s: Session, method: str, params: str) -> std.json.Value needs { 
     if !r.is_ok() { return .Null }
     if r.header("mcp-session-id") is .Some(session) { s.session = session.clone() }
     if notification { return .Bool { value: true } }
-    rpc_payload(r.text() ?? "", s.serial)
+    rpc_payload(r.text() ?? "", request_id)
 }
 
 priv fn handshake(mut s: Session) -> bool needs { http.Client } {
     s.session = ""
     s.protocol = ""
     s.tools.clear()
-    let init = rpc(mut s, "initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Tuneiform\",\"version\":\"0.1.0\"}}")
+    let init = rpc(mut s, "initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Tuneiform\",\"version\":\"$VERSION\"}}")
     if init.is_null() { return false }
     s.protocol = str_field(init, "protocolVersion")
     if rpc(mut s, "notifications/initialized", "{}").is_null() { return false }
@@ -192,6 +196,8 @@ needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if e.demo || !permitted(url) || url.contains("?") || url.contains("#") {
         return error_reply("Use the T3 HTTPS or loopback MCP URL without credentials.")
     }
+    e.generation += 1
+    e.next = 0
     let callback = "http://127.0.0.1:${e.port}/oauth/callback"
     if url != e.t3.login.endpoint || callback != e.t3.login.callback {
         e.t3 = Session { login: Login { endpoint: url.clone(), callback } }
@@ -217,7 +223,7 @@ priv fn connected(mut e: Engine) -> http.Response needs { std.sys.Fs } {
         e.data.connection = "error"
         return error_reply("Endpoint does not expose the required T3 tools.")
     }
-    if !save_login(e) { return error_reply("Cannot save T3 connection.") }
+    if !save_login(e) { e.data.connection = "error"; return error_reply("Cannot save T3 connection.") }
     e.data.connection = "connected"
     e.next = 0
     json_reply(200, "{\"status\":\"connected\"}")
@@ -232,6 +238,7 @@ priv fn authorize(mut e: Engine, query: str) -> http.Response needs { http.Clien
         if pair.0 == "code" { code = pair.1.clone() }
     }
     if e.demo || state.is_empty() || state != e.t3.nonce || code.is_empty() { return error_reply("Restart T3 sign-in.", 400) }
+    e.generation += 1
     e.t3.nonce = ""
     if !exchange_token(mut e.t3, code, clock_ms()) || !handshake(mut e.t3) || connected(mut e).status != 200 {
         e.data.connection = "error"
