@@ -1,0 +1,174 @@
+namespace tuneiform
+
+priv fn history_frame(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, scroll_up: bool = false) -> f32 needs { ui.WindowHost } {
+    r.invalidate_all()
+    assert r.next(mut s, window, paint, apply_event)
+    if follow_history(mut r, s.view, mut s.history) { assert r.next(mut s, window, paint, apply_event) }
+    let host = r.window_handle(1)
+    let .Some(slot) = r.take_slot(0) else { assert false; return -1.0 }
+    defer r.restore_slot(0, move slot)
+    let anchor = s.history
+    let y = slot.session.scene.scroll_of(anchor.id)
+    let .Some(port) = slot.session.scene.rect_of(anchor.id) else { assert false; return -1.0 }
+    let .Some(latest) = slot.session.scene.rect_of(anchor.id.child("post-0")) else { assert false; return -1.0 }
+    if anchor.atTop && s.view.preview.is_some() {
+        let .Some(preview) = slot.session.scene.rect_of(anchor.id.child("preview")) else { assert false; return -1.0 }
+        assert std.f32.abs(preview.y - port.y) < 1.0
+    } else if anchor.atTop && s.view.reader.summary {
+        let .Some(summary) = slot.session.scene.rect_of(anchor.id.child("summary")) else { assert false; return -1.0 }
+        assert std.f32.abs(summary.y - port.y) < 1.0
+    } else if anchor.atTop && s.view.newestFirst {
+        assert std.f32.abs(latest.y - port.y) < 1.0
+    } else if anchor.atBottom && !s.view.newestFirst {
+        assert std.f32.abs(latest.y + latest.h - port.y - port.h) < 1.0
+    }
+    if scroll_up {
+        let x = ((port.x + port.w * 0.5) * 16.0).to_i64()
+        let pointer_y = ((port.y + port.h * 0.5) * 16.0).to_i64()
+        assert ui.WindowHost.post_event(host, ui.engine.EV_MOVE.to_u64(), 0, x, pointer_y) == 1
+        assert ui.WindowHost.post_event(host, ui.engine.EV_SCROLL.to_u64(), 0, 0, 100 * 16) == 1
+    }
+    y
+}
+
+priv fn click_control(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, id: ui.Id) needs { ui.WindowHost } {
+    let .Some(slot) = r.take_slot(0) else { assert false; return }
+    let found = slot.session.scene.rect_of(id)
+    r.restore_slot(0, move slot)
+    let .Some(rect) = found else { assert false; return }
+    let x = ((rect.x + rect.w * 0.5) * 16.0).to_i64()
+    let y = ((rect.y + rect.h * 0.5) * 16.0).to_i64()
+    for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
+        assert ui.WindowHost.post_event(r.window_handle(1), kind.to_u64(), 0, x, y) == 1
+    }
+    assert r.next(mut s, window, paint, apply_event)
+}
+
+priv fn click_order(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) needs { ui.WindowHost, std.sys.Process } {
+    click_control(mut r, mut s, ui.key("root").child("heading").child("order"))
+    assert s.actions.len() == 1 && s.actions[0] == 's'
+    desktop_input(mut s.view, s.data, s.actions[0])
+    s.actions.clear()
+}
+
+test "native thread order follows new messages only while pinned" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: sample_board(), compact: true }
+        s.view.reader.id = "B"
+        s.data.cards[1].reply = true
+        for i in 0..12 { s.view.reader.page.items.push(Message { author: "Agent", text: "Message $i" }) }
+        cache_lines(mut s.view.reader)
+        // Measure presented positions, including the empty space above short threads.
+        let initial = history_frame(mut r, mut s)
+        assert initial > 100.0 && initial == s.history.end
+        s.view.reader.page.items[0].text.push("\nNew activity")
+        cache_lines(mut s.view.reader)
+        let grown = history_frame(mut r, mut s, true)
+        assert grown > initial && grown == s.history.end
+        assert history_frame(mut r, mut s) == grown - 100.0
+        s.view.reader.page.items[0].text.push("\nMore activity")
+        cache_lines(mut s.view.reader)
+        assert history_frame(mut r, mut s) == grown - 100.0
+        s.view.editing = .Message
+        s.view.draft = "In progress"
+        click_order(mut r, mut s)
+        assert s.view.newestFirst && s.view.draft == "In progress"
+        assert history_frame(mut r, mut s) == 0.0
+        click_order(mut r, mut s)
+        assert !s.view.newestFirst
+        assert history_frame(mut r, mut s) > grown
+        finish_edit(mut s.view)
+        let .Some(img) = brand_image() else { assert false; return }
+        assert r.with_window(1, { mut win =>
+            s.image = .Some(win.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64()))
+        })
+        s.view.preview = .Some(move img)
+        assert history_frame(mut r, mut s) == 0.0
+        desktop_input(mut s.view, s.data, 'c')
+        assert s.view.reader.summary && s.view.preview.is_none()
+        assert history_frame(mut r, mut s) == 0.0
+        s.view.reader.summary = false
+        s.view.reader.page.items.truncate(1)
+        s.view.reader.page.items[0].text = "One message"
+        cache_lines(mut s.view.reader)
+        assert history_frame(mut r, mut s) == 0.0
+    }
+}
+
+priv fn check_header(mut r: ui.app.Runner<u64, Event>, s: Desktop, i: u64, has_edge: bool, mine: bool = false) {
+    let .Some(slot) = r.take_slot(0) else { assert false; return }
+    defer r.restore_slot(0, move slot)
+    let post = s.history.id.child("post-$i")
+    let panel = post.child("panel")
+    let header = panel.child("by")
+    let badge = slot.session.scene.rect_of(header.child("edge"))
+    assert badge.is_some() == has_edge
+    let .Some(row) = slot.session.scene.rect_of(header) else { assert false; return }
+    let .Some(full) = slot.session.scene.rect_of(post) else { assert false; return }
+    let .Some(card) = slot.session.scene.rect_of(panel) else { assert false; return }
+    let .Some(body) = slot.session.scene.rect_of(panel.child("content")) else { assert false; return }
+    let .Some(sender) = slot.session.scene.rect_of(header.child("author")) else { assert false; return }
+    let .Some(time) = slot.session.scene.rect_of(header.child("time")) else { assert false; return }
+    assert std.f32.abs(card.x + card.w - full.x - full.w) < 1.0
+    assert body.x == row.x && body.w == row.w
+    if mine {
+        assert card.x > full.x + 16.0 && sender.x > row.x + row.w * 0.5
+        assert std.f32.abs(sender.x + sender.w - row.x - row.w) < 1.0
+        assert time.x > row.x + row.w * 0.5 && time.x + time.w <= sender.x
+        if badge is .Some(tag) { assert tag.x + tag.w <= time.x }
+        return
+    }
+    assert card.x == full.x && sender.x == row.x
+    assert sender.w > 0.0 && sender.x + sender.w <= time.x
+    if badge is .Some(tag) {
+        assert time.x + time.w <= tag.x && tag.x + tag.w <= row.x + row.w + 0.5
+    }
+}
+
+test "native page jumps preserve drafts and label only real thread boundaries" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: sample_board(), compact: true }
+        s.data.cards[1].reply = true
+        s.view.reader.id = "B"
+        s.view.editing = .Message
+        s.view.draft = "Unsent"
+        for i in 0..10 {
+            s.view.reader.page.items.push(Message {
+                author: if i == 0 { "You" } else if i == 3 { "operator" } else if i == 4 { "Agent" } else { "Subagent" },
+                senderTitle: "Integration and release reviewer",
+                text: "Message $i", localTime: "2026-12-09 19:42 local"
+            })
+        }
+        cache_lines(mut s.view.reader)
+        let timeline = ui.key("root").child("timeline")
+        assert history_frame(mut r, mut s) > 0.0 && s.history.atBottom && !s.history.atTop
+        for _ in 0..2 {
+            check_header(mut r, s, 0, true, true)
+            check_header(mut r, s, 3, false, true)
+            check_header(mut r, s, 4, false)
+            check_header(mut r, s, 9, true)
+            click_control(mut r, mut s, timeline.child("top"))
+            assert s.history.jump == .Some(.Top)
+            assert history_frame(mut r, mut s) == 0.0 && s.history.atTop && !s.history.atBottom
+            click_control(mut r, mut s, timeline.child("bottom"))
+            assert s.history.jump == .Some(.Bottom)
+            assert history_frame(mut r, mut s) == s.history.end && s.history.atBottom && !s.history.atTop
+            click_order(mut r, mut s)
+            let _ = history_frame(mut r, mut s)
+        }
+        s.view.reader.positions.push(30)
+        s.view.reader.page.earlierPosition = .Some(10)
+        let _ = history_frame(mut r, mut s)
+        check_header(mut r, s, 0, false, true)
+        check_header(mut r, s, 9, false)
+        click_control(mut r, mut s, timeline.child("top"))
+        assert history_frame(mut r, mut s) == 0.0
+        assert s.view.reader.positions.len() == 1 && s.view.reader.query.is_none() && s.view.draft == "Unsent"
+    }
+}

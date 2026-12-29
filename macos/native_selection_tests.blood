@@ -1,0 +1,112 @@
+namespace tuneiform
+
+priv fn reader_for_selection(text: str) -> Desktop {
+    let s = Desktop { data: sample_board() }
+    s.data.cards[1].reply = true
+    s.view.reader.id = "B"
+    s.view.editing = .Message
+    s.view.draft = "Do not send"
+    s.view.reader.page.items.push(Message { author: "Agent", text: text.clone() })
+    cache_lines(mut s.view.reader)
+    s
+}
+
+priv fn select_by_mouse(mut r: ui.app.Runner<u64, Event>, mut s: Desktop,
+    x0: f32, y0: f32, x1: f32, y1: f32) needs { ui.WindowHost } {
+    for kind in [ui.engine.EV_DOWN, ui.engine.EV_MOVE, ui.engine.EV_UP] {
+        let x = if kind == ui.engine.EV_DOWN { x0 } else { x1 }
+        let y = if kind == ui.engine.EV_DOWN { y0 } else { y1 }
+        assert ui.WindowHost.post_event(r.window_handle(1), kind.to_u64(), 0, (x * 16.0).to_i64(), (y * 16.0).to_i64()) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        sync_selection(mut r, mut s.selection)
+        assert s.pendingTarget.is_empty() && s.actions.is_empty()
+    }
+}
+
+test "native Markdown opens only the activated label and leaves the draft alone" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let url = "https://docs.example/start"
+        let s = reader_for_selection("[**Build** `guide`]($url) then [Log](/tmp/demo.log)\n\n| Checks |\n| --- |\n| [Report](https://example.org/report) |")
+        let _ = history_frame(mut r, mut s)
+        let body = s.history.id.child("post-0").child("panel").child("content")
+        let row = body.index(0).child("prose").index(0)
+        assert s.pendingTarget.is_empty()
+        for i in [0u64, 2u64, 4u64] {
+            click_control(mut r, mut s, row.child("link-$i"))
+            if i == 4 { assert s.pendingTarget == "/tmp/demo.log" }
+            else { assert s.pendingTarget == url }
+            s.pendingTarget = ""
+            assert s.actions.is_empty() && s.view.draft == "Do not send" && s.view.request.is_empty()
+        }
+        click_control(mut r, mut s, body.index(4).child("prose").index(0).child("link-0"))
+        assert s.pendingTarget == "https://example.org/report" && s.actions.is_empty()
+    }
+}
+
+test "drag across a native link, styled text and a code block selects the labels for Command C" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = reader_for_selection("[Docs](https://docs.example/start) **and** `界.txt`\n\n```\nfirst\n  second\n```")
+        let _ = history_frame(mut r, mut s)
+        let body = s.history.id.child("post-0").child("panel").child("content")
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        let first = slot.session.scene.rect_of(body.index(0).child("prose").index(0).child("link-0"))
+        let last = slot.session.scene.rect_of(body.index(2).child("text"))
+        r.restore_slot(0, move slot)
+        let .Some(start) = first else { assert false; return }
+        let .Some(end) = last else { assert false; return }
+        let host = r.window_handle(1)
+        select_by_mouse(mut r, mut s, start.x + 0.5, start.y + 6.0, end.right() - 1.0, end.bottom() - 3.0)
+        assert s.selection.text == "Docs and 界.txt\n\nfirst\n  second"
+        assert s.selection.marks.len() >= 6 && !s.selection.copy
+        let _ = history_frame(mut r, mut s)
+        let key: u32 = 'c'
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 1, key.to_i64(), 0) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert s.selection.copy && s.pendingTarget.is_empty()
+        assert s.actions.is_empty() && s.view.draft == "Do not send" && s.view.request.is_empty()
+        click_control(mut r, mut s, ui.key("root").child("composer").child("message"))
+        sync_selection(mut r, mut s.selection)
+        assert s.selection.text.is_empty() && !s.selection.copy
+    }
+}
+
+test "wrapped native links keep their target and selections follow reflow but clear on a replaced message" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let label = std.text.repeat("release guide ", 8).trim()
+        let s = reader_for_selection("[$label](https://docs.example/wrapped)")
+        s.compact = true
+        let _ = history_frame(mut r, mut s)
+        let body = s.history.id.child("post-0").child("panel").child("content")
+        let prose = body.index(0).child("prose")
+        click_control(mut r, mut s, prose.index(1).child("link-1"))
+        assert std.mem.take(mut s.pendingTarget) == "https://docs.example/wrapped"
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        let area = slot.session.scene.rect_of(body)
+        r.restore_slot(0, move slot)
+        let .Some(rect) = area else { assert false; return }
+        // Start in the empty portion of the last row, to the right of the label.
+        select_by_mouse(mut r, mut s, rect.right() - 1.0, rect.bottom() - 3.0, rect.x + 0.5, rect.y + 3.0)
+        assert s.selection.text == label && s.selection.marks.len() > 1
+        assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_RESIZE.to_u64(), 0, 1340 * 16, 900 * 16) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        let _ = history_frame(mut r, mut s)
+        sync_selection(mut r, mut s.selection)
+        assert s.selection.layout.width > rect.w
+        assert s.selection.text == label && s.selection.marks.len() == 1
+        s.view.reader.page.items[0].text = "Replacement"
+        cache_lines(mut s.view.reader)
+        let _ = history_frame(mut r, mut s)
+        sync_selection(mut r, mut s.selection)
+        assert s.selection.text.is_empty() && s.selection.marks.is_empty()
+        assert s.pendingTarget.is_empty() && s.view.draft == "Do not send"
+    }
+}

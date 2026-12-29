@@ -5,15 +5,16 @@ priv fn prose_font(line: MdLine, span: MdSpan, size: f32) -> ui.Font {
     let pt = if heading && line.level == 1 { size + 6.0 }
         else if heading && line.level == 2 { size + 4.0 }
         else if heading { size + 2.0 }
-        else if span.code { size - 1.0 } else { size }
-    let face = if span.code { ui.FACE_MONO } else if heading || span.strong { ui.FACE_BOLD }
+        else if span.code || line.kind == .Table { size - 1.0 } else { size }
+    let face = if span.code || line.kind == .Table { ui.FACE_MONO } else if heading || span.strong { ui.FACE_BOLD }
         else if span.emphasis { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
     ui.Font { face, size_pt: pt, line_height: pt + 6.0 }
 }
 
 priv fn prose_color(line: MdLine, span: MdSpan) -> u32 {
-    if span.strike { 0x9c9ca5 }
-    else if span.link { 0x81bdff }
+    if !span.target.is_empty() { 0x81bdff }
+    else if span.strike { 0x9c9ca5 }
+    else if line.kind == .Table { 0xc9dedc }
     else if span.code { 0x8de7ca }
     else if span.strong || line.kind == .Heading { 0xf8f8fa }
     else if span.emphasis { 0xcdb8ff }
@@ -36,7 +37,8 @@ priv fn prose_fragments(mut v: ui.View<Event>, line: MdLine, width: f32, size: f
     for i in 0..line.spans.len() {
         let span = line.spans[i]
         let font = prose_font(line, span, size)
-        let style = v.style(ui.Style { color: rgb(prose_color(line, span)), font })
+        let style = v.style(ui.Style { color: rgb(prose_color(line, span)), font,
+            hover_color: if span.target.is_empty() { .None } else { rgb(0xc1deff) } })
         let start: u64 = 0
         while start < span.text.len() {
             let end = start
@@ -61,8 +63,8 @@ priv fn prose_fragments(mut v: ui.View<Event>, line: MdLine, width: f32, size: f
     runs
 }
 
-priv fn inline_text(mut v: ui.View<Event>, line: MdLine, width: f32, size: f32) {
-    if line.spans.len() == 1 && !line.spans[0].strike {
+priv fn inline_text(mut v: ui.View<Event>, line: MdLine, width: f32, size: f32, body: ui.Id) {
+    if line.spans.len() == 1 && !line.spans[0].strike && line.spans[0].target.is_empty() {
         let span = line.spans[0]
         let style = v.style(ui.Style { color: rgb(prose_color(line, span)), font: prose_font(line, span, size) })
         v.text_box("body", span.text, .Fill, .Hug, style)
@@ -84,8 +86,13 @@ priv fn inline_text(mut v: ui.View<Event>, line: MdLine, width: f32, size: f32) 
                             fill: ui.Color.from_rgb(0x9999a5, 1.0), pin_y: .Center })
                         v.text("strike", text, part.style)
                     }
-                } else if last == first + 1 { v.text_box("whole", text, .Fill, .Hug, part.style) }
+                } else if !span.target.is_empty() { v.text("link-$i", text, part.style) }
+                else if last == first + 1 { v.text_box("whole", text, .Fill, .Hug, part.style) }
                 else { v.label_styled(text, part.style) }
+                if !span.target.is_empty() {
+                    v.on_click(.OpenTarget { target: span.target.clone() })
+                    select_gesture(mut v, body, span.target)
+                }
             }
         }
         first = last
@@ -93,7 +100,7 @@ priv fn inline_text(mut v: ui.View<Event>, line: MdLine, width: f32, size: f32) 
 }
 
 // Give each code block one native text box, even for thousands of output lines.
-priv fn monospace_block(mut v: ui.View<Event>, lines: Vec<MdLine>, start: u64, end: u64, size: f32) {
+priv fn monospace_block(mut v: ui.View<Event>, lines: Vec<MdLine>, start: u64, end: u64, size: f32, selection: NativeSelection) {
     let text = ""
     for i in start..end {
         if i > start { text.push("\n") }
@@ -104,20 +111,35 @@ priv fn monospace_block(mut v: ui.View<Event>, lines: Vec<MdLine>, start: u64, e
         pad: ui.Insets.all(12.0), radius: 8.0 })
     let code = v.style(ui.Style { color: rgb(0xc9dedc), font: ui.Font {
         face: ui.FACE_MONO, size_pt: size - 1.0, line_height: size + 5.0 } })
-    v.col_ix(start, ui.Box { style }) { mut v => v.text_box("text", text, .Fill, .Hug, code) }
+    v.col_ix(start, ui.Box { style }) { mut v =>
+        paint_selection(mut v, selection)
+        v.text_box("text", text, .Fill, .Hug, code)
+    }
 }
 
-priv fn rich_body(mut v: ui.View<Event>, lines: Vec<MdLine>, width: f32, size: f32) {
+priv fn rich_body(mut v: ui.View<Event>, lines: Vec<MdLine>, width: f32, size: f32, selection: NativeSelection) {
     v.col("content", ui.Box { gap: 4.0 }) { mut v =>
+        let body = v.scope_id()
+        select_gesture(mut v, body, "")
         let i: u64 = 0
+        let table_end: u64 = 0
         while i < lines.len() {
             let line = lines[i]
-            if line.kind == .Code || line.kind == .Table {
+            if line.kind == .Code || (line.kind == .Table && i >= table_end) {
                 let end = i + 1
                 while end < lines.len() && lines[end].kind == line.kind { end += 1 }
-                monospace_block(mut v, lines, i, end, size)
-                i = end
-                continue
+                // Tables with links need separate hit regions, still in the table's fixed-width font.
+                if line.kind == .Table {
+                    for j in i..end {
+                        for span in lines[j].spans { if !span.target.is_empty() { table_end = end; break } }
+                        if table_end == end { break }
+                    }
+                }
+                if i >= table_end {
+                    monospace_block(mut v, lines, i, end, size, selection)
+                    i = end
+                    continue
+                }
             }
             if line.kind == .Rule {
                 let rule = v.style(ui.Style { bg: rgb(0x404047) })
@@ -126,6 +148,7 @@ priv fn rich_body(mut v: ui.View<Event>, lines: Vec<MdLine>, width: f32, size: f
                 v.spacer("space-$i", .Fill, .Fixed { pt: 2.0 })
             } else {
                 v.row_ix(i, ui.Box { align: .Baseline }) { mut v =>
+                    paint_selection(mut v, selection)
                     let inset: f32 = 0.0
                     if !line.prefix.is_empty() {
                         let font = ui.Font { size_pt: size, face: ui.FACE_SEMIBOLD }
@@ -135,7 +158,7 @@ priv fn rich_body(mut v: ui.View<Event>, lines: Vec<MdLine>, width: f32, size: f
                         v.text_box("prefix", line.prefix, .Fixed { pt: inset }, .Hug, marker)
                     }
                     v.col("prose", ui.Box { gap: 3.0 }) { mut v =>
-                        inline_text(mut v, line, std.num.max(48.0, width - inset), size)
+                        inline_text(mut v, line, std.num.max(48.0, width - inset), size, body)
                     }
                 }
             }
@@ -179,5 +202,15 @@ test "native reader renders both conversation Markdown and preformatted command 
         runner.invalidate_all()
         assert runner.next(mut s, window, paint, apply_event)
         assert runner.open_error_count() == 0
+        let summary = ui.key("root").child("timeline").child(history_key(s.view)).child("summary")
+        let .Some(slot) = runner.take_slot(0) else { assert false; return }
+        defer runner.restore_slot(0, move slot)
+        for i in 0..2 {
+            let note = summary.child("note-$i")
+            let .Some(box) = slot.session.scene.rect_of(note) else { assert false; return }
+            let .Some(label) = slot.session.scene.rect_of(note.child("by")) else { assert false; return }
+            let .Some(content) = slot.session.scene.rect_of(note.child("content")) else { assert false; return }
+            assert label.bottom() <= content.y && label.x == content.x && content.w >= box.w - 25.0
+        }
     }
 }

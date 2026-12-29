@@ -5,7 +5,7 @@ priv enum MdKind { Body, Heading, Code, Quote, Rule, Table, Gap }
 
 priv struct MdSpan {
     text: str, strong: bool = false, emphasis: bool = false, code: bool = false,
-    strike: bool = false, link: bool = false
+    strike: bool = false, link: bool = false, target: str = ""
 }
 
 // Prefixes are separate so renderers can hang continuations under the text.
@@ -33,9 +33,11 @@ priv fn md_value(bytes: [u8]) -> str {
     terminal.sanitize(std.text.from_utf8_lossy(bytes))
 }
 
+priv struct MdAnchor { target: str = "", label: str = "", empty: bool = true }
+
 priv struct MdInline {
     line: MdLine = MdLine {}, before: Vec<MdLine> = [], cell: bool = false,
-    strong: u64 = 0, emphasis: u64 = 0, strike: u64 = 0, links: Vec<str> = []
+    strong: u64 = 0, emphasis: u64 = 0, strike: u64 = 0, links: Vec<MdAnchor> = []
 }
 
 priv fn md_break(mut run: MdInline) {
@@ -43,15 +45,20 @@ priv fn md_break(mut run: MdInline) {
     else { run.before.push(std.mem.replace(mut run.line, MdLine {})) }
 }
 
-priv fn md_add(mut run: MdInline, text: str, code: bool = false, auto: bool = false) {
-    let link = auto || (!run.links.is_empty() && !run.links[run.links.len() - 1].is_empty())
+priv fn md_add(mut run: MdInline, text: str, code: bool = false, auto: str = "") {
+    let target = auto.clone()
+    let n = run.links.len()
+    if n > 0 {
+        run.links[n - 1].empty = false
+        if target.is_empty() { target = run.links[n - 1].target.clone() }
+    }
     let at: u64 = 0
     while at < text.len() {
         let end = std.bytes.find_byte(text, at, text.len(), '\n')
         if end > at {
             run.line.spans.push(MdSpan {
                 text: text[at..end].clone(), strong: run.strong > 0, emphasis: run.emphasis > 0,
-                strike: run.strike > 0, code, link
+                strike: run.strike > 0, code, link: !target.is_empty(), target: target.clone()
             })
         }
         if end < text.len() { md_break(mut run) }
@@ -59,11 +66,48 @@ priv fn md_add(mut run: MdInline, text: str, code: bool = false, auto: bool = fa
     }
 }
 
+// GFM handles web autolinks itself. Also recognize stand-alone document
+// paths, T3 links and bracketed IPv6 hosts when it leaves them in plain text.
+priv fn md_plain(mut run: MdInline, text: str) {
+    let n = run.links.len()
+    if n > 0 {
+        let item = run.links[n - 1]
+        let visible = if text == item.target { item.label.clone() } else { text.clone() }
+        md_add(mut run, visible)
+        return
+    }
+    if !text.contains("/") && !text.contains("\\") { md_add(mut run, text); return }
+    let at: u64 = 0
+    let pending: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), ' ')
+        let stop = end
+        let wrapped = at < stop && text.byte(at) == '['
+        while at < stop && (text.byte(at) == '(' || text.byte(at) == '[') { at += 1 }
+        while stop > at && (text.byte(stop - 1) == '.' || text.byte(stop - 1) == ',' || text.byte(stop - 1) == ')' ||
+            text.byte(stop - 1) == '!' || text.byte(stop - 1) == ';') { stop -= 1 }
+        if wrapped && stop > at && text.byte(stop - 1) == ']' { stop -= 1 }
+        let part = text[at..stop].clone()
+        if (part.contains("/") || part.contains("\\")) && link_destination(part) is .Some(link) {
+            md_add(mut run, text[pending..at])
+            md_add(mut run, link.label, false, link.target)
+            pending = stop
+        }
+        at = end + 1
+    }
+    md_add(mut run, text[pending..text.len()])
+}
+
 priv fn md_token(mut run: MdInline, event: md.Inline) {
     match event {
-        .Text { text } => md_add(mut run, md_value(text)),
+        .Text { text } => md_plain(mut run, md_value(text)),
         .Html { text } | .Code { text } => md_add(mut run, md_value(text), true),
-        .Autolink { text, safe, .. } => md_add(mut run, md_value(text), false, safe),
+        .Autolink { text, kind, .. } => {
+            let raw = std.text.from_utf8_lossy(text)
+            if link_destination(if kind == .Www { "https://$raw" } else { raw.clone() }) is .Some(link) {
+                md_add(mut run, link.label, false, link.target)
+            } else { md_add(mut run, if kind == .Uri { "Link" } else { md_value(text) }) }
+        },
         .Open { tag } => match tag {
             .Strong => run.strong += 1, .Em => run.emphasis += 1, .Del => run.strike += 1
         },
@@ -71,14 +115,15 @@ priv fn md_token(mut run: MdInline, event: md.Inline) {
             .Strong => run.strong -= 1, .Em => run.emphasis -= 1, .Del => run.strike -= 1
         },
         .Break { .. } => md_break(mut run),
-        .Link { dest, safe, .. } | .Image { dest, safe, .. } => {
-            run.links.push(if safe { md_value(dest) } else { "" })
+        .Link { dest, .. } | .Image { dest, .. } => {
+            if link_destination(std.text.from_utf8_lossy(dest)) is .Some(link) {
+                run.links.push(MdAnchor { target: move link.target, label: move link.label })
+            } else { run.links.push(MdAnchor {}) }
         },
         .EndLink | .EndImage => {
-            let target = run.links.pop() ?? ""
-            let n = run.line.spans.len()
-            if !target.is_empty() && (n == 0 || run.line.spans[n - 1].text != target) {
-                md_add(mut run, if n == 0 { target.clone() } else { " ($target)" }, false, true)
+            let item = run.links.pop() ?? MdAnchor {}
+            if item.empty && !item.target.is_empty() {
+                md_add(mut run, item.label, false, item.target)
             }
         },
     }
@@ -239,7 +284,7 @@ priv fn markdown_lines(text: str) -> Vec<MdLine> {
     move doc.lines
 }
 
-test "Markdown retains nested inline styles and displays safe link destinations" {
+test "Markdown retains nested inline styles and hides safe link destinations" {
     let lines = markdown_lines("## **Ready *now***\n\n~~old~~ `x ** y` [guide][ref]\n\n[ref]: https://docs.example/start")
     assert lines.len() == 3 && lines[0].kind == .Heading && lines[0].level == 2
     assert lines[0].spans[0].strong && lines[0].spans[1].strong && lines[0].spans[1].emphasis
@@ -248,10 +293,34 @@ test "Markdown retains nested inline styles and displays safe link destinations"
     assert body[0].strike && body[0].text == "old"
     assert body[2].code && body[2].text == "x ** y"
     assert body[4].link && body[4].text == "guide"
-    assert body[5].link && body[5].text == " (https://docs.example/start)"
+    assert body.len() == 5 && body[4].target == "https://docs.example/start"
     let urls = markdown_lines("<https://example.com>\n[skip](javascript:alert(1))")
     assert urls[0].spans.len() == 1 && urls[0].spans[0].link
+    assert urls[0].spans[0].text == "example.com" && urls[0].spans[0].target == "https://example.com"
     assert urls[1].spans.len() == 1 && urls[1].spans[0].text == "skip" && !urls[1].spans[0].link
+}
+
+test "Markdown links carry targets through formatting and compact bare web addresses" {
+    let url = "http://127.0.0.1:5173/guide?x=1#intro"
+    let lines = markdown_lines("[**Open** guide]($url)\n$url\n[$url]($url)\n[]($url)\n`$url`")
+    assert lines[0].spans.len() == 2 && lines[0].spans[0].strong
+    assert lines[0].spans[0].target == url && lines[0].spans[1].target == url
+    for i in 1..4 {
+        assert lines[i].spans.len() == 1 && lines[i].spans[0].text == "127.0.0.1:5173"
+        assert lines[i].spans[0].target == url && lines[i].spans[0].link
+    }
+    assert lines[4].spans[0].text == url && lines[4].spans[0].code && !lines[4].spans[0].link
+}
+
+test "Markdown links allow explicit local documents and recognize bare paths" {
+    let file = if std.os.target() is .Windows { "C:/Docs/README.md" } else { "/tmp/Docs/README.md" }
+    let lines = markdown_lines("[Project]($file)\nSee ($file).\n[skip](file:///tmp/a.md)")
+    assert lines[0].spans[0].target == file && lines[0].spans[0].text == "Project"
+    assert lines[1].spans[1].target == file && lines[1].spans[1].text == "README.md"
+    assert lines[1].spans[2].text == ")."
+    assert lines[2].spans[0].target.is_empty() && !lines[2].spans[0].link
+    let ipv6 = markdown_lines("http://[::1]")
+    assert ipv6[0].spans[0].target == "http://[::1]" && ipv6[0].spans[0].text == "[::1]"
 }
 
 test "Markdown lists, tasks and quotes retain indentation and paragraph breaks" {

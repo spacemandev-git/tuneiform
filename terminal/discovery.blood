@@ -57,14 +57,23 @@ priv fn questions(mut s: Session, mut t: Card) needs { http.Client } {
     for item in list_field(result, "questions") {
         if str_field(item, "id").is_empty() || str_field(item, "question").is_empty() { continue }
         let options: Vec<str> = []
+        let labels: Vec<str> = []
+        let descriptions: Vec<str> = []
         for raw in list_field(item, "options") {
             let value = str_field(raw, "value")
-            options.push(if value.is_empty() { str_field(raw, "label") } else { value.clone() })
+            let label = str_field(raw, "label")
+            options.push(if value.is_empty() { label.clone() } else { value.clone() })
+            labels.push(if label.is_empty() { value.clone() } else { label.clone() })
+            descriptions.push(str_field(raw, "description"))
         }
         let title = str_field(item, "question")
         lines.push(title.clone())
-        t.questions.push(Question { id: str_field(item, "id"), title, multiple: bool_field(item, "multiSelect"),
-            options, custom: field(item, "allowCustomAnswer").as_bool() ?? true,
+        let multiple = bool_field(item, "multiSelect")
+        let required = field(item, "required").as_bool() ?? true
+        let strict = multiple && bool_field(item, "required") && field(item, "minSelections").as_u64().is_some()
+        let custom = !strict && (field(item, "allowCustomAnswer").as_bool() ?? true)
+        t.questions.push(Question { id: str_field(item, "id"), title, multiple, required,
+            options, labels, descriptions, custom, initial: if custom { str_field(item, "initialAnswer") } else { "" },
             minimum: std.num.max(1, uint_field(item, "minSelections")) })
     }
     if !lines.is_empty() {
@@ -113,7 +122,7 @@ priv fn thread_attention(mut s: Session, mut t: Card, raw: std.json.Value, locke
     }
 }
 
-priv fn from_thread(mut s: Session, data: Snapshot, h: Node, raw: std.json.Value) -> Card needs { http.Client } {
+priv fn from_thread(mut s: Session, data: Snapshot, h: Node, raw: std.json.Value, now: u64) -> Card needs { http.Client } {
     let id = str_field(raw, "threadId")
     let key = "t3:${h.id}:${str_field(raw, "projectId")}"
     let group = "Unassigned"
@@ -128,6 +137,7 @@ priv fn from_thread(mut s: Session, data: Snapshot, h: Node, raw: std.json.Value
     if t.agent.is_empty() { t.agent = str_field(raw, "providerInstanceId") }
     t.status = str_field(raw, "status")
     t.settled = bool_field(raw, "settled")
+    t.snoozed = bool_field(raw, "snoozed") || time_of(str_field(raw, "snoozedUntil")) > now
     t.runId = str_field(raw, "latestRunId")
     t.itemCount = uint_field(raw, "itemCount")
     t.lane = stage(t.status)
@@ -146,11 +156,26 @@ priv fn from_thread(mut s: Session, data: Snapshot, h: Node, raw: std.json.Value
         if str_field(child, "kind") == "subagent" { t.pendingChildren = true }
     }
     let locked = h.readonly || bool_field(raw, "readOnly")
+    t.canSettle = !locked && s.tools.contains("t3_thread_organize")
+    t.canQueue = !locked && s.tools.contains("t3_queue")
+    t.activeRunId = str_field(raw, "activeRunId")
+    t.canReview = s.tools.contains("pull_request_read")
+    t.prCount = uint_field(raw, "openPullRequestCount")
+    t.pullRequests = review_refs(raw)
+    if !t.pullRequests.is_empty() {
+        t.prUrl = t.pullRequests[0].url.clone()
+        t.prCount = std.num.max(t.prCount, t.pullRequests.len())
+    }
     t.reply = !locked && s.tools.contains("t3_thread_send")
     t.attachments = t.reply && h.id == s.primary && s.tools.contains("t3_thread_send_attachments") &&
         s.tools.contains("t3_attachment_prepare_upload")
     thread_attention(mut s, mut t, raw, locked)
     t.version = "$touched-${t.status}-${t.requestId}-${t.pendingChildren}-${t.reason}"
+    // A rename shouldn't reopen an acknowledged completion. Older T3 servers
+    // can omit the run ID, so also distinguish turns by time and item count.
+    if t.status == "completed" && t.lane == "Done" {
+        t.version = if t.runId.is_empty() { "done-$touched-${t.itemCount}" } else { "run-${t.runId}" }
+    }
     t
 }
 
@@ -167,7 +192,7 @@ priv fn completed_children(mut s: Session, mut data: Snapshot, h: Node, mut seen
             str_field(field(raw, "delegatedFrom"), "threadId").is_empty()) { continue }
         let at = std.num.max(time_of(str_field(raw, "settledAt")), time_of(str_field(raw, "updatedAt")))
         if now > at && now - at > 86_400_000 { continue }
-        let child = from_thread(mut s, data, h, raw)
+        let child = from_thread(mut s, data, h, raw, now)
         if child.lane == "Running" || child.status == "queued" { continue }
         if child.status == "idle" && child.lane == "Queued" { child.lane = "Done" }
         seen.push(id.clone())
@@ -317,7 +342,7 @@ priv fn inspect_host(mut s: Session, mut data: Snapshot, previous: Snapshot, raw
     if page_items(mut s, id, "threads", flags, { n => progress(prior + n) }, include_settled) is .Some(threads) {
         for item in threads {
             seen.push(str_field(item, "threadId"))
-            let t = from_thread(mut s, data, h, item)
+            let t = from_thread(mut s, data, h, item, now)
             if t.lane == "Running" || t.status == "queued" { active += 1 }
             data.cards.push(move t)
         }
@@ -335,7 +360,7 @@ priv fn inspect_host(mut s: Session, mut data: Snapshot, previous: Snapshot, raw
             if page_items(mut s, id, "threads", query, { _ => }) is .Some(rows) {
                 for item in rows {
                     if str_field(item, "threadId") != t.threadId || !field(item, "movedTo").is_null() { continue }
-                    let row = from_thread(mut s, data, h, item)
+                    let row = from_thread(mut s, data, h, item, now)
                     if row.lane == "Running" || row.status == "queued" { active += 1 }
                     data.cards.push(move row)
                     progress(data.cards.len())

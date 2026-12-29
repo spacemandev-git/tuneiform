@@ -222,7 +222,7 @@ test "board-only tasks omit a dispatch destination" {
 test "responses preserve multiple selections" {
     let c = test_card("A", "Waiting", "One")
     c.questions.push(Question { id: "format", title: "Format?", multiple: true, options: ["CSV", "PDF"] })
-    let payload = answer_data(c, ["CSV, PDF"])
+    let payload = answer_data(c, [["CSV", "PDF"]])
     assert payload.contains("[\"CSV\",\"PDF\"]")
 }
 
@@ -231,7 +231,11 @@ test "a missed poll retains the board and a queued write is sent exactly once" {
     defer std.sync.Channel.release(move requests)
     let replies = std.sync.Channel.new<Received>(1)
     defer std.sync.Channel.release(move replies)
-    let link = Link { requests, replies }
+    let panelRequests = std.sync.Channel.new<PanelRequest>(1)
+    defer std.sync.Channel.release(move panelRequests)
+    let panelReplies = std.sync.Channel.new<PanelReply>(1)
+    defer std.sync.Channel.release(move panelReplies)
+    let link = Link { requests, replies, panelRequests, panelReplies }
     let poll = Poll { next: 0 }
     let data = sample_board()
     let v = View {}
@@ -248,6 +252,77 @@ test "a missed poll retains the board and a queued write is sent exactly once" {
     assert poll_board(link, mut poll, mut data, mut v, 3)
     assert poll.misses == 0 && data.cards.is_empty()
     assert v.request.is_empty() && requests.try_recv().is_err()
+}
+
+test "Done stays folded on the board but reaches the inbox once per handoff" {
+    let e = Engine { demo: false, port: 7400 }
+    let done = test_card("thread", "Done", "one")
+    done.status = "completed"
+    done.runId = "r1"
+    e.data.cards.push(done)
+    let s = snapshot(e, 1000)
+    assert visible(s, View {}).is_empty()
+    let inbox = View { page: .Inbox }
+    assert visible(s, inbox).len() == 1 && s.cards[0].reason == "Done"
+    let task = work_item("task", "Project", 0, "one", "Linked task")
+    task.linked = "thread"
+    task.runId = "r1"
+    record(mut task, "review", "Check result", "T3", 2000)
+    e.ledger.tasks.push(task)
+    let linked = snapshot(e, 2000)
+    assert visible(linked, inbox).len() == 1 && linked.cards[0].inbox.is_empty()
+    assert linked.cards[1].reason == "Review"
+    e.ledger.tasks[0].orchestrated = true
+    assert visible(snapshot(e, 3000), inbox).len() == 1
+    e.data.cards[0].runId = "r2"
+    assert visible(snapshot(e, 4000), inbox).len() == 2
+}
+
+test "opening Done acknowledges only a loaded result once and preserves a reply draft" {
+    let requests = std.sync.Channel.new<Fetch>(1)
+    defer std.sync.Channel.release(move requests)
+    let replies = std.sync.Channel.new<Received>(1)
+    defer std.sync.Channel.release(move replies)
+    let panelRequests = std.sync.Channel.new<PanelRequest>(1)
+    defer std.sync.Channel.release(move panelRequests)
+    let panelReplies = std.sync.Channel.new<PanelReply>(1)
+    defer std.sync.Channel.release(move panelReplies)
+    let link = Link { requests, replies, panelRequests, panelReplies }
+    let poll = Poll { next: 100 }
+    let data = sample_board()
+    data.cards[3].inbox = "Open"
+    data.cards[3].reason = "Done"
+    let v = View {}
+    open_card(mut v, data.cards[3])
+    accept_page(mut v, Transcript { ticket: "wait" }, 1)
+    assert v.reader.receipt.is_empty()
+    accept_page(mut v, Transcript { error: "Offline" }, 2)
+    assert v.reader.receipt.is_empty()
+    reload(mut v)
+    accept_page(mut v, Transcript {}, 3)
+    assert v.reader.receipt.is_empty()
+    reload(mut v)
+    v.editing = .Message
+    v.draft = "Reply"
+    let page = Transcript { items: [Message { author: "Agent", text: "Result" }] }
+    accept_page(mut v, page.clone(), 4)
+    assert !poll_board(link, mut poll, mut data, mut v, 5)
+    let .Ok(sent) = requests.try_recv() else { assert false; return }
+    let mark = std.json.Value.parse(sent.body) ?? .Null
+    assert sent.receipt && str_field(mark, "action") == "view" && str_field(mark, "id") == "D"
+    assert str_field(mark, "version") == "1"
+    data.cards[3].inbox = "Handled"
+    assert replies.try_send(Received { board: .Some(data.clone()) }).is_ok()
+    assert poll_board(link, mut poll, mut data, mut v, 6)
+    assert v.draft == "Reply" && v.editing == .Message && v.reader.id == "D"
+    reload(mut v)
+    accept_page(mut v, page.clone(), 7)
+    assert v.reader.receipt.is_empty()
+    finish_edit(mut v)
+    data.cards[0].reason = "Question"
+    open_card(mut v, data.cards[0])
+    accept_page(mut v, page, 8)
+    assert v.reader.receipt.is_empty()
 }
 
 test "a slow refresh never rolls back an incompatible login" {
@@ -354,7 +429,6 @@ test "command output stays literal while messages use Markdown, including after 
     accept_page(mut v, Transcript { items: [Message { author: "Agent", itemId: "A", text: " step**" }] }, 2)
     assert v.reader.lines[1][0].spans[0].strong && v.reader.lines[1][0].spans[0].text == "next step"
     assert v.reader.page.items[1].text == "**next step**"
-    assert message_time("2026-12-29T17:05:33Z") == "2026-12-29 17:05 UTC"
     reset_page(mut v)
     assert v.reader.page.items.is_empty() && v.reader.lines.is_empty()
 }
@@ -363,11 +437,85 @@ test "messages and Catch up use T3 position even when timestamps or page order d
     let raw = std.json.Value.parse("{\"items\":[{\"position\":2,\"type\":\"user_message\",\"text\":\"old\"},{\"position\":5,\"type\":\"assistant_message\",\"text\":\"recent\"},{\"position\":8,\"type\":\"user_message\",\"text\":\"latest\"}],\"hasMore\":false,\"earlierPosition\":2}") ?? .Null
     let page = thread_history(raw)
     assert page.earlierPosition == .Some(2) && page.items[0].text == "latest"
-    let summary = briefing(test_card("A", "Running", "one"), Reader { page })
-    assert summary[1].text == "latest" && summary[2].text == "recent"
+    let report = summarize(page, [])
+    assert report.request == "latest" && report.update == "recent"
     let descending = std.json.Value.parse("{\"items\":[{\"position\":9,\"text\":\"new\"},{\"position\":0,\"text\":\"old\",\"updatedAt\":\"later\"}],\"hasMore\":true}") ?? .Null
     let older = thread_history(descending)
     assert older.items[0].text == "new" && older.earlierPosition.is_none()
+}
+
+test "Catch up separates questions from results and keeps the live page intact" {
+    let t = test_card("A", "Running", "one")
+    let v = View {}
+    open_card(mut v, t)
+    v.reader.summary = true
+    accept_page(mut v, Transcript { earlierPosition: .Some(11), items: [
+        Message { author: "Agent", text: "I fixed the layout. Should I ship it?" },
+        Message { author: "You", text: "I finished the draft." },
+        Message { author: "Subagent", senderTitle: "Compiler", text: "Tests passed.\n\nApprove?" },
+        Message { author: "Agent", text: "What color?\n\nI will deploy it.\n\n~~~\nReleased v1.\n~~~" },
+        Message { author: "command", literal: true, text: "Built a package." }
+    ] }, 1)
+    assert v.reader.query is .Some(q) && q.forReport && q.beforePosition == .Some(11)
+    let first = briefing(t, v.reader)
+    assert first[0].text == "Should I ship it?" && first[1].author == "Recent accomplishments"
+    assert first[1].text.contains("fixed the layout.") && first[1].text.contains("Compiler")
+    assert v.reader.report.results.len() == 2 && v.reader.report.request == "I finished the draft."
+    accept_page(mut v, Transcript { items: [Message { author: "Agent", text: "- [x] New settings panel" }] }, 2)
+    assert v.reader.query.is_none() && v.reader.page.items.len() == 5 && v.reader.lines.len() == 5
+    let all = briefing(t, v.reader)
+    assert all[1].author == "Accomplishments" && all[1].text.contains("New settings panel")
+    catch_up(mut v)
+    assert v.reader.query.is_none()
+    t.questions = [Question { id: "title", title: "Ship now?", options: ["internal"], labels: ["Ship"], multiple: false }]
+    let live = briefing(t, v.reader)
+    assert live[0].author == "Questions for you" && live[0].text == "Ship now?  (Ship)"
+    let answered = summarize(Transcript { items: [
+        Message { author: "You", text: "Yes" }, Message { author: "Agent", text: "Ship now?" }
+    ] }, [])
+    assert answered.asks.is_empty()
+}
+
+test "only the live private request needs T3 and no private contents enter the transcript" {
+    let raw = std.json.Value.parse("{\"thread\":{\"activeRunId\":\"current\"},\"items\":[{\"type\":\"secret_request\",\"runId\":\"current\",\"status\":\"waiting\",\"text\":\"private-data\",\"commandOutput\":\"private-data\",\"nextTextOffset\":3}]}") ?? .Null
+    let page = thread_history(raw)
+    assert page.secretPending && !std.json.encode(page).contains("private-data")
+    assert page.items[0].nextTextOffset.is_none() && !pending_secret(raw, "another")
+    assert !pending_secret(raw, "")
+    let stale = std.json.Value.parse("{\"thread\":{\"activeRunId\":\"current\"},\"items\":[{\"type\":\"secret_request\",\"runId\":\"current\",\"status\":\"resolved\"},{\"type\":\"secret_request\",\"runId\":\"current\",\"status\":\"waiting\",\"visibility\":\"inherited\"},{\"type\":\"secret_request\",\"status\":\"waiting\"},{\"type\":\"secret_request\",\"runId\":\"old\",\"status\":\"waiting\"}]}") ?? .Null
+    assert !pending_secret(stale, "current")
+}
+
+test "oldest first follows the bottom and scrolling up keeps earlier messages in view" {
+    provide { std.sys.Host } {
+        let s = sample_board()
+        let v = View {}
+        open_card(mut v, s.cards[1])
+        accept_page(mut v, Transcript { items: [
+            Message { author: "Agent", text: "Newest" },
+            Message { author: "You", text: "Middle" },
+            Message { author: "Agent", text: "Oldest" }
+        ] }, 1)
+        let g = terminal.new_grid(60, 12)
+        let hits: Vec<Hit> = []
+        render(mut g, s, mut v, [], "", false, mut hits)
+        assert terminal.cell_text(g, 4, 7) == "N" && v.reader.scroll == 0
+        reader_key(mut v, s, terminal.KEY_UP)
+        assert v.reader.scroll == 1
+        reader_key(mut v, s, terminal.KEY_HOME)
+        render(mut g, s, mut v, [], "", false, mut hits)
+        assert terminal.cell_text(g, 4, 6) == "O" && v.reader.scroll > 0
+        reader_key(mut v, s, terminal.KEY_END)
+        assert v.reader.scroll == 0
+        reader_key(mut v, s, 's')
+        render(mut g, s, mut v, [], "", false, mut hits)
+        assert terminal.cell_text(g, 4, 6) == "N" && v.newestFirst
+        reader_key(mut v, s, terminal.KEY_DOWN)
+        assert v.reader.scroll == 1
+        reader_key(mut v, s, terminal.KEY_ESCAPE)
+        open_card(mut v, s.cards[2])
+        assert v.newestFirst && v.reader.scroll == 0
+    }
 }
 
 test "an open card follows new turns without losing expanded text, drafts or older pages" {
@@ -443,4 +591,119 @@ test "clickable stages cover the selected card after wrapping and at the last la
             assert found
         }
     }
+}
+
+test "question controls click and keyboard keep independent values until explicit confirmation" {
+    let c = test_card("pick", "Waiting", "sample")
+    c.questions = [
+        Question { id: "formats", title: "Which formats?", multiple: true, minimum: 2, custom: false,
+            options: ["csv,utf8", "pdf"], labels: ["CSV", "PDF"], descriptions: ["Comma-separated export"] },
+        Question { id: "delivery", title: "Where?", multiple: false, options: ["repo"] }
+    ]
+    let s = Snapshot { cards: [c] }
+    let v = View { editing: .Answer, selected: "pick", revision: "1" }
+    let hits: Vec<Hit> = []
+    let g = terminal.new_grid(40, 12)
+    assert question_controls(mut g, s, mut v, mut hits, 9)
+    assert hits.len() == 4 && terminal.cell_text(g, 9, hits[0].y) == "C"
+    assert terminal.cell_style(g, 9, hits[0].y).bg == focus()
+    assert terminal.cell_text(g, 2, 9) == "C"
+    let first = hits[0].y
+    assert question_click(mut v, s, hits, 10, first)
+    question_paste(mut v, s, "unavailable")
+    assert v.picks.len() == 1 && v.picks[0] == "csv,utf8" && v.draft.is_empty()
+    edit(mut v, s, terminal.KEY_ENTER)
+    assert v.answers.is_empty() && v.request.is_empty() && v.message.contains("at least 2")
+    edit(mut v, s, terminal.KEY_DOWN)
+    edit(mut v, s, ' ')
+    assert v.picks.len() == 2 && v.request.is_empty()
+    assert question_click(mut v, s, hits, 2, 10)
+    assert v.answers.len() == 1 && v.picks.is_empty() && v.request.is_empty()
+    question_paste(mut v, s, "docs, please")
+    edit(mut v, s, terminal.KEY_UP)
+    edit(mut v, s, '1')
+    assert !v.customAnswer && v.draft == "docs, please" && v.picks[0] == "repo"
+    edit(mut v, s, '2')
+    assert v.customAnswer && v.picks.is_empty()
+    edit(mut v, s, terminal.KEY_ENTER)
+    assert v.request.contains("\"formats\":[\"csv,utf8\",\"pdf\"]")
+    assert v.request.contains("\"delivery\":\"docs, please\"")
+    submitted(mut v, "Saved")
+    assert v.answers.is_empty() && v.editing == .None && v.draft.is_empty() && !v.customAnswer
+}
+
+test "question controls support free text and scroll through long lists on compact terminals" {
+    let c = test_card("ask", "Waiting", "sample")
+    c.questions = [
+        Question { id: "note", title: "Any notes?", multiple: false, options: [] },
+        Question { id: "items", title: "Pick at least two items for this report", multiple: true, minimum: 2,
+            options: ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"] }
+    ]
+    let s = Snapshot { cards: [c] }
+    let v = View { editing: .Answer, selected: "ask", revision: "1" }
+    edit(mut v, s, '1')
+    edit(mut v, s, ' ')
+    edit(mut v, s, 'k')
+    assert v.draft == "1 k"
+    edit(mut v, s, terminal.KEY_ENTER)
+    edit(mut v, s, '9')
+    edit(mut v, s, terminal.KEY_DOWN)
+    let hits: Vec<Hit> = []
+    let g = terminal.new_grid(40, 12)
+    assert question_controls(mut g, s, mut v, mut hits, 9)
+    assert hits[0].index > 0 && v.choice == 9
+    edit(mut v, s, ' ')
+    question_paste(mut v, s, "another, custom")
+    assert v.customAnswer && v.picks.is_empty() && v.draft == "another, custom"
+    edit(mut v, s, terminal.KEY_ENTER)
+    assert v.request.contains("\"items\":\"another, custom\"")
+    submitted(mut v, "Could not send")
+    assert v.answers.len() == 1 && v.picks.is_empty()
+    edit(mut v, s, terminal.KEY_ESCAPE)
+    assert v.answers.is_empty() && v.picks.is_empty() && v.editing == .None && v.request.is_empty()
+}
+
+test "optional questions can be skipped and suggested text remains editable" {
+    let c = test_card("ask", "Waiting", "demo")
+    c.questions = [
+        Question { id: "comment", title: "Note?", required: false, multiple: false, options: [] },
+        Question { id: "choice", title: "Choice?", required: false, multiple: false, options: ["a"] },
+        Question { id: "many", title: "Which?", required: false, multiple: true, options: ["one", "two"] },
+        Question { id: "name", title: "Label?", multiple: false, options: [], initial: "Prefix " }
+    ]
+    let s = Snapshot { cards: [c] }
+    let v = View {}
+    open_card(mut v, s.cards[0])
+    start_reply(mut v, s)
+    for _ in 0..3 { submit(mut v, s) }
+    assert v.draft == "Prefix " && v.request.is_empty()
+    question_paste(mut v, s, "one")
+    submit(mut v, s)
+    assert v.request.contains("\"comment\":\"\"") && !v.request.contains("\"choice\"")
+    assert v.request.contains("\"many\":[]") && v.request.contains("\"name\":\"Prefix one\"")
+}
+
+test "question controls never submit a changed or private request" {
+    let c = test_card("ask", "Waiting", "sample")
+    c.questions = [Question { id: "note", title: "Notes?", multiple: false, options: [] }]
+    let s = Snapshot { cards: [c] }
+    let v = View { editing: .Answer, selected: "ask", revision: "old" }
+    question_paste(mut v, s, "ignore")
+    submit(mut v, s)
+    assert v.request.is_empty() && v.draft.is_empty()
+    v.revision = "1"
+    v.reader.privateRequest = true
+    question_paste(mut v, s, "ignore")
+    assert v.draft.is_empty()
+    v.draft = "prior draft"
+    for kind in [Editing.Answer, Editing.Attach, Editing.Message] {
+        v.editing = kind
+        submit(mut v, s)
+        assert v.request.is_empty() && !sending(v.reader) && v.draft == "prior draft" && v.message.contains("in T3")
+    }
+    v.reader.privateRequest = false
+    s.cards[0].reason = "T3 request"
+    v.editing = .Answer
+    submit(mut v, s)
+    assert v.request.is_empty() && v.message.contains("in T3")
 }

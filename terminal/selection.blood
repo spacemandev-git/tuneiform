@@ -1,0 +1,79 @@
+namespace tuneiform
+
+priv struct TextLink { y: u64, left: u64, right: u64, target: str }
+
+@derive(Copy)
+priv struct TextSelection {
+    active: bool = false, down: bool = false, moved: bool = false,
+    anchor: u64 = 0, cursor: u64 = 0, cols: u64 = 0, rows: u64 = 0
+}
+
+priv fn link_under(links: Vec<TextLink>, x: u64, y: u64) -> str {
+    for link in links {
+        if link.y == y && link.left <= x && x < link.right { return link.target.clone() }
+    }
+    ""
+}
+
+// Only an unmoved press and release can open a link. All coordinates are
+// terminal cells, so selecting the second half of a wide glyph includes it.
+priv fn select_text(mut v: View, g: terminal.Grid, kind: u8, x: u64, y: u64) -> bool needs { std.sys.Process } {
+    if v.reader.id.is_empty() || v.preview.is_some() || g.cols < 40 || g.rows < 12 || v.editing != .None { return false }
+    let pos = std.num.clamp(y, v.reader.firstRow, g.rows - 4) * g.cols + std.num.min(x, g.cols - 1)
+    if kind == terminal.MOUSE_PRESS {
+        v.reader.selection = TextSelection {}
+        if y < v.reader.firstRow || y >= g.rows - 3 { return false }
+        v.message = ""
+        v.reader.selection = TextSelection { active: true, down: true, cols: g.cols, rows: g.rows, anchor: pos, cursor: pos }
+        return true
+    }
+    if !v.reader.selection.down || (kind != terminal.MOUSE_DRAG && kind != terminal.MOUSE_RELEASE) { return false }
+    v.reader.selection.cursor = pos
+    if pos != v.reader.selection.anchor { v.reader.selection.moved = true }
+    if kind == terminal.MOUSE_RELEASE {
+        v.reader.selection.down = false
+        if !v.reader.selection.moved {
+            v.reader.selection = TextSelection {}
+            let link = link_under(v.reader.links, x, y)
+            if !link.is_empty() { v.message = open_target(link) }
+        }
+    }
+    true
+}
+
+priv fn selection_start(g: terminal.Grid, pick: TextSelection) -> u64 {
+    let from = std.num.min(pick.anchor, pick.cursor)
+    if from % g.cols > 0 && terminal.cell_width(g, from % g.cols, from / g.cols) == 0 { return from - 1 }
+    from
+}
+
+priv fn highlight(mut g: terminal.Grid, mut pick: TextSelection) {
+    if g.cols != pick.cols || g.rows != pick.rows { pick = TextSelection {}; return }
+    if !pick.active || !pick.moved { return }
+    let end = std.num.max(pick.anchor, pick.cursor)
+    for i in selection_start(g, pick)..=end {
+        let x = i % g.cols
+        let y = i / g.cols
+        let text = terminal.cell_text(g, x, y)
+        if text.is_empty() { continue }
+        let style = terminal.cell_style(g, x, y)
+        let _ = terminal.put_str(mut g, x, y, text, terminal.style_full(ink(), terminal.rgb(40, 81, 136), style.attr))
+    }
+}
+
+priv fn selected_text(g: terminal.Grid, pick: TextSelection) -> str {
+    if !pick.active || !pick.moved || g.cols != pick.cols || g.rows != pick.rows { return "" }
+    let out = ""
+    let first = selection_start(g, pick)
+    let end = std.num.max(pick.anchor, pick.cursor)
+    for row in first / g.cols..=end / g.cols {
+        let start = row * g.cols
+        let line = ""
+        for i in std.num.max(first, start)..=std.num.min(end, start + g.cols - 1) {
+            line.push(terminal.cell_text(g, i - start, row))
+        }
+        if start > first { out.push("\n") }
+        out.push(line.trim_end())
+    }
+    out
+}

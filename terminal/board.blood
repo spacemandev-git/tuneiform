@@ -123,18 +123,26 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
         }
         let present = for p in s.projects { if p.name == t.project { break true } } else { false }
         if !present { s.projects.push(Project { name: t.project.clone(), title: t.group.clone() }) }
-        if dispatchable(t) { s.queued += 1 }
+        if dispatchable(t) && prerequisite(e.ledger, t).is_none() { s.queued += 1 }
         s.cards.push(t.clone())
     }
     // A direct launch is one unit of work. Keep the source thread addressable
     // for the reader and use the original task's stable ID on the board.
     let threads: Map<str, u64> = Map.new()
+    let handoffs: Set<str> = Set.new()
     for i in 0..s.cards.len() {
         if s.cards[i].kind == "thread" { threads.insert(s.cards[i].id.clone(), i) }
     }
     for i in 0..s.cards.len() {
-        if s.cards[i].kind != "local" || s.cards[i].orchestrated || s.cards[i].linked.is_empty() { continue }
+        if s.cards[i].kind != "local" || s.cards[i].linked.is_empty() { continue }
         let .Some(source) = threads.get_cloned(s.cards[i].linked) else { continue }
+        // A linked review or decision already brings this result to the inbox.
+        // The next run on a shared orchestrator can belong to another task.
+        if !s.cards[i].reason.is_empty() && (!s.cards[i].orchestrated ||
+            (!s.cards[i].runId.is_empty() && s.cards[i].runId == s.cards[source].runId)) {
+            let _ = handoffs.insert(s.cards[source].id.clone())
+        }
+        if s.cards[i].orchestrated { continue }
         if subagent(s.cards[source]) || s.cards[source].orchestrator { continue }
         let agent = s.cards[source].agent.clone()
         let kids = s.cards[source].children
@@ -160,9 +168,17 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
             t.linked.is_empty() && t.agent.is_empty() && t.reason.is_empty() {
             t.lane = "Backlog"
         } else if t.reserved { t.lane = "Queued" }
+        explain_wait(mut t, e, now)
         if t.lane == "Running" && t.age >= 120 && t.reason.is_empty() && t.status != "waiting" &&
             !t.pendingChildren && t.activeChildren == 0 {
             t.reason = "Quiet"
+        }
+        // Wait for link_children and the task handoff before notifying. T3's
+        // list has no last-visited marker, so use a local mark for each run.
+        if t.kind == "thread" && t.status == "completed" && t.lane == "Done" && t.reason.is_empty() &&
+            !t.settled && !t.snoozed && !t.pendingChildren && t.activeChildren == 0 && !handoffs.contains(t.id) {
+            t.reason = "Done"
+            t.detail = "Run completed in T3."
         }
         if t.reason.is_empty() || t.reason == "Interrupted" || t.settled { t.inbox = ""; continue }
         t.inbox = "Open"
@@ -192,6 +208,9 @@ priv fn instruction(board: Ledger, t: Card) -> str {
         if d.project.is_empty() || d.project == t.project { note.push("\n- ${d.text}") }
     }
     note.push("\n\nUse the tuneiform MCP server as the record of work. Read task_show for ${t.id} before starting and before handoff. Pass the task ID to delegated agents. Move this card using task_update with progress while working, ask for an operator decision, blocked for dependencies, review for a handoff, or done for verified completion. Include verification and any remaining risks. Only the operator decides or drops work. If board tools are unavailable, ask questions in T3 and submit a final report for review.")
+    if t.attempt > 0 {
+        note.push("\nThis is attempt ${t.attempt}. Include attempt ${t.attempt} with task_update for this assignment, and pass it to every delegate.")
+    }
     note
 }
 
@@ -200,6 +219,7 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
     let now = clock_ms()
     let kind = str_field(cmd, "type")
     if kind == "thread" || kind == "message" { return conversation(mut e, cmd, now) }
+    if kind == "acknowledge" { return acknowledge(mut e, cmd, now) }
     if kind == "connect" { return connect(mut e, str_field(cmd, "url"), bool_field(cmd, "registerBoard")) }
     if kind == "registerBoard" {
         if e.demo || e.data.connection != "connected" { return error_reply("Connect T3 first.") }
@@ -254,6 +274,9 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
         if key.len() < 16 { return error_reply("Cannot create a task ID.") }
         let id = "local-${key[0..16]}"
         let t = work_item(id, group, now, name, title)
+        let .Some(edges) = dependency_ids(cmd) else { return error_reply("Invalid prerequisite list.") }
+        if !valid_dependencies(b, id, edges) { return error_reply("Choose distinct local prerequisites without a cycle.") }
+        t.dependsOn = move edges
         t.urgent = bool_field(cmd, "urgent")
         t.detail = brief.clone()
         t.brief = brief.clone()
@@ -269,6 +292,11 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
         if t.id != id || t.version != version { continue }
         if kind == "mark" {
             let action = str_field(cmd, "action")
+            if action == "view" {
+                // Leave a concurrent snooze or a different kind of request alone.
+                if t.reason != "Done" || t.inbox != "Open" { return json_reply(200, "{\"ok\":true}") }
+                action = "handle"
+            }
             if action != "snooze" && action != "handle" && action != "reopen" { return error_reply("Unknown mark.") }
             b.marks = b.marks.filter { m => m.id != id }
             if action != "reopen" {
@@ -282,6 +310,23 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
         for i in 0..b.tasks.len() {
             if b.tasks[i].id != id { continue }
             if t.reserved { return error_reply("T3 launch in progress. Wait for its result.") }
+            if kind == "dependencies" {
+                if !can_depend(t) || !field(cmd, "dependsOn").is_array() {
+                    return error_reply("Edit prerequisites on an unstarted task.")
+                }
+                let .Some(edges) = dependency_ids(cmd) else { return error_reply("Invalid prerequisites.") }
+                if !valid_dependencies(b, id, edges) {
+                    return error_reply("Check prerequisites for a cycle, duplicate or missing task.")
+                }
+                let count = edges.len()
+                b.tasks[i].dependsOn = move edges
+                record(mut b.tasks[i], "open", "Updated prerequisites ($count).", "operator", now)
+                return commit_board(mut e, move b)
+            }
+            if prerequisite(b, t).is_some() && (kind == "claim" || kind == "dispatch" ||
+                (kind == "update" && str_field(cmd, "state") != "dropped" && str_field(cmd, "state") != "open")) {
+                return error_reply("Resolve pending prerequisites first.")
+            }
             if kind == "claim" {
                 let agent = str_field(cmd, "agent").trim()
                 if agent.is_empty() || agent.len() > 120 { return error_reply("Enter a short agent name.") }
@@ -298,6 +343,9 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
             if kind == "update" {
                 let status = str_field(cmd, "state")
                 let agent = bool_field(cmd, "agent")
+                if agent && t.attempt > 0 && uint_field(cmd, "attempt") != t.attempt {
+                    return error_reply("The dispatch attempt changed. Check your assignment.")
+                }
                 let stages: Vec<str> = ["open", "doing", "waiting", "review", "done", "dropped"]
                 if !stages.contains(status) ||
                     (agent && (status == "open" || status == "dropped" || t.lane == "Done" || t.reason == "Question")) {

@@ -4,19 +4,25 @@ priv fn zoom_key(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, key: u32, shi
     // Blood reports a command chord with the unshifted key and separate modifier bits.
     let modifiers: u64 = if shift { 3 } else { 1 }
     assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_KEY.to_u64(), modifiers, key.to_i64(), 0) == 1
-    assert r.next(mut s, window, paint, apply_event)
+    assert desktop_frame(mut r, mut s)
     assert s.zoom == expected
     assert r.with_window(1, { mut win =>
-        assert win.set_ui_scale(s.zoom)
         assert win.ui_scale() == expected.to_f32() / 1000.0
     })
+    // The headless host scales its backing surface but has no NSView to post
+    // AppKit's matching logical resize event. Supply it in sixteenths of a point.
+    let w: u64 = if s.compact { 720 } else { 1340 }
+    let h: u64 = if s.compact { 500 } else { 900 }
+    assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_RESIZE.to_u64(), 0,
+        (w * 16000 / expected).to_i64(), (h * 16000 / expected).to_i64()) == 1
     r.invalidate_all()
 }
 
 test "Command zoom shortcuts reach the board and an open thread" {
     provide { ui.WindowHost } {
-        let r = ui.app.Runner.open_headless<u64, Event>()
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
         defer r.close()
+        r.set_idle_wait_ms(0)
         let s = Desktop { data: sample_board(), compact: true }
         assert r.next(mut s, window, paint, apply_event)
         zoom_key(mut r, mut s, '=', true, 1100)
@@ -30,5 +36,89 @@ test "Command zoom shortcuts reach the board and an open thread" {
         zoom_key(mut r, mut s, '-', false, 1100)
         zoom_key(mut r, mut s, '0', false, 1000)
         assert s.view.draft.is_empty() && s.actions.is_empty()
+    }
+}
+
+// Check actual laid-out host identities against the scroll range, since a
+// complete snapshot can still produce a truncated row after changing scale.
+priv fn fleet_frame(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, wheel: bool = false) -> f32 needs { ui.WindowHost } {
+    // Dispatch queued resize/wheel events, then inspect their rendered frame.
+    assert r.next(mut s, window, paint, apply_event)
+    assert r.next(mut s, window, paint, apply_event)
+    let host = r.window_handle(1)
+    let .Some(slot) = r.take_slot(0) else { assert false; return -1.0 }
+    defer r.restore_slot(0, move slot)
+    let content = ui.key("root").child("body").child("content")
+    let board = s.view.page == .Board
+    let id = content.child(if board { "compute" } else { "items" })
+    let owner = if board { id.child("machines") } else { id }
+    let .Some(port) = slot.session.scene.rect_of(id) else { assert false; return -1.0 }
+    let .Some(range) = slot.session.scene.scroll_range_of(id) else { assert false; return -1.0 }
+    let y = slot.session.scene.scroll_of(id)
+    let initial: f32 = if s.compact { 720.0 } else { 1340.0 }
+    assert std.f32.abs(port.w + 2.0 * port.x - initial * 1000.0 / s.zoom.to_f32()) < 1.0
+    assert range.height > 40.0 && y >= 0.0 && y <= range.most
+    let tile_height: f32 = 0.0
+    for h in s.data.hosts {
+        let .Some(card) = slot.session.scene.rect_of(owner.child(h.id)) else { assert false; return -1.0 }
+        if board {
+            if tile_height == 0.0 { tile_height = card.h }
+            assert card.h == tile_height
+            let .Some(title) = slot.session.scene.rect_of(owner.child(h.id).child("name").child("host")) else { assert false; return -1.0 }
+            let .Some(stats) = slot.session.scene.rect_of(owner.child(h.id).child("metrics")) else { assert false; return -1.0 }
+            assert title.y + title.h <= stats.y + 1.0 && title.x + title.w <= card.x + card.w
+            assert stats.y + stats.h <= card.y + card.h + 1.0
+        }
+        assert card.w > 100.0 && card.h > 30.0
+        assert card.x >= port.x && card.x + card.w <= port.x + port.w + 1.0
+        assert card.y + y >= port.y - 1.0 && card.y + y + card.h <= port.y + range.height + range.most + 1.0
+    }
+    if board {
+        let .Some(lanes) = slot.session.scene.rect_of(content.child("board")) else { assert false; return -1.0 }
+        assert lanes.y >= port.y + port.h && lanes.h > 70.0
+    }
+    if wheel {
+        let x = ((port.x + port.w * 0.5) * 16.0).to_i64()
+        let pointer_y = ((port.y + port.h * 0.5) * 16.0).to_i64()
+        assert ui.WindowHost.post_event(host, ui.engine.EV_MOVE.to_u64(), 0, x, pointer_y) == 1
+        assert ui.WindowHost.post_event(host, ui.engine.EV_SCROLL.to_u64(), 0, 0, -5000 * 16) == 1
+    }
+    range.most - y
+}
+
+test "Command zoom keeps all machines reachable on board and fleet at both window sizes" {
+    provide { ui.WindowHost } {
+        for compact in [true, false] {
+            let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            let s = Desktop { data: demo_snapshot(2_000_000_000), compact }
+            assert fleet_frame(mut r, mut s) == 0.0
+            for i in 0..13 {
+                let machine = s.data.hosts[0].clone()
+                machine.name = if i % 2 == 0 { "test-render-worker-非常に長い名前-$i" } else { "Host $i" }
+                machine.slots = 128
+                machine.cpu = 100
+                machine.memory = 100
+                machine.id = "extra-$i"
+                s.data.hosts.push(move machine)
+            }
+            for page in [Page.Board, Page.Fleet] {
+                s.view.page = page
+                r.invalidate_all()
+                let _ = fleet_frame(mut r, mut s)
+                for step in 1..6 {
+                    zoom_key(mut r, mut s, '=', true, 1000 + step * 100)
+                    let _ = fleet_frame(mut r, mut s)
+                }
+                assert fleet_frame(mut r, mut s, true) > 0.0
+                assert fleet_frame(mut r, mut s) == 0.0
+                for step in 1..8 {
+                    zoom_key(mut r, mut s, '-', false, 1500 - step * 100)
+                    let _ = fleet_frame(mut r, mut s)
+                }
+                zoom_key(mut r, mut s, '0', false, 1000)
+            }
+        }
     }
 }

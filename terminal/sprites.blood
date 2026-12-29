@@ -1,0 +1,51 @@
+namespace tuneiform
+
+// Use the scoped task ID, never its position or lane. Keep this independent of
+// the process's map hash so a TUI and a native client show the same character.
+priv fn avatar_seed(seed: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..seed.len() { n = (131 * n + seed.byte(i).to_u64()) % 4294967291 }
+    n
+}
+
+priv fn avatar_glyph(seed: str) -> str {
+    // Keep each roster tag three columns wide, even without an emoji font.
+    match avatar_seed(seed) % 6 {
+        0 => "•‿•", 1 => "─◉─", 2 => "›_‹", 3 => "> <", 4 => "▪‿▪", _ => "╲━▶"
+    }
+}
+
+priv fn avatar_rows(seed: str) -> Vec<str> {
+    // Courier, hover drone, arcade monitor, ninja, antenna bot and racer.
+    match avatar_seed(seed) % 6 {
+        0 => [" ╭━┯━╮  ", "▐│•‿•│▌ ", " ╰─┬─╯◈ "],
+        1 => ["─┬╭──╮┬─", " ┴│◉◉│┴ ", "  ╰┬┬╯  "],
+        2 => ["╭─────╮ ", "│ ›_‹ │ ", "╰━┷┷━◈╯ "],
+        3 => ["  ╱━╲   ", " ╱> <╲  ", " ╲▰▰▰╱≋ "],
+        4 => ["   ●    ", "▐[▪‿▪]▌ ", " └┬─┬┘  "],
+        _ => [" ╭━━╲   ", " ◈╲━━▶  ", " ╰━┷━╯  "]
+    }
+}
+
+priv fn live_ink(seed: str, visor: bool = false) -> terminal.Color {
+    // Use the native suit's palette index, with theme-aware terminal colors.
+    match avatar_seed(seed) / 6 % 4 {
+        0 => if visor { mint() } else { lilac() },
+        1 => if visor { amber() } else { blue() },
+        2 => if visor { mint() } else { amber() },
+        _ => if visor { mint() } else { ink() }
+    }
+}
+
+test "avatar portraits are stable and fit a three by eight cell tile" {
+    for id in ["a", "b", "c", "d", "e", "f", "t3:nova:child"] {
+        let art = avatar_rows(id)
+        assert art.len() == 3 && std.text.str_width(avatar_glyph(id)) == 3
+        assert live_ink(id) != live_ink(id, true)
+        for row in art {
+            assert terminal.sanitize_visible(row) == row && std.text.str_width(row) == 8
+        }
+    }
+    assert avatar_glyph("t3:nova:child") == "•‿•"
+    assert avatar_glyph("t3:nova:child-2") == "▪‿▪"
+}

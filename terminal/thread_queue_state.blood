@@ -1,0 +1,210 @@
+namespace tuneiform
+
+@derive(Copy, Eq)
+priv enum QueueMode { Browse, Edit, Discard, Cancel, Steer }
+
+priv struct QueueState {
+    open: bool = false, id: str = "", threadId: str = "", machine: str = "", title: str = "",
+    items: Vec<QueuedItem> = [], cursor: u64 = 0, revision: str = "", mode: QueueMode = .Browse,
+    pending: str = "", notice: str = "", selected: str = "", target: str = "",
+    draft: str = "", original: str = "", editRevision: str = "", stale: bool = false
+}
+
+priv fn queue_target(s: Snapshot, v: View) -> bool {
+    let .Some(t) = recipient(s, v.reader) else { return false }
+    t.canQueue && t.id == v.queue.id && t.threadId == v.queue.threadId && t.machine == v.queue.machine
+}
+
+priv fn queue_active(s: Snapshot, v: View) -> str {
+    if !v.reader.page.activeRunId.is_empty() { return v.reader.page.activeRunId.clone() }
+    let .Some(t) = recipient(s, v.reader) else { return "" }
+    t.activeRunId.clone()
+}
+
+priv fn queue_send(mut v: View, cmd: QueueCommand) {
+    if v.panelBusy { return }
+    let body = std.json.encode(cmd)
+    if body.len() > 64000 { v.queue.notice = "Edit too large. Shorten the text or use T3."; return }
+    v.queue.pending = cmd.action.clone()
+    send_panel(mut v, "queue", move body)
+}
+
+priv fn refresh_queue(mut v: View) {
+    let cmd = QueueCommand { id: v.queue.id.clone(), action: "list" }
+    queue_send(mut v, cmd)
+}
+
+priv fn open_queue(mut v: View, s: Snapshot) {
+    if v.queue.open || v.panelBusy || !v.request.is_empty() || sending(v.reader) || v.editing != .None { return }
+    let .Some(t) = recipient(s, v.reader) else { return }
+    if !t.canQueue || t.kind != "thread" { v.message = "Message queue unavailable for this thread."; return }
+    v.queue = QueueState { open: true, id: t.id.clone(), threadId: t.threadId.clone(),
+        machine: t.machine.clone(), title: t.title.clone() }
+    refresh_queue(mut v)
+}
+
+priv fn queue_reset_draft(mut q: QueueState) {
+    q.mode = .Browse
+    q.draft = ""
+    q.original = ""
+    q.editRevision = ""
+    q.target = ""
+    q.stale = false
+}
+
+priv fn queue_response(mut v: View, s: Snapshot, raw: std.json.Value) {
+    if !v.queue.open || v.queue.pending.is_empty() { return }
+    let action = std.mem.take(mut v.queue.pending)
+    if !queue_target(s, v) {
+        v.queue.stale = true
+        v.queue.notice = "Thread changed. Reopen it in T3."
+        return
+    }
+    let error = str_field(raw, "error")
+    if action == "list" {
+        let result = try std.json.decode<QueueList>(raw.encode())
+        if result is .Ok(page) && page.id == v.queue.id && !page.revision.is_empty() {
+            let q = v.queue
+            let i = queue_index(page.items, q.selected) ?? std.num.min(q.cursor, std.u64.saturating_sub(page.items.len(), 1))
+            v.queue.cursor = i
+            v.queue.items = move page.items
+            v.queue.revision = move page.revision
+        } else {
+            v.queue.revision = ""
+            v.queue.notice = if !error.is_empty() { error.clone() } else { "Queue unavailable. Refresh to try again." }
+        }
+        return
+    }
+    if action == "read" {
+        let result = try std.json.decode<QueueRead>(raw.encode())
+        if result is .Ok(item) && item.id == v.queue.id && item.queuedRunId == v.queue.selected {
+            if item.truncated {
+                v.queue.notice = "T3 returned only part of this message. Edit the full text in T3."
+                return
+            }
+            if v.queue.stale && v.queue.editRevision != item.editRevision {
+                v.queue.notice = "Message changed. Your draft is still here."
+                return
+            }
+            if !v.queue.stale { v.queue.draft = item.text.clone() }
+            v.queue.original = move item.text
+            v.queue.editRevision = move item.editRevision
+            v.queue.mode = .Edit
+            v.queue.stale = false
+            v.queue.notice = ""
+            return
+        }
+    } else if field(raw, "sequence").as_u64().is_some() {
+        queue_reset_draft(mut v.queue)
+        v.queue.notice = if action == "edit" { "Message updated." } else if action == "cancel" { "Queued message cancelled." }
+            else if action == "reorder" { "Send order updated." } else { "Sent to the active turn." }
+        refresh_queue(mut v)
+        return
+    }
+    // A run may have started while the drawer was open. Only re-list, never
+    // retry a write. Keep an edit visible until it is explicitly discarded.
+    if v.queue.mode == .Edit { v.queue.stale = true }
+    else { v.queue.mode = .Browse }
+    v.queue.notice = if error.is_empty() { "Message changed. Check the queue." } else { error.clone() }
+    refresh_queue(mut v)
+}
+
+priv fn queue_edit_text(mut q: QueueState, text: str) {
+    if q.draft.len() + text.len() > 64000 { q.notice = "Edit too large."; return }
+    q.draft.push(text)
+}
+
+priv fn queue_paste(mut v: View, s: Snapshot, text: str) {
+    if !v.queue.open || v.panelBusy || v.queue.mode != .Edit || !queue_target(s, v) { return }
+    queue_edit_text(mut v.queue, terminal.sanitize(text))
+}
+
+priv fn queue_escape(mut v: View) {
+    if v.panelBusy && v.queue.pending != "read" && v.queue.pending != "list" { return }
+    if v.queue.mode == .Browse {
+        cancel_panel(mut v)
+        v.queue = QueueState {}
+    } else if v.panelBusy { return }
+    else if v.queue.mode == .Discard { v.queue.mode = .Edit }
+    else if v.queue.mode == .Edit && v.queue.draft != v.queue.original { v.queue.mode = .Discard }
+    else { queue_reset_draft(mut v.queue); v.queue.notice = "" }
+}
+
+priv fn queue_confirm(mut v: View, s: Snapshot) {
+    let q = v.queue
+    let cmd = QueueCommand { id: q.id.clone(), queuedRunId: q.selected.clone(), revision: q.revision.clone(),
+        action: "edit", confirm: true }
+    if q.mode == .Edit {
+        if q.stale || q.revision.is_empty() { v.queue.notice = "Check the message again before saving."; return }
+        if q.draft.trim().is_empty() { v.queue.notice = "Enter a message."; return }
+        if q.draft == q.original { queue_reset_draft(mut v.queue); return }
+        cmd.editRevision = q.editRevision.clone()
+        cmd.text = q.draft.clone()
+    } else if q.mode == .Cancel { cmd.action = "cancel" }
+    else if q.mode == .Steer {
+        if q.target.is_empty() || q.target != queue_active(s, v) {
+            v.queue.notice = "The active turn changed. Check the thread."
+            v.queue.mode = .Browse
+            return
+        }
+        cmd.action = "promote_to_steer"
+        cmd.targetRunId = q.target.clone()
+    } else { return }
+    queue_send(mut v, cmd)
+}
+
+priv fn queue_key(mut v: View, s: Snapshot, code: u32) {
+    if !v.queue.open { return }
+    if code == terminal.KEY_ESCAPE { queue_escape(mut v); return }
+    if v.panelBusy { return }
+    if v.queue.mode == .Discard {
+        if code == terminal.KEY_ENTER { queue_reset_draft(mut v.queue); v.queue.notice = "" }
+        return
+    }
+    if !queue_target(s, v) { v.queue.notice = "Thread changed. Close the queue."; return }
+    if v.queue.mode != .Browse {
+        if code == terminal.KEY_ENTER { queue_confirm(mut v, s); return }
+        if v.queue.mode != .Edit { return }
+        if code == terminal.KEY_BACKSPACE {
+            let n = v.queue.draft.len()
+            if n > 0 { v.queue.draft = v.queue.draft[0..v.queue.draft.floor_char_boundary(n - 1)].clone() }
+        } else if code == 21 { v.queue.draft = "" }
+        else if code == terminal.KEY_TAB && v.queue.stale {
+            let cmd = QueueCommand { id: v.queue.id.clone(), action: "read", queuedRunId: v.queue.selected.clone() }
+            queue_send(mut v, cmd)
+        } else if !std.text.is_term_hazard(code) && (code < 0xE000 || code > 0xF8FF) &&
+            code <= 0x10FFFF && v.queue.draft.len() < 63997 {
+            std.text.push_scalar(mut v.queue.draft, code)
+        }
+        return
+    }
+    if code == 'Q' { queue_escape(mut v); return }
+    if code == 'r' { v.queue.notice = ""; refresh_queue(mut v); return }
+    let count = v.queue.items.len()
+    if count == 0 || v.queue.revision.is_empty() { return }
+    let index = v.queue.cursor
+    if index >= count { return }
+    v.queue.notice = ""
+    if code == terminal.KEY_DOWN || code == 'j' { v.queue.cursor = std.num.min(count - 1, index + 1); return }
+    if code == terminal.KEY_UP || code == 'k' { v.queue.cursor = std.u64.saturating_sub(index, 1); return }
+    if code == terminal.KEY_HOME { v.queue.cursor = 0; return }
+    if code == terminal.KEY_END { v.queue.cursor = count - 1; return }
+    v.queue.selected = v.queue.items[index].queuedRunId.clone()
+    let cmd = QueueCommand { id: v.queue.id.clone(), action: "read", queuedRunId: v.queue.selected.clone() }
+    if code == 'x' { v.queue.mode = .Cancel; return }
+    if code == 's' {
+        let active = queue_active(s, v)
+        if active.is_empty() { v.queue.notice = "No active turn to steer."; return }
+        v.queue.target = move active
+        v.queue.mode = .Steer
+        return
+    }
+    if code == 'u' || code == 'd' {
+        if (code == 'u' && index == 0) || (code == 'd' && index + 1 == count) { return }
+        cmd.action = "reorder"
+        cmd.revision = v.queue.revision.clone()
+        let before = if code == 'u' { index - 1 } else { index + 2 }
+        if before < count { cmd.beforeRunId = .Some(v.queue.items[before].queuedRunId.clone()) }
+    } else if code != 'e' && code != terminal.KEY_ENTER { return }
+    queue_send(mut v, cmd)
+}

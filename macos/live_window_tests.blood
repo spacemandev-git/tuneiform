@@ -1,0 +1,83 @@
+namespace tuneiform
+
+test "Live hands one queued card to the active feed and completion rail on successive snapshots" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: Snapshot { demo: true, cards: [test_card("job", "Queued", "One")] } }
+        s.view.live = true
+        let live = ui.key("root").child("body").child("content").child("live").child("rails")
+        let places = ["agents", "feed", "summary"]
+        let lanes = ["Queued", "Running", "Done"]
+        for i in 0..3 {
+            s.data.cards[0].lane = lanes[i].clone()
+            track_live(mut s)
+            assert s.moving.contains("job") == (i != 0)
+            r.invalidate_all()
+            assert desktop_frame(mut r, mut s)
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let scene = slot.session.scene
+            let key = live.child(places[i]).child("job")
+            assert scene.rect_of(key).is_some()
+            assert scene.slab.v.decl.shares.len() == 1
+            assert scene.slab.v.decl.shares[0].tag == ui.key("work-job")
+            if i > 0 {
+                assert scene.rect_of(live.child(places[i - 1]).child("job")).is_none()
+                assert !scene.motion.handoffs.is_empty()
+                // The moving card paints in front of its neighbors and its
+                // clip spans the rails, including the column it started in.
+                let node = scene.slab.v.decl.shares[0].node.to_u64()
+                let style = scene.slab.v.decl.style_of(node)
+                assert style.overlay && !style.blocks_input
+                let clip = scene.slab.shown.clip[node]
+                assert clip.w == 0.0 || (clip.x < 50.0 && clip.w > 1200.0)
+            }
+        }
+        assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_RESIZE.to_u64(), 0, 1200 * 16, 800 * 16) == 1
+        assert desktop_frame(mut r, mut s)
+        assert s.moving.is_empty()
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        defer r.restore_slot(0, move slot)
+        assert slot.session.scene.motion.handoffs.is_empty()
+    }
+}
+
+test "compact Live keeps every task in the feed across zoom and opens by stable ID" {
+    provide { ui.WindowHost } {
+        for name in palette_names() { check_live_zoom(name) }
+    }
+}
+
+priv fn check_live_zoom(name: str) needs { ui.WindowHost } {
+    let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+    defer r.close()
+    r.set_idle_wait_ms(0)
+    let s = Desktop { compact: true, data: demo_snapshot(2_000_000_000) }
+    s.view.theme.applied = name.clone()
+    assert desktop_frame(mut r, mut s)
+    assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_KEY.to_u64(), 1, 'l', 0) == 1
+    assert desktop_frame(mut r, mut s) && s.view.live
+    for zoom in [1100u64, 1200, 1300, 1400, 1500] {
+        zoom_key(mut r, mut s, '=', false, zoom)
+        assert desktop_frame(mut r, mut s)
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        defer r.restore_slot(0, move slot)
+        let scroll = ui.key("root").child("body").child("content").child("live")
+            let feed = scroll.child("rails").child("feed")
+        let .Some(port) = slot.session.scene.rect_of(scroll) else { assert false; return }
+        let .Some(range) = slot.session.scene.scroll_range_of(scroll) else { assert false; return }
+        assert port.w > 410.0 && port.h > 125.0
+        for c in s.data.cards {
+            if !on_board(c, s.view) { continue }
+            let .Some(box) = slot.session.scene.rect_of(feed.child(c.id)) else { assert false; return }
+            assert box.x >= port.x && box.x + box.w <= port.x + port.w + 1.0
+            assert box.y + box.h <= port.y + range.height + range.most + 1.0
+        }
+    }
+    let id = "t3:forge-01:run-1-0"
+    let job = ui.key("root").child("body").child("content").child("live").child("rails").child("feed").child(id)
+    click_control(mut r, mut s, job.child("open"))
+    assert s.view.reader.id == id
+}

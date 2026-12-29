@@ -1,0 +1,97 @@
+namespace tuneiform
+
+priv fn review_click(mut v: View, s: Snapshot, hits: Vec<Hit>, x: u64, y: u64) needs { std.sys.Process } {
+    for hit in hits {
+        if x < hit.x || x >= hit.x + hit.w || y < hit.y || y >= hit.y + hit.h { continue }
+        if hit.code == 0 { apply_review(mut v, s, .Toggle { index: hit.index }) }
+        else if hit.code == 'o' && !v.review.source.is_empty() { v.message = open_target(v.review.source) }
+        else { review_key(mut v, s, hit.code) }
+        return
+    }
+}
+
+priv fn review_preview(mut g: terminal.Grid, mut review: ReviewState, room: u64) {
+    let lines: Vec<str> = []
+    let pos: u64 = 0
+    while pos < review.preview.len() {
+        let line = ui.tokens.next_wrapped_line(review.preview, g.cols - 6, mut pos)
+        lines.push(review.preview[line.start..line.end].clone())
+    }
+    review.scroll = std.num.min(review.scroll, std.u64.saturating_sub(lines.len(), room))
+    for i in review.scroll..std.num.min(lines.len(), review.scroll + room) {
+        label(mut g, 3, 5 + i - review.scroll, g.cols - 6, lines[i], ink())
+    }
+    if lines.len() > room {
+        label(mut g, g.cols - 2, 5 + review.scroll * (room - 1) / (lines.len() - room), 1, "▌", blue())
+    }
+}
+
+priv fn draw_review(mut g: terminal.Grid, _s: Snapshot, mut v: View, mut hits: Vec<Hit>) {
+    hits.clear()
+    let w = g.cols
+    if w < 40 || g.rows < 12 { return }
+    let compact = w < 74
+    let footer = g.rows - 3
+    let room = footer - 5
+    let preview = !v.review.preview.is_empty()
+    let x: u64 = 1
+    shade(mut g, 0, 0, w, 1, panel())
+    action(mut g, mut hits, mut x, 0, terminal.KEY_ESCAPE, "Esc Back")
+    if !v.review.source.is_empty() { action(mut g, mut hits, mut x, 0, 'o', "o Source") }
+    if !preview {
+        action(mut g, mut hits, mut x, 0, 'r', "r Refresh")
+        if v.review.refs.len() > 1 {
+            action(mut g, mut hits, mut x, 0, '[', "[ Prev")
+            action(mut g, mut hits, mut x, 0, ']', "] Next")
+        }
+    }
+    let title = if preview { "REVIEW DRAFT" } else { "PR REVIEW" }
+    label(mut g, 2, 1, w - 4, "$title   ·   ${review_name(v.review)}", lilac(), true)
+    label(mut g, 2, 2, w - 4, "To  ${v.review.recipient}", muted())
+    shade(mut g, 0, footer, w, 3, panel())
+    if preview {
+        label(mut g, 2, 3, w - 4, "Preview before editing", mint(), true)
+        review_preview(mut g, mut v.review, room)
+    } else if v.panelBusy {
+        label(mut g, 2, 4, w - 4, "Reading checks and review threads…", blue())
+    } else if v.review.report.id.is_empty() {
+        label(mut g, 2, 4, w - 4, "Open the PR at its source.", amber())
+    } else {
+        let r = v.review
+        label(mut g, 2, 3, w - 4, review_summary(r), if r.report.partial { amber() } else { blue() }, true)
+        label(mut g, 2, 4, w - 4, r.report.title, ink())
+        let slots = room / 2
+        let start = offset(r.cursor, r.report.items.len(), slots)
+        if r.report.items.is_empty() {
+            let empty = if r.report.partial { "See the source for the complete review." } else { "No failures or unresolved comments." }
+            label(mut g, 2, 6, w - 4, empty, mint())
+        }
+        for i in start..std.num.min(r.report.items.len(), start + slots) {
+            let row = 5 + (i - start) * 2
+            let item = r.report.items[i]
+            if i == r.cursor { shade(mut g, 1, row, w - 2, 2, focus()) }
+            hits.push(Hit { x: 1, y: row, w: w - 2, h: 2, index: i })
+            let check = item.kind == "check"
+            label(mut g, 2, row, 3, if r.selected[i] { "[x]" } else { "[ ]" }, if r.selected[i] { mint() } else { muted() })
+            label(mut g, 7, row, 8, if check { "Failed" } else { "Comment" }, if check { amber() } else { lilac() }, true)
+            label(mut g, 16, row, w - 18, item.label, ink(), true)
+            label(mut g, 7, row + 1, w - 9, item.detail, muted())
+        }
+    }
+    let hint = if !v.review.error.is_empty() { v.review.error.clone() }
+        else if !v.message.is_empty() { v.message.clone() }
+        else if preview { "Sending via T3 may start paid work." }
+        else if v.review.total > v.review.refs.len() { "More PRs available in T3." }
+        else { "Nothing is sent until you confirm in the composer." }
+    label(mut g, 2, footer, w - 4, hint, amber())
+    x = 1
+    if preview || review_count(v.review) > 0 {
+        if preview { action(mut g, mut hits, mut x, footer + 1, 'e', "e Use draft", true) }
+        else { action(mut g, mut hits, mut x, footer + 1, terminal.KEY_ENTER, "Enter Preview", true) }
+    }
+    if !preview { action(mut g, mut hits, mut x, footer + 1, ' ', "Space Select") }
+    let help = if preview { "↑↓ Scroll   Esc Change selection" }
+        else if compact { "↑↓ Move   [ ] PR   Esc Back" }
+        else { "↑↓ Move   Space Select   [ ] Switch PR   o Open source   Esc Back" }
+    label(mut g, 2, footer + 2, w - 4, help, muted())
+}

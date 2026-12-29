@@ -1,0 +1,243 @@
+namespace tuneiform
+
+@derive(Copy, Eq)
+priv enum NavKind { Card, Project, Machine }
+
+// Keep only display metadata and scoped IDs, never a snapshot of transcripts.
+// Rows index this frozen collection, not a subsequently refreshed overview.
+priv struct NavItem {
+    kind: NavKind, id: str, title: str, category: str, info: str, search: str,
+    prompt: str = "", lane: str = "", rank: u64 = 2, touched: u64 = 0, age: u64 = 0
+}
+
+priv struct Navigator {
+    open: bool = false, heading: str = "", query: str = "", notice: str = "",
+    entries: Vec<NavItem> = [], rows: Vec<u64> = [], cursor: u64 = 0, revealHost: str = ""
+}
+
+@derive(Copy)
+priv struct FamilyCounts { total: u64 = 0, running: u64 = 0, decisions: u64 = 0 }
+
+priv fn needs_decision(c: Card) -> bool {
+    !c.settled && (!c.questions.is_empty() || c.reason == "Question" || c.reason == "T3 request")
+}
+
+priv fn family_index(s: Snapshot) -> Map<str, FamilyCounts> {
+    let index: Map<str, FamilyCounts> = Map.new()
+    for i in 0..s.cards.len() {
+        let c = s.cards[i]
+        if !subagent(c) || c.parent == c.id { continue }
+        let counts = index.get_cloned(c.parent) ?? FamilyCounts {}
+        counts.total += 1
+        if needs_decision(c) { counts.decisions += 1 }
+        else if c.lane == "Running" && !c.settled { counts.running += 1 }
+        index.insert(c.parent.clone(), counts)
+    }
+    index
+}
+
+// Standalone task cards can cover the actual parent thread on the board.
+priv fn family_owner(c: Card) -> str {
+    if c.kind == "local" && !c.orchestrated && !c.linked.is_empty() { c.linked.clone() } else { c.id.clone() }
+}
+
+priv fn family_label(f: FamilyCounts, compact: bool) -> str {
+    let agents = if f.total == 1 { "1 agent" } else { "${f.total} agents" }
+    let note = if f.decisions == 1 { " · 1 needs you" } else if f.decisions > 0 { " · ${f.decisions} need you" } else { "" }
+    if f.decisions > 0 && compact { return "› $agents$note" }
+    "› $agents · ${f.running} running$note"
+}
+
+priv fn nav_ready(v: View) -> bool {
+    v.editing == .None && v.request.is_empty() && !sending(v.reader) && v.draft.is_empty() && v.attachment.is_empty()
+}
+
+priv fn nav_card(t: Card, parent: bool) -> NavItem {
+    let category = if parent { "Parent" } else { card_role(t) }
+    let prompt = if !needs_decision(t) { "" } else if !t.questions.is_empty() { t.questions[0].title.clone() }
+        else if !t.detail.is_empty() { excerpt(t.detail) } else { "Needs your decision" }
+    let host = if t.host.is_empty() { "" } else { " · ${t.host}" }
+    let info = "${t.lane} · ${t.group}$host · ${age(t.age)}"
+    let search = std.text.lower("${t.title} ${t.agent} $category $info ${t.parentTitle} $prompt ${t.machine} ${t.id}")
+    NavItem { kind: .Card, id: t.id.clone(), title: t.title.clone(), category, info, search, prompt,
+        lane: t.lane.clone(), rank: if parent { 0 } else if needs_decision(t) { 1 } else { 2 },
+        touched: t.touched, age: t.age }
+}
+
+priv fn filter_nav(mut nav: Navigator, query: str) {
+    nav.query = query.clone()
+    nav.cursor = 0
+    nav.notice = ""
+    nav.rows.clear()
+    let terms = std.text.lower(query).split(" ")
+    for i in 0..nav.entries.len() {
+        let matches_all = for word in terms {
+            if !word.is_empty() && !nav.entries[i].search.contains(word) { break false }
+        } else { true }
+        if matches_all { nav.rows.push(i) }
+    }
+}
+
+priv fn show_nav(mut v: View, move nav: Navigator) {
+    nav.entries.sort_by { a, b =>
+        if a.rank != b.rank { a.rank.cmp(b.rank) }
+        else if a.touched != b.touched { b.touched.cmp(a.touched) }
+        else if a.age != b.age { a.age.cmp(b.age) }
+        else { a.id.cmp(b.id) }
+    }
+    filter_nav(mut nav, "")
+    v.nav = move nav
+}
+
+priv fn open_jump(mut v: View, s: Snapshot) {
+    if !nav_ready(v) { v.message = "Finish the current action before switching."; return }
+    let nav = Navigator { open: true, heading: "Jump to" }
+    for c in s.cards {
+        if !c.covered { nav.entries.push(nav_card(c, false)) }
+    }
+    for p in s.projects {
+        if !p.active { continue }
+        let host = for h in s.hosts { if h.id == p.machine { break h.name.clone() } } else { p.machine.clone() }
+        nav.entries.push(NavItem { kind: .Project, id: p.name.clone(), title: p.title.clone(),
+            category: "Project", info: host.clone(), rank: 3,
+            search: std.text.lower("project ${p.title} ${p.group} $host ${p.name}") })
+    }
+    for h in s.hosts {
+        nav.entries.push(NavItem { kind: .Machine, id: h.id.clone(), title: h.name.clone(),
+            category: "Machine", info: "${h.status} · ${h.model} · ${h.slots} slots", rank: 3,
+            search: std.text.lower("machine fleet ${h.name} ${h.model} ${h.id}") })
+    }
+    show_nav(mut v, move nav)
+}
+
+priv fn open_family(mut v: View, s: Snapshot, id: str) {
+    if !nav_ready(v) { v.message = "Finish the current action before switching."; return }
+    let .Some(t) = card_by_id(s, id) else { v.message = "This card has left the board."; return }
+    let siblings = subagent(t) && (v.reader.id == t.id || t.children == 0)
+    let owner = if siblings { t.parent.clone() } else { family_owner(t) }
+    let nav = Navigator { open: true, heading: "Agent family" }
+    if card_by_id(s, owner) is .Some(parent) {
+        nav.heading = "Agents · ${parent.title}"
+        nav.entries.push(nav_card(parent, true))
+    } else {
+        nav.heading = if t.parentTitle.is_empty() { "Agents · Parent unavailable" } else { "Agents · ${t.parentTitle} (offline)" }
+    }
+    let n = nav.entries.len()
+    for child in s.cards {
+        if subagent(child) && child.parent == owner && child.id != owner { nav.entries.push(nav_card(child, false)) }
+    }
+    if nav.entries.len() == n { v.message = "No delegated agents in the current overview."; return }
+    show_nav(mut v, move nav)
+    if n == 1 { v.nav.cursor = 1 }
+}
+
+priv fn can_message_parent(s: Snapshot, t: Card) -> bool {
+    if !subagent(t) || t.reply || !t.questions.is_empty() || requires_t3(t) || t.parent == t.id { return false }
+    let .Some(parent) = card_by_id(s, t.parent) else { return false }
+    parent.kind == "thread" && parent.reply && parent.questions.is_empty() && !requires_t3(parent)
+}
+
+priv fn message_parent(mut v: View, s: Snapshot, id: str) {
+    if !nav_ready(v) || v.reader.id != id { return }
+    let .Some(child) = card_by_id(s, id) else { return }
+    if !can_message_parent(s, child) { v.message = "Parent is unavailable for replies."; return }
+    let .Some(parent) = card_by_id(s, child.parent) else { return }
+    clear_picture(mut v)
+    open_card(mut v, parent)
+    start_reply(mut v, s)
+    v.message = "Reply to parent · ${parent.title} · ${parent.host}"
+}
+
+priv fn nav_close_reader(mut v: View) {
+    v.serial += 1
+    v.reader = Reader {}
+    clear_picture(mut v)
+    v.nav = Navigator {}
+    v.message = ""
+}
+
+priv fn nav_host(mut v: View, s: Snapshot, id: str) {
+    if !nav_ready(v) { return }
+    for i in 0..s.hosts.len() {
+        if s.hosts[i].id != id { continue }
+        nav_close_reader(mut v)
+        turn(mut v, .Fleet)
+        v.cursor = i
+        v.nav.revealHost = id.clone()
+        return
+    }
+    if v.nav.open { v.nav.notice = "Machine left the fleet. Reopen to refresh." }
+    else { v.message = "Machine left the fleet." }
+}
+
+priv fn navigate_item(mut v: View, s: Snapshot, kind: NavKind, id: str) {
+    if !v.nav.open || !nav_ready(v) { return }
+    if kind == .Machine { nav_host(mut v, s, id); return }
+    if kind == .Project {
+        for p in s.projects {
+            if p.name != id || !p.active { continue }
+            nav_close_reader(mut v)
+            turn(mut v, .Board)
+            v.project = id.clone()
+            v.query = ""
+            v.scope = .All
+            return
+        }
+    } else if card_by_id(s, id) is .Some(t) {
+        v.nav = Navigator {}
+        if v.reader.id == t.id { return }
+        clear_picture(mut v)
+        open_card(mut v, t)
+        return
+    }
+    v.nav.notice = "This result is no longer available. Reopen to refresh."
+}
+
+priv fn nav_choose(mut v: View, s: Snapshot, index: u64) {
+    if index >= v.nav.entries.len() || !v.nav.rows.contains(index) { return }
+    let kind = v.nav.entries[index].kind
+    let id = v.nav.entries[index].id.clone()
+    navigate_item(mut v, s, kind, id)
+}
+
+priv fn nav_paste(mut v: View, _s: Snapshot, text: str) {
+    if !v.nav.open { return }
+    let query = v.nav.query.clone()
+    for ch in text.chars() {
+        if query.len() >= 509 { break }
+        if !std.text.is_term_hazard(ch) { std.text.push_scalar(mut query, ch) }
+    }
+    filter_nav(mut v.nav, query)
+}
+
+priv fn nav_key(mut v: View, s: Snapshot, code: u32) {
+    if !v.nav.open { return }
+    let count = v.nav.rows.len()
+    if code == terminal.KEY_ESCAPE { v.nav = Navigator {}; return }
+    if code == terminal.KEY_ENTER {
+        if v.nav.cursor < count {
+            let index = v.nav.rows[v.nav.cursor]
+            nav_choose(mut v, s, index)
+        }
+        return
+    }
+    let last = std.u64.saturating_sub(count, 1)
+    let at = v.nav.cursor
+    v.nav.notice = ""
+    if code == terminal.KEY_UP { v.nav.cursor = std.u64.saturating_sub(at, 1) }
+    else if code == terminal.KEY_DOWN { v.nav.cursor = std.num.min(last, at + 1) }
+    else if code == terminal.KEY_PAGE_UP { v.nav.cursor = std.u64.saturating_sub(at, 6) }
+    else if code == terminal.KEY_PAGE_DOWN { v.nav.cursor = std.num.min(last, at + 6) }
+    else if code == terminal.KEY_HOME { v.nav.cursor = 0 }
+    else if code == terminal.KEY_END { v.nav.cursor = last }
+    else if code == 21 { filter_nav(mut v.nav, "") }
+    else if code == terminal.KEY_BACKSPACE && !v.nav.query.is_empty() {
+        let end = v.nav.query.floor_char_boundary(v.nav.query.len() - 1)
+        let query = v.nav.query[0..end].clone()
+        filter_nav(mut v.nav, query)
+    } else if (code < 0xE000 || code > 0xF8FF) && code <= 0x10FFFF && !std.text.is_term_hazard(code) {
+        let text = ""
+        std.text.push_scalar(mut text, code)
+        nav_paste(mut v, s, text)
+    }
+}

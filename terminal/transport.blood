@@ -132,8 +132,8 @@ priv fn rpc_payload(body: str, id: u64) -> std.json.Value {
 
 priv fn rpc(mut s: Session, method: str, params: str) -> std.json.Value needs { http.Client } {
     s.serial += 1
-    // Commands, fleet scans and conversations can share an MCP session.
-    let request_id = s.serial * 3 + s.lane
+    // Commands, scans, transcripts, queue and review share an MCP session.
+    let request_id = s.serial * 5 + s.lane
     let notification = method == "notifications/initialized"
     let id = if notification { "" } else { "\"id\":$request_id," }
     let data = "{\"jsonrpc\":\"2.0\",${id}\"method\":${quote(method)},\"params\":$params}"

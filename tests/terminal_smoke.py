@@ -1,5 +1,6 @@
 """Exercise the native terminal and its local server in a Unix pseudo-terminal."""
 
+import base64
 import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -18,13 +19,20 @@ import time
 import urllib.request
 
 
+# Both instants are 01:15 UTC. Chicago changes offset and crosses midnight.
+LOCAL_TIMES = {
+    "America/Chicago": (b"2026-01-07 19:15 local", b"2026-07-07 20:15 local"),
+    "Asia/Kathmandu": (b"2026-01-08 07:00 local", b"2026-07-08 07:00 local"),
+}
+
+
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
 
 
-def smoke(demo, interrupt=False, stall=False):
+def smoke(demo, interrupt=False, stall=False, zone=None):
     port = free_port()
 
     def snapshot():
@@ -57,6 +65,8 @@ def smoke(demo, interrupt=False, stall=False):
         env = dict(os.environ, PORT=str(port), TUNEIFORM_HOME=data, TERM="xterm-256color")
         env["TUNEIFORM_CONFIG"] = "tuneiform.example.json"
         command = ["terminal/tuneiform"] + (["--demo"] if demo else [])
+        if zone:
+            env["TZ"] = zone  # Only the terminal client changes time zone.
         if stall:
             # A periodic overview can arrive between any two keystrokes. Only
             # a POST can prove the command was delivered to the blocked writer.
@@ -64,9 +74,10 @@ def smoke(demo, interrupt=False, stall=False):
             resume_reads = threading.Event()
             write_started = threading.Event()
             resume_writes = threading.Event()
+        if stall or zone:
             writes = []
 
-            class SlowServer(BaseHTTPRequestHandler):
+            class FixtureServer(BaseHTTPRequestHandler):
                 def log_message(self, *args):
                     pass
 
@@ -82,6 +93,13 @@ def smoke(demo, interrupt=False, stall=False):
                         pass  # The terminal can quit with a request in flight.
 
                 def do_GET(self):
+                    if zone:
+                        card = dict(id="clock", version="1", link="", project="demo", group="Demo",
+                                    title="Check timestamps", lane="Running", inbox="", reason="",
+                                    urgent=False, host="Demo", agent="", branch="", parent="", detail="",
+                                    age=1, machine="demo", kind="thread", linked="", threadId="clock")
+                        self.send_json(dict(cards=[card]))
+                        return
                     if self.server.loaded:
                         read_started.set()
                         resume_reads.wait(10)
@@ -92,11 +110,18 @@ def smoke(demo, interrupt=False, stall=False):
 
                 def do_POST(self):
                     writes.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                    if zone:
+                        self.send_json(dict(items=[
+                            dict(author="Subagent", senderTitle="Iris", time="2026-07-08T03:15:00.123+02:00",
+                                 text="Summer [review complete](https://docs.example/review) today."),
+                            dict(author="You", time="2026-01-08T01:15:00Z", text="Start the review"),
+                        ]))
+                        return
                     write_started.set()
                     resume_writes.wait(10)
                     self.send_json({"ok": True})
 
-            server = ThreadingHTTPServer(("127.0.0.1", port), SlowServer)
+            server = ThreadingHTTPServer(("127.0.0.1", port), FixtureServer)
             server.loaded = False
             threading.Thread(target=server.serve_forever, daemon=True).start()
         proc = subprocess.Popen(
@@ -105,6 +130,30 @@ def smoke(demo, interrupt=False, stall=False):
         try:
             frame = expect(b"q quit", timeout=90)
             assert "π".encode() in frame and b"TUNEIFORM" in frame
+            if zone:
+                send("\r")
+                thread = expect(b"today.")
+                assert writes[0]["type"] == "thread" and writes[0]["id"] == "clock", writes
+                winter, summer = LOCAL_TIMES[zone]
+                first, latest = thread.split(b"Start the review", 1)
+                assert b"Thread  /  Demo" in first and b"Check timestamps" in first
+                assert b"First" in first and b"Latest" in latest
+                assert winter in first and b"You" in first, (zone, first)
+                assert summer in latest and "Subagent · Iris".encode() in latest, (zone, latest)
+                assert b"review complete" in latest and b"docs.example" not in thread
+
+                # On the 145 x 34 screen the last reply starts at (16, 30).
+                # Hold the button through the link and check the highlight before release.
+                send("\x1b[<0;16;30M\x1b[<32;37;30M")
+                drag = expect(b"review complete")
+                # Graphite uses its primary blue for the selected range.
+                assert b"48;2;33;95;203" in drag and b"Summer " in drag, drag
+                send("\x1b[<0;37;30my")
+                # Capture the OSC 52 write at the PTY, never forwarding it to a real terminal.
+                expect(b"\x1b]52;c;" + base64.b64encode(b"Summer review complete") + b"\x07")
+                send("q")
+                assert proc.wait(timeout=5) == 0
+                return
             if stall:
                 assert b"37 threads loaded" in frame
                 assert read_started.wait(5)
@@ -137,6 +186,50 @@ def smoke(demo, interrupt=False, stall=False):
                 assert b"Waiting" in frame and b"Running" in frame
                 first = next(t["id"] for t in model["cards"] if t["inbox"] == "Open")
 
+                # Enter Live, preview the theme picker, open a running thread,
+                # then return through the compact list to the original board.
+                send("L")
+                live = expect(b"L Kanban")
+                assert b"RUNNING" in live and b"QUEUED" in live and b"COMPUTE" in live
+                send("Y")
+                expect(b"Appearance")
+                send("Yj\r")
+                expect(b"Esc Back")
+                send("\x1b")
+                expect(b"L Kanban")
+                send("m")
+                expect(b"Enter thread")
+                send("m")
+                expect("▾".encode())
+
+                # Exercise the real panel worker and return to the same board.
+                send("Jproject orchestrator\r")
+                expect(b"Q Queue")
+                send("F")
+                expect(b"Benchmark index writes")
+                send("\x1b")
+                expect(b"Q Queue")
+                send("Q")
+                expect(b"Compare the new index")
+                send("x")
+                expect(b"Cancel this queued message?")
+                send("\x1b")
+                expect(b"x Cancel")
+                send("Q")
+                expect(b"Q Queue")
+                send("Jverify the new session\r")
+                expect(b"V PR review")
+                send("V")
+                expect(b"Rotate sessions on refresh")
+                send(" \r")
+                expect(b"Preview before editing")
+                send("e")
+                expect(b"Edit before sending")
+                send("\x1b")
+                expect(b"Esc back   e reply")
+                send("\x1b")
+                expect(b"q quit")
+
                 # Click the first card (SGR mouse coordinates are one-based).
                 send("\x1b[<0;6;11M\x1b[<0;6;11m")
                 expect(b"Esc Back")
@@ -146,6 +239,12 @@ def smoke(demo, interrupt=False, stall=False):
                 thread = expect(b"Both policies passed")
                 assert b"Recommended policy" in thread and b"### Recommended policy" not in thread
                 assert b"Full logs" in thread and b"**Full logs**" not in thread
+                assert thread.index(b"Set a default retention") < thread.index(b"Recommended policy")
+                send("s")
+                reverse = expect(b"Set a default retention")
+                assert reverse.index(b"Can we keep summaries") < reverse.index(b"Set a default retention")
+                send("s")
+                expect(b"Can we keep summaries")
                 send("c")
                 expect(b"Local summary")
                 send("eKeep summaries for 90 days\r")
@@ -157,7 +256,7 @@ def smoke(demo, interrupt=False, stall=False):
                 send("m")
                 expect(b"Image preview", timeout=12)
                 send("\x1b")
-                expect(b"newest first")
+                expect(b"Oldest first")
                 send("\x1b")
                 expect(b"Open inbox")
                 send("b")
@@ -189,6 +288,22 @@ def smoke(demo, interrupt=False, stall=False):
                 send("r")
                 expect(b"Saved")
                 assert current_mark() == "Open"
+                # Cycle from snoozed through handled and back to the live inbox.
+                send("aa")
+                expect(b"Open inbox")
+                send("e")
+                expect(b"Five attempts")
+                send("1\r")
+                expect(b"Saved")
+                assert not current_mark()
+                assert "Five attempts" in snapshot()["notes"][1]["text"]
+                send("\x1b")
+                expect(b"Open inbox")
+                send("ijjd")
+                # Incremental redraws can reuse the prefix from “Moving to Done”.
+                expect(b"ed to Done")
+                review = next(t for t in snapshot()["cards"] if t["id"] == "t3:studio:review")
+                assert review["settled"] and not review["inbox"] and review["lane"] == "Done"
                 send("wpdUse the queue é\x7fonly\r")
                 expect(b"Use the queue only")
                 note = snapshot()["notes"][1]
@@ -236,6 +351,11 @@ def smoke(demo, interrupt=False, stall=False):
                 assert snapshot()["cards"][0]["lane"] == "Done"
                 send("a")
                 expect(b"Stage changed to done")
+                send("Y")
+                expect(b"Appearance")
+                send("6\r")
+                expect(b"q quit")
+                assert json.loads((Path(data) / "appearance.json").read_text()) == {"theme": "Paper"}
 
             send("q")
             expect(b"\x1b[?1049l")
@@ -249,6 +369,7 @@ def smoke(demo, interrupt=False, stall=False):
             if stall:
                 resume_reads.set()
                 resume_writes.set()
+            if stall or zone:
                 server.shutdown()
                 server.server_close()
             if proc.poll() is None:
@@ -266,3 +387,6 @@ if __name__ == "__main__":
     print("Passed scheduler shutdown after forced exit")
     smoke(False, stall=True)
     print("Passed navigation, duplicate-submit protection and quit during blocked HTTP")
+    for zone in LOCAL_TIMES:
+        smoke(False, zone=zone)
+        print("Passed local timestamps, Markdown labels and drag-to-copy in", zone)

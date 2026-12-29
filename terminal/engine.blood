@@ -1,6 +1,6 @@
 namespace tuneiform
 
-priv const VERSION: str = "0.11"
+priv const VERSION: str = "0.12"
 
 priv fn bytes_of(text: str) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(text.len())
@@ -19,11 +19,14 @@ priv fn json_reply(code: u16, text: str) -> http.Response {
 }
 
 priv struct Engine {
+    demoQueue: Vec<QueuedItem> = [], queueBusy: bool = false, reviewBusy: bool = false,
+    panelJobs: Vec<PanelJob> = [],
     demo: bool, port: u16, data: Snapshot = Snapshot {}, next: u64 = 0, home: str = "",
     ledger: Ledger = Ledger {}, t3: Session = Session {}, settled: bool = false,
     interval: u64 = 5000, sent: Vec<str> = [], board_url: str = "", operator: str = "",
     external: Vec<Card> = [], board_next: u64 = 0, generation: u64 = 0,
-    conversations: Vec<ConversationJob> = [], executable: str = "", boardTools: str = ""
+    conversations: Vec<ConversationJob> = [], executable: str = "", boardTools: str = "",
+    outgoing: Set<str> = Set.new()
 }
 
 priv layer Backend(store: view std.sync.Mutex<Engine>): http.App
@@ -38,32 +41,45 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
         b.add(.Post, "/api/v1/attachment", 7)?
     }
     fn handle(mut req: http.Request) -> http.Response {
-        store.with { mut state => route(mut state, req) }
+        route(store, req)
     }
 }
 
-priv fn route(mut e: Engine, req: http.Request) -> http.Response
+priv fn route(store: std.sync.Mutex<Engine>, req: http.Request) -> http.Response
 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let port = store.with { mut e => e.port }
     let host = req.header("host") ?? ""
     let origin = req.header("origin") ?? ""
     let id = req.route_id()
-    if (host != "127.0.0.1:${e.port}" && host != "localhost:${e.port}") ||
+    if (host != "127.0.0.1:$port" && host != "localhost:$port") ||
        (id != 6 && ((!origin.is_empty() && origin != "http://$host") || (req.header("sec-fetch-site") ?? "") == "cross-site")) {
         return json_reply(403, "{}")
     }
-    if id == 6 { return authorize(mut e, std.text.from_utf8_slice(req.query()) ?? "") }
+    if id == 6 { return store.with { mut e => authorize(mut e, std.text.from_utf8_slice(req.query()) ?? "") } }
     if id == 7 {
         if origin.is_empty() || (req.header("content-type") ?? "") != "application/octet-stream" ||
             (req.header("x-tuneiform") ?? "") != "1" { return json_reply(403, "{}") }
-        return queue_upload(mut e, req.body_bytes(), clock_ms())
+        return store.with { mut e => queue_upload(mut e, req.body_bytes(), clock_ms()) }
     }
     if id == 5 {
         if origin.is_empty() || (req.header("content-type") ?? "") != "application/json" ||
             (req.header("x-tuneiform") ?? "") != "1" || req.body_bytes().len() > 64000 { return json_reply(403, "{}") }
         let .Ok(cmd) = try std.json.Value.parse_bytes(req.body_bytes()) else { return error_reply("Invalid JSON", 400) }
-        return change(mut e, cmd)
+        if str_field(cmd, "type") == "settle" { return settle(store, cmd) }
+        let kind = str_field(cmd, "type")
+        if kind == "queue" || kind == "review" {
+            if kind == "queue" && store.with({ mut e => e.demo }) && (try cmd.get("ticket")).is_err() {
+                return queue_command(store, cmd)
+            }
+            return store.with { mut e => panel_command(mut e, kind, cmd, clock_ms()) }
+        }
+        return store.with { mut e => change(mut e, cmd) }
     }
-    let data = snapshot(e, clock_ms())
+    store.with { mut e => read_board(e, id, clock_ms()) }
+}
+
+priv fn read_board(e: Engine, id: u32, now: u64) -> http.Response {
+    let data = snapshot(e, now)
     if id == 1 { return http.Response.json(200, data).with_header("Cache-Control", "no-store") }
     let payload = std.json.encode(data)
     let board = "{\"tasks\":${std.json.encode(data.cards)},\"projects\":${std.json.encode(data.projects)},\"workspace\":${std.json.encode(e.ledger)},\"connection\":${quote(data.connection)},\"demo\":${data.demo}}"
@@ -91,7 +107,7 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
     }
     defer { let _ = try std.sys.Net.close(move listener) }
     let e = Engine { demo, port }
-    if demo { e.data = demo_snapshot(clock_ms()) }
+    if demo { e.data = demo_snapshot(clock_ms()); e.demoQueue = demo_queue() }
     else {
         e.home = config_home()
         e.executable = std.sys.Process.self_path() ?? ""
@@ -100,6 +116,7 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
         }
         let .Some(board) = load_ledger(e.home) else { std.sys.Stdio.eprintln("Cannot read board.sqlite"); return 1 }
         e.ledger = board
+        load_sends(e.home, mut e.outgoing)
         e.data.connection = "disconnected"
         let config_file = std.sys.Env.var("TUNEIFORM_CONFIG") ?? std.path.join(e.home, "config.json")
         if std.sys.Fs.exists(config_file) ?? false {
@@ -127,6 +144,8 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
     scope {
         let worker = fork { background(store) }
         let reader = fork { conversations(store) }
+        let queueWorker = fork { panel_worker(store, "queue") }
+        let reviewWorker = fork { panel_worker(store, "review") }
         let result: Option<()> = provide { Backend(store) } {
             try http.serve_on(listener, http.ServeOptions { config: http.Config { max_body: MAX_VIDEO + 64000 }, tick_ms: .Some(100) }, { _now =>
                 // Signal zero only checks existence. Explicit --server runs have no owner.
@@ -134,6 +153,8 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
                 http.TickAction.Continue
             })
         }
+        std.tasks.Task.cancel(move reviewWorker)
+        std.tasks.Task.cancel(move queueWorker)
         std.tasks.Task.cancel(move reader)
         std.tasks.Task.cancel(move worker)
         if result.is_none() {

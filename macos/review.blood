@@ -1,0 +1,105 @@
+namespace tuneiform
+
+priv fn review_event(mut s: Desktop, move action: ReviewAction) {
+    apply_review(mut s.view, s.data, move action)
+}
+
+priv fn review_button(mut v: ui.View<Event>, key: str, label: str, move action: ReviewAction, primary: bool = false) {
+    let style = v.style(ui.Style {
+        color: rgb(if primary { 0xffffff } else { 0xe1e1e7 }),
+        bg: rgb(if primary { 0x2464ce } else { 0x222227 }),
+        hover_bg: rgb(if primary { 0x3878e7 } else { 0x303038 }),
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD },
+        radius: 7.0, pad: ui.Insets.xy(10.0, 7.0)
+    })
+    v.button_styled(key, label, style, .Review { action: move action })
+}
+
+priv fn review_choice(mut v: ui.View<Event>, item: ReviewItem, index: u64, selected: bool) {
+    let check = item.kind == "check"
+    let style = v.style(ui.Style {
+        bg: rgb(if selected { 0x162b40 } else { 0x17171a }), hover_bg: rgb(if selected { 0x193554 } else { 0x222228 }),
+        border: rgb(if selected { 0x4286c7 } else { 0x2d2d34 }), border_w: 1.0, radius: 9.0, pad: ui.Insets.all(12.0)
+    })
+    let marker = strong(mut v, if selected { 0x9cceff } else { 0x98989f }, 16.0)
+    let category = strong(mut v, if check { 0xffc577 } else { 0xcfb7ff }, 12.0)
+    let title = strong(mut v, 0xececf2, 14.0)
+    let detail = type_style(mut v, 0xc5c5ce, 14.0)
+    v.row("item-$index", ui.Box { style, gap: 10.0, align: .Baseline }) { mut v =>
+        v.on_click(.Review { action: .Toggle { index } })
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, item.label)
+        v.text("check", if selected { "☑" } else { "☐" }, marker)
+        v.col("fields", ui.Box { gap: 6.0 }) { mut v =>
+            v.row("heading", ui.Box { align: .Baseline, gap: 10.0 }) { mut v =>
+                v.text("category", if check { "Failed check" } else { "Comment" }, category)
+                v.text_box("label", item.label, .Fill, .Hug, title)
+            }
+            if !item.detail.is_empty() { v.text_box("detail", item.detail, .Fill, .Hug, detail) }
+        }
+    }
+}
+
+priv fn review_contents(mut v: ui.View<Event>, r: ReviewState, busy: bool) {
+    let dim = type_style(mut v, 0xbdbdc7, 13.0)
+    let accent = strong(mut v, 0x92c8ff, 14.0)
+    if !r.preview.is_empty() {
+        let ink = type_style(mut v, 0xe2e2eb, 15.0)
+        let panel = v.style(ui.Style { bg: rgb(0x18181b), radius: 10.0, pad: ui.Insets.all(14.0) })
+        v.col("outgoing", ui.Box { style: panel, gap: 10.0 }) { mut v =>
+            v.text("title", "Message preview", accent)
+            v.text_box("text", r.preview, .Fill, .Hug, ink)
+        }
+        return
+    }
+    if busy { v.text("loading", "Reading checks and review threads…", dim); return }
+    if r.report.id.is_empty() { return }
+    v.text_box("counts", review_summary(r), .Fill, .Hug, accent)
+    if !r.report.title.is_empty() { v.text_box("title", r.report.title, .Fill, .Hug, dim) }
+    if r.total > r.refs.len() { v.text("more", "More PRs available in T3.", dim) }
+    if r.report.items.is_empty() {
+        let empty = if r.report.partial { "See the source for the complete review." } else { "No failures or unresolved comments." }
+        v.text_box("empty", empty, .Fill, .Hug, dim)
+    }
+    for i in 0..r.report.items.len() { review_choice(mut v, r.report.items[i], i, r.selected[i]) }
+}
+
+priv fn native_review(mut v: ui.View<Event>, s: Desktop) {
+    let r = s.view.review
+    let preview = !r.preview.is_empty()
+    let compact = v.width() < 650.0 || v.height() < 520.0
+    let title = strong(mut v, 0xc9b4ff, 15.0)
+    let dim = type_style(mut v, 0xbdbdc8, 12.0)
+    let warn = type_style(mut v, 0xffcd8a, 13.0)
+    let source = v.style(ui.Style { color: rgb(0x98caff), hover_bg: rgb(0x1d3048),
+        radius: 6.0, pad: ui.Insets.xy(6.0, 7.0), font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM } })
+    v.key(.Escape, ui.Mods {}, .Review { action: .Back })
+    v.col("review", ui.Box { gap: if compact { 5.0 } else { 10.0 }, h: .Fill }) { mut v =>
+        v.row("header", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            review_button(mut v, "back", "‹ Back", .Back)
+            v.text_box("name", review_name(r), .Fill, .Hug, title)
+            if !preview && !s.view.panelBusy {
+                if r.refs.len() > 1 {
+                    review_button(mut v, "prev", "‹", .Previous)
+                    review_button(mut v, "next", "›", .Next)
+                }
+                review_button(mut v, "reload", "Refresh", .Refresh)
+            }
+            if !r.source.is_empty() {
+                v.button_styled("source", "Source ↗", source, .OpenTarget { target: r.source.clone() })
+            }
+        }
+        v.scroll("review-${r.index}-$preview", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            v.text_box("recipient", "To  ${r.recipient}", .Fill, .Hug, dim)
+            review_contents(mut v, r, s.view.panelBusy)
+        }
+        v.row("actions", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            let hint = if !r.error.is_empty() { r.error.clone() }
+                else if !s.view.message.is_empty() { s.view.message.clone() }
+                else if preview { "Edit in the composer. Sending may start paid work." }
+                else { "Select items to prepare a reply to this agent." }
+            v.text_box("hint", hint, .Fill, .Hug, if r.error.is_empty() { dim } else { warn })
+            if preview { review_button(mut v, "draft", "Use draft", .UseDraft, true) }
+            else if review_count(r) > 0 { review_button(mut v, "preview", "Preview message", .Preview, true) }
+        }
+    }
+}

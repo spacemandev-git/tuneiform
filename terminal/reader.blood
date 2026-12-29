@@ -4,17 +4,75 @@ namespace tuneiform
 priv struct ThreadQuery {
     type: str = "thread", id: str, view: str = "messages", ticket: str = "",
     version: str = "", text: str = "", beforePosition: Option<u64> = .None,
-    itemId: str = "", textOffset: u64 = 0, fileName: str = ""
+    itemId: str = "", textOffset: u64 = 0, fileName: str = "", forReport: bool = false
 }
 
 priv struct Reader {
     id: str = "", view: str = "messages", page: Transcript = Transcript {},
     positions: Vec<u64> = [], query: Option<ThreadQuery> = .None, due: u64 = 0,
     scroll: u64 = 0, summary: bool = false, error: str = "", revision: str = "",
+    completion: str = "", receipt: str = "",
+    privateRequest: bool = false,
+    selection: TextSelection = TextSelection {}, links: Vec<TextLink> = [], firstRow: u64 = 5,
+    report: Report = Report {}, earlier: Report = Report {}, checkedEarlier: bool = false,
     recent: Vec<Media> = [], mediaIndex: u64 = 0, lines: Vec<Vec<MdLine>> = []
 }
 
+// Keep API pages, media and Catch up in newest-first order. Only reverse the
+// display indexes, so a message always stays paired with its Markdown cache.
+priv fn message_index(count: u64, position: u64, newestFirst: bool) -> u64 {
+    if newestFirst { position } else { count - 1 - position }
+}
+
+priv fn order_label(newestFirst: bool) -> str {
+    if newestFirst { "Newest first" } else { "Oldest first" }
+}
+
+priv fn top_direction(newestFirst: bool) -> str {
+    if newestFirst { "↑ Newer" } else { "↑ Older" }
+}
+
+priv fn bottom_direction(newestFirst: bool) -> str {
+    if newestFirst { "↓ Older" } else { "↓ Newer" }
+}
+
+// Indexes refer to the API's descending order, independent of display order.
+// A page boundary is only a thread boundary if there's no adjacent page.
+priv fn message_edge(r: Reader, i: u64) -> str {
+    if i >= r.page.items.len() { return "" }
+    let latest = i == 0 && r.positions.is_empty()
+    let first = i + 1 == r.page.items.len() && r.page.earlierPosition.is_none()
+    if first && latest { "First and latest" } else if first { "First" } else if latest { "Latest" } else { "" }
+}
+
+// Scroll is the distance from the live edge. Zero follows new arrivals.
+priv fn bottom_anchor(v: View) -> bool { !v.newestFirst && !v.reader.summary }
+
+priv fn is_mine(m: Message) -> bool { m.author == "You" || m.author == "operator" }
+
+priv fn requires_t3(t: Card) -> bool {
+    t.kind == "thread" && (t.reason == "T3 request" || (t.reason == "Question" && t.questions.is_empty() && !t.reply))
+}
+
+priv fn secret_pending(r: Reader) -> bool { r.privateRequest }
+
+priv fn pending_secret(raw: std.json.Value, run: str) -> bool {
+    if run.is_empty() || str_field(field(raw, "thread"), "activeRunId") != run { return false }
+    for item in list_field(raw, "items") {
+        if str_field(item, "type") != "secret_request" || str_field(item, "status") != "waiting" ||
+            str_field(item, "visibility") == "inherited" { continue }
+        let source = str_field(item, "runId")
+        if source == run { return true }
+    }
+    false
+}
+
 priv fn author_label(m: Message) -> str {
+    if m.author == "secret_request" { return "T3 · Private request" }
+    if !m.senderTitle.is_empty() && (m.author == "Subagent" || m.author == "Agent" || m.author == "Parent agent") {
+        let name = terminal.sanitize(m.senderTitle).replace("\n", " ").trim()
+        if !name.is_empty() { return "${m.author} · ${ui.tokens.fit(name, 32, .Right)}" }
+    }
     if m.author == "command" || m.author == "command_execution" { return "Command" }
     if m.author == "tool_call" { return "Tool call" }
     if m.author == "tool_result" { return "Tool result" }
@@ -22,13 +80,11 @@ priv fn author_label(m: Message) -> str {
     terminal.sanitize(m.author).replace("\n", " ")
 }
 
-priv fn message_time(stamp: str) -> str {
-    let clean = terminal.sanitize(stamp).replace("\n", " ")
-    if clean.len() >= 16 && clean.byte(10) == 'T' {
-        let zone = if clean.ends_with("Z") { " UTC" } else { "" }
-        return "${clean[0..clean.floor_char_boundary(16)].clone().replace("T", " ")}$zone"
-    }
-    clean
+priv fn message_time(stamp: str) -> str needs { std.sys.Clock } {
+    if stamp.is_empty() { return "" }
+    let .Ok(instant) = try std.time.parse_rfc3339(stamp) else { return terminal.sanitize(stamp).replace("\n", " ") }
+    let .Ok(local) = try std.time.local(instant) else { return std.time.format_rfc3339(instant) }
+    std.time.format_civil(local, "%F %H:%M local")
 }
 
 priv fn message_lines(m: Message) -> Vec<MdLine> {
@@ -76,7 +132,7 @@ priv fn reader_revision(task: Card, source: Card) -> str {
 // The fleet snapshot can lag behind a send or omit changes within a run.
 // Only revisit the open, latest page. Leave older pages and previews alone.
 priv fn refresh_reader(mut v: View, s: Snapshot, t: Card, submitted: bool, now: u64) {
-    if v.reader.query.is_some() || !v.reader.positions.is_empty() || v.reader.scroll != 0 ||
+    if v.reader.query.is_some() || !v.reader.positions.is_empty() || v.reader.scroll != 0 || v.reader.selection.active ||
         !v.picture.is_empty() || v.preview.is_some() { return }
     let target = recipient(s, v.reader) ?? t.clone()
     let revision = reader_revision(t, target)
@@ -93,14 +149,21 @@ priv fn open_card(mut v: View, t: Card) {
     let view = if t.kind == "thread" || !t.linked.is_empty() { "messages" } else { "board" }
     v.message = ""
     v.reader = Reader { id: t.id.clone(), view, revision: reader_revision(t, t) }
+    if t.kind == "thread" && t.reason == "Done" && t.inbox == "Open" {
+        v.reader.completion = t.version.clone()
+    }
     reload(mut v)
 }
 
 priv fn reset_page(mut v: View) {
     clear_picture(mut v)
+    v.reader.selection = TextSelection {}
     v.reader.mediaIndex = 0
     v.reader.page = Transcript {}
     v.reader.lines.clear()
+    v.reader.report = Report {}
+    v.reader.earlier = Report {}
+    v.reader.checkedEarlier = false
     v.reader.scroll = 0
     reload(mut v)
 }
@@ -116,6 +179,7 @@ priv fn accept_page(mut v: View, move page: Transcript, now: u64) {
         return
     }
     let sent = query.type == "message"
+    let report = query.forReport
     let item = query.itemId.clone()
     let offset = query.textOffset
     v.reader.query = .None
@@ -123,6 +187,10 @@ priv fn accept_page(mut v: View, move page: Transcript, now: u64) {
     if !page.error.is_empty() {
         v.reader.error = page.error.clone()
         if sent { v.message = page.error.clone() }
+        return
+    }
+    if report {
+        if v.reader.summary { v.reader.earlier = summarize(page, []) }
         return
     }
     if sent {
@@ -145,6 +213,7 @@ priv fn accept_page(mut v: View, move page: Transcript, now: u64) {
                 v.reader.page.items[i].text.push(part.text)
                 v.reader.page.items[i].nextTextOffset = part.nextTextOffset
                 v.reader.lines[i] = message_lines(v.reader.page.items[i])
+                if v.reader.summary { v.reader.report = summarize(v.reader.page, v.reader.lines) }
                 return
             }
         }
@@ -163,8 +232,18 @@ priv fn accept_page(mut v: View, move page: Transcript, now: u64) {
             }
         }
     }
+    // Only acknowledge the completion selected by the operator. A ticket,
+    // failed read, empty page or background update cannot clear a newer run.
+    if !v.reader.completion.is_empty() && v.reader.positions.is_empty() && v.reader.view == "messages" &&
+        !page.items.is_empty() && v.request.is_empty() {
+        v.reader.receipt = std.json.encode(Mark { type: "mark", id: v.reader.id.clone(),
+            version: v.reader.completion.clone(), action: "view" })
+        v.reader.completion = ""
+    }
+    if v.reader.positions.is_empty() && v.reader.view != "board" { v.reader.privateRequest = page.secretPending }
     v.reader.page = move page
     cache_lines(mut v.reader)
+    if v.reader.summary { catch_up(mut v) }
 }
 
 priv fn has_continuation(r: Reader) -> bool {
@@ -184,9 +263,13 @@ priv fn read_more(mut v: View) {
 
 priv fn start_reply(mut v: View, s: Snapshot) {
     let .Some(t) = recipient(s, v.reader) else { v.message = "Open the source to continue this thread."; return }
+    if requires_t3(t) || secret_pending(v.reader) { v.message = "Use Open in T3 to respond privately."; return }
     v.selected = t.id.clone()
     v.revision = t.version.clone()
-    if !t.questions.is_empty() { v.editing = .Answer }
+    if !t.questions.is_empty() {
+        v.editing = .Answer
+        begin_question(mut v, t.questions[0])
+    }
     else if !t.reply { v.message = "Read-only here. Open the source to continue." }
     else if t.kind == "thread" || (s.demo && t.kind != "local") {
         v.editing = .Message
@@ -195,6 +278,10 @@ priv fn start_reply(mut v: View, s: Snapshot) {
 }
 
 priv fn reader_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process } {
+    if v.reader.selection.active {
+        v.reader.selection = TextSelection {}
+        if code == terminal.KEY_ESCAPE { return }
+    }
     if code == terminal.KEY_ESCAPE {
         if !v.picture.is_empty() || v.preview.is_some() { clear_picture(mut v); return }
         v.serial += 1
@@ -202,6 +289,12 @@ priv fn reader_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process 
         return
     }
     if code == 'm' || code == '>' || code == '<' { choose_media(mut v, code); return }
+    if code == 'e' || code == 'p' || code == terminal.KEY_ENTER {
+        if recipient(s, v.reader) is .Some(t) && (requires_t3(t) || secret_pending(v.reader)) {
+            v.message = open_link(t.link)
+            return
+        }
+    }
     if code == 'p' && v.request.is_empty() {
         if recipient(s, v.reader) is .Some(dest) && dest.kind == "thread" && dest.reply && dest.attachments {
             start_reply(mut v, s)
@@ -209,20 +302,31 @@ priv fn reader_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process 
         } else { v.message = "Use Open in T3 or connect directly to this machine to attach files." }
         return
     }
-    if code == terminal.KEY_UP || code == 'k' { v.reader.scroll -= std.num.min(1, v.reader.scroll) }
-    else if code == terminal.KEY_DOWN || code == 'j' { v.reader.scroll += 1 }
-    else if code == terminal.KEY_PAGE_UP { v.reader.scroll -= std.num.min(10, v.reader.scroll) }
-    else if code == terminal.KEY_PAGE_DOWN { v.reader.scroll += 10 }
-    else if code == terminal.KEY_HOME { v.reader.scroll = 0 }
-    else if code == terminal.KEY_END { v.reader.scroll = 1_000_000_000 }
-    else if code == 'c' {
+    let up = code == terminal.KEY_UP || code == 'k' || code == terminal.KEY_PAGE_UP
+    let down = code == terminal.KEY_DOWN || code == 'j' || code == terminal.KEY_PAGE_DOWN
+    if up || down {
+        let step: u64 = if code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN { 10 } else { 1 }
+        if up == bottom_anchor(v) { v.reader.scroll += step }
+        else { v.reader.scroll -= std.num.min(step, v.reader.scroll) }
+    } else if code == terminal.KEY_HOME || code == terminal.KEY_END {
+        v.reader.scroll = if (code == terminal.KEY_HOME) == bottom_anchor(v) { 1_000_000_000 } else { 0 }
+    } else if code == 's' {
+        v.newestFirst = !v.newestFirst
+        v.reader.scroll = 0
+    } else if code == 'c' {
         v.reader.summary = !v.reader.summary
         v.reader.scroll = 0
+        v.reader.checkedEarlier = false
+        v.reader.earlier = Report {}
+        if !v.reader.summary && v.reader.query is .Some(q) && q.forReport {
+            v.serial += 1
+            v.reader.query = .None
+        }
         if v.reader.summary && (!v.reader.positions.is_empty() || v.reader.view == "activity") {
             if v.reader.view == "activity" { v.reader.view = "messages" }
             v.reader.positions.clear()
             reset_page(mut v)
-        }
+        } else if v.reader.summary { catch_up(mut v) }
     } else if code == 'r' { reload(mut v) }
     else if code == '+' { read_more(mut v) }
     else if code == '[' && v.reader.page.earlierPosition is .Some(pos) {
@@ -249,12 +353,15 @@ priv fn reader_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process 
             v.reader.positions.clear()
             v.reader.summary = false
             reset_page(mut v)
-        } else if code == 'o' { v.message = open_link(t.link) }
+        } else if code == 'd' { finish_inbox(mut v, t) }
+        else if code == 'o' { v.message = open_link(t.link) }
         else if code == 't' && t.dispatch || code == 'v' && t.kind == "local" {
             v.selected = t.id.clone()
             v.revision = t.version.clone()
             v.editing = if code == 't' { .Dispatch } else { .Update }
         } else if !t.inbox.is_empty() && (code == 'x' || code == 'z' || code == 'R') {
+            v.reader.completion = ""
+            v.reader.receipt = ""
             let action = if code == 'R' { "reopen" } else if code == 'z' { "snooze" } else { "handle" }
             v.request = std.json.encode(Mark { type: "mark", id: t.id.clone(), version: t.version.clone(), action })
             v.message = "Updating inbox…"
@@ -266,31 +373,4 @@ priv fn excerpt(text: str) -> str {
     let clean = text.trim()
     if clean.len() <= 220 { return clean }
     "${clean[0..clean.floor_char_boundary(217)]}…"
-}
-
-// An extractive briefing, assembled locally from the newest messages.
-priv fn briefing(t: Card, r: Reader) -> Vec<Message> {
-    let goal = if t.brief.is_empty() { t.title.clone() } else { t.brief.clone() }
-    let update = ""
-    let request = ""
-    for m in r.page.items {
-        if m.literal { continue }
-        if m.author == "You" || m.author == "operator" {
-            if request.is_empty() { request = excerpt(m.text) }
-        } else if m.author == "Brief" { goal = m.text.clone() }
-        else if update.is_empty() && m.text != t.detail { update = excerpt(m.text) }
-    }
-    let notes: Vec<Message> = [Message { author: "Goal", text: excerpt(goal) }]
-    if !request.is_empty() && request != goal { notes.push(Message { author: "Last request", text: request }) }
-    if !update.is_empty() { notes.push(Message { author: "Progress", text: update }) }
-    let state = if t.reason.is_empty() { t.lane.clone() } else { t.reason.clone() }
-    let next = if !t.detail.is_empty() { excerpt(t.detail) }
-        else if t.lane == "Review" { "Review the result and record your decision." }
-        else if t.lane == "Running" { "Work is in progress." }
-        else if t.lane == "Backlog" { "Awaiting pickup." }
-        else if t.lane == "Queued" { "Waiting for work to start." }
-        else if t.lane == "Done" { "Work has finished." }
-        else { "Check the latest update before continuing." }
-    notes.push(Message { author: state, text: next })
-    notes
 }

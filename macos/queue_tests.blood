@@ -1,0 +1,41 @@
+namespace tuneiform
+
+test "native thread queue requires confirmation and ignores events from a previous refresh" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { compact: true, zoom: 1500, data: queue_fixture() }
+        open_card(mut s.view, s.data.cards[0])
+        open_queue(mut s.view, s.data)
+        queue_fixture_list(mut s.view, s.data)
+        let panel = ui.key("root").child("queue")
+        let actions = panel.child("actions")
+        assert r.next(mut s, window, paint, apply_event)
+        click_question_control(mut r, mut s, panel.child("messages").child("entry-1"))
+        assert s.view.queue.cursor == 1 && !s.view.panelBusy
+        click_question_control(mut r, mut s, actions.child("steer"))
+        assert s.view.queue.mode == .Steer && !s.view.panelBusy
+        click_question_control(mut r, mut s, actions.child("dismiss"))
+        assert s.view.queue.mode == .Browse && !s.view.panelBusy
+        let old = queue_action(s, 'x')
+        click_question_control(mut r, mut s, actions.child("edit"))
+        assert s.view.panelBusy && s.view.queue.pending == "read"
+        s.view.panelBusy = false
+        s.view.panelBody = ""
+        let response = QueueRead { id: "B", queuedRunId: "demo-review", text: "Ask", truncated: false, editRevision: "v1" }
+        queue_response(mut s.view, s.data, std.json.Value.parse(std.json.encode(response)) ?? .Null)
+        r.invalidate_all()
+        assert r.next(mut s, window, paint, apply_event)
+        click_question_control(mut r, mut s, panel.child("messages").child("draft-${s.view.panelRev}"))
+        assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_TEXT.to_u64(), 0, 0, 'x') == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert s.view.queue.draft.contains("x") && !s.view.panelBusy
+        click_question_control(mut r, mut s, actions.child("confirm"))
+        assert s.view.panelBusy && s.view.queue.pending == "edit" && s.view.panelBody.contains("demo-review")
+        s.view.panelBusy = false
+        s.view.queue.mode = .Browse
+        queue_event(mut s, move old)
+        assert s.view.queue.mode == .Browse
+    }
+}

@@ -11,7 +11,7 @@ priv fn tool_catalog() -> str {
         r#"{"name":"tasks_list","description":"List local Tuneiform tasks, lanes, versions and assigned agents.","inputSchema":{"type":"object","properties":{"project":{"type":"string"}}}}"#,
         r#"{"name":"task_show","description":"Read a task, history, instructions and decisions before work or handoff.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}"#,
         r#"{"name":"task_claim","description":"Claim an unassigned local Backlog card for an agent already running. No T3 work is launched. Read task_show before starting.","inputSchema":{"type":"object","properties":{"id":{"type":"string","minLength":1},"agent":{"type":"string","minLength":1}},"required":["id","agent"]}}"#,
-        r#"{"name":"task_update","description":"Move a task through the board. Report progress, ask the operator, flag a blocker, request review or mark verified work done. Include evidence for completion.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"kind":{"enum":["progress","ask","blocked","review","done"],"type":"string"},"text":{"type":"string"}},"required":["id","kind","text"]}}"#
+        r#"{"name":"task_update","description":"Report progress, ask, flag a blocker, request review or report verified completion. For dispatched tasks pass the attempt from your assignment.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"attempt":{"type":"integer","minimum":0},"kind":{"enum":["progress","ask","blocked","review","done"],"type":"string"},"text":{"type":"string"}},"required":["id","kind","text"]}}"#
     ]
     "{\"tools\":[${std.text.join(catalog, ",")}]}"
 }
@@ -20,11 +20,14 @@ priv fn tool_catalog() -> str {
 @derive(std.Json)
 priv struct AgentCard {
     id: str, title: str, project: str, kind: str, role: str, lane: str,
-    state: str, agent: str, version: str, linkedThread: str, parent: str, urgent: bool
+    state: str, agent: str, version: str, linkedThread: str, parent: str, urgent: bool,
+    attempt: u64, dependsOn: Vec<str>, waitReason: str
 }
 
 priv fn agent_card(t: Card) -> AgentCard {
     AgentCard {
+        attempt: t.attempt, dependsOn: t.dependsOn.clone(),
+        waitReason: if !t.detail.is_empty() && t.waitReason == excerpt(t.detail) { "Blocked" } else { t.waitReason.clone() },
         id: t.id.clone(), title: t.title.clone(), project: t.project.clone(), kind: t.kind.clone(),
         role: card_role(t), lane: t.lane.clone(), state: t.status.clone(), agent: t.agent.clone(),
         version: t.version.clone(), linkedThread: t.threadId.clone(), parent: t.parent.clone(), urgent: t.urgent
@@ -98,7 +101,8 @@ priv fn board_tool(base: str, params: std.json.Value) -> str needs { http.Client
             if state.is_empty() { return tool_result("Unknown task update.", true) }
             let text = str_field(args, "text")
             let ask = kind == "ask"
-            let body = "{\"type\":\"update\",\"id\":${quote(t.id)},\"version\":${quote(t.version)},\"text\":${quote(text)},\"state\":\"$state\",\"agent\":true,\"asks\":$ask}"
+            let attempt = uint_field(args, "attempt")
+            let body = "{\"type\":\"update\",\"id\":${quote(t.id)},\"version\":${quote(t.version)},\"text\":${quote(text)},\"state\":\"$state\",\"agent\":true,\"asks\":$ask,\"attempt\":$attempt}"
             return task_command(base, body)
         }
     }

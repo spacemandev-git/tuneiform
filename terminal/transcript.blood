@@ -1,21 +1,58 @@
 namespace tuneiform
 
-priv fn text_rows(mut layout: TranscriptLayout, msg: Message, body: Vec<MdLine>, summary: bool) {
-    let accent = if summary { lilac() } else if msg.author == "You" || msg.author == "operator" { blue() } else { mint() }
-    let stamp = if msg.time.is_empty() { "" } else { "   ·   ${message_time(msg.time)}" }
-    layout.rows.push(TextRow { text: "${author_label(msg)}$stamp", color: accent, heading: true })
+priv fn text_rows(mut layout: TranscriptLayout, msg: Message, body: Vec<MdLine>, summary: bool, edge: str = "") {
+    let mine = !summary && is_mine(msg)
+    let accent = if summary && (msg.author == "Questions for you" || msg.author == "Latest reply asks") { amber() }
+        else if summary && msg.author.ends_with("ccomplishments") { mint() }
+        else if summary { lilac() } else if mine { blue() } else if msg.author == "Subagent" { lilac() } else { mint() }
+    let name = author_label(msg)
+    let title = if msg.localTime.is_empty() { name.clone() }
+        else if mine { "${msg.localTime}   ·   $name" } else { "$name   ·   ${msg.localTime}" }
+    let start = layout.rows.len()
+    let inset = if mine { std.num.clamp(layout.width / 14, 2, 6) } else { 0 }
+    layout.width -= inset
+    layout.rows.push(TextRow { text: title, color: accent, heading: true, edge: edge.clone() })
     for line in body { layout_line(mut layout, line) }
     if msg.nextTextOffset.is_some() { layout.rows.push(TextRow { text: "+  Continue message", color: amber() }) }
+    if mine {
+        layout.width += inset
+        for i in start..layout.rows.len() { layout.rows[i].inset = inset }
+    }
     layout.rows.push(TextRow { kind: .Gap })
 }
 
+priv fn decision_rows(mut layout: TranscriptLayout, target: Card) {
+    if target.questions.is_empty() { return }
+    let question = Message { author: "Decision needed", text: target.detail.clone() }
+    text_rows(mut layout, question, message_lines(question), false)
+}
+
 priv fn action(mut g: terminal.Grid, mut hits: Vec<Hit>, mut x: u64, y: u64, code: u32, title: str, active: bool = false) {
-    let w = title.len() + 2
+    let w = ui.tokens.str_width_with(title, g.width_method) + 2
     if x + w >= g.cols { return }
     hits.push(Hit { x, y, w, code })
     shade(mut g, x, y, w, 1, if active { focus() } else { panel() })
     label(mut g, x + 1, y, w - 2, title, if active { blue() } else { ink() }, active)
     x += w + 1
+}
+
+priv fn history_bar(mut g: terminal.Grid, mut hits: Vec<Hit>, v: View, start: u64, last: u64) {
+    let compact = g.cols < 66
+    let x: u64 = 1
+    let up = top_direction(v.newestFirst)
+    let down = bottom_direction(v.newestFirst)
+    let top = if compact { up.clone() } else { "$up   Home" }
+    let bottom = if compact { down.clone() } else { "End   $down" }
+    action(mut g, mut hits, mut x, 4, terminal.KEY_HOME, top, start == 0)
+    let right = g.cols - ui.tokens.str_width_with(bottom, g.width_method) - 3
+    let end = right
+    action(mut g, mut hits, mut end, 4, terminal.KEY_END, bottom, start == last)
+    let where = if last == 0 { "All visible" } else if start == 0 { "At top" }
+        else if start == last { "At bottom" } else { "${std.num.clamp(start * 100 / last, 1, 99)}%" }
+    let page = if v.reader.positions.is_empty() { "Latest page" } else { "Page ${v.reader.positions.len() + 1}" }
+    let status = if compact { where.clone() } else { "$page   ·   $where" }
+    let width = ui.tokens.str_width_with(status, g.width_method)
+    if x + width <= right { label(mut g, x + (right - x - width) / 2, 4, width, status, muted(), true) }
 }
 
 priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: bool, mut hits: Vec<Hit>) {
@@ -35,12 +72,23 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
     label(mut g, w - 16, 0, 16, "● ${connection_label(s, offline)}", mint())
     label(mut g, 2, 1, w - 4, t.title, ink(), true)
     let family = if target.parentTitle.is_empty() { "" } else { "   ↳   ${target.parentTitle}" }
-    label(mut g, 2, 2, w - 4, "${card_role(target)}    ${target.lane}   ${target.agent}   ${target.host}$family   ${target.branch}   ${target.reason}", tone(target.lane))
+    let reason = if target.reason == target.lane { "" } else { target.reason.clone() }
+    label(mut g, 2, 2, w - 4, "${card_role(target)}    ${target.lane}   ${target.agent}   ${target.host}$family   ${target.branch}   $reason", tone(target.lane))
     x = 1
     action(mut g, mut hits, mut x, 3, 'c', "c Catch up", r.summary)
-    if !target.questions.is_empty() { action(mut g, mut hits, mut x, 3, 'e', "e Answer", true) }
+    if target.children > 0 || subagent(target) { action(mut g, mut hits, mut x, 3, 'F', "F Family") }
+    if can_message_parent(s, target) { action(mut g, mut hits, mut x, 3, 'P', "P Message parent") }
+    if target.prCount > 0 || !target.prUrl.is_empty() { action(mut g, mut hits, mut x, 3, 'V', "V PR review") }
+    if target.canQueue { action(mut g, mut hits, mut x, 3, 'Q', "Q Queue") }
+    if can_depend(t) { action(mut g, mut hits, mut x, 3, 'D', "D Prerequisites ${t.dependsOn.len()}") }
+    if !t.waitTarget.is_empty() { action(mut g, mut hits, mut x, 3, 'W', "W Blocker") }
+    if can_finish(t) { action(mut g, mut hits, mut x, 3, 'd', "✓ d Done", true) }
+    let private = secret_pending(r) || requires_t3(target)
+    if private { action(mut g, mut hits, mut x, 3, 'e', "e Open in T3", true) }
+    else if !target.questions.is_empty() { action(mut g, mut hits, mut x, 3, 'e', "e Answer", true) }
     else if target.reply { action(mut g, mut hits, mut x, 3, 'e', "e Reply", true) }
-    if target.attachments && target.reply { action(mut g, mut hits, mut x, 3, 'p', "p Attach") }
+    if !private && target.attachments && target.reply { action(mut g, mut hits, mut x, 3, 'p', "p Attach") }
+    action(mut g, mut hits, mut x, 3, 's', "s ${order_label(v.newestFirst)}")
     if !t.parent.is_empty() { action(mut g, mut hits, mut x, 3, 'u', "u Parent") }
     if r.page.earlierPosition.is_some() { action(mut g, mut hits, mut x, 3, '[', "[ Older") }
     if !r.positions.is_empty() { action(mut g, mut hits, mut x, 3, ']', "] Newer") }
@@ -55,12 +103,12 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
         let m = media[index]
         let kind = if m.mime.starts_with("video/") { "Play" } else { "View" }
         x = 1
-        action(mut g, mut hits, mut x, 4, 'm', "m $kind", true)
+        action(mut g, mut hits, mut x, 5, 'm', "m $kind", true)
         if media.len() > 1 {
-            action(mut g, mut hits, mut x, 4, '<', "<")
-            action(mut g, mut hits, mut x, 4, '>', ">")
+            action(mut g, mut hits, mut x, 5, '<', "<")
+            action(mut g, mut hits, mut x, 5, '>', ">")
         }
-        label(mut g, x, 4, w - x, "${index + 1}/${media.len()}   ${m.name}   ${m.source}", muted())
+        label(mut g, x, 5, w - x, "${index + 1}/${media.len()}   ${m.name}", muted())
     }
     let margin = if w > 122 { (w - 118) / 2 } else { 2 }
     let width = w - margin * 2 - 3
@@ -69,27 +117,32 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
         layout.rows.push(TextRow { text: "CATCH UP   /   Local summary", color: lilac(), heading: true })
         for note in briefing(target, r) { text_rows(mut layout, note, message_lines(note), true) }
     }
-    if !target.questions.is_empty() {
-        let question = Message { author: "Decision needed", text: target.detail.clone() }
-        text_rows(mut layout, question, message_lines(question), false)
-    }
+    let bottom = bottom_anchor(v)
+    if !bottom && !r.summary { decision_rows(mut layout, target) }
     if r.page.items.is_empty() {
         let empty = if r.query.is_some() { "Loading history…" } else { "No messages yet." }
         layout.rows.push(TextRow { text: empty, color: muted() })
     }
-    for i in 0..r.page.items.len() {
+    for pos in 0..r.page.items.len() {
+        let i = message_index(r.page.items.len(), pos, v.newestFirst)
         let msg = r.page.items[i]
-        if i < r.lines.len() { text_rows(mut layout, msg, r.lines[i], false) }
-        else { text_rows(mut layout, msg, message_lines(msg), false) }
+        let edge = message_edge(r, i)
+        if i < r.lines.len() { text_rows(mut layout, msg, r.lines[i], false, edge) }
+        else { text_rows(mut layout, msg, message_lines(msg), false, edge) }
     }
-    let top: u64 = 5
+    if bottom { decision_rows(mut layout, target) }
+    let top: u64 = if media.is_empty() { 5 } else { 6 }
     let room = footer - top
     let max_scroll = layout.rows.len() - std.num.min(layout.rows.len(), room)
-    let start = std.num.min(r.scroll, max_scroll)
-    let end = std.num.min(layout.rows.len(), start + room)
-    for i in start..end {
-        draw_text_row(mut g, layout, i, margin, top + i - start)
+    let offset = std.num.min(r.scroll, max_scroll)
+    let start = if bottom { max_scroll - offset } else { offset }
+    if !r.page.items.is_empty() && v.preview.is_none() {
+        history_bar(mut g, mut hits, v, start, max_scroll)
     }
+    let end = std.num.min(layout.rows.len(), start + room)
+    let pad = if bottom && !r.page.items.is_empty() { room - (end - start) } else { 0 }
+    let links: Vec<TextLink> = []
+    for i in start..end { draw_linked_row(mut g, layout, i, margin, top + pad + i - start, mut links) }
     if max_scroll > 0 {
         for i in 0..room { label(mut g, w - 2, top + i, 1, "│", border()) }
         label(mut g, w - 2, top + start * (room - 1) / max_scroll, 1, "▌", blue())
@@ -99,7 +152,9 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
         image_blocks(mut g, img, top, room)
     }
     shade(mut g, 0, footer, w, 3, panel())
-    if v.editing != .None {
+    if v.editing == .Answer && question_controls(mut g, s, mut v, mut hits, footer) {
+        // The question card owns the footer while choosing an answer.
+    } else if v.editing != .None {
         label(mut g, 1, footer, w - 2, prompt(s, v), mint(), true)
         label(mut g, 1, footer + 1, w - 2, ui.tokens.fit("${v.draft}▏", w - 2, .Left), ink())
         let help = if v.message.is_empty() { "Enter submit   Esc cancel" } else { v.message.clone() }
@@ -109,10 +164,16 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
         let local = if t.kind == "local" { "   v change stage" } else { "" }
         let launch = if t.dispatch { "   t launch" } else { "" }
         let info = if !r.error.is_empty() { r.error.clone() } else if !v.message.is_empty() { v.message.clone() }
-            else if r.query.is_some() && r.page.items.is_empty() { "Loading history…" } else { "$name   ·   page ${r.positions.len() + 1}   ·   newest first" }
+            else if secret_pending(r) { "Private request · Press e to paste the secret in T3." }
+            else if requires_t3(target) { "Pending request · Press e to respond in T3." }
+            else if r.selection.active { "Selection   ·   y / Ctrl+C copy   Esc clear" }
+            else if r.query.is_some() && r.page.items.is_empty() { "Loading history…" } else { "$name   ·   page ${r.positions.len() + 1}   ·   ${order_label(v.newestFirst)}" }
         label(mut g, 1, footer, w - 2, info, if r.error.is_empty() { blue() } else { amber() }, true)
         label(mut g, 1, footer + 1, w - 2, "↑↓ scroll   [ older   ] newer   0 latest   + more text$inbox$local$launch", ink())
         label(mut g, 1, footer + 2, w - 2, "Esc back   e reply   c catch up   r refresh   a activity   o source   q quit", muted())
     }
-    v.reader.scroll = start
+    v.reader.scroll = offset
+    v.reader.links = move links
+    v.reader.firstRow = top
+    highlight(mut g, mut v.reader.selection)
 }

@@ -1,0 +1,127 @@
+namespace tuneiform
+
+priv fn review_fixture() -> Snapshot {
+    let s = sample_board()
+    s.cards[0].kind = "local"
+    s.cards[0].linked = "B"
+    s.cards[1].threadId = "agent-b"
+    s.cards[1].reply = true
+    s.cards[1].canReview = true
+    s.cards[1].pullRequests = demo_review_refs()
+    s.cards[1].prCount = 1
+    s.cards[1].prUrl = s.cards[1].pullRequests[0].url.clone()
+    s
+}
+
+priv fn accept_review_fixture(mut v: View, s: Snapshot) {
+    let response = demo_review(v.review.owner, v.review.source)
+    let result = std.json.Value.parse(std.json.encode(response)) ?? .Null
+    v.panelBody = ""
+    v.panelBusy = false
+    review_response(mut v, s, result)
+}
+
+test "reviews use modern open associations and only fall back to a legacy link when appropriate" {
+    let item = r#"{"repository":"team/project","url":"https://github.com/team/project/pull/3","number":3}"#
+    let closed = r#"{"state":"closed","repository":"team/project","url":"https://github.com/team/project/pull/4","number":4}"#
+    let refs = review_refs(std.json.Value.parse("{\"pullRequests\":[$item,$item,$closed]}") ?? .Null)
+    assert refs.len() == 1 && refs[0].host == "github.com" && refs[0].number == 3
+    let legacy = review_refs(std.json.Value.parse("{\"linkedPullRequest\":$item}") ?? .Null)
+    assert legacy.len() == 1 && legacy[0].url == refs[0].url
+    let stale = std.json.Value.parse("{\"pullRequests\":[],\"pullRequestCount\":1,\"linkedPullRequest\":$item}") ?? .Null
+    assert review_refs(stale).is_empty()
+    let foreign = std.json.Value.parse(r#"{"repository":"team/project","host":"other.example","number":3}"#) ?? .Null
+    assert !review_matches(refs[0], foreign)
+}
+
+test "review details omit resolved threads and keep the named failed checks" {
+    let page = std.json.Value.parse(r#"{"checks":{"failed":["Tests","Build"]},"checkRuns":[{"name":"Tests","status":"failure","description":"Test failure"},{"name":"Style","status":"success"}],"conversation":{"nextCursor":"page2","reviewThreads":[{"id":"old","path":"old","isResolved":true},{"id":"active","isResolved":false,"path":"main.ts","line":42,"comments":[{"author":"Iris","body":"Retry once?"}]}]}}"#) ?? .Null
+    let report = ReviewReport { id: "B", source: "fixture" }
+    review_checks(mut report, page)
+    let seen: Set<str> = Set.new()
+    assert review_comments(mut report, page, mut seen) == "page2"
+    let _ = review_comments(mut report, page, mut seen)
+    assert report.failed == 2 && report.items.len() == 3
+    assert report.items[0].label == "Tests" && report.items[0].detail == "Test failure"
+    assert report.items[1].label == "Build" && report.items[2].label == "main.ts:42"
+    assert report.items[2].detail == "@Iris Retry once?"
+}
+
+test "linked review is on demand and only an explicit submit sends an editable draft to its owner" {
+    provide { std.sys.Host } {
+        let s = review_fixture()
+        let v = View { reader: Reader { id: "C" } }
+        assert !v.panelBusy && v.panelBody.is_empty()
+        open_review(mut v, s)
+        let cmd = std.json.Value.parse(v.panelBody) ?? .Null
+        assert v.panelBusy && str_field(cmd, "type") == "review" && str_field(cmd, "id") == "B"
+        assert str_field(cmd, "url") == s.cards[1].prUrl
+        accept_review_fixture(mut v, s)
+        let g = terminal.new_grid(82, 19)
+        let hits: Vec<Hit> = []
+        draw_review(mut g, s, mut v, mut hits)
+        review_click(mut v, s, hits, 5, 5)
+        review_key(mut v, s, terminal.KEY_DOWN)
+        draw_review(mut g, s, mut v, mut hits)
+        for hit in hits { if hit.code == ' ' { review_click(mut v, s, hits, hit.x, hit.y) } }
+        review_key(mut v, s, terminal.KEY_ENTER)
+        let text = v.review.preview.clone()
+        assert text.contains("Session tests") && text.contains("auth/session.ts:86") && !text.contains("@umi")
+        assert v.editing == .None && v.reader.query.is_none()
+        let small = terminal.new_grid(40, 12)
+        draw_review(mut small, s, mut v, mut hits)
+        review_key(mut v, s, terminal.KEY_ENTER)
+        assert v.review.open && v.reader.query.is_none()
+        review_key(mut v, s, 'e')
+        assert !v.review.open && v.editing == .Message && v.selected == "B" && v.reader.query.is_none()
+        assert v.draft == text && v.reader.id == "C"
+        v.draft.push(" Verify the logs too.")
+        submit(mut v, s)
+        let .Some(q) = v.reader.query else { assert false; return }
+        assert q.id == "B" && q.type == "message" && q.text.ends_with("Verify the logs too.")
+    }
+}
+
+test "stale reviews and pending input cannot redirect or overwrite a reply" {
+    let s = review_fixture()
+    let v = View { reader: Reader { id: "C" } }
+    open_review(mut v, s)
+    accept_review_fixture(mut v, s)
+    apply_review(mut v, s, .Toggle { index: 0 })
+    apply_review(mut v, s, .Preview)
+    s.cards[0].linked = "A"
+    apply_review(mut v, s, .UseDraft)
+    assert !v.review.error.is_empty() && v.editing == .None && v.reader.query.is_none()
+    s.cards[0].linked = "B"
+    s.cards[1].reply = false
+    apply_review(mut v, s, .UseDraft)
+    assert v.review.open && v.draft.is_empty() && v.reader.query.is_none()
+    s.cards[1].reply = true
+    v.draft = "Keep this reply"
+    apply_review(mut v, s, .UseDraft)
+    assert v.review.open && v.draft == "Keep this reply"
+    v.draft = ""
+    s.cards[1].pullRequests.clear()
+    apply_review(mut v, s, .UseDraft)
+    assert v.review.open && v.draft.is_empty() && v.reader.query.is_none()
+}
+
+test "switching PRs requests only the selected URL and keeps a source when T3 denies access" {
+    let s = review_fixture()
+    let next = ReviewRef { host: "code.example", repository: "orbit/console", number: 51,
+        url: "https://code.example/orbit/console/pull/51" }
+    s.cards[1].pullRequests.push(next.clone())
+    s.cards[1].prCount = 2
+    let v = View { reader: Reader { id: "B" } }
+    open_review(mut v, s)
+    assert !v.panelBody.contains(next.url)
+    accept_review_fixture(mut v, s)
+    apply_review(mut v, s, .Toggle { index: 0 })
+    review_key(mut v, s, ']')
+    assert v.review.source == next.url && v.review.selected.is_empty() && v.panelBody.contains(next.url)
+    v.panelBusy = false
+    review_response(mut v, s, std.json.Value.parse(r#"{"error":"Access denied"}"#) ?? .Null)
+    assert v.review.source == next.url && v.review.error == "Access denied"
+    review_key(mut v, s, terminal.KEY_ESCAPE)
+    assert !v.review.open && v.panelBody.is_empty() && v.reader.query.is_none()
+}

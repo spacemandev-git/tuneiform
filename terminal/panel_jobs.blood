@@ -1,0 +1,97 @@
+namespace tuneiform
+
+// serve_on dispatches handlers serially. Validate and reserve each operation
+// inline, then move its one permitted MCP call sequence off the HTTP reactor.
+priv enum PanelWork {
+    Reply { response: http.Response },
+    Queue { job: QueueJob, request: QueueCommand },
+    Review { owner: Card, pr: ReviewRef, session: Session, generation: u64 }
+}
+
+priv struct PanelJob {
+    ticket: str, kind: str, id: str, generation: u64, expires: u64,
+    work: Option<PanelWork>, result: Option<http.Response> = .None
+}
+
+priv fn panel_ticket(ticket: str) -> http.Response {
+    json_reply(200, "{\"ticket\":${quote(ticket)}}")
+}
+
+priv fn panel_command(mut e: Engine, kind: str, cmd: std.json.Value, now: u64) -> http.Response needs { std.sys.Random } {
+    let id = str_field(cmd, "id")
+    // Even a malformed ticket is a poll. Never treat it as a new write.
+    if (try cmd.get("ticket")).is_ok() {
+        let ticket = str_field(cmd, "ticket")
+        for job in e.panelJobs {
+            if job.kind != kind || job.id != id || job.ticket != ticket || job.generation != e.generation ||
+                job.expires <= now { continue }
+            if job.result is .Some(reply) { return reply.clone() }
+            return panel_ticket(ticket)
+        }
+        return error_reply("Request expired. Check T3 before retrying.")
+    }
+    let ticket = random_key()
+    if ticket.is_empty() { return error_reply("Could not start a request.") }
+    let work = if kind == "queue" { prepare_queue(mut e, cmd) } else { prepare_review(mut e, cmd, now) }
+    if work is .Reply { response } { return response.clone() }
+    // At most one in-flight job per kind. Cache only a few private responses
+    // so a repeated poll can recover a lost reply without resending the write.
+    if e.panelJobs.len() >= 12 {
+        let earlier = std.mem.take(mut e.panelJobs)
+        let evicted = false
+        for job in move earlier {
+            if !evicted && job.result.is_some() { evicted = true; continue }
+            e.panelJobs.push(move job)
+        }
+    }
+    e.panelJobs.push(PanelJob { ticket: ticket.clone(), id, kind: kind.clone(), generation: e.generation,
+        expires: now + 90000, work: .Some(move work) })
+    panel_ticket(ticket)
+}
+
+priv fn next_panel(mut e: Engine, kind: str, now: u64) -> Option<(str, PanelWork)> {
+    let stale = false
+    for job in e.panelJobs {
+        if job.expires > now && job.generation == e.generation { continue }
+        stale = true
+        if job.work.is_some() {
+            // Only work that hasn't started yet needs its reservation released.
+            if job.kind == "queue" { e.queueBusy = false } else { e.reviewBusy = false }
+        }
+    }
+    if stale {
+        let generation = e.generation
+        e.panelJobs = e.panelJobs.filter { job => job.expires > now && job.generation == generation }
+    }
+    for job in mut e.panelJobs {
+        if job.kind != kind { continue }
+        if std.mem.take(mut job.work) is .Some(work) { return .Some((job.ticket.clone(), move work)) }
+    }
+    .None
+}
+
+priv fn perform_panel(store: std.sync.Mutex<Engine>, move work: PanelWork) -> http.Response needs { http.Client } {
+    match move work {
+        .Reply { response } => response,
+        .Queue { job, request } => execute_queue(store, move job, request),
+        .Review { owner, pr, session, generation } => execute_review(store, owner, pr, move session, generation)
+    }
+}
+
+priv fn panel_worker(store: std.sync.Mutex<Engine>, kind: str) needs { std.tasks.Tasks, http.Client, std.sys.Clock } {
+    if store.with({ mut e => e.demo }) { return }
+    while !std.tasks.scope_cancelled() {
+        let next = store.with { mut e => next_panel(mut e, kind, clock_ms()) }
+        if next is .Some((ticket, work)) {
+            let result = perform_panel(store, move work)
+            store.with { mut e =>
+                for job in mut e.panelJobs {
+                    if job.ticket == ticket && job.generation == e.generation {
+                        job.result = .Some(move result)
+                        break
+                    }
+                }
+            }
+        } else if (try std.tasks.sleep(std.time.Duration { ns: 50_000_000 })).is_err() { break }
+    }
+}

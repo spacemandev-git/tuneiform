@@ -27,6 +27,10 @@ For project browsing, filter `projects` by `active`. This flag includes queued, 
 | `children` · `activeChildren` | Total visible subagents and those still working or waiting |
 | `covered` | The board shows the linked direct task as the work card. Keep the T3 row for thread actions and relationships. |
 | `linked` | T3 thread card ID for a dispatched local task |
+| `dependsOn` · `attempt` | IDs of required local tasks and the reservation number of the latest dispatch. The task ID stays stable. |
+| `waitReason` · `waitTarget` | Current explanation and optional target. Resolve a card ID, `host:<machine>` or `workspace`. This field alone does not imply an inbox item. |
+| `canQueue` · `activeRunId` | Availability of T3 message queue operations and the current run, when known |
+| `prCount` · `prUrl` · `pullRequests` · `canReview` | Linked PR count, first source link, references and whether review details can be requested. T3 can still decline a request. |
 | `lane` | Backlog, Queued, Running, Waiting, Review or Done. Untargeted open tasks appear in Backlog. Collapsing a stage is local to a client. |
 | `inbox` | Open, Snoozed, Handled or an empty string. `reason` explains why an item needs attention. |
 | `age` | Minutes since the last change |
@@ -34,10 +38,15 @@ For project browsing, filter `projects` by `active`. This flag includes queued, 
 | `version` | Opaque revision to echo on writes |
 | `itemCount` · `runId` | Number of T3 timeline items and latest run ID on a thread. Either can change while the stage stays the same. |
 | `settled` | T3 has settled the thread. Settled results contribute to history and stay out of active project browsing. |
+| `canSettle` | T3 permits thread organization for this card. Check the inbox reason and outstanding work before offering settlement. |
+| `questions` | Pending question IDs and titles with options, labels, descriptions and answer constraints. A request without supported questions must be handled at its source. |
+| `snoozed` | T3 reported an active snooze at the last scan. Tuneiform's own snoozes are recorded in `inbox`. |
 
 A parent, linked thread or host can be absent from a snapshot. Keep the item visible even when the other end of the relationship is offline or filtered. Count running thread cards to avoid counting both the local task and the agent it launched.
 
 Use `inbox` to decide which cards need attention. A T3 thread can have `status: "waiting"` while a command or monitor runs. The board keeps that card in Running unless T3 also reports a pending operator request. An interrupted run has the reason `Interrupted` with an empty inbox.
+
+An unsettled, unsnoozed completion can have both `lane: "Done"` and `inbox: "Open"`. A pending request, review, linked handoff or active background work takes precedence. T3 MCP omits the last visit time, so Tuneiform tracks acknowledgements locally by thread and run. When a run ID is unavailable it uses the update time and item count. Fetching a snapshot or transcript alone leaves the local inbox unchanged.
 
 Host CPU and memory are percentages. Optional `hosts[].telemetry` carries the original `cpuUsedPercent`, `memoryTotalGb`, `memoryAvailableGb` and `diskFreeGb` values for aggregation. Compute core usage per live host as `cores × cpuUsedPercent / 100` before summing. For RAM subtract available from total on each live host. Missing measurements are -1. History rows contain `[ageIn15SecondBuckets, cpuPercent, memoryPercent]` for the past hour. Notes begin with the current instructions, followed by decisions, newest first.
 
@@ -80,20 +89,38 @@ if (item) {
 
 - `connect` takes the T3 MCP `url` and optional `registerBoard` boolean. Only set this to true after the operator confirms access for agents in all projects on the same machine. To request setup on an existing connection use `{"type":"registerBoard"}`. Check `overview.boardTools` for the result. Setup runs asynchronously.
 - `claim` takes the current local Backlog card's `id`, `version` and an `agent` display name. A successful claim moves it to Running. Concurrent or stale claims return 409.
+- `create` optionally accepts `dependsOn`. Use `{"type":"dependencies","id":"…","version":"…","dependsOn":["…"]}` to replace the list on an unstarted local task. Pass an empty list to clear it. The server rejects cycles, duplicates, unknown tasks and more than 64 direct edges. An unresolved prerequisite blocks dispatch, claim and work updates.
+- `acknowledge` takes `items`, an array of 1–100 unique `{id, version}` pairs from open **Done** notifications. A stale or ineligible selection rejects the entire batch. Success marks the selected runs Handled locally without sending a T3 settlement.
 - `guide` replaces the shared instructions. `decision` appends a workspace or project decision.
 - `create` accepts `project`, `title`, `brief`, `urgent` and optional `target`. Supplying the `name` of an `overview.projects` entry with `target: true` queues paid T3 work. Add `"orchestrate": true` to reuse the project's orchestrator, the default choice in both interfaces. Omitting the flag preserves direct dispatch for existing API clients. Omit `target` for a board-only task. A T3 thread card with `orchestrator: true` is a project orchestrator. Local tasks routed through it have `orchestrated: true`.
 - `{ "type": "swarm", "enabled": false }` persists a pause. Set `enabled` to true to resume. The overview exposes `swarm`, `queued`, total `slots` and `hosts[].slots`. The scheduler uses only writable T3 projects. A manual `dispatch` overrides automatic scheduling and can incur charges.
 - `update` changes a local task and records the update. `reply` writes to the selected source. A local reply can explicitly notify its linked T3 thread.
-- `answer` responds to a supported pending T3 question. `report` requests recent assistant text. Reading a child result can mark it delivered in T3. Fetch a report only on user action.
+- `answer` responds to a pending T3 question set. Include the card ID, version and an `answers` object keyed by question ID. Show each option’s `labels[i]` and `descriptions[i]`, then send its underlying `options[i]` value. Use an array for multiple selections. Free text is a string when `custom` is allowed. Honor `required`, `minimum` and the editable `initial` text. Set `decision` to true to save the chosen answers on the board.
+- `report` requests recent assistant text. Reading a child result can mark it delivered in T3. Fetch a report only on user action.
+- `settle` takes the card’s `id` and `version`. Use it for local inbox tasks or eligible T3 items with `canSettle` and reason `Done`, `Review` or `Failed`. A direct T3 action calls `t3_thread_organize` on the originating environment. Closing a local task records the update on the board and leaves the linked thread alone. Keep the item visible until success. Refresh on a conflict or an unconfirmed response.
 - `mark` handles, snoozes for an hour or reopens an inbox item. It does not resolve the underlying T3 request.
+- After displaying a nonempty latest page for an explicitly opened **Done** notification, send `mark` with `action: "view"` and the selected card’s `id` and `version`. This handles only an open Done item. A changed version returns 409. Leave the newer run open.
 
 Refresh before handling a 409 conflict. For a timeout or server error, inspect the source before retrying a launch, answer or message. The operation may have completed. Use the terminal or Mac window for OAuth and never copy connection credentials into a frontend.
+
+### Thread queues and linked reviews
+
+Resolve a local task’s `linked` card before requesting thread operations. Keep queue messages and review details out of board polling. Load them only when someone opens the relevant panel.
+
+Both commands can return an immediate response or a pending `ticket`. Submit an action once. If given a ticket, poll the command endpoint with only `{"type":"queue","id":"<same thread card ID>","ticket":"<ticket>"}` or its `review` equivalent. Tickets are scoped to connection, command and thread. They expire after 90 seconds and a bounded cache can evict older results sooner. After a conflict or timeout, inspect current state before retrying.
+
+- `{"type":"queue","id":"…","action":"list"}` returns a `revision` and queued items. Use `read` with a `queuedRunId` before editing. Send `edit` with `queuedRunId`, `revision`, `editRevision` and the new `text`. Reordering uses `reorder` with the current revision, item ID and `beforeRunId` or null to move last. `cancel` and `promote_to_steer` require `confirm: true`. The latter also requires the active `targetRunId`. Refresh the list after a write.
+- `{"type":"review","id":"…","version":"…","url":"<linked PR URL>"}` requests the selected PR’s failures and unresolved comments. Inspect `error` and `partial` and offer the linked `source` when access is unavailable. Stage selected feedback in the owner’s reply composer and require an explicit send.
 
 ### Conversation requests
 
 Send `{"type":"thread","id":"<card ID>","view":"messages"}` to the command endpoint on explicit selection. Use `activity` for the wider T3 timeline, or `board` to see a linked task’s own log. A response can be a page or a pending ticket. For a nonempty ticket, poll with `{"type":"thread","id":"<same card ID>","ticket":"<ticket>"}` until the ticket is empty. Check `error` before consuming results. Tickets are ephemeral and tied to the connection and card. The overview never contains the fetched T3 transcript.
 
-Pages contain `items` in descending T3 position order, newest first, with author, text, time, optional media references and an item ID. Pass `earlierPosition` as `beforePosition` to fetch the next older page. For a truncated item, request its `itemId` and set `textOffset` to its `nextTextOffset`. Reading a child result can mark it delivered.
+Pages contain `items` in descending T3 position order, newest first, with author, text, time, optional media references and an item ID. The built-in readers reverse each page for display by default and open at the bottom. Pass `earlierPosition` as `beforePosition` to fetch the next older page. For a truncated item, request its `itemId` and set `textOffset` to its `nextTextOffset`. Reading a child result can mark it delivered.
+
+Keep the original `time` and localize it on the display machine. Prefer `author` and optional `senderTitle` for the byline. `sourceThreadId` names the timeline that owns the message. `senderThreadId` identifies the authoring agent when known. The Catch up reader sets `forReport` on one earlier page to request up to 100 items instead of 20.
+
+The latest page can include `secretPending: true` when T3 reports a waiting private card in the current run. Open the source link and leave secret entry to T3. Never send a secret through `message`, `reply` or `answer`. The same handoff applies to approvals and unsupported requests labeled **T3 request**.
 
 The API keeps Markdown source in `text`. When `literal` is true, display the item as preformatted output, preserving whitespace. For other items, join any continuation text before rendering Markdown. Treat all output as untrusted text, strip terminal controls and leave embedded HTML and remote media inactive.
 

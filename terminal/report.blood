@@ -1,0 +1,126 @@
+namespace tuneiform
+
+// Preserve the agent's words. A checked item or reported outcome is stronger
+// evidence than a plan, a shell command, or an example inside a code block.
+priv struct Report {
+    results: Vec<str> = [], request: str = "", update: str = "", asks: Vec<str> = [],
+    more: bool = false
+}
+
+priv fn reported_result(text: str, checked: bool) -> bool {
+    let value = " ${std.text.lower(text)} "
+    if value.contains("?") || value.contains(" not ") || value.contains(" failed") ||
+        value.contains(" couldn't ") || value.contains(" will ") || value.contains(" i'll ") { return false }
+    if checked { return true }
+    for word in ["added", "built", "changed", "checked", "completed", "created", "deployed", "enabled",
+        "finished", "fixed", "implemented", "improved", "installed", "merged", "migrated", "passed",
+        "published", "released", "removed", "replaced", "resolved", "shipped", "tested", "updated", "verified", "wrote"] {
+        if value.contains(" $word ") || value.contains(" $word.") || value.contains(" $word,") { return true }
+    }
+    false
+}
+
+priv fn collect_results(mut report: Report, m: Message, lines: Vec<MdLine>, current: bool) {
+    let initial = report.results.len()
+    for line in lines {
+        if line.kind != .Body || line.prefix.contains("☐") { continue }
+        let text = ""
+        for span in line.spans { text.push(span.text) }
+        text = text.trim()
+        if text.is_empty() || text.starts_with("Delegated task ") { continue }
+        if text.ends_with("?") {
+            let parts = text.split(". ")
+            let question = parts[parts.len() - 1].clone()
+            if current && report.asks.len() < 3 { report.asks.push(excerpt(question)) }
+            if parts.len() == 1 { continue }
+            text = text[0..text.len() - question.len()].trim()
+        }
+        if report.update.is_empty() { report.update = excerpt(text) }
+        if report.results.len() >= 5 || report.results.len() >= initial + 2 { continue }
+        if !reported_result(text, line.prefix.contains("☑")) { continue }
+        let result = if m.author == "Subagent" { "**${author_label(m)}** · ${excerpt(text)}" } else { excerpt(text) }
+        if !report.results.contains(result) { report.results.push(result) }
+    }
+}
+
+priv fn summarize(page: Transcript, cached: Vec<Vec<MdLine>>) -> Report {
+    let report = Report { more: page.earlierPosition.is_some() }
+    let newest = true
+    for i in 0..page.items.len() {
+        let m = page.items[i]
+        if m.literal || m.author == "System" || m.author == "Brief" { continue }
+        if is_mine(m) {
+            if report.request.is_empty() { report.request = excerpt(m.text) }
+            newest = false
+            continue
+        }
+        if m.author == "Parent agent" { continue }
+        let direct = m.author == "Agent" && m.senderThreadId.is_empty()
+        if i < cached.len() { collect_results(mut report, m, cached[i], newest && direct) }
+        else { collect_results(mut report, m, message_lines(m), newest && direct) }
+        if direct { newest = false }
+        if report.results.len() >= 5 && !report.request.is_empty() { break }
+    }
+    report
+}
+
+priv fn catch_up(mut v: View) {
+    v.reader.report = summarize(v.reader.page, v.reader.lines)
+    // An explicit Catch up can look past a page of chat. Keep that extra
+    // request separate from the visible page and never repeat it on a poll.
+    if v.reader.checkedEarlier || v.reader.query.is_some() || v.reader.view != "messages" ||
+        v.reader.report.results.len() >= 5 || !v.reader.positions.is_empty() { return }
+    let .Some(pos) = v.reader.page.earlierPosition else { return }
+    v.reader.checkedEarlier = true
+    begin_read(mut v, ThreadQuery { id: v.reader.id.clone(), forReport: true, beforePosition: .Some(pos) })
+}
+
+priv fn question_note(t: Card, report: Report) -> Message {
+    let items: Vec<str> = []
+    for q in t.questions {
+        let labels: Vec<str> = []
+        for i in 0..q.options.len() { labels.push(option_label(q, i)) }
+        let choices = if labels.is_empty() { "" } else { "  (${std.text.join(labels, " / ")})" }
+        items.push("${q.title}$choices")
+    }
+    if !items.is_empty() { return Message { author: "Questions for you", text: std.text.join(items, "\n\n") } }
+    if t.reason == "Question" || t.reason == "T3 request" {
+        let prompt = if t.detail.is_empty() { "Open T3 to review the pending request." } else { t.detail.clone() }
+        return Message { author: "Questions for you", text: prompt }
+    }
+    if !report.asks.is_empty() {
+        return Message { author: "Latest reply asks", text: std.text.join(report.asks, "\n\n") }
+    }
+    Message { author: "Questions", text: "No pending questions." }
+}
+
+priv fn briefing(t: Card, r: Reader) -> Vec<Message> {
+    let pending_note = if secret_pending(r) {
+        Message { author: "Questions for you", text: "Open the private card in T3 to enter the requested secret." }
+    } else { question_note(t, r.report) }
+    let notes: Vec<Message> = [pending_note]
+    let points = r.report.results.clone()
+    for point in r.earlier.results {
+        if points.len() < 5 && !points.contains(point) { points.push(point.clone()) }
+    }
+    let pending = r.query is .Some(q) && q.forReport
+    let recent = r.report.more && (!r.checkedEarlier || pending || !r.error.is_empty() || r.earlier.more)
+    let label = if recent { "Recent accomplishments" } else { "Accomplishments" }
+    let body = if !points.is_empty() { "- ${std.text.join(points, "\n- ")}" }
+        else if pending || (r.query.is_some() && r.page.items.is_empty()) { "Checking messages…" }
+        else if !r.error.is_empty() { "History unavailable. Refresh to try again." }
+        else { "No completed work reported in these messages." }
+    notes.push(Message { author: label, text: body })
+    if points.is_empty() && !r.report.update.is_empty() && r.report.update != t.detail {
+        notes.push(Message { author: "Latest update", text: r.report.update.clone() })
+    }
+    let goal = excerpt(if t.brief.is_empty() { t.title.clone() } else { t.brief.clone() })
+    if !r.report.request.is_empty() && r.report.request != goal {
+        notes.push(Message { author: "Last request", text: r.report.request.clone() })
+    }
+    if !goal.is_empty() { notes.push(Message { author: "Goal", text: goal }) }
+    if !t.detail.is_empty() && t.detail != notes[0].text && t.questions.is_empty() && t.reason != "Question" && t.detail != t.brief {
+        notes.push(Message { author: t.lane.clone(), text: excerpt(t.detail) })
+    }
+    notes
+}

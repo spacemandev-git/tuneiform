@@ -1,0 +1,106 @@
+namespace tuneiform
+
+priv fn navigator_fixture() -> Snapshot {
+    let lead = test_card("t3:studio:run", "Running", "studio:atlas")
+    lead.title = "Atlas lead"
+    lead.host = "Studio"
+    lead.machine = "studio"
+    lead.reply = true
+    lead.threadId = "run"
+    let check = test_card("t3:nova:run", "Waiting", "nova:atlas")
+    check.parent = lead.id.clone()
+    check.title = "Check schema"
+    check.threadId = "run"
+    check.host = "Nova"
+    check.machine = "nova"
+    check.reason = "Question"
+    check.questions = [Question { id: "migration", title: "Which migration?", multiple: false, options: [] }]
+    check.waitReason = "Needs a decision"
+    let worker = test_card("t3:studio:trace", "Running", "studio:atlas")
+    worker.title = "Collect traces"
+    worker.parent = lead.id.clone()
+    worker.touched = 500
+    let fork = test_card("t3:nova:copy", "Done", "nova:atlas")
+    fork.parent = lead.id.clone()
+    fork.forked = true
+    let s = Snapshot { demo: true, cards: [lead, check, worker, fork],
+        projects: [Project { name: "studio:atlas", machine: "studio", title: "Atlas", active: true },
+            Project { name: "nova:atlas", machine: "nova", title: "Atlas", active: true },
+            Project { name: "inactive", title: "Atlas" }] }
+    link_children(mut s)
+    s
+}
+
+test "navigator family uses scoped ids and opens no transcript until a child is chosen" {
+    let s = navigator_fixture()
+    let v = View { reader: Reader { id: "t3:studio:trace" } }
+    let counts = family_index(s).get_cloned("t3:studio:run") ?? FamilyCounts {}
+    assert counts.total == 2 && counts.running == 1 && counts.decisions == 1
+    open_family(mut v, s, "t3:studio:trace")
+    assert v.serial == 0 && v.reader.query.is_none() && v.reader.id == "t3:studio:trace"
+    assert v.nav.entries.len() == 3 && v.nav.cursor == 1 && v.nav.entries[0].category == "Parent"
+    assert v.nav.entries[1].prompt == "Which migration?" && v.nav.entries[1].info.contains("Nova")
+    nav_key(mut v, s, terminal.KEY_ENTER)
+    assert !v.nav.open && v.reader.id == "t3:nova:run" && v.reader.query.is_some()
+    let orphan = Snapshot { cards: [s.cards[1].clone(), s.cards[2].clone()] }
+    open_family(mut v, orphan, "t3:nova:run")
+    assert v.nav.heading.contains("Atlas lead") && v.nav.entries.len() == 2 && v.nav.cursor == 0
+    assert !can_message_parent(orphan, orphan.cards[1])
+}
+
+test "navigator message parent names the recipient without sending or losing a draft" {
+    let s = navigator_fixture()
+    let v = View { reader: Reader { id: "t3:studio:trace" } }
+    assert can_message_parent(s, s.cards[2]) && !can_message_parent(s, s.cards[1])
+    message_parent(mut v, s, "t3:studio:trace")
+    assert v.editing == .Message && v.selected == "t3:studio:run" && v.message.contains("Atlas lead")
+    assert v.request.is_empty() && v.reader.query is .Some(q) && q.type == "thread"
+    v.draft = "Unsent"
+    open_jump(mut v, s)
+    assert !v.nav.open && v.draft == "Unsent" && v.selected == "t3:studio:run"
+}
+
+test "navigator search freezes ranked results through refresh and jumps by scoped identity" {
+    let s = navigator_fixture()
+    let v = View { project: "studio:atlas" }
+    open_jump(mut v, s)
+    assert v.nav.entries.len() == 6 && v.nav.entries[0].id == "t3:nova:run"
+    assert v.nav.entries[1].id == "t3:studio:trace"
+    let stale = Snapshot { cards: [s.cards[2].clone()] }
+    nav_key(mut v, stale, terminal.KEY_ENTER)
+    assert v.nav.open && !v.nav.notice.is_empty() && v.reader.id.is_empty()
+    nav_key(mut v, s, terminal.KEY_ENTER)
+    assert v.reader.id == "t3:nova:run"
+    open_jump(mut v, s)
+    nav_paste(mut v, s, "proJect Atlas novaπ")
+    nav_key(mut v, s, terminal.KEY_BACKSPACE)
+    assert v.nav.rows.len() == 1 && v.nav.query == "proJect Atlas nova"
+    nav_key(mut v, s, terminal.KEY_ENTER)
+    assert v.page == .Board && v.project == "nova:atlas" && v.reader.id.is_empty()
+    let demo = demo_snapshot(2_000_000_000)
+    open_jump(mut v, demo)
+    nav_paste(mut v, demo, "machine edge-02")
+    nav_key(mut v, demo, terminal.KEY_ENTER)
+    assert v.page == .Fleet && demo.hosts[v.cursor].id == "edge-02"
+}
+
+test "navigator board family and waiting hits are distinct from opening the card" {
+    provide { std.sys.Host } {
+        let s = navigator_fixture()
+        let v = View { across: 2 }
+        let g = terminal.new_grid(90, 30)
+        let hits: Vec<Hit> = []
+        let rows = visible(s, v)
+        assert bands(mut g, s, v, rows, 0, 29, mut hits)
+        let family = for hit in hits { if hit.code == 'F' { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
+        let waiting = for hit in hits { if hit.code == 'W' { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
+        assert family.w > 0 && waiting.w > 0 && s.cards[rows[waiting.index]].id == "t3:nova:run"
+        pointer(mut v, s, hits, family.x, family.y)
+        assert v.nav.open && v.reader.query.is_none()
+        draw_navigator(mut g, s, mut v, mut hits)
+        let child = hits[2]
+        assert child.code == terminal.KEY_ENTER && child.index == 1
+        pointer(mut v, s, hits, child.x, child.y)
+        assert !v.nav.open && v.reader.id == "t3:nova:run"
+    }
+}

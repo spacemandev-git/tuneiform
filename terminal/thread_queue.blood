@@ -1,0 +1,213 @@
+namespace tuneiform
+
+// T3's queue is a send-order list for one thread. It is never part of the
+// overview, task ledger, or Tuneiform's work-dispatch slot accounting.
+@derive(std.Json)
+priv struct QueuedItem { queuedRunId: str, text: str, truncated: bool = false }
+
+@derive(std.Json)
+priv struct QueueSlice { items: Vec<QueuedItem>, nextCursor: Option<u64> = .None }
+
+@derive(std.Json)
+priv struct QueueList { id: str, revision: str, items: Vec<QueuedItem> }
+
+@derive(std.Json)
+priv struct QueueRead { id: str, queuedRunId: str, text: str, truncated: bool, editRevision: str }
+
+@derive(std.Json)
+priv struct QueueCommand {
+    type: str = "queue", id: str, action: str, revision: str = "", queuedRunId: str = "",
+    editRevision: str = "", text: str = "", beforeRunId: Option<str> = .None,
+    targetRunId: str = "", confirm: bool = false
+}
+
+priv fn demo_queue() -> Vec<QueuedItem> {
+    [
+        QueuedItem { queuedRunId: "demo-verify", text: "Compare the new index against the baseline and report latency." },
+        QueuedItem { queuedRunId: "demo-review", text: "Ask the reviewer to check the memory budget." },
+        QueuedItem { queuedRunId: "demo-notes", text: "Document the rollout plan and rollback steps." }
+    ]
+}
+
+priv struct QueueJob {
+    card: Card, session: Session, generation: u64, demo: bool, sample: Vec<QueuedItem> = [], changed: bool = false
+}
+
+priv fn queue_job(mut e: Engine, id: str) -> Option<QueueJob> {
+    if e.queueBusy || (!e.demo && (e.data.connection != "connected" || !e.t3.tools.contains("t3_queue"))) {
+        return .None
+    }
+    let .Some(t) = card_by_id(e.data, id) else { return .None }
+    if !t.canQueue || t.kind != "thread" || t.threadId.is_empty() || t.machine.is_empty() { return .None }
+    e.queueBusy = true
+    let session = e.t3.clone()
+    session.lane = 3
+    .Some(QueueJob { card: move t, session, generation: e.generation, demo: e.demo,
+        sample: if e.demo { e.demoQueue.clone() } else { [] } })
+}
+
+priv fn queue_fields(job: QueueJob, action: str, fields: str) -> str {
+    scoped(job.session, job.card.machine, "\"threadId\":${quote(job.card.threadId)},\"action\":${quote(action)}$fields")
+}
+
+// T3 doesn't provide an edit token. Bind each operation to the connection,
+// thread and the ordered preview data the user saw. Edits also bind the full
+// read so changes beyond a 1,000-character list preview cannot be overwritten.
+priv fn queue_revision(job: QueueJob, content: str) -> str {
+    let key = "${job.generation}:${quote(job.card.id)}:${quote(job.card.threadId)}:$content"
+    std.enc.base64_str(std.crypto.sha256(bytes_of(key)), .UrlNoPad)
+}
+
+priv fn queue_index(items: Vec<QueuedItem>, id: str) -> Option<u64> {
+    for i in 0..items.len() { if items[i].queuedRunId == id { return .Some(i) } }
+    .None
+}
+
+priv fn queue_items(mut job: QueueJob) -> Option<Vec<QueuedItem>> needs { http.Client } {
+    if job.demo { return .Some(job.sample.clone()) }
+    let items: Vec<QueuedItem> = []
+    let seen: Set<str> = Set.new()
+    let cursor: u64 = 0
+    // Keep a malformed or endlessly changing remote cursor from pinning the
+    // reader. Never offer a partial list as a complete reorder target.
+    for _ in 0..10 {
+        let args = queue_fields(job, "list", ",\"cursor\":$cursor,\"limit\":100")
+        let result = call_tool(mut job.session, "t3_queue", args)
+        let .Ok(page) = try std.json.decode<QueueSlice>(result.encode()) else { return .None }
+        if page.items.len() > 100 { return .None }
+        for item in move page.items {
+            if item.queuedRunId.is_empty() || !seen.insert(item.queuedRunId.clone()) { return .None }
+            items.push(move item)
+        }
+        let .Some(next) = page.nextCursor else { return .Some(move items) }
+        if next <= cursor { return .None }
+        cursor = next
+    }
+    .None
+}
+
+priv fn queue_read(mut job: QueueJob, id: str) -> Option<QueuedItem> needs { http.Client } {
+    if job.demo {
+        let .Some(i) = queue_index(job.sample, id) else { return .None }
+        return .Some(job.sample[i].clone())
+    }
+    let args = queue_fields(job, "read", ",\"queuedRunId\":${quote(id)}")
+    let result = call_tool(mut job.session, "t3_queue", args)
+    let .Ok(item) = try std.json.decode<QueuedItem>(result.encode()) else { return .None }
+    if item.queuedRunId != id { return .None }
+    .Some(move item)
+}
+
+priv fn queue_move(mut items: Vec<QueuedItem>, index: u64, before: Option<str>) {
+    let destination = if before is .Some(id) { queue_index(items, id) ?? items.len() } else { items.len() }
+    let item = items[index].clone()
+    let updated: Vec<QueuedItem> = []
+    for i in 0..items.len() {
+        if i == destination { updated.push(item.clone()) }
+        if i != index { updated.push(items[i].clone()) }
+    }
+    if destination == items.len() { updated.push(move item) }
+    items = move updated
+}
+
+priv fn queue_demo_write(mut job: QueueJob, cmd: QueueCommand, index: u64) {
+    if cmd.action == "edit" { job.sample[index].text = cmd.text.clone() }
+    else if cmd.action == "reorder" { queue_move(mut job.sample, index, cmd.beforeRunId) }
+    else { job.sample = job.sample.filter { item => item.queuedRunId != cmd.queuedRunId } }
+    job.changed = true
+}
+
+priv fn queue_valid_target(e: Engine, job: QueueJob) -> bool {
+    if job.generation != e.generation { return false }
+    let .Some(t) = card_by_id(e.data, job.card.id) else { return false }
+    t.canQueue && t.machine == job.card.machine && t.threadId == job.card.threadId
+}
+
+priv fn queue_perform(store: std.sync.Mutex<Engine>, mut job: QueueJob, cmd: QueueCommand) -> http.Response needs { http.Client } {
+    let stale = "Queue changed. Refresh and check the message."
+    if cmd.action == "read" {
+        let .Some(item) = queue_read(mut job, cmd.queuedRunId) else { return error_reply(stale) }
+        let rev = queue_revision(job, std.json.encode(item))
+        return json_reply(200, std.json.encode(QueueRead { id: cmd.id.clone(), queuedRunId: cmd.queuedRunId.clone(),
+            text: move item.text, truncated: item.truncated, editRevision: rev }))
+    }
+    let .Some(items) = queue_items(mut job) else { return error_reply("Queue unavailable. Check T3 and refresh.") }
+    let revision = queue_revision(job, std.json.encode(items))
+    if cmd.action == "list" {
+        return json_reply(200, std.json.encode(QueueList { id: cmd.id.clone(), revision, items }))
+    }
+    if cmd.revision != revision { return error_reply(stale) }
+    let .Some(index) = queue_index(items, cmd.queuedRunId) else { return error_reply(stale) }
+    let fields = ",\"queuedRunId\":${quote(cmd.queuedRunId)}"
+    if cmd.action == "edit" {
+        let .Some(item) = queue_read(mut job, cmd.queuedRunId) else { return error_reply(stale) }
+        if item.truncated || queue_revision(job, std.json.encode(item)) != cmd.editRevision { return error_reply(stale) }
+        fields.push(",\"text\":${quote(cmd.text)}")
+    } else if cmd.action == "reorder" {
+        if cmd.beforeRunId is .Some(id) && (id == cmd.queuedRunId || queue_index(items, id).is_none()) {
+            return error_reply(stale)
+        }
+        fields.push(",\"beforeRunId\":${std.json.encode(cmd.beforeRunId)}")
+    } else if cmd.action == "promote_to_steer" {
+        // The selected thread's transcript provided the target run. Check it
+        // only on confirmation, then let T3 reject any race at dispatch.
+        let active = job.card.activeRunId.clone()
+        if !job.demo {
+            let args = scoped(job.session, job.card.machine, "\"threadId\":${quote(job.card.threadId)},\"limit\":1,\"maxCharsPerItem\":1")
+            let raw = call_tool(mut job.session, "t3_thread_read", args)
+            active = str_field(field(raw, "thread"), "activeRunId")
+        }
+        if active != cmd.targetRunId { return error_reply("The active turn changed. Reopen the thread.") }
+        fields.push(",\"targetRunId\":${quote(active)}")
+    }
+    if !store.with({ mut e => queue_valid_target(e, job) }) { return error_reply("The T3 thread changed.") }
+    if job.demo {
+        queue_demo_write(mut job, cmd, index)
+        return json_reply(200, "{\"sequence\":1}")
+    }
+    let args = queue_fields(job, cmd.action, fields)
+    let result = call_tool(mut job.session, "t3_queue", args)
+    let .Some(seq) = field(result, "sequence").as_u64() else {
+        return error_reply("Change unconfirmed. Check the queue in T3 before retrying.")
+    }
+    job.changed = true
+    json_reply(200, "{\"sequence\":$seq}")
+}
+
+priv fn prepare_queue(mut e: Engine, cmd: std.json.Value) -> PanelWork {
+    let .Ok(request) = try std.json.decode<QueueCommand>(cmd.encode()) else {
+        return .Reply { response: error_reply("Invalid queue request.", 400) }
+    }
+    let action = request.action
+    if request.id.is_empty() || (action != "list" && request.queuedRunId.is_empty()) ||
+        (action != "list" && action != "read" && action != "edit" && action != "reorder" &&
+            action != "cancel" && action != "promote_to_steer") ||
+        (action == "edit" && (request.text.trim().is_empty() || request.editRevision.is_empty())) ||
+        (action == "reorder" && (try cmd.get("beforeRunId")).is_err()) ||
+        (action == "promote_to_steer" && request.targetRunId.is_empty()) ||
+        ((action == "cancel" || action == "promote_to_steer") && !request.confirm) {
+        return .Reply { response: error_reply("Invalid or unconfirmed queue action.", 400) }
+    }
+    let .Some(job) = queue_job(mut e, request.id) else {
+        return .Reply { response: error_reply("Queue is busy or unavailable for this thread.") }
+    }
+    .Queue { job, request }
+}
+
+priv fn queue_command(store: std.sync.Mutex<Engine>, cmd: std.json.Value) -> http.Response needs { http.Client } {
+    let work = store.with { mut e => prepare_queue(mut e, cmd) }
+    perform_panel(store, move work)
+}
+
+priv fn execute_queue(store: std.sync.Mutex<Engine>, move job: QueueJob, request: QueueCommand) -> http.Response needs { http.Client } {
+    let response = queue_perform(store, mut job, request)
+    store.with { mut e =>
+        e.queueBusy = false
+        if job.generation == e.generation { e.t3.serial = std.num.max(e.t3.serial, job.session.serial) }
+        if !queue_valid_target(e, job) { return error_reply("T3 connection changed. Check the source.") }
+        if job.changed {
+            if job.demo { e.demoQueue = job.sample.clone() } else { e.next = 0 }
+        }
+        response
+    }
+}

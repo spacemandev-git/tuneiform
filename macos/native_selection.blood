@@ -1,0 +1,193 @@
+namespace tuneiform
+
+// Selection belongs to one rendered message (or one section of Catch up).
+// Row coordinates are local so a scroll moves the ink and highlight together.
+priv struct NativeSelection {
+    body: ui.Id = ui.Id.none(), drag: Option<ui.DragEvent> = .None, moved: bool = false,
+    target: str = "", copy: bool = false, text: str = "", marks: Vec<TextMark> = [],
+    first: Map<ui.Id, u64> = Map.new(),
+    anchor: Option<u64> = .None, caret: u64 = 0, layout: SelectionLayout = SelectionLayout {}
+}
+
+priv struct SelectionLayout {
+    width: f32 = 0.0, height: f32 = 0.0, text: str = "", pieces: Vec<TextPiece> = [],
+    stamp: ui.Id = ui.Id.none()
+}
+
+priv struct TextPiece {
+    box: ui.Rect, row: ui.Rect, owner: ui.Id, font: ui.Font, start: u64, end: u64
+}
+
+@derive(Copy)
+priv struct TextMark { owner: ui.Id, box: ui.Rect }
+
+priv fn paint_selection(mut v: ui.View<Event>, selection: NativeSelection) {
+    if selection.marks.is_empty() { return }
+    let owner = v.scope_id()
+    let .Some(first) = selection.first.lookup(owner) else { return }
+    for i in first..selection.marks.len() {
+        let mark = selection.marks[i]
+        if mark.owner != owner { break }
+        let _ = v.paint_rect(ui.PaintRect { at: mark.box, fill: ui.Color.from_rgb(0x315785, 1.0) })
+    }
+}
+
+// Blood routes keyboard activation through on_click and pointer gestures
+// through on_drag when both handlers are present on the same node.
+priv fn select_gesture(mut v: ui.View<Event>, body: ui.Id, target: str) {
+    v.on_drag { drag => .Some(Event.SelectText { body, drag, target: target.clone() }) }
+}
+
+priv fn drag_text(mut state: Desktop, body: ui.Id, drag: ui.DragEvent, target: str) {
+    if drag.kind == .Start {
+        state.selection = NativeSelection { body, target: target.clone() }
+        return
+    }
+    if state.selection.body != body { return }
+    if drag.kind == .Cancel { state.selection = NativeSelection {}; return }
+    if std.f32.abs(drag.dx) >= 3.0 || std.f32.abs(drag.dy) >= 3.0 { state.selection.moved = true }
+    if state.selection.moved { state.selection.drag = .Some(drag) }
+    else if drag.kind == .End {
+        if !target.is_empty() && target == state.selection.target && drag.rect.contains(drag.x, drag.y) {
+            state.pendingTarget = target.clone()
+        }
+        state.selection = NativeSelection {}
+    }
+}
+
+// Expand the native wrapped text box only when selected. Blood's text
+// engine supplies the same UTF-8 breaks it used to measure that box.
+priv fn selection_piece(mut layout: SelectionLayout, host: u64, piece: TextPiece) needs { ui.WindowHost } {
+    let box = piece.box
+    let font = piece.font
+    if !ui.engine.text_run_is_wrapped(0, font.size_pt, box.h) { layout.pieces.push(piece.clone()); return }
+    let bytes = std.bytes.of_str(layout.text[piece.start..piece.end])
+    let area = ui.Rect.new(0.0, 0.0, box.w, box.h)
+    let run = ui.engine.text_run(area, area, 0, bytes.len().to_u32(), font.size_pt, font.face, 0, 255, 255, 255, 255)
+    let rows: Vec<ui.engine.TextRun> = []
+    let _ = ui.engine.expand_single_line_runs(ui.engine.HostText { handle: host }, [run],
+        bytes.view_of(), [], 16384.0, bytes.len(), mut rows)
+    for row in rows {
+        let rect = std.simd.f32x4.to_array(row.rect)
+        let pitch = if font.line_height > 0.0 { font.line_height } else { rect[3] }
+        let y = box.y + std.f32.round(rect[1] / rect[3]) * pitch
+        let start = piece.start + row.byte_off.to_u64()
+        layout.pieces.push(TextPiece { start, end: start + row.byte_len.to_u64(),
+            box: ui.Rect.new(box.x + rect[0], y, rect[2], rect[3]), ..piece })
+    }
+}
+
+// Direct children of the body are Markdown lines or entire code blocks.
+// Soft wraps and changes of style share a logical line in the clipboard.
+priv fn selection_layout(d: ui.engine.Decl, shown: ui.engine.Shown, host: u64, at: u64, stamp: ui.Id) -> SelectionLayout needs { ui.WindowHost } {
+    let body = shown.presented[at]
+    let layout = SelectionLayout { width: body.w, height: body.h, stamp }
+    let row = at + 1
+    while row < d.end[at].to_u64() {
+        let box = shown.presented[row].offset(-body.x, -body.y)
+        if row > at + 1 { layout.text.push("\n") }
+        for i in row + 1..d.end[row].to_u64() {
+            if !(d.kind[i] is .Text) || d.text_len[i] == 0 { continue }
+            let from = d.text_at[i].to_u64()
+            let start = layout.text.len()
+            layout.text.push(std.text.from_utf8_slice(d.bytes.view_of()[from..from + d.text_len[i].to_u64()]) ?? "")
+            let piece = TextPiece { owner: d.id[row], row: box, font: d.font[i], start, end: layout.text.len(),
+                box: shown.presented[i].offset(-body.x, -body.y) }
+            selection_piece(mut layout, host, piece)
+        }
+        row = d.end[row].to_u64()
+    }
+    layout
+}
+
+// Use Core Text's shaped caret stops via Blood's field layout. The field
+// is never mounted, so it cannot steal focus or edit the message.
+priv fn selection_field(layout: SelectionLayout, part: TextPiece, host: u64) -> ui.TextField needs { ui.WindowHost } {
+    let field = ui.TextField { value: layout.text[part.start..part.end].clone(), read_only: true }
+    field.layout(host, ui.FieldFont { size: part.font.size_pt, face: part.font.face }, part.box.w + 4.0)
+    field
+}
+
+priv fn selection_hit(layout: SelectionLayout, host: u64, x: f32, y: f32) -> u64 needs { ui.WindowHost } {
+    if layout.pieces.is_empty() || y < 0.0 { return 0 }
+    if y > layout.height { return layout.text.len() }
+    let best: u64 = 0
+    let distance: f32 = 1.0e30
+    for i in 0..layout.pieces.len() {
+        let box = layout.pieces[i].box
+        let dx = std.f32.abs(x - std.num.clamp(x, box.x, box.right()))
+        let dy = std.f32.abs(y - std.num.clamp(y, box.y, box.bottom()))
+        let score = dy * 10000.0 + dx
+        if score < distance { best = i; distance = score }
+        if score == 0.0 { break }
+    }
+    let part = layout.pieces[best]
+    part.start + selection_field(layout, part, host).hit(x - part.box.x)
+}
+
+priv fn highlight_range(mut s: NativeSelection, host: u64) needs { ui.WindowHost } {
+    let .Some(anchor) = s.anchor else { return }
+    let lo = std.num.min(anchor, s.caret)
+    let hi = std.num.max(anchor, s.caret)
+    s.text = s.layout.text[lo..hi].clone()
+    s.marks.clear()
+    s.first.clear()
+    if lo == hi { return }
+    for part in s.layout.pieces {
+        if part.end <= lo || part.start >= hi { continue }
+        let field = selection_field(s.layout, part, host)
+        let a = field.byte_x(std.num.max(lo, part.start) - part.start) ?? 0.0
+        let b = field.byte_x(std.num.min(hi, part.end) - part.start) ?? part.box.w
+        let x = part.box.x - part.row.x + std.num.min(a, b)
+        let y = part.box.y - part.row.y
+        if !s.first.contains(part.owner) { let _ = s.first.insert(part.owner, s.marks.len()) }
+        s.marks.push(TextMark { owner: part.owner, box: ui.Rect.new(x, y, std.f32.abs(b - a), part.box.h) })
+    }
+}
+
+// A newly received message can reuse a previous post's position and size.
+// Recheck the rendered text before reusing its caret map or copying.
+priv fn selection_stamp(d: ui.engine.Decl, at: u64) -> ui.Id {
+    let stamp = d.id[at]
+    for i in at + 1..d.end[at].to_u64() {
+        if !(d.kind[i] is .Text) { continue }
+        let from = d.text_at[i].to_u64()
+        stamp = stamp.index(d.font[i].hash()).child_bytes(d.bytes.view_of()[from..from + d.text_len[i].to_u64()])
+    }
+    stamp
+}
+
+priv fn sync_selection(mut runner: ui.app.Runner<u64, Event>, mut s: NativeSelection) needs { ui.WindowHost } {
+    if s.body.is_none() || (s.drag.is_none() && s.anchor.is_none()) { return }
+    let host = runner.window_handle(1)
+    let .Some(slot) = runner.take_slot(0) else { return }
+    defer runner.restore_slot(0, move slot)
+    let found = slot.session.scene.slab.v.decl.find(s.body)
+    if found.is_none() || slot.session.scene.focused() == ui.key("root").child("composer").child("message") {
+        s = NativeSelection {}
+        slot.session.invalidate()
+        return
+    }
+    let at = (found ?? 0u32).to_u64()
+    let body = slot.session.scene.slab.shown.presented[at]
+    let stamp = selection_stamp(slot.session.scene.slab.v.decl, at)
+    let changed = s.layout.width != body.w || s.layout.height != body.h || s.layout.stamp != stamp
+    if s.drag.is_none() && !changed { return }
+    if changed {
+        let next = selection_layout(slot.session.scene.slab.v.decl, slot.session.scene.slab.shown, host, at, stamp)
+        if s.anchor.is_some() && next.text != s.layout.text {
+            s = NativeSelection {}
+            slot.session.invalidate()
+            return
+        }
+        s.layout = move next
+    }
+    if std.mem.take(mut s.drag) is .Some(drag) {
+        if s.anchor.is_none() {
+            s.anchor = .Some(selection_hit(s.layout, host, drag.start_x - body.x, drag.start_y - body.y))
+        }
+        s.caret = selection_hit(s.layout, host, drag.x - body.x, drag.y - body.y)
+    }
+    highlight_range(mut s, host)
+    slot.session.invalidate()
+}

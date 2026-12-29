@@ -1,0 +1,186 @@
+namespace tuneiform
+
+// Keep completed responses separate from the live selection. A value is an
+// opaque T3 identifier, even when its display label or value contains commas.
+priv fn question_card(s: Snapshot, v: View) -> Option<Card> {
+    if v.editing != .Answer || secret_pending(v.reader) { return .None }
+    let .Some(t) = card_by_id(s, v.selected) else { return .None }
+    if t.version != v.revision || requires_t3(t) || v.answers.len() >= t.questions.len() { return .None }
+    .Some(move t)
+}
+
+priv fn option_label(q: Question, i: u64) -> str {
+    if i < q.labels.len() && !q.labels[i].is_empty() { return q.labels[i].clone() }
+    if i < q.options.len() { q.options[i].clone() } else { "Custom answer" }
+}
+
+priv fn option_description(q: Question, i: u64) -> str {
+    if i < q.descriptions.len() { q.descriptions[i].clone() } else { "" }
+}
+
+priv fn custom_answer_active(v: View, q: Question) -> bool {
+    q.custom && (q.options.is_empty() || v.customAnswer)
+}
+
+priv fn reset_choices(mut v: View) {
+    v.picks.clear()
+    v.choice = 0
+    v.customAnswer = false
+    v.draft = ""
+}
+
+priv fn begin_question(mut v: View, q: Question) {
+    reset_choices(mut v)
+    if q.custom && !q.initial.is_empty() {
+        v.draft = q.initial.clone()
+        v.choice = q.options.len()
+        v.customAnswer = true
+    }
+}
+
+priv fn pick_answer(mut v: View, q: Question, i: u64) {
+    if v.editing != .Answer || !v.request.is_empty() || i > q.options.len() ||
+        (i == q.options.len() && !q.custom) { return }
+    v.message = ""
+    v.choice = i
+    if !q.multiple || i == q.options.len() {
+        v.picks.clear()
+    }
+    if i == q.options.len() { v.customAnswer = !v.customAnswer; return }
+    v.customAnswer = false
+    let value = q.options[i]
+    if v.picks.contains(value) { v.picks = v.picks.filter { x => x != value } }
+    else { v.picks.push(value.clone()) }
+}
+
+priv fn submit_answer(mut v: View, s: Snapshot) {
+    if !v.request.is_empty() { return }
+    let .Some(t) = question_card(s, v) else { v.message = "Request changed. Reopen the question."; return }
+    let q = t.questions[v.answers.len()]
+    let values = v.picks.clone()
+    if custom_answer_active(v, q) {
+        let other = if !q.initial.is_empty() { v.draft.clone() } else { v.draft.trim() }
+        if other.is_empty() && q.required { v.message = "Enter your custom answer."; return }
+        if !other.is_empty() { values.push(other.clone()) }
+    }
+    if (q.required || !values.is_empty()) && !custom_answer_active(v, q) && values.len() < std.num.max(1, q.minimum) {
+        v.message = if q.minimum > 1 { "Select at least ${q.minimum} options." } else { "Select an answer first." }
+        return
+    }
+    if v.answers.len() + 1 < t.questions.len() {
+        v.answers.push(move values)
+        begin_question(mut v, t.questions[v.answers.len()])
+        v.message = ""
+        return
+    }
+    // Retain the last selection so a failed request can be corrected and retried.
+    let all = v.answers.clone()
+    all.push(move values)
+    v.request = answer_data(t, all)
+    v.message = "Submitting decision…"
+}
+
+priv fn question_paste(mut v: View, s: Snapshot, text: str) {
+    if !v.request.is_empty() { return }
+    let .Some(t) = question_card(s, v) else { return }
+    let q = t.questions[v.answers.len()]
+    if !q.custom { return }
+    if !custom_answer_active(v, q) { pick_answer(mut v, q, q.options.len()) }
+    v.choice = q.options.len()
+    for ch in text.chars() { append_input(mut v, ch) }
+}
+
+priv fn question_key(mut v: View, s: Snapshot, code: u32) {
+    if code == terminal.KEY_ESCAPE { finish_edit(mut v); return }
+    if !v.request.is_empty() { return }
+    if code == terminal.KEY_ENTER { submit(mut v, s); return }
+    let .Some(t) = question_card(s, v) else { return }
+    let q = t.questions[v.answers.len()]
+    let count = q.options.len() + (if q.custom { 1 } else { 0 })
+    if count == 0 { return }
+    let typing = v.choice == q.options.len() && custom_answer_active(v, q)
+    if code == terminal.KEY_DOWN || code == terminal.KEY_TAB || (!typing && code == 'j') {
+        v.choice = (v.choice + 1) % count
+    } else if code == terminal.KEY_UP || (!typing && code == 'k') {
+        v.choice = if v.choice > 0 { v.choice - 1 } else { count - 1 }
+    } else if !typing && code >= '1' && code <= '9' {
+        pick_answer(mut v, q, (code - '1').to_u64())
+    } else if !typing && code == ' ' {
+        pick_answer(mut v, q, v.choice)
+    } else if q.custom && v.choice == q.options.len() {
+        if !typing { pick_answer(mut v, q, v.choice) }
+        if code == terminal.KEY_BACKSPACE {
+            if !v.draft.is_empty() { v.draft = v.draft[0..v.draft.floor_char_boundary(v.draft.len() - 1)].clone() }
+            else if q.multiple { v.customAnswer = false }
+        } else { append_input(mut v, code) }
+    }
+}
+
+priv fn question_click(mut v: View, s: Snapshot, hits: Vec<Hit>, x: u64, y: u64) -> bool {
+    if v.editing != .Answer { return false }
+    for h in hits {
+        if h.y != y || x < h.x || x >= h.x + h.w { continue }
+        if h.code == terminal.KEY_ESCAPE || h.code == terminal.KEY_ENTER { question_key(mut v, s, h.code) }
+        else if h.code == ' ' && question_card(s, v) is .Some(t) { pick_answer(mut v, t.questions[v.answers.len()], h.index) }
+        break
+    }
+    true
+}
+
+priv fn question_controls(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: Vec<Hit>, footer: u64) -> bool {
+    if v.editing != .Answer { return false }
+    hits.clear()
+    let w = g.cols
+    let x: u64 = 1
+    let .Some(t) = question_card(s, v) else {
+        label(mut g, 2, footer, w - 4, "Request changed. Check the thread in T3.", amber(), true)
+        action(mut g, mut hits, mut x, footer + 1, terminal.KEY_ESCAPE, "Esc Close", true)
+        return true
+    }
+    let index = v.answers.len()
+    let q = t.questions[index]
+    let count = q.options.len() + (if q.custom { 1 } else { 0 })
+    if count == 0 { return true }
+    v.choice = std.num.min(v.choice, count - 1)
+    let double = ui.tokens.str_width_with(q.title, g.width_method) > w - 4
+    let head: u64 = if double { 3 } else { 2 }
+    let room = std.num.min(count, std.num.min(6, footer - 3 - head))
+    let start = std.num.min(count - room, std.u64.saturating_sub(v.choice, room / 2))
+    let top = footer - room - head
+    shade(mut g, 0, top, w, room + head + 3, panel())
+    let how = if q.options.is_empty() { "Write an answer" } else if !q.multiple { "Choose one" }
+        else if q.minimum > 1 { "Choose ${q.minimum}+" } else { "Choose one or more" }
+    let progress = if count > room { "   ${v.choice + 1}/$count" } else { "" }
+    let optional = if q.required { "" } else { "Optional · " }
+    label(mut g, 2, top, w - 4, "Decision ${index + 1}/${t.questions.len()}  ·  $optional$how$progress", mint(), true)
+    wrap(mut g, top + 1, top + head, q.title)
+    for i in start..start + room {
+        let y = top + head + i - start
+        let current = i == v.choice
+        let other = i == q.options.len()
+        let chosen = if other { custom_answer_active(v, q) } else { v.picks.contains(q.options[i]) }
+        let icon = if q.multiple { if chosen { "[x]" } else { "[ ]" } } else if chosen { "(•)" } else { "( )" }
+        let number = if i < 9 { "${i + 1}" } else { " " }
+        if current { shade(mut g, 1, y, w - 2, 1, focus()) }
+        label(mut g, 2, y, 6, "$number  $icon", if chosen { mint() } else if current { blue() } else { muted() }, current)
+        let text = if other && chosen {
+            let cursor = if current { "▏" } else { "" }
+            ui.tokens.fit("Custom  ${v.draft}$cursor", w - 11, .Left)
+        } else { option_label(q, i) }
+        label(mut g, 9, y, w - 11, text, if chosen { mint() } else { ink() }, current)
+        hits.push(Hit { x: 1, y, w: w - 2, code: ' ', index: i })
+    }
+    let description = option_description(q, v.choice)
+    let typing = v.choice == q.options.len() && custom_answer_active(v, q)
+    let tip = if typing { "Type your answer" } else if !description.is_empty() { description.clone() }
+        else { option_label(q, v.choice) }
+    label(mut g, 2, footer, w - 4, tip, muted())
+    let last = index + 1 == t.questions.len()
+    let submit = if !last { "Enter Next" } else if w < 48 { "Enter Submit" } else { "Enter Submit & record" }
+    if v.request.is_empty() { action(mut g, mut hits, mut x, footer + 1, terminal.KEY_ENTER, submit, true) }
+    action(mut g, mut hits, mut x, footer + 1, terminal.KEY_ESCAPE, if v.request.is_empty() { "Esc Cancel" } else { "Esc Hide" })
+    if !v.message.is_empty() { label(mut g, 2, footer + 2, w - 4, v.message, amber()) }
+    else if typing { label(mut g, 2, footer + 2, w - 4, "Ctrl+U clear   ↑↓ change focus", muted()) }
+    else { label(mut g, 2, footer + 2, w - 4, "↑↓ move   Space select   1–9 choose", muted()) }
+    true
+}

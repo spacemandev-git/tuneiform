@@ -26,25 +26,63 @@ priv fn usage_chart(mut v: ui.View<Event>, host: Node, width: u64, minutes: u64)
     }
 }
 
-priv fn overview_strip(mut v: ui.View<Event>, s: Desktop, width: f32) {
+// Host names come from T3 and may be longer than a tile, even with no
+// spaces. Measure in points so a zoom or font change cannot add a row.
+priv fn fleet_name(mut v: ui.View<Event>, name: str, width: f32) -> str {
+    let font = ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD }
+    let text = terminal.sanitize(name).replace("\n", " ")
+    if v.measure_text(text, font) <= width { return text }
+    let prefix = ""
+    for ch in text.chars() {
+        let end = prefix.len()
+        std.text.push_scalar(mut prefix, ch)
+        if v.measure_text("$prefix…", font) > width { return "${prefix[0..end]}…" }
+    }
+    prefix
+}
+
+priv fn overview_strip(mut v: ui.View<Event>, s: Desktop, width: f32, height: f32) {
+    // Zoom changes the logical window size. Reflow every host into this
+    // independently scrollable grid and leave room below it for the board.
+    let count = s.data.hosts.len()
+    let available = width - (if width < 940.0 { 24.0 } else { 40.0 })
+    let full = std.num.max(1, ((available + 8.0) / 256.0).to_u64())
+    let compact = height < 670.0 || count > full * 2
+    let across = std.num.min(count, if compact { std.num.max(1, ((available + 8.0) / 226.0).to_u64()) } else { full })
+    let columns = Vec.filled<ui.GridTrack>(across, ui.GridTrack.fr(1.0))
+    let tile = (available + 8.0) / across.to_f32() - 8.0
+    let max_h = std.num.clamp(height * 0.27, 114.0, 232.0)
     let label = strong(mut v, 0xebf2ff, 14.0)
-    let dim = type_style(mut v, 0xadadb5, 12.0)
+    let dim = type_style(mut v, 0xadadb5, if compact { 11.5 } else { 12.0 })
     let live = strong(mut v, 0x68d6b0, 12.0)
     let failed = strong(mut v, 0xffb774, 12.0)
-    let style = v.style(ui.Style { bg: rgb(0x111113), hover_bg: rgb(0x1c1c20), radius: 9.0, pad: ui.Insets.all(12.0) })
-    let limit = std.num.min(s.data.hosts.len(), (width / 258.0).to_u64())
-    v.row("compute", ui.Box { gap: 10.0 }) { mut v =>
-        for i in 0..limit {
-            let h = s.data.hosts[i]
-            v.col(h.id, ui.Box { gap: 5.0, style }) { mut v =>
-                v.on_click(.Key { code: 'f' })
-                v.row("name", ui.Box { gap: 5.0, align: .Center }) { mut v =>
-                    v.text_box("host", h.name, .Fill, .Hug, label)
-                    if h.status == "live" { v.text("slots", "●   ${h.slots} slots", live) }
-                    else { v.text("status", h.status, failed) }
+    let pad = if compact { ui.Insets.xy(9.0, 7.0) } else { ui.Insets.all(12.0) }
+    let style = v.style(ui.Style { bg: rgb(0x161618), hover_bg: rgb(0x1c1c20), radius: 9.0, pad })
+    v.scroll("compute", ui.Box { max_h }) { mut v =>
+        v.grid("machines", ui.Box { gap: 8.0 }, columns.view_of()) { mut v =>
+            for h in s.data.hosts {
+                v.col(h.id, ui.Box { h: .Fixed { pt: if compact { 52.0 } else { 102.0 } }, gap: if compact { 3.0 } else { 5.0 }, style }) { mut v =>
+                    v.on_click(.Key { code: 'f' })
+                    v.describe(0u8, "${h.name}, ${h.status}, ${h.slots} slots")
+                    let status = if h.status == "live" { "${h.slots} slots" } else { h.status.clone() }
+                    let color = if h.status == "live" { live } else { failed }
+                    v.row("name", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                        v.text("dot", "●", color)
+                        let title = fleet_name(mut v, h.name, tile - (if compact { 42.0 } else { 126.0 }))
+                        v.text("host", title, label)
+                        if !compact {
+                            v.spacer("gap", .Fill, .Hug)
+                            v.text("slots", status, color)
+                        }
+                    }
+                    if !compact { usage_chart(mut v, h, 42, s.view.minutes) }
+                    v.row("metrics", ui.Box { align: .Center }) { mut v =>
+                        v.text("stats", "CPU ${usage(h.cpu)}   RAM ${usage(h.memory)}", dim)
+                        v.spacer("gap", .Fill, .Hug)
+                        if compact { v.text("slots", status, color) }
+                        else { v.text("cores", "${h.cores} cores", dim) }
+                    }
                 }
-                usage_chart(mut v, h, 42, s.view.minutes)
-                v.text("stats", "CPU ${usage(h.cpu)}       RAM ${usage(h.memory)}       ${h.cores} cores", dim)
             }
         }
     }
@@ -72,13 +110,14 @@ priv fn pool_summary(mut v: ui.View<Event>, data: Snapshot, width: f32) {
 }
 
 priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<StageRow>, width: f32) {
+    let families = family_index(s.data)
     let title = strong(mut v, 0xf0f4fb, 15.0)
     let dim = type_style(mut v, 0xadadb5, 12.0)
     let alert = strong(mut v, 0xffb96b, 12.0)
     let rule = v.style(ui.Style { bg: rgb(0x303033) })
     let across = std.num.max(1, (width / 265.0).to_u64())
     let chars = ((width / across.to_f32() - 58.0) / 8.2).to_u64()
-    let lane_style = v.style(ui.Style { hover_bg: rgb(0x1b1b1e), radius: 6.0, pad: ui.Insets.xy(6.0, 4.0) })
+    let lane_style = v.style(ui.Style { hover_bg: rgb(0x1b1b1e), radius: 6.0, animate: true, pad: ui.Insets.xy(6.0, 4.0) })
     v.scroll("board", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
         for band in groups {
             let name = band.name
@@ -97,35 +136,67 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
             }
             if band.folded { continue }
             for line in 0..((band.count + across - 1) / across) {
+                let height: f32 = 112.0
+                let left = start + line * across
+                for i in left..std.num.min(left + across, end) {
+                    let c = s.data.cards[rows[i]]
+                    let family = families.get_cloned(family_owner(c)) ?? FamilyCounts {}
+                    let actions = (if family.total > 0 { 1u64 } else { 0 }) + (if c.waitReason.is_empty() { 0u64 } else { 1 })
+                    if actions > 0 { height = std.num.max(height, 99.0 + actions.to_f32() * 28.0) }
+                }
                 v.row("$name-$line", ui.Box { gap: 10.0 }) { mut v =>
                     for col in 0..across {
                         let i = start + line * across + col
                         if i >= end { v.spacer("space-$col", .Fill, .Hug); continue }
                         let c = s.data.cards[rows[i]]
                         let style = tile_style(mut v, s.view.cursor == i)
-                        v.col(c.id, ui.Box { style, gap: 5.0, h: .Fixed { pt: 111.0 } }) { mut v =>
-                            v.on_click(.Pick { index: i })
-                            v.row("info", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
-                                if c.urgent { v.text("priority", "▲", alert) }
-                                if c.kind == "thread" && c.orchestrator { v.text("lead", "◆", project) }
-                                v.text_box("group", c.group, .Fill, .Hug, project)
-                                if subagent(c) { v.text("role", "↳  Subagent", project) }
-                                else if !c.reason.is_empty() && c.reason != c.lane { v.text("reason", c.reason, project) }
-                                else if c.kind != "thread" { v.text("task", "Task", dim) }
-                                v.text("age", age(c.age), dim)
+                        let family = families.get_cloned(family_owner(c)) ?? FamilyCounts {}
+                        let waiting = !c.waitReason.is_empty()
+                        v.col(c.id, ui.Box { style, gap: 5.0, h: .Fixed { pt: height } }) { mut v =>
+                            v.shared("work-${c.id}")
+                            v.col("open", ui.Box { h: .Fill, gap: 5.0 }) { mut v =>
+                                v.on_click(.Pick { index: i })
+                                v.row("info", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+                                    native_avatar(mut v, "avatar", c.id, 20.0)
+                                    if c.urgent { v.text("priority", "▲", alert) }
+                                    if c.kind == "thread" && c.orchestrator { v.text("lead", "◆", project) }
+                                    v.text_box("group", c.group, .Fill, .Hug, project)
+                                    if needs_decision(c) { v.text("decision", "Needs you", alert) }
+                                    else if subagent(c) { v.text("role", "↳  Subagent", project) }
+                                    else if !c.reason.is_empty() && c.reason != c.lane { v.text("reason", c.reason, project) }
+                                    else if c.kind != "thread" { v.text("task", "Task", dim) }
+                                    v.text("age", age(c.age), dim)
+                                }
+                                v.col("subject", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+                                    lines_of(mut v, c.title, chars, 2, title)
+                                }
+                                if !waiting && family.total == 0 {
+                                    let actor = if c.agent.is_empty() { "Unassigned" } else { c.agent.clone() }
+                                    let host = if c.host.is_empty() { "" } else { "    ·    ${c.host}" }
+                                    v.text_box("worker", "$actor$host", .Fill, .Hug, dim)
+                                }
                             }
-                            v.col("subject", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
-                                lines_of(mut v, c.title, chars, 2, title)
+                            if waiting {
+                                board_action(mut v, "waiting", "› ${c.waitReason}", true, .Blocker { id: c.id.clone() })
                             }
-                            let actor = if c.agent.is_empty() { "Unassigned" } else { c.agent.clone() }
-                            let host = if c.host.is_empty() { "" } else { "    ·    ${c.host}" }
-                            let detail = if c.children > 0 { "${c.activeChildren}/${c.children} subagents active    ·    $actor" }
-                                else { "$actor$host" }
-                            v.text_box("worker", detail, .Fill, .Hug, dim)
+                            if family.total > 0 {
+                                board_action(mut v, "family", family_label(family, chars < 34), family.decisions > 0,
+                                    .Navigate { action: .Family { id: c.id.clone() } })
+                            }
                         }
                     }
                 }
             }
         }
     }
+}
+
+priv fn board_action(mut v: ui.View<Event>, name: str, label: str, alert: bool, move event: Event) {
+    let style = v.style(ui.Style {
+        bg: rgb(if alert { 0x37291d } else { 0x172940 }), color: rgb(if alert { 0xffc580 } else { 0x9dcdff }),
+        hover_bg: rgb(if alert { 0x493424 } else { 0x1d3a5c }), radius: 6.0, pad: ui.Insets.xy(7.0, 3.0),
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM }, text_align: .Some(.Left)
+    })
+    v.button_box(name, label, .Fill, .Fixed { pt: 23.0 }, style, move event)
+    v.describe(0u8, label)
 }

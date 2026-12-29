@@ -1,0 +1,161 @@
+namespace tuneiform
+
+priv fn queue_fixture() -> Snapshot {
+    let board = sample_board()
+    board.demo = true
+    board.cards[0].kind = "local"
+    board.cards[0].linked = "B"
+    board.cards[1].canQueue = true
+    board.cards[1].machine = "worker"
+    board.cards[1].threadId = "thread"
+    board.cards[1].activeRunId = "active"
+    board
+}
+
+priv fn queue_fixture_list(mut v: View, s: Snapshot) {
+    let page = QueueList { id: "B", revision: "abc", items: demo_queue() }
+    v.panelBusy = false
+    v.panelBody = ""
+    queue_response(mut v, s, std.json.Value.parse(std.json.encode(page)) ?? .Null)
+}
+
+priv fn queue_exchange_demo(store: std.sync.Mutex<Engine>, mut v: View, data: Snapshot, expected: u16 = 200)
+needs { http.Client } {
+    assert v.panelBusy && v.panelKind == "queue"
+    let cmd = std.json.Value.parse(v.panelBody) ?? .Null
+    let response = queue_command(store, cmd)
+    assert response.status == expected
+    let .Text(body) = response.body else { assert false; return }
+    v.panelBusy = false
+    v.panelBody = ""
+    queue_response(mut v, data, std.json.Value.parse(body) ?? .Null)
+}
+
+test "thread queue drawer is on demand, scoped to the linked thread and separate from board slots" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let data = queue_fixture()
+        let e = Engine { demo: true, port: 1, data: data.clone(), demoQueue: demo_queue() }
+        let store = std.sync.Mutex.new<Engine>(move e)
+        defer { let _ = store.into_inner() }
+        let v = View {}
+        open_card(mut v, data.cards[0])
+        assert !v.queue.open && !v.panelBusy
+        open_queue(mut v, data)
+        assert v.queue.id == "B" && v.queue.pending == "list"
+        queue_exchange_demo(store, mut v, data)
+        assert v.queue.items.len() == 3 && !v.queue.revision.is_empty()
+        let g = terminal.new_grid(40, 12)
+        let hits: Vec<Hit> = []
+        draw_queue(mut g, data, mut v, mut hits)
+        assert terminal.cell_text(g, 2, 2) == "1"
+        queue_click(mut v, data, hits, 7, 4)
+        assert v.queue.cursor == 1
+        queue_key(mut v, data, 'd')
+        assert v.panelBody.contains("\"beforeRunId\":null")
+        queue_exchange_demo(store, mut v, data)
+        queue_exchange_demo(store, mut v, data)
+        assert v.queue.cursor == 2 && v.queue.items[2].queuedRunId == "demo-review"
+        queue_key(mut v, data, 'u')
+        queue_exchange_demo(store, mut v, data)
+        queue_exchange_demo(store, mut v, data)
+        assert v.queue.cursor == 1
+        queue_key(mut v, data, 'e')
+        assert v.queue.pending == "read" && v.queue.draft.is_empty()
+        queue_exchange_demo(store, mut v, data)
+        assert v.queue.mode == .Edit && !v.queue.draft.is_empty()
+        queue_key(mut v, data, 21)
+        queue_paste(mut v, data, "Recheck tests, please")
+        queue_key(mut v, data, terminal.KEY_ENTER)
+        queue_exchange_demo(store, mut v, data)
+        queue_exchange_demo(store, mut v, data)
+        assert v.queue.items[1].text == "Recheck tests, please"
+        queue_key(mut v, data, 'x')
+        assert !v.panelBusy && v.queue.mode == .Cancel
+        queue_key(mut v, data, terminal.KEY_ESCAPE)
+        assert v.queue.mode == .Browse && !v.panelBusy
+        queue_key(mut v, data, 'x')
+        queue_key(mut v, data, terminal.KEY_ENTER)
+        queue_exchange_demo(store, mut v, data)
+        queue_exchange_demo(store, mut v, data)
+        assert v.queue.items.len() == 2
+        queue_key(mut v, data, 's')
+        assert !v.panelBusy && v.queue.mode == .Steer
+        v.reader.page.activeRunId = "next"
+        queue_key(mut v, data, terminal.KEY_ENTER)
+        assert !v.panelBusy && v.queue.mode == .Browse
+        v.reader.page.activeRunId = "active"
+        queue_key(mut v, data, 's')
+        queue_key(mut v, data, terminal.KEY_ENTER)
+        assert v.panelBody.contains("\"targetRunId\":\"active\"")
+        queue_exchange_demo(store, mut v, data)
+        queue_exchange_demo(store, mut v, data)
+        assert v.queue.items.len() == 1
+        assert http.ClientStubCtrl.requests().is_empty()
+        assert !std.json.encode(data).contains("demo-verify")
+        queue_key(mut v, data, terminal.KEY_ESCAPE)
+        assert !v.queue.open && !v.panelBusy && v.reader.id == "C"
+    }
+}
+
+test "thread queue stale edit retains draft and only refreshes, even if the message started" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let data = queue_fixture()
+        let e = Engine { demo: true, port: 1, data: data.clone(), demoQueue: demo_queue() }
+        let store = std.sync.Mutex.new<Engine>(move e)
+        defer { let _ = store.into_inner() }
+        let v = View {}
+        open_card(mut v, data.cards[0])
+        open_queue(mut v, data)
+        queue_exchange_demo(store, mut v, data)
+        queue_key(mut v, data, 'e')
+        queue_exchange_demo(store, mut v, data)
+        queue_key(mut v, data, 21)
+        queue_paste(mut v, data, "Unsaved text")
+        store.with { mut engine => engine.demoQueue.clear() }
+        queue_key(mut v, data, terminal.KEY_ENTER)
+        queue_exchange_demo(store, mut v, data, 409)
+        assert v.queue.pending == "list" && !v.panelBody.contains("Unsaved text")
+        queue_exchange_demo(store, mut v, data)
+        assert v.queue.items.is_empty() && v.queue.stale && v.queue.draft == "Unsaved text"
+        queue_key(mut v, data, terminal.KEY_ENTER)
+        assert !v.panelBusy
+        queue_key(mut v, data, terminal.KEY_ESCAPE)
+        assert v.queue.mode == .Discard
+        queue_key(mut v, data, terminal.KEY_ESCAPE)
+        assert v.queue.mode == .Edit && v.queue.draft == "Unsaved text"
+        queue_key(mut v, data, terminal.KEY_ESCAPE)
+        queue_key(mut v, data, terminal.KEY_ENTER)
+        assert v.queue.draft.is_empty() && v.queue.mode == .Browse
+    }
+}
+
+test "thread queue commands require capability, active ownership and confirmation" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let data = queue_fixture()
+        data.demo = false
+        data.connection = "connected"
+        let e = Engine { demo: false, port: 1, data }
+        assert queue_job(mut e, "B").is_none()
+        e.t3.tools = ["t3_queue"]
+        e.data.cards[1].canQueue = false
+        assert queue_job(mut e, "B").is_none()
+        e.data.cards[1].canQueue = true
+        let .Some(job) = queue_job(mut e, "B") else { assert false; return }
+        let args = queue_fields(job, "list", "")
+        assert args.contains("\"environmentId\":\"worker\"") && args.contains("\"threadId\":\"thread\"")
+        assert queue_job(mut e, "B").is_none()
+        e.generation += 1
+        assert !queue_valid_target(e, job)
+        e.queueBusy = false
+        let store = std.sync.Mutex.new<Engine>(move e)
+        defer { let _ = store.into_inner() }
+        let malformed = std.json.Value.parse(r#"{"type":"queue","action":"reorder","id":"B","queuedRunId":"a"}"#) ?? .Null
+        assert queue_command(store, malformed).status == 400
+        for action in ["cancel", "promote_to_steer", "unknown"] {
+            let request = QueueCommand { id: "B", action: action.clone(), queuedRunId: "a", targetRunId: "active" }
+            let raw = std.json.Value.parse(std.json.encode(request)) ?? .Null
+            assert queue_command(store, raw).status == 400
+        }
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}

@@ -1,7 +1,7 @@
 namespace tuneiform
 
 priv fn run(base: str, initial: Snapshot, link: Link)
-needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Fs } {
     let host = terminal.Host.open_options(terminal.HostOptions { mouse: true, probes: false, kitty: false })
     defer { let _ = host.close() }
     if !host.is_tty() {
@@ -12,6 +12,7 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
     let screen = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor }, size.ws_col, size.ws_row)
     let buf = Vec.filled<u8>(4096, 0)
     let v = View {}
+    load_theme(mut v, initial.demo)
     let data = initial.clone()
     let poll = Poll { next: host.now() + overview_interval(data) }
     let rev: u64 = 0
@@ -20,6 +21,8 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
         let _ = poll_board(link, mut poll, mut data, mut v, host.now())
         let rows = visible(data, v)
         render(mut screen.grid, data, mut v, rows, base, poll.misses >= 2, mut hits)
+        if v.theme.open { draw_themes(mut screen.grid, v.theme, mut hits) }
+        style_grid(mut screen.grid, theme_name(v.theme))
         rev += 1
         let bytes = screen.present(rev)
         if !host.show(mut screen, bytes) { break }
@@ -29,27 +32,69 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
         while true {
             let ev = screen.read_event_at(buf[0..n.to_u64()], host.now())
             if ev is .None { break }
+            if v.theme.open {
+                if ev is .Mouse { kind, button, col, row, .. } {
+                    if kind == terminal.MOUSE_PRESS && button == 0 { theme_click(mut v, hits, col.to_u64(), row.to_u64()) }
+                    else if kind == terminal.MOUSE_SCROLL_UP { theme_key(mut v, terminal.KEY_UP) }
+                    else if kind == terminal.MOUSE_SCROLL_DOWN { theme_key(mut v, terminal.KEY_DOWN) }
+                } else if ev is .Key { code, kind, .. } && kind != terminal.KEY_RELEASE { theme_key(mut v, code) }
+                flush_theme(mut v, initial.demo)
+                continue
+            }
             if ev is .Mouse { kind, button, col, row, .. } {
+                if panel_open(v) {
+                    if kind == terminal.MOUSE_PRESS && button == 0 { panel_click(mut v, data, hits, col.to_u64(), row.to_u64()) }
+                    else if kind == terminal.MOUSE_SCROLL_UP { panel_key(mut v, data, terminal.KEY_UP) }
+                    else if kind == terminal.MOUSE_SCROLL_DOWN { panel_key(mut v, data, terminal.KEY_DOWN) }
+                    continue
+                }
+                if button == 0 && select_text(mut v, screen.grid, kind, col.to_u64(), row.to_u64()) { continue }
                 if kind == terminal.MOUSE_PRESS && button == 0 {
-                    if v.editing == .Destination {
+                    if v.editing == .Answer {
+                        let _ = question_click(mut v, data, hits, col.to_u64(), row.to_u64())
+                    } else if v.editing == .Destination {
                         picker_click(mut v, data, hits, col.to_u64(), row.to_u64())
                     } else { pointer(mut v, data, hits, col.to_u64(), row.to_u64()) }
                 } else if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
                     let direction = if kind == terminal.MOUSE_SCROLL_UP { terminal.KEY_UP } else { terminal.KEY_DOWN }
                     if v.picker.open { let _ = picker_key(mut v, data, direction) }
-                    else if v.editing == .None { input(mut v, data, rows, direction) }
+                    else if v.editing == .None || v.editing == .Answer { input(mut v, data, rows, direction) }
                 }
             }
-            if ev is .Paste { span } && v.editing != .None && v.request.is_empty() && !sending(v.reader) {
+            if ev is .Paste { span } && (v.editing != .None || panel_open(v)) && v.request.is_empty() && !sending(v.reader) {
                 let a = span.off.to_u64()
                 let text = std.text.from_utf8_slice(screen.rx.view_of()[a..a + span.len.to_u64()]) ?? ""
-                if v.editing == .Destination {
+                if v.nav.open { nav_paste(mut v, data, text) }
+                else if v.queue.open { queue_paste(mut v, data, text) }
+                else if panel_open(v) { continue }
+                else if v.editing == .Destination {
                     if !v.picker.open { open_picker(mut v) }
                     for ch in text.chars() { picker_text(mut v.picker, ch) }
-                } else { for ch in text.chars() { append_input(mut v, ch) } }
+                } else if v.editing == .Answer { question_paste(mut v, data, text) }
+                else { for ch in text.chars() { append_input(mut v, ch) } }
             }
             if ev is .Key { code, mods, kind, .. } {
                 if kind == terminal.KEY_RELEASE { continue }
+                if panel_open(v) {
+                    panel_key(mut v, data, if mods == terminal.MOD_CTRL && code == 'u' { 21 } else { code })
+                    continue
+                }
+                if v.editing == .Brief && mods == terminal.MOD_CTRL && code == 'g' {
+                    pick_dependencies(mut v, data, "")
+                    continue
+                }
+                if v.editing == .None && (code == 11 || (mods == terminal.MOD_CTRL && code == 'k')) {
+                    input(mut v, data, rows, 'J')
+                    continue
+                }
+                if v.reader.selection.active && (code == 'y' || code == 3 || (mods == terminal.MOD_CTRL && code == 'c')) {
+                    let text = selected_text(screen.grid, v.reader.selection)
+                    let output = std.bytes.Bytes.with_capacity(text.len())
+                    if !text.is_empty() && terminal.write_clipboard_target(mut output, .Clipboard, text, screen.caps.mux) &&
+                        host.write(output.view_of()) { v.message = "Sent selection to terminal clipboard" }
+                    else { v.message = "Unable to copy selection." }
+                    continue
+                }
                 if mods == terminal.MOD_CTRL && code == 'u' && v.request.is_empty() && !sending(v.reader) {
                     if v.picker.open { v.picker = ProjectPicker { open: true } }
                     else { v.draft = "" }
@@ -76,14 +121,20 @@ priv fn check_demo(base: str, data: Snapshot) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn terminal_ui(base: str, data: Snapshot) -> u8
-needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Process, http.Client, std.sys.Fs, std.tasks.Tasks } {
+needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Process, http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let requests = std.sync.Channel.new<Fetch>(1)
     defer std.sync.Channel.release(move requests)
     let replies = std.sync.Channel.new<Received>(1)
     defer std.sync.Channel.release(move replies)
+    let panelRequests = std.sync.Channel.new<PanelRequest>(1)
+    defer std.sync.Channel.release(move panelRequests)
+    let panelReplies = std.sync.Channel.new<PanelReply>(1)
+    defer std.sync.Channel.release(move panelReplies)
     scope {
+        let panel = fork { panel_exchange(base, panelRequests, panelReplies) }
         let worker = fork { exchange(base, requests, replies) }
-        run(base, data, Link { requests, replies })
+        run(base, data, Link { requests, replies, panelRequests, panelReplies })
+        std.tasks.Task.cancel(move panel)
         std.tasks.Task.cancel(move worker)
     }
     0

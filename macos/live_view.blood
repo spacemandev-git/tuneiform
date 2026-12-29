@@ -1,0 +1,210 @@
+namespace tuneiform
+
+// A single scroller lets a moving card cross column boundaries. Put only
+// cards changing stage in the foreground until the shared transition settles.
+priv fn track_live(mut s: Desktop) {
+    let stages: Map<str, u64> = Map.new()
+    if s.view.live && s.view.page == .Board && s.view.reader.id.is_empty() && !panel_open(s.view) {
+        for c in s.data.cards {
+            if !on_board(c, s.view) { continue }
+            let lane = live_rank(c.lane)
+            if s.liveStages.get_cloned(c.id) is .Some(previous) && previous != lane {
+                let _ = s.moving.insert(c.id.clone())
+            }
+            stages.insert(c.id.clone(), lane)
+        }
+    } else { s.moving = Set.new() }
+    s.liveStages = move stages
+}
+
+priv fn live_type(mut v: ui.View<Event>, color: u32, size: f32) -> ui.StyleId {
+    v.style(ui.Style { color: rgb(color), font: ui.Font { face: ui.FACE_MONO, size_pt: size } })
+}
+
+priv fn live_section(mut v: ui.View<Event>, key: str, title: str, label: str, color: u32) {
+    let heading = strong(mut v, 0xe7e5ed, 15.0)
+    let count = live_type(mut v, color, 13.0)
+    let rule = v.style(ui.Style { bg: rgb(0x303033) })
+    let style = v.style(ui.Style { animate: true, pad: ui.Insets.xy(1.0, 5.0) })
+    v.row(key, ui.Box { align: .Center, gap: 10.0, style }) { mut v =>
+        v.text("name", title, heading)
+        v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
+        v.text("count", label, count)
+    }
+}
+
+// Every task has one shared tag, even when the visual changes from a compact
+// queue row to a running card, or from a running card to a completion.
+priv fn live_tile(mut v: ui.View<Event>, c: Card, family: FamilyCounts, narrow: bool, moving: bool) {
+    let tint = lane_color(c.lane)
+    let accent = live_type(mut v, tint, 12.0)
+    let heading = strong(mut v, 0xf2eef6, 16.0)
+    let dim = live_type(mut v, 0xadaeb8, 12.0)
+    let detail = type_style(mut v, 0xb4b4bd, 13.0)
+    let style = v.style(ui.Style {
+        bg: rgb(0x161618), hover_bg: rgb(0x202025), radius: 10.0, pad: ui.Insets.xy(14.0, 12.0),
+        border_w: if moving { 1.0 } else { 0.0 }, border: rgb(0x72aaf8), overlay: moving, blocks_input: false,
+        animate: true, fade_enter: true, snap_children: true, enter_dy: 9.0
+    })
+    let blocked = !c.waitReason.is_empty()
+    v.col(c.id, ui.Box { gap: 8.0, style }) { mut v =>
+        v.shared("work-${c.id}")
+        v.row("open", ui.Box { gap: 15.0, align: if moving { .Start } else { .Center } }) { mut v =>
+            v.on_click(.OpenCard { id: c.id.clone() })
+            v.describe(0u8, "${c.group} · ${c.title} · ${c.lane}")
+            native_avatar(mut v, "avatar", c.id, if narrow || moving { 40.0 } else { 60.0 })
+            v.col("info", ui.Box { gap: 5.0, min_h: 60.0 }) { mut v =>
+                v.row("meta", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    v.text("project", shortened(c.group, if moving { 9 } else if narrow { 13 } else { 22 }), accent)
+                    v.text_box("agent", if moving { shortened(live_actor(c), 9) } else { live_actor(c) }, .Fill, .Hug, dim)
+                    if !moving && !narrow && !c.host.is_empty() { v.text("machine", shortened(c.host, 18), dim) }
+                    if !moving { v.text("time", age(c.age), dim) }
+                }
+                v.text_box("task", if moving { shortened(c.title, 17) } else { c.title.clone() }, .Fill, .Hug, heading)
+                if !blocked && !moving { v.text_box("activity", live_activity(c), .Fill, .Hug, detail) }
+            }
+        }
+        if moving && (blocked || family.total > 0) { v.spacer("reserve", .Fill, .Fixed { pt: 23.0 }) }
+        else if blocked || family.total > 0 {
+            v.row("actions", ui.Box { gap: 6.0 }) { mut v =>
+                if blocked { board_action(mut v, "waiting", "› ${c.waitReason}", true, .Blocker { id: c.id.clone() }) }
+                if family.total > 0 {
+                    board_action(mut v, "family", family_label(family, narrow || blocked), family.decisions > 0,
+                        .Navigate { action: .Family { id: c.id.clone() } })
+                }
+            }
+        }
+    }
+}
+
+priv fn live_short(mut v: ui.View<Event>, c: Card, moving: bool) {
+    let dim = live_type(mut v, lane_color(c.lane), 11.5)
+    let title = strong(mut v, 0xe0e0e9, 13.0)
+    let style = v.style(ui.Style { bg: rgb(0x161618), hover_bg: rgb(0x202025), radius: 8.0,
+        pad: ui.Insets.xy(9.0, 8.0),
+        border_w: if moving { 1.0 } else { 0.0 }, border: rgb(0x72aaf8), overlay: moving, blocks_input: false,
+        animate: true, fade_enter: true, snap_children: true, enter_dy: 5.0 })
+    v.row(c.id, ui.Box { gap: 9.0, align: .Center, style }) { mut v =>
+        v.shared("work-${c.id}")
+        v.on_click(.OpenCard { id: c.id.clone() })
+        v.describe(0u8, "${c.group} · ${c.title} · ${c.lane}")
+        native_avatar(mut v, "avatar", c.id, 20.0)
+        v.col("item", ui.Box { gap: 3.0 }) { mut v =>
+            v.row("meta", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+                v.text_box("group", c.group, .Fill, .Hug, dim)
+                v.text("age", age(c.age), dim)
+            }
+            v.text_box("title", c.title, .Fill, .Hug, title)
+        }
+    }
+}
+
+priv fn live_agents(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, stats: LiveStats) {
+    let text = live_type(mut v, 0xd4d4db, 12.0)
+    let dim = live_type(mut v, 0xadaeba, 11.5)
+    let dot = strong(mut v, 0x71dfbc, 11.0)
+    let style = v.style(ui.Style { hover_bg: rgb(0x1b1b1f), radius: 5.0, pad: ui.Insets.xy(5.0, 4.0), fade_enter: true, enter_dy: -5.0, animate: true })
+    live_section(mut v, "workers", "Agents", "${stats.running} running", 0x71dfbc)
+    for i in rows {
+        let c = s.data.cards[i]
+        if c.lane != "Running" { continue }
+        v.row("worker-${c.id}", ui.Box { gap: 8.0, align: .Center, style }) { mut v =>
+            v.on_click(.OpenCard { id: c.id.clone() })
+            v.describe(0u8, c.title)
+            v.text("dot", "●", dot)
+            v.text_box("who", live_actor(c), .Fill, .Hug, text)
+            v.text("host", shortened(c.host, 12), dim)
+        }
+    }
+}
+
+priv fn live_fleet(mut v: ui.View<Event>, s: Desktop) {
+    let pool = fleet_totals(s.data)
+    let dim = live_type(mut v, 0xadaebb, 11.0)
+    let title = strong(mut v, 0xeeeeef, 13.0)
+    let style = v.style(ui.Style { hover_bg: rgb(0x1b1b1f), radius: 6.0, pad: ui.Insets.xy(4.0, 4.0) })
+    live_section(mut v, "pool", "Fleet", "${pool.slots} open slots", 0x70ddba)
+    for h in s.data.hosts {
+        v.col("host-${h.id}", ui.Box { gap: 4.0, style }) { mut v =>
+            v.on_click(.Key { code: 'f' })
+            v.row("info", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+                v.text_box("host", h.name, .Fill, .Hug, title)
+                v.text("status", if h.status == "live" { "${h.slots} slots" } else { h.status.clone() }, dim)
+            }
+            if !h.history.is_empty() { usage_chart(mut v, h, 32, s.view.minutes) }
+            v.text("metrics", "CPU ${usage(h.cpu)}   RAM ${usage(h.memory)}", dim)
+        }
+    }
+}
+
+priv fn live_done(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, stats: LiveStats) {
+    let number = live_type(mut v, 0x70ddba, 36.0)
+    let dim = live_type(mut v, 0xcac8d2, 13.0)
+    let seed = for i in rows { if s.data.cards[i].lane == "Done" { break s.data.cards[i].id.clone() } } else { "Tuneiform" }
+    v.row("score", ui.Box { align: .Center, gap: 18.0 }) { mut v =>
+        native_avatar(mut v, "last-$seed", seed, 80.0)
+        v.col("done", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("total", "${stats.done}", number)
+            v.text("label", "completed", dim)
+        }
+    }
+    let seen: u64 = 0
+    for i in rows {
+        let c = s.data.cards[i]
+        if c.lane != "Done" { continue }
+        if seen == 3 { break }
+        live_short(mut v, c, s.moving.contains(c.id))
+        seen += 1
+    }
+}
+
+priv fn native_live(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, width: f32) {
+    let stats = live_stats(s.data, rows)
+    let families = family_index(s.data)
+    let left = width >= 815.0
+    let right = width >= 1080.0
+    let narrow = width < 640.0 || (left && width < 940.0) || (right && width < 1180.0)
+    let dim = type_style(mut v, 0xb6b5c1, 14.0)
+    v.scroll("live", ui.Box { h: .Fill }) { mut v =>
+        v.row("rails", ui.Box { gap: 18.0, align: .Start }) { mut v =>
+            if left {
+                v.col("agents", ui.Box { w: .Fixed { pt: 236.0 }, h: .Hug, gap: 7.0 }) { mut v =>
+                    live_agents(mut v, s, rows, stats)
+                    live_section(mut v, "queue", "Queue", "${stats.queued}", 0xc4acfe)
+                    for i in rows { if s.data.cards[i].lane == "Queued" { live_short(mut v, s.data.cards[i], s.moving.contains(s.data.cards[i].id)) } }
+                    live_section(mut v, "backlog", "Backlog", "${stats.backlog}", 0xb2b2bb)
+                    for i in rows { if s.data.cards[i].lane == "Backlog" { live_short(mut v, s.data.cards[i], s.moving.contains(s.data.cards[i].id)) } }
+                    if !right { live_fleet(mut v, s) }
+                }
+            }
+            v.col("feed", ui.Box { h: .Hug, gap: 9.0 }) { mut v =>
+                if rows.is_empty() { v.text("empty", "No matching tasks.", dim) }
+                let previous = ""
+                let done: u64 = 0
+                for i in rows {
+                    let c = s.data.cards[i]
+                    if left && (c.lane == "Queued" || c.lane == "Backlog") { continue }
+                    if right && c.lane == "Done" && done < 3 { done += 1; continue }
+                    if c.lane != previous {
+                        let n = match c.lane {
+                            "Running" => stats.running, "Waiting" => stats.waiting, "Review" => stats.review,
+                            "Queued" => stats.queued, "Backlog" => stats.backlog, _ => stats.done - done
+                        }
+                        let title = if c.lane == "Done" && right { "Earlier completions" } else { c.lane.clone() }
+                        live_section(mut v, "lane-${c.lane}", title, "$n", lane_color(c.lane))
+                        previous = c.lane.clone()
+                    }
+                    if c.lane == "Done" { live_short(mut v, c, s.moving.contains(c.id)) }
+                    else { live_tile(mut v, c, families.get_cloned(family_owner(c)) ?? FamilyCounts {}, narrow, s.moving.contains(c.id)) }
+                }
+                if !left { live_fleet(mut v, s) }
+            }
+            if right {
+                v.col("summary", ui.Box { w: .Fixed { pt: 244.0 }, h: .Hug, gap: 9.0 }) { mut v =>
+                    live_done(mut v, s, rows, stats)
+                    live_fleet(mut v, s)
+                }
+            }
+        }
+    }
+}

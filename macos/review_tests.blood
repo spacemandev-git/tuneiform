@@ -1,0 +1,45 @@
+namespace tuneiform
+
+test "native review previews selected comments and stages the reply without sending" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: review_fixture(), compact: true }
+        s.view.reader.id = "C"
+        open_review(mut s.view, s.data)
+        accept_review_fixture(mut s.view, s.data)
+        let panel = ui.key("root").child("review")
+        let list = panel.child("review-0-false")
+        let actions = panel.child("actions")
+        assert r.next(mut s, window, paint, apply_event)
+        click_control(mut r, mut s, list.child("item-1"))
+        assert review_count(s.view.review) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        click_control(mut r, mut s, actions.child("preview"))
+        let text = s.view.review.preview.clone()
+        assert text.contains("auth/session.ts:86") && !text.contains("Session tests")
+        assert s.view.draft.is_empty() && s.view.reader.query.is_none()
+        assert r.next(mut s, window, paint, apply_event)
+        click_control(mut r, mut s, actions.child("draft"))
+        assert s.view.editing == .Message && s.view.draft == text && s.view.selected == "B"
+        assert s.view.reader.query.is_none() && s.actions.is_empty() && !s.view.review.open
+    }
+}
+
+test "native review retains the linked source after a denied read" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: review_fixture(), compact: true }
+        s.view.reader.id = "B"
+        open_review(mut s.view, s.data)
+        s.view.panelBusy = false
+        review_response(mut s.view, s.data, std.json.Value.parse(r#"{"error":"Unavailable"}"#) ?? .Null)
+        assert r.next(mut s, window, paint, apply_event)
+        assert s.pendingTarget.is_empty() && !s.view.review.error.is_empty()
+        click_control(mut r, mut s, ui.key("root").child("review").child("header").child("source"))
+        assert s.pendingTarget == s.data.cards[1].prUrl && s.view.reader.query.is_none()
+    }
+}

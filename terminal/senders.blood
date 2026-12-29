@@ -1,0 +1,84 @@
+namespace tuneiform
+
+// user_message describes an input to a T3 turn. Another thread, a server
+// wake-up, or the operator can all supply that input.
+priv fn message_author(item: std.json.Value, kind: str, sender: str) -> str {
+    let by = str_field(item, "createdBy")
+    if kind == "subagent" || !str_field(item, "subagentId").is_empty() { return "Subagent" }
+    if !sender.is_empty() { return "Agent" }
+    if kind.contains("assistant") { return "Agent" }
+    if kind.contains("message") || kind.contains("user") || kind.is_empty() {
+        if by == "system" { return "System" }
+        if by == "agent" {
+            if str_field(item, "creationSource") == "server" && str_field(item, "text").starts_with("Delegated task ") {
+                return "Subagent"
+            }
+            return "Agent"
+        }
+        if by == "user" || kind.contains("user") { return "You" }
+    }
+    if kind.is_empty() { "T3" } else { kind.clone() }
+}
+
+// A T3 delegation notification carries the task title in its header. Only
+// inspect this format on a server-generated agent message, never human text.
+priv fn completion_title(item: std.json.Value) -> str {
+    if str_field(item, "createdBy") != "agent" || str_field(item, "creationSource") != "server" { return "" }
+    let text = str_field(item, "text")
+    let prefix = "Delegated task \""
+    if !text.starts_with(prefix) { return "" }
+    let .Ok(end) = try text.find_from("\" [", prefix.len()) else { return "" }
+    if end - prefix.len() > 256 { return "" }
+    text[prefix.len()..end].trim()
+}
+
+priv fn send_key(machine: str, thread: str, message: str) -> str {
+    let ids: Vec<str> = [machine.clone(), thread.clone(), message.clone()]
+    std.json.encode(ids)
+}
+
+// Keep only the IDs returned by our own sends. External MCP inputs can have
+// the same createdBy and creationSource as inputs from other agents.
+priv fn load_sends(home: str, mut outgoing: Set<str>) needs { std.sys.Fs } {
+    let .Ok(db) = try bsqlite.Database.open_rw(std.path.join(home, "board.sqlite")) else { return }
+    defer db.close()
+    let .Ok(_) = try db.exec("CREATE TABLE IF NOT EXISTS operator_sends (receipt TEXT PRIMARY KEY)") else { return }
+    let .Ok(rows) = try db.query("SELECT receipt FROM operator_sends") else { return }
+    for i in 0..rows.len() {
+        if rows.cell(i, 0) is .Some(value) && value.as_str() is .Some(key) { let _ = outgoing.insert(key.clone()) }
+    }
+}
+
+priv fn remember_send(home: str, mut outgoing: Set<str>, machine: str, thread: str, message: str) needs { std.sys.Fs } {
+    if machine.is_empty() || thread.is_empty() || message.is_empty() { return }
+    let key = send_key(machine, thread, message)
+    if !outgoing.insert(key.clone()) { return }
+    // A failed cache write never retries a message that T3 already accepted.
+    let .Ok(db) = try bsqlite.Database.open_rw(std.path.join(home, "board.sqlite")) else { return }
+    defer db.close()
+    if (try db.exec_params("INSERT OR IGNORE INTO operator_sends(receipt) VALUES (?)", [bsqlite.OwnedVal.text(key)])).is_err() { return }
+}
+
+priv fn identify_senders(mut page: Transcript, data: Snapshot, machine: str, thread: str, outgoing: Set<str>) {
+    for m in mut page.items {
+        let origin: view str = if m.sourceThreadId.is_empty() { thread } else { m.sourceThreadId }
+        if m.senderThreadId.is_empty() {
+            if !m.messageId.is_empty() && outgoing.contains(send_key(machine, origin, m.messageId)) { m.author = "You" }
+            continue
+        }
+        // sourceThreadId owns the timeline item, including inherited history.
+        // senderThreadId identifies the agent that actually sent it.
+        let from = "t3:$machine:${m.senderThreadId}"
+        let to = "t3:$machine:$origin"
+        for c in data.cards {
+            if c.kind != "thread" { continue }
+            if c.id == from {
+                m.senderTitle = c.title.clone()
+                if subagent(c) && m.author != "Parent agent" { m.author = "Subagent" }
+            } else if c.id == to && c.parent == from && !c.forked {
+                m.author = "Parent agent"
+                if m.senderTitle.is_empty() { m.senderTitle = c.parentTitle.clone() }
+            }
+        }
+    }
+}

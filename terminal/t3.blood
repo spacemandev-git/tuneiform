@@ -23,7 +23,10 @@ priv fn reserve_launch(mut e: Engine, i: u64) -> Result<Launch, http.Response> n
     }
     let item = e.ledger.tasks[i]
     let .Some(p) = target_of(e.data, item.target) else { return .Err(error_reply("Project unavailable.")) }
-    let message = instruction(e.ledger, item)
+    if prerequisite(e.ledger, item).is_some() { return .Err(error_reply("Resolve pending prerequisites first.")) }
+    let assignment = item.clone()
+    assignment.attempt += 1
+    let message = instruction(e.ledger, assignment)
     let title = item.title.clone()
     let destination = ""
     if item.orchestrated {
@@ -42,6 +45,7 @@ priv fn reserve_launch(mut e: Engine, i: u64) -> Result<Launch, http.Response> n
     let args = scoped(e.t3, p.machine, request)
     let b = e.ledger.clone()
     b.tasks[i].reserved = true
+    b.tasks[i].attempt = assignment.attempt
     b.tasks[i].orchestrator = item.orchestrated && destination.is_empty()
     b.tasks[i].agent = if item.orchestrated { "Project orchestrator" } else { "T3" }
     b.tasks[i].machine = p.machine.clone()
@@ -118,6 +122,7 @@ priv fn reconcile(mut e: Engine, now: u64) needs { std.sys.Fs } {
             // Only the matching run can advance an orchestrated task. Earlier
             // delegated tasks also report independently through task_update.
             if t.orchestrated && (t.runId.is_empty() || t.runId != row.runId) { break }
+            if !t.runId.is_empty() && !row.runId.is_empty() && t.runId != row.runId { break }
             if t.status == "queued" && row.lane == "Running" {
                 record(mut t, "doing", "T3 picked up the task.", "T3", now)
                 changed = true
@@ -140,7 +145,7 @@ priv fn candidate(e: Engine, now: u64) -> Option<u64> {
     let best: Option<u64> = .None
     for i in 0..e.ledger.tasks.len() {
         let t = e.ledger.tasks[i]
-        if !dispatchable(t) { continue }
+        if !dispatchable(t) || prerequisite(e.ledger, t).is_some() { continue }
         if t.orchestrated && (!e.t3.tools.contains("t3_thread_send") ||
             (project_thread(e.ledger, t) is .Some(root) && root.threadId.is_empty())) { continue }
         let .Some(p) = target_of(e.data, t.target) else { continue }
@@ -154,44 +159,81 @@ priv fn candidate(e: Engine, now: u64) -> Option<u64> {
     best
 }
 
-priv fn send_t3(mut e: Engine, t: Card, text: str) -> bool needs { http.Client } {
+priv fn send_t3(mut e: Engine, t: Card, text: str) -> bool needs { http.Client, std.sys.Fs } {
     if e.demo || e.data.connection != "connected" || t.threadId.is_empty() { return false }
     let args = scoped(e.t3, t.machine, "\"threadId\":${quote(t.threadId)},\"message\":${quote(text)},\"mode\":\"auto\"")
-    !call_tool(mut e.t3, "t3_thread_send", args).is_null()
+    let result = call_tool(mut e.t3, "t3_thread_send", args)
+    if result.is_null() { return false }
+    remember_send(e.home, mut e.outgoing, t.machine, t.threadId, str_field(result, "messageId"))
+    true
 }
 
 
 priv fn remote_action(mut e: Engine, t: Card, cmd: std.json.Value) -> http.Response
 needs { http.Client, std.sys.Fs, std.sys.Clock } {
-    if e.demo { return error_reply("Use a local task in demo mode.") }
     let kind = str_field(cmd, "type")
+    if e.demo && kind != "answer" { return error_reply("Use a local task in demo mode.") }
     let key = "${t.id}:${t.version}"
     let text = str_field(cmd, "text").trim()
     if e.sent.contains(key) { return error_reply("An update has already been submitted.") }
-    if t.kind == "thread" && e.data.connection != "connected" { return error_reply("T3 is offline.") }
+    if !e.demo && t.kind == "thread" && e.data.connection != "connected" { return error_reply("T3 is offline.") }
     if kind == "answer" && t.kind == "thread" && !t.questions.is_empty() {
         let answers = field(cmd, "answers")
-        if !answers.is_object() || answers.len() != t.questions.len() { return error_reply("Answer each question.") }
+        if !answers.is_object() { return error_reply("Answer each question.") }
+        let matched: u64 = 0
         let notes: Vec<str> = []
         for q in t.questions {
             let a = field(answers, q.id)
+            if a.is_null() && !q.required { continue }
+            matched += 1
             let values: Vec<str> = []
-            if q.multiple {
+            let custom = q.multiple && q.custom && a.as_str().is_some()
+            if q.multiple && !custom {
+                if !a.is_array() { return error_reply("Check the answer choices.") }
                 for v in list_field(answers, q.id) {
                     let choice = v.as_str() ?? ""
                     if !values.contains(choice) { values.push(choice.clone()) }
                 }
-            } else { values.push(a.as_str() ?? "") }
-            if values.len() < q.minimum { return error_reply("Choose more options.") }
-            for v in values {
-                if v.trim().is_empty() || (!q.custom && !q.options.contains(v)) { return error_reply("Check the answer choices.") }
+            } else {
+                let .Some(value) = a.as_str() else { return error_reply("Check the answer choices.") }
+                if !value.is_empty() { values.push(value.clone()) }
             }
-            let answer = std.text.join(values, ", ")
+            if values.is_empty() && !q.required { continue }
+            if !custom && values.len() < q.minimum { return error_reply("Choose more options.") }
+            if values.is_empty() { return error_reply("Enter an answer.") }
+            for v in values {
+                if v.trim().is_empty() || ((!q.custom || (q.multiple && !custom)) && !q.options.contains(v)) {
+                    return error_reply("Check the answer choices.")
+                }
+            }
+            let labels: Vec<str> = []
+            for value in values {
+                let label = for i in 0..q.options.len() {
+                    if value == q.options[i] { break option_label(q, i) }
+                } else { value.clone() }
+                labels.push(move label)
+            }
+            let answer = std.text.join(labels, " · ")
             notes.push("${q.title} — $answer")
         }
-        let args = scoped(e.t3, t.machine, "\"action\":\"respond\",\"requestId\":${quote(t.requestId)},\"threadId\":${quote(t.threadId)},\"answers\":${answers.encode()}")
-        if call_tool(mut e.t3, "t3_pending_request", args).is_null() { return error_reply("Check the question in T3.") }
+        if matched != answers.len() { return error_reply("Check the question IDs.") }
         text = std.text.join(notes, "\n")
+        if e.demo {
+            for row in mut e.data.cards {
+                if row.id != t.id { continue }
+                row.questions.clear()
+                row.requestId = ""
+                row.detail = text.clone()
+                row.log.push(Note { label: "You", text: text.clone(), project: t.project.clone(), id: key.clone() })
+                row.lane = "Running"
+                row.reason = ""
+                row.reply = true
+                row.version = "${clock_ms()}"
+            }
+        } else {
+            let args = scoped(e.t3, t.machine, "\"action\":\"respond\",\"requestId\":${quote(t.requestId)},\"threadId\":${quote(t.threadId)},\"answers\":${answers.encode()}")
+            if call_tool(mut e.t3, "t3_pending_request", args).is_null() { return error_reply("Check the question in T3.") }
+        }
     } else if kind == "reply" && t.reply && !text.is_empty() {
         if t.kind == "external" {
             let s = Session { login: Login { endpoint: "${e.board_url}/mcp" } }
@@ -214,7 +256,7 @@ needs { http.Client, std.sys.Fs, std.sys.Clock } {
     } else { return error_reply("Resolve this item in T3.") }
     e.sent.push(key.clone())
     e.next = 0
-    if bool_field(cmd, "decision") {
+    if bool_field(cmd, "decision") && !text.is_empty() {
         let b = e.ledger.clone()
         b.decisions.push(Note { id: "${clock_ms()}-${b.decisions.len()}", project: t.project.clone(), label: t.group.clone(), text: text.clone() })
         return commit_board(mut e, move b)

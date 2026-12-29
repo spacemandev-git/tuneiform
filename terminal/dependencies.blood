@@ -1,0 +1,197 @@
+namespace tuneiform
+
+// Edges reference durable board IDs. An absent or dropped prerequisite never
+// counts as complete. The operator can replace it or remove the edge.
+priv fn prerequisite(board: Ledger, t: Card) -> Option<Card> {
+    for id in t.dependsOn {
+        let found = for other in board.tasks {
+            if other.id != id { continue }
+            if other.status != "done" { return .Some(other.clone()) }
+            break true
+        } else { false }
+        if !found { return .Some(work_item(id, "", 0, "", "Missing prerequisite")) }
+    }
+    .None
+}
+
+priv fn valid_dependencies(board: Ledger, id: str, selected: Vec<str>) -> bool {
+    if selected.len() > 64 { return false }
+    let visited: Set<str> = Set.new()
+    let todo = selected.clone()
+    for item in selected { if !visited.insert(item.clone()) { return false } }
+    while !todo.is_empty() {
+        let .Ok(next) = try todo.pop() else { return false }
+        if next == id { return false }
+        let found = for t in board.tasks {
+            if t.id != next { continue }
+            for edge in t.dependsOn { if visited.insert(edge.clone()) { todo.push(edge.clone()) } }
+            break true
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn dependency_ids(cmd: std.json.Value) -> Option<Vec<str>> {
+    let raw = field(cmd, "dependsOn")
+    if raw.is_null() { return .Some([]) }
+    if !raw.is_array() { return .None }
+    let ids: Vec<str> = []
+    for item in list_field(cmd, "dependsOn") {
+        let .Some(id) = item.as_str() else { return .None }
+        ids.push(id.clone())
+    }
+    .Some(move ids)
+}
+
+priv fn can_depend(t: Card) -> bool {
+    t.kind == "local" && !t.reserved && t.status == "open" && t.threadId.is_empty() && t.linked.is_empty()
+}
+
+priv fn explain_wait(mut t: Card, e: Engine, now: u64) {
+    if needs_decision(t) { t.waitReason = "Needs a decision"; return }
+    if t.reserved { t.waitReason = "Starting in T3"; return }
+    if t.status == "queued" {
+        t.waitReason = "Queued in T3"
+        t.waitTarget = t.linked.clone()
+        return
+    }
+    if t.pendingChildren || t.activeChildren > 0 {
+        if t.status == "waiting" || t.status == "completed" { t.waitReason = "Waiting on agents" }
+        return
+    }
+    if t.lane == "Waiting" {
+        t.waitReason = if t.reason == "Failed" { "Run failed" } else if !t.detail.is_empty() { excerpt(t.detail) } else { "Blocked" }
+        return
+    }
+    if !can_depend(t) { return }
+    if prerequisite(e.ledger, t) is .Some(blocker) {
+        t.waitReason = if blocker.status == "dropped" { "Dropped · ${blocker.title}" }
+            else if blocker.lane == "Waiting" { "Blocked by ${blocker.title}" } else { "Waiting for ${blocker.title}" }
+        t.waitTarget = blocker.id.clone()
+        t.lane = "Waiting"
+        t.dispatch = false
+        return
+    }
+    if t.target.is_empty() { t.waitReason = "Awaiting pickup"; return }
+    if e.data.connection != "connected" { t.waitReason = "T3 unavailable"; return }
+    if !e.ledger.enabled { t.waitReason = "Dispatch paused"; t.waitTarget = "workspace"; return }
+    if t.orchestrated && project_thread(e.ledger, t) is .Some(root) && root.threadId.is_empty() {
+        t.waitReason = "Waiting for orchestrator"
+        t.waitTarget = root.id.clone()
+        return
+    }
+    if t.orchestrated && !e.t3.tools.contains("t3_thread_send") { t.waitReason = "T3 messaging unavailable"; return }
+    let .Some(p) = target_of(e.data, t.target) else {
+        t.waitReason = "Project unavailable"
+        for h in e.data.hosts {
+            if !t.target.starts_with("t3:${h.id}:") { continue }
+            if h.status != "live" || h.readonly {
+                t.waitReason = if h.readonly { "Host is read-only" } else { "Host unavailable" }
+                t.waitTarget = "host:${h.id}"
+            }
+        }
+        return
+    }
+    t.waitTarget = "host:${p.machine}"
+    t.waitReason = "Host unavailable"
+    for host in e.data.hosts {
+        if host.id != p.machine { continue }
+        if host.readonly { t.waitReason = "Host is read-only" }
+        else if host.status != "live" || now < host.at || now - host.at > 30000 { t.waitReason = "Host unavailable" }
+        else if host.pressure == "severe" { t.waitReason = "Memory pressure" }
+        else if host.slots == 0 { t.waitReason = "Waiting for capacity" }
+        else { t.waitReason = "Ready to dispatch" }
+        return
+    }
+}
+
+priv fn open_blocker(mut v: View, s: Snapshot, id: str) {
+    if !nav_ready(v) { return }
+    let .Some(t) = card_by_id(s, id) else { return }
+    let dest = t.waitTarget
+    if dest.starts_with("host:") { nav_host(mut v, s, dest[5..dest.len()].clone()); return }
+    if dest == "workspace" { v.reader = Reader {}; v.serial += 1; turn(mut v, .Workspace); return }
+    if t.waitReason == "Waiting on agents" { open_family(mut v, s, id); return }
+    if !dest.is_empty() && card_by_id(s, dest) is .Some(source) { open_card(mut v, source); return }
+    if v.reader.id != id { open_card(mut v, t) }
+    if !t.questions.is_empty() { start_reply(mut v, s) }
+}
+
+@derive(std.Json)
+priv struct Dependencies { type: str = "dependencies", id: str, version: str, dependsOn: Vec<str> }
+
+priv struct DependencyPicker {
+    open: bool = false, id: str = "", version: str = "", title: str = "",
+    options: Vec<Card> = [], selected: Vec<str> = [], original: Vec<str> = [], cursor: u64 = 0
+}
+
+priv fn pick_dependencies(mut v: View, s: Snapshot, id: str) {
+    let picker = DependencyPicker { open: true, id: id.clone(), title: v.title.clone() }
+    if !id.is_empty() {
+        let .Some(t) = card_by_id(s, id) else { return }
+        if !can_depend(t) { v.message = "Choose an unstarted local task."; return }
+        picker.title = t.title.clone()
+        picker.version = t.version.clone()
+        picker.selected = t.dependsOn.clone()
+    } else {
+        picker.selected = v.prerequisites.selected.clone()
+        picker.original = picker.selected.clone()
+    }
+    for c in s.cards {
+        if c.kind == "local" && c.id != id && (c.status != "done" && c.status != "dropped" || picker.selected.contains(c.id)) {
+            picker.options.push(c.clone())
+        }
+    }
+    v.prerequisites = move picker
+}
+
+priv fn toggle_dependency(mut v: View, id: str) {
+    if !v.prerequisites.open { return }
+    if v.prerequisites.selected.contains(id) { v.prerequisites.selected = v.prerequisites.selected.filter { x => x != id } }
+    else { v.prerequisites.selected.push(id.clone()) }
+}
+
+priv fn dependency_key(mut v: View, s: Snapshot, code: u32) {
+    let n = v.prerequisites.options.len()
+    if code == terminal.KEY_ESCAPE {
+        v.prerequisites = DependencyPicker { selected: v.prerequisites.original.clone() }
+        return
+    }
+    if code == terminal.KEY_ENTER {
+        let p = v.prerequisites
+        if !p.id.is_empty() {
+            v.request = std.json.encode(Dependencies { id: p.id.clone(), version: p.version.clone(), dependsOn: p.selected.clone() })
+            v.message = "Updating prerequisites…"
+            v.prerequisites = DependencyPicker {}
+        } else { v.prerequisites = DependencyPicker { selected: p.selected.clone() } }
+        return
+    }
+    if n == 0 { return }
+    if code == terminal.KEY_UP || code == 'k' { if v.prerequisites.cursor > 0 { v.prerequisites.cursor -= 1 } }
+    else if code == terminal.KEY_DOWN || code == 'j' { v.prerequisites.cursor = std.num.min(n - 1, v.prerequisites.cursor + 1) }
+    else if code == ' ' {
+        let id = v.prerequisites.options[v.prerequisites.cursor].id.clone()
+        if card_by_id(s, id).is_some() { toggle_dependency(mut v, id) }
+    }
+}
+
+priv fn draw_dependencies(mut g: terminal.Grid, s: Snapshot, v: View, mut hits: Vec<Hit>) {
+    let p = v.prerequisites
+    label(mut g, 2, 1, g.cols - 4, "Prerequisites   /   ${p.title}", mint(), true)
+    wrap(mut g, 3, 5, if p.options.is_empty() { "Create another local task to choose a prerequisite." }
+        else { "Work starts when all selected tasks are Done. Dropped tasks stay blocked." })
+    let first = offset(p.cursor, p.options.len(), g.rows - 8)
+    for i in first..std.num.min(first + g.rows - 8, p.options.len()) {
+        let t = p.options[i]
+        let y = 5 + i - first
+        if p.cursor == i { shade(mut g, 1, y, g.cols - 2, 1, focus()) }
+        let mark = if p.selected.contains(t.id) { "[✓]" } else { "[ ]" }
+        label(mut g, 2, y, g.cols - 4, "$mark ${t.group} · ${t.title}", if p.cursor == i { mint() } else { ink() })
+        hits.push(Hit { x: 1, y, w: g.cols - 2, code: ' ', index: i })
+    }
+    let x: u64 = 1
+    action(mut g, mut hits, mut x, g.rows - 2, terminal.KEY_ESCAPE, "Esc Cancel")
+    action(mut g, mut hits, mut x, g.rows - 2, terminal.KEY_ENTER, "Enter Apply", true)
+    if !s.cards.is_empty() { label(mut g, x, g.rows - 2, g.cols - x, "Space select", muted()) }
+}

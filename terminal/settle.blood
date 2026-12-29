@@ -1,0 +1,90 @@
+namespace tuneiform
+
+priv fn can_finish(t: Card) -> bool {
+    if t.inbox.is_empty() || t.reserved || t.settled || t.pendingChildren || t.activeChildren > 0 { return false }
+    if t.kind == "local" { return t.lane != "Running" }
+    t.kind == "thread" && t.canSettle && !t.threadId.is_empty() && t.questions.is_empty() &&
+        (t.reason == "Done" || t.reason == "Failed" || t.reason == "Review")
+}
+
+priv fn finish_inbox(mut v: View, t: Card) {
+    if !can_finish(t) || !v.request.is_empty() || v.editing != .None || sending(v.reader) { return }
+    v.reader.completion = ""
+    v.reader.receipt = ""
+    v.request = std.json.encode(Mark { type: "settle", id: t.id.clone(), version: t.version.clone(), action: "settle" })
+    v.message = "Moving to Done…"
+}
+
+priv enum Settlement {
+    Reply { response: http.Response },
+    Remote { session: Session, generation: u64, args: str }
+}
+
+priv fn prepare_settle(mut e: Engine, id: str, version: str, now: u64) -> Settlement needs { std.sys.Fs } {
+    let data = snapshot(e, now)
+    let .Some(t) = card_by_id(data, id) else { return .Reply { response: error_reply("Card no longer on the board.") } }
+    if !can_finish(t) || t.version != version {
+        return .Reply { response: error_reply("This item changed or cannot be settled. Check the thread.") }
+    }
+    if t.kind == "local" {
+        let b = e.ledger.clone()
+        for task in mut b.tasks {
+            if task.id != t.id { continue }
+            record(mut task, "done", "Moved to Done from the inbox.", "operator", now)
+            break
+        }
+        // Closing a handoff should not resurrect it as a second notification
+        // or settle a shared orchestrator used by another task.
+        if !t.linked.is_empty() && card_by_id(data, t.linked) is .Some(source) && source.status == "completed" &&
+            source.lane == "Done" && (!t.orchestrated || (!t.runId.is_empty() && t.runId == source.runId)) {
+            b.marks = b.marks.filter { mark => mark.id != source.id }
+            b.marks.push(InboxMark { id: source.id.clone(), version: source.version.clone(), state: "Handled", until: 0 })
+        }
+        return .Reply { response: commit_board(mut e, move b) }
+    }
+    if e.demo {
+        apply_settlement(mut e, id, version)
+        return .Reply { response: json_reply(200, "{\"ok\":true}") }
+    }
+    if e.data.connection != "connected" || !e.t3.tools.contains("t3_thread_organize") {
+        return .Reply { response: error_reply("T3 is unavailable for settlement.") }
+    }
+    let args = scoped(e.t3, t.machine, "\"threadId\":${quote(t.threadId)},\"action\":\"settle\"")
+    let session = e.t3.clone()
+    // Reserve this single RPC's sequence before releasing the mutex.
+    e.t3.serial += 1
+    .Remote { session, generation: e.generation, args }
+}
+
+priv fn apply_settlement(mut e: Engine, id: str, version: str) {
+    for card in mut e.data.cards {
+        if card.id != id || card.version != version { continue }
+        card.settled = true
+        card.lane = "Done"
+        card.reason = ""
+    }
+}
+
+// Never hold the board mutex during a remote write. On return, only update
+// the selected run, and invalidate any fleet scan that predates this change.
+priv fn settle(store: std.sync.Mutex<Engine>, cmd: std.json.Value) -> http.Response needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let id = str_field(cmd, "id")
+    let version = str_field(cmd, "version")
+    let work = store.with { mut e => prepare_settle(mut e, id, version, clock_ms()) }
+    match move work {
+        .Reply { response } => response,
+        .Remote { session, generation, args } => {
+            let result = call_tool(mut session, "t3_thread_organize", args)
+            store.with { mut e =>
+                if generation != e.generation { return error_reply("T3 connection changed. Check the source.") }
+                e.t3.serial = std.num.max(e.t3.serial, session.serial)
+                e.next = 0
+                if field(result, "sequence").as_u64().is_none() {
+                    return error_reply("T3 did not confirm settlement. Check the source.")
+                }
+                apply_settlement(mut e, id, version)
+                json_reply(200, "{\"ok\":true}")
+            }
+        }
+    }
+}

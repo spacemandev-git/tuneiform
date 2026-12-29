@@ -1,0 +1,131 @@
+namespace tuneiform
+
+test "bulk acknowledgement is all or nothing and scoped to each completed run" {
+    provide { std.sys.MemFs } {
+        let e = Engine { demo: true, port: 1 }
+        for id in ["a", "b", "later"] {
+            let t = test_card(id, "Done", if id == "later" { "other" } else { "one" })
+            t.status = "completed"
+            e.data.cards.push(move t)
+        }
+        let q = test_card("q", "Waiting", "one")
+        q.reason = "Question"
+        e.data.cards.push(q)
+        let fail = test_card("failed", "Waiting", "one")
+        fail.status = "failed"
+        fail.reason = "Failed"
+        e.data.cards.push(fail)
+        let v = View { page: .Inbox, project: "one" }
+        let s = snapshot(e, 1000)
+        choose_triage(mut v, "Needs you")
+        assert visible(s, v) == [3]
+        choose_triage(mut v, "Failed")
+        assert visible(s, v) == [4]
+        choose_triage(mut v, "All")
+        prepare_batch(mut v, s, visible(s, v))
+        assert v.batch.len() == 2
+        batch_key(mut v, terminal.KEY_ESCAPE)
+        assert v.request.is_empty() && v.batch.is_empty()
+        choose_triage(mut v, "Done")
+        let selected = visible(s, v)
+        assert selected == [0, 1]
+        prepare_batch(mut v, s, selected)
+        batch_key(mut v, terminal.KEY_ENTER)
+        let cmd = std.json.Value.parse(v.request) ?? .Null
+        e.data.cards[1].version = "2"
+        assert acknowledge(mut e, cmd, 1000).status == 409
+        assert e.ledger.marks.is_empty()
+        e.data.cards[1].version = "1"
+        e.data.cards[1].activeChildren = 1
+        assert acknowledge(mut e, cmd, 1000).status == 409
+        assert e.ledger.marks.is_empty()
+        e.data.cards[1].activeChildren = 0
+        assert acknowledge(mut e, cmd, 1000).status == 200
+        let updated = snapshot(e, 1001)
+        assert e.ledger.marks.len() == 2 && visible(updated, v).is_empty()
+        assert !updated.cards[0].settled && updated.cards[0].inbox == "Handled"
+        assert updated.cards[2].inbox == "Open" && updated.cards[3].inbox == "Open" && updated.cards[4].inbox == "Open"
+        v.reader.id = "a"
+        assert visible(updated, v) == [0]
+        v.reader.id = ""
+        e.data.cards[1].version = "2"
+        assert visible(snapshot(e, 1002), v) == [1]
+    }
+}
+
+test "prerequisites reject duplicate, missing and cyclic task references and preserve a draft on cancel" {
+    let board = Ledger {}
+    for name in ["A", "B", "C", "D"] { board.tasks.push(work_item(name, "P", 1, "p", name)) }
+    board.tasks[1].dependsOn = ["A"]
+    board.tasks[2].dependsOn = ["B"]
+    assert valid_dependencies(board, "D", ["C", "A"])
+    assert !valid_dependencies(board, "A", ["C"])
+    assert !valid_dependencies(board, "B", ["B"])
+    assert !valid_dependencies(board, "B", ["missing"])
+    assert !valid_dependencies(board, "B", ["A", "A"])
+    let s = Snapshot { cards: board.tasks.clone() }
+    let v = View { editing: .Brief, title: "Next", draft: "Start here" }
+    pick_dependencies(mut v, s, "")
+    toggle_dependency(mut v, "A")
+    dependency_key(mut v, s, terminal.KEY_ENTER)
+    pick_dependencies(mut v, s, "")
+    toggle_dependency(mut v, "B")
+    dependency_key(mut v, s, terminal.KEY_ESCAPE)
+    assert v.prerequisites.selected == ["A"] && v.draft == "Start here"
+    assert !v.prerequisites.open && v.prerequisites.options.is_empty()
+}
+
+test "dispatch and wait links honor local dependencies, host freshness and pause" {
+    let e = Engine { demo: false, port: 1 }
+    e.data.connection = "connected"
+    e.data.slots = 2
+    e.data.hosts.push(Node { id: "west", name: "West", status: "live", model: "", error: "",
+        cpu: 5, cores: 4, memory: 8, ram: 16, free: 34, history: [], slots: 2, at: 5000 })
+    e.data.projects.push(Project { name: "t3:west:p", title: "P", machine: "west", target: true })
+    let job = work_item("job", "P", 1000, "t3:west:p", "Build")
+    job.target = "t3:west:p"
+    job.dependsOn = ["a"]
+    e.ledger.tasks.push(job)
+    assert candidate(e, 6000).is_none()
+    assert snapshot(e, 6000).cards[0].waitReason.contains("Missing prerequisite")
+    e.ledger.tasks.push(work_item("a", "P", 1000, "t3:west:p", "Migrate"))
+    let blocked = snapshot(e, 6000)
+    assert blocked.queued == 0 && !blocked.cards[0].dispatch && blocked.cards[0].lane == "Waiting"
+    assert blocked.cards[0].waitTarget == "a" && blocked.cards[0].waitReason == "Waiting for Migrate"
+    let v = View {}
+    open_blocker(mut v, blocked, "job")
+    assert v.reader.id == "a"
+    record(mut e.ledger.tasks[1], "dropped", "Skip", "operator", 6000)
+    assert candidate(e, 6001).is_none() && snapshot(e, 6001).cards[0].waitReason.contains("Dropped")
+    record(mut e.ledger.tasks[1], "done", "Verified", "operator", 6002)
+    let ready = snapshot(e, 6003)
+    assert ready.queued == 1 && ready.cards[0].dispatch && ready.cards[0].lane == "Queued"
+    assert candidate(e, 6003) == .Some(0)
+    assert snapshot(e, 35001).cards[0].waitReason == "Host unavailable"
+    e.data.hosts[0].slots = 0
+    assert snapshot(e, 6003).cards[0].waitReason == "Waiting for capacity"
+    e.ledger.enabled = false
+    assert snapshot(e, 6003).cards[0].waitTarget == "workspace" && candidate(e, 6003).is_none()
+}
+
+test "a matching direct run alone can advance a dispatched card when T3 supplies run IDs" {
+    provide { std.sys.MemFs } {
+        let e = Engine { demo: true, port: 1 }
+        let job = work_item("job", "P", 1, "p", "Build")
+        job.linked = "source"
+        job.runId = "current"
+        job.attempt = 2
+        record(mut job, "doing", "Running", "T3", 2)
+        assert instruction(e.ledger, job).contains("attempt 2")
+        e.ledger.tasks.push(job)
+        let source = test_card("source", "Done", "p")
+        source.status = "completed"
+        source.runId = "old"
+        e.data.cards.push(source)
+        reconcile(mut e, 3)
+        assert e.ledger.tasks[0].lane == "Running"
+        e.data.cards[0].runId = "current"
+        reconcile(mut e, 4)
+        assert e.ledger.tasks[0].lane == "Review"
+    }
+}

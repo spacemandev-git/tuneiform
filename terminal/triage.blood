@@ -1,0 +1,97 @@
+namespace tuneiform
+
+@derive(std.Json)
+priv struct InboxReceipt { id: str, version: str }
+
+@derive(std.Json)
+priv struct BulkMark { type: str = "acknowledge", items: Vec<InboxReceipt> }
+
+priv fn triage_names() -> Vec<str> { ["All", "Needs you", "Failed", "Done"] }
+
+priv fn in_triage(t: Card, filter: str) -> bool {
+    if filter == "All" { return true }
+    if filter == "Done" { return t.reason == "Done" }
+    if filter == "Failed" { return !needs_decision(t) && (t.reason == "Failed" || t.status == "failed" || t.reason == "Interrupted") }
+    needs_decision(t) || t.reason == "Blocked" || t.reason == "Review"
+}
+
+priv fn choose_triage(mut v: View, filter: str) {
+    if !triage_names().contains(filter) || v.editing != .None || !v.reader.id.is_empty() { return }
+    v.triage = filter.clone()
+    v.cursor = 0
+}
+
+priv fn cycle_triage(mut v: View) {
+    let names = triage_names()
+    for i in 0..names.len() {
+        if names[i] == v.triage { choose_triage(mut v, names[(i + 1) % names.len()]); return }
+    }
+}
+
+priv fn acknowledgeable(c: Card) -> bool {
+    c.kind == "thread" && c.inbox == "Open" && c.reason == "Done" && c.lane == "Done" &&
+        c.status == "completed" && !c.settled && !c.pendingChildren && c.activeChildren == 0 && !needs_decision(c)
+}
+
+priv fn prepare_batch(mut v: View, s: Snapshot, rows: Vec<u64>) {
+    if v.page != .Inbox || v.box != "Open" || !v.request.is_empty() { return }
+    v.batch.clear()
+    for i in rows {
+        let t = s.cards[i]
+        if acknowledgeable(t) {
+            v.batch.push(InboxReceipt { id: t.id.clone(), version: t.version.clone() })
+            if v.batch.len() == 100 { break }
+        }
+    }
+    if v.batch.is_empty() { v.message = "No open completions in this view." }
+}
+
+priv fn batch_key(mut v: View, code: u32) {
+    if code == terminal.KEY_ESCAPE { v.batch.clear() }
+    if code != terminal.KEY_ENTER || v.batch.is_empty() || !v.request.is_empty() { return }
+    v.request = std.json.encode(BulkMark { items: std.mem.take(mut v.batch) })
+    v.message = "Acknowledging completed runs…"
+}
+
+// Validate every ID and run in one snapshot, then make one local write. A stale
+// selection must never acknowledge an intervening run, or settle any T3 thread.
+priv fn acknowledge(mut e: Engine, cmd: std.json.Value, now: u64) -> http.Response needs { std.sys.Fs } {
+    let .Ok(batch) = try std.json.decode<BulkMark>(cmd.encode()) else { return error_reply("Invalid receipt list.") }
+    if batch.items.is_empty() || batch.items.len() > 100 { return error_reply("Select 1 to 100 completions.") }
+    let data = snapshot(e, now)
+    let ids: Set<str> = Set.new()
+    for receipt in batch.items {
+        let card = card_by_id(data, receipt.id)
+        if !(card is .Some(t) && t.version == receipt.version && acknowledgeable(t)) || !ids.insert(receipt.id.clone()) {
+            return error_reply("Inbox changed. Check the completions again.")
+        }
+    }
+    let board = e.ledger.clone()
+    board.marks = board.marks.filter { mark => !ids.contains(mark.id) }
+    for item in batch.items {
+        board.marks.push(InboxMark { id: item.id.clone(), version: item.version.clone(), state: "Handled", until: 0 })
+    }
+    commit_board(mut e, move board)
+}
+
+priv fn draw_batch(mut g: terminal.Grid, v: View, mut hits: Vec<Hit>) {
+    label(mut g, 2, 1, g.cols - 4, "Acknowledge ${v.batch.len()} completed runs?", mint(), true)
+    wrap(mut g, 3, g.rows - 3, "Move these completions to Handled in Tuneiform. Threads stay open in T3. Questions and failures are unchanged.")
+    let x: u64 = 1
+    action(mut g, mut hits, mut x, g.rows - 2, terminal.KEY_ESCAPE, "Esc Cancel")
+    action(mut g, mut hits, mut x, g.rows - 2, terminal.KEY_ENTER, "Enter Confirm", true)
+}
+
+priv fn triage_bar(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, y: u64, mut hits: Vec<Hit>) {
+    let x: u64 = 1
+    let names = triage_names()
+    if g.cols < 62 { action(mut g, mut hits, mut x, y, 'T', "T ${v.triage} ›", true) }
+    else {
+        for i in 0..names.len() {
+            action(mut g, mut hits, mut x, y, '1' + i.to_u32(), "${i + 1} ${names[i]}", names[i] == v.triage)
+        }
+    }
+    let count: u64 = 0
+    for i in rows { if acknowledgeable(s.cards[i]) { count += 1 } }
+    if count > 0 { action(mut g, mut hits, mut x, y, 'A', "A Handle ${std.num.min(count, 100)}") }
+}

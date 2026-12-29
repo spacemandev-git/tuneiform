@@ -5,19 +5,23 @@ namespace tuneiform
 @derive(std.Json)
 priv struct Message {
     author: str, text: str, time: str = "", itemId: str = "", nextTextOffset: Option<u64> = .None,
-    media: Vec<Media> = [], literal: bool = false
+    media: Vec<Media> = [], literal: bool = false,
+    @std.Json(omit_empty) localTime: str = "",
+    @std.Json(omit_empty) senderThreadId: str = "", @std.Json(omit_empty) senderTitle: str = "",
+    @std.Json(omit_empty) messageId: str = "", @std.Json(omit_empty) sourceThreadId: str = ""
 }
 
 @derive(std.Json)
 priv struct Transcript {
-    items: Vec<Message> = [], earlierPosition: Option<u64> = .None,
-    ticket: str = "", error: str = "", delivery: str = ""
+    activeRunId: str = "",
+    items: Vec<Message> = [], earlierPosition: Option<u64> = .None, secretPending: bool = false,
+    ticket: str = "", error: str = "", delivery: str = "", @std.Json(omit_empty) messageId: str = ""
 }
 
 priv struct ConversationJob {
     generation: u64, ticket: str, id: str, expires: u64, tool: str, args: str,
     started: bool = false, result: Option<Transcript> = .None, upload: Option<Upload> = .None,
-    checkRequests: bool = false
+    checkRequests: bool = false, machine: str, threadId: str, activity: str = ""
 }
 
 priv fn board_history(t: Card) -> Transcript {
@@ -46,15 +50,19 @@ priv fn newest_items(raw: std.json.Value) -> Vec<std.json.Value> {
 priv fn thread_history(raw: std.json.Value) -> Transcript {
     if !field(raw, "items").is_array() { return Transcript { error: "Could not load history from T3. Try Refresh." } }
     // hasMore describes the forward cursor. The latest page can still have older messages.
-    let page = Transcript { earlierPosition: field(raw, "earlierPosition").as_u64() }
+    let page = Transcript { activeRunId: str_field(field(raw, "thread"), "activeRunId"),
+        earlierPosition: field(raw, "earlierPosition").as_u64(),
+        secretPending: pending_secret(raw, str_field(field(raw, "thread"), "activeRunId")) }
     for item in newest_items(raw) {
         let kind = str_field(item, "type")
-        let by = str_field(item, "createdBy")
-        let author = if kind.contains("assistant") { "Agent" }
-            else if kind.contains("user") { "You" }
-            else if by == "user" { "You" }
-            else if by == "agent" && kind.contains("message") { "Agent" }
-            else if kind.is_empty() { "T3" } else { kind.clone() }
+        if kind == "secret_request" {
+            page.items.push(Message { author: kind, text: "Private request in T3.", time: str_field(item, "updatedAt") })
+            continue
+        }
+        let sender = str_field(item, "senderThreadId")
+        let author = message_author(item, kind, sender)
+        let title = if kind == "subagent" { str_field(item, "title") }
+            else if author == "Subagent" && sender.is_empty() { completion_title(item) } else { "" }
         let text = str_field(item, "text")
         if text.is_empty() { text = str_field(item, "title") }
         let literal = kind.contains("command") || kind.contains("tool") || kind.contains("diff")
@@ -70,7 +78,9 @@ priv fn thread_history(raw: std.json.Value) -> Transcript {
         if bool_field(item, "textTruncated") && offset.is_none() { text.push("\n[Text cut short by T3]") }
         page.items.push(Message {
             author, media: item_media(item, text), text, literal, time: str_field(item, "updatedAt"),
-            itemId: str_field(item, "itemId"), nextTextOffset: offset
+            itemId: str_field(item, "itemId"), nextTextOffset: offset,
+            senderThreadId: sender, senderTitle: title, messageId: str_field(item, "messageId"),
+            sourceThreadId: str_field(item, "sourceThreadId")
         })
     }
     page
@@ -129,7 +139,8 @@ priv fn conversation(mut e: Engine, cmd: std.json.Value, now: u64) -> http.Respo
         fields.push(",\"message\":${quote(text)},\"mode\":\"auto\",\"clientRequestId\":${quote(key)}")
     } else {
         let mode = if view == "activity" { "activity" } else { "messages" }
-        fields.push(",\"view\":${quote(mode)},\"limit\":20,\"maxCharsPerItem\":20000")
+        let limit: u64 = if bool_field(cmd, "forReport") { 100 } else { 20 }
+        fields.push(",\"view\":${quote(mode)},\"limit\":$limit,\"maxCharsPerItem\":20000")
         let item = str_field(cmd, "itemId")
         if !item.is_empty() {
             let offset = uint_field(cmd, "textOffset")
@@ -144,12 +155,19 @@ priv fn conversation(mut e: Engine, cmd: std.json.Value, now: u64) -> http.Respo
         if e.conversations.len() >= 12 { return error_reply("Too many pending requests. Try again shortly.") }
     }
     let checkRequests = !sending && t.kind == "thread" && (t.reason == "Question" || t.reason == "T3 request")
+    // T3 exposes private requests in activity. Inspect only a selected
+    // thread's live turn, never a fleet scan, earlier page or continuation.
+    let activity = if !sending && view != "activity" && field(cmd, "beforePosition").is_null() &&
+        str_field(cmd, "itemId").is_empty() {
+        scoped(e.t3, t.machine, "\"threadId\":${quote(t.threadId)},\"view\":\"activity\",\"limit\":100,\"maxCharsPerItem\":128")
+    } else { "" }
     e.conversations.push(ConversationJob { generation: e.generation, ticket: key.clone(), id, checkRequests,
+        machine: t.machine.clone(), threadId: t.threadId.clone(), activity,
         expires: now + 90000, tool, args: scoped(e.t3, t.machine, fields) })
     json_reply(200, "{\"ticket\":${quote(key)}}")
 }
 
-priv struct ConversationCall { session: Session, ticket: str, tool: str, args: str, upload: Option<Upload> }
+priv struct ConversationCall { session: Session, ticket: str, tool: str, args: str, activity: str, upload: Option<Upload> }
 
 priv fn next_call(mut e: Engine, now: u64) -> Option<ConversationCall> {
     let stale = for j in e.conversations { if j.expires <= now || j.generation != e.generation { break true } } else { false }
@@ -163,12 +181,12 @@ priv fn next_call(mut e: Engine, now: u64) -> Option<ConversationCall> {
         let session = e.t3.clone()
         session.lane = 2
         return .Some(ConversationCall { session, ticket: job.ticket.clone(), tool: job.tool.clone(), args: job.args.clone(),
-            upload: std.mem.take(mut job.upload) })
+            activity: job.activity.clone(), upload: std.mem.take(mut job.upload) })
     }
     .None
 }
 
-priv fn conversations(store: std.sync.Mutex<Engine>) needs { std.tasks.Tasks, http.Client, std.sys.Clock } {
+priv fn conversations(store: std.sync.Mutex<Engine>) needs { std.tasks.Tasks, http.Client, std.sys.Clock, std.sys.Fs } {
     if store.with({ mut e => e.demo }) { return }
     while !std.tasks.scope_cancelled() {
         let next = store.with { mut e => next_call(mut e, clock_ms()) }
@@ -181,14 +199,25 @@ priv fn conversations(store: std.sync.Mutex<Engine>) needs { std.tasks.Tasks, ht
                 let raw = call_tool(mut call.session, call.tool, call.args)
                 if !sending {
                     clear = field(field(raw, "thread"), "pendingRequestCount").as_u64() == .Some(0)
-                    thread_history(raw)
+                    let page = thread_history(raw)
+                    let run = str_field(field(raw, "thread"), "activeRunId")
+                    if !run.is_empty() && !call.activity.is_empty() && !page.secretPending {
+                        let activity = call_tool(mut call.session, "t3_thread_read", call.activity)
+                        page.secretPending = pending_secret(activity, run)
+                    }
+                    page
                 } else if raw.is_null() { Transcript { error: "Delivery unconfirmed. Check T3 before retrying." } }
-                else { Transcript { delivery: field(raw, "delivery").as_str() ?? "sent" } }
+                else { Transcript { delivery: field(raw, "delivery").as_str() ?? "sent", messageId: str_field(raw, "messageId") } }
             }
             store.with { mut e =>
                 for job in mut e.conversations {
                     if job.generation != e.generation || job.ticket != call.ticket { continue }
                     e.t3.serial = std.num.max(e.t3.serial, call.session.serial)
+                    if sending {
+                        remember_send(e.home, mut e.outgoing, job.machine, job.threadId, result.messageId)
+                    } else {
+                        identify_senders(mut result, e.data, job.machine, job.threadId, e.outgoing)
+                    }
                     // Recheck a cleared question without discarding a newer
                     // request or restarting a slow scan on every reader poll.
                     if sending || (clear && job.checkRequests && !e.data.refreshing) { e.next = 0 }

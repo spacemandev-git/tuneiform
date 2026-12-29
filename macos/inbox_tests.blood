@@ -1,0 +1,37 @@
+namespace tuneiform
+
+test "native inbox checkmark targets the visible card without opening it and works after handling" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { compact: true, data: sample_board(), view: View { page: .Inbox } }
+        s.data.cards[1].lane = "Review"
+        s.data.cards[1].reason = "Done"
+        s.data.cards[1].inbox = "Open"
+        s.data.cards[1].canSettle = true
+        s.data.cards[1].threadId = "test-thread"
+        s.data.cards[1].version = "v2"
+        let items = ui.key("root").child("body").child("content").child("items")
+        assert r.next(mut s, window, paint, apply_event)
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        assert slot.session.scene.rect_of(items.child("C").child("done")).is_none()
+        r.restore_slot(0, move slot)
+        click_control(mut r, mut s, items.child("B").child("done"))
+        let expected = std.json.encode(Mark { type: "settle", id: "B", version: "v2", action: "settle" })
+        assert s.view.request == expected && s.view.reader.id.is_empty() && s.view.cursor == 0
+        s.view.request = ""
+        let cmds = ui.Cmds.new<Event>()
+        apply_event(mut s, .FinishInbox { id: "B", version: "v1" }, mut cmds)
+        assert s.view.request.is_empty()
+        r.invalidate_all()
+        assert r.next(mut s, window, paint, apply_event)
+        click_control(mut r, mut s, items.child("B").child("open"))
+        assert s.view.reader.id == "B" && s.view.request.is_empty()
+        s.data.cards[1].inbox = "Handled"
+        r.invalidate_all()
+        assert r.next(mut s, window, paint, apply_event)
+        click_control(mut r, mut s, ui.key("root").child("heading").child("done"))
+        assert s.view.request == expected && s.view.reader.id == "B"
+    }
+}

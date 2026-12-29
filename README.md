@@ -4,9 +4,9 @@ A terminal and native macOS control board for [T3 Code](https://github.com/pingd
 
 [Install](#install) · [Connect T3](#connect-t3-code) · [Subagents](#run-a-swarm) · [Threads](#work-inside-a-card) · [Mac app](#native-macos-window) · [Controls](#keyboard-controls) · [Contributing](#contributing)
 
-![Terminal board with the Atlas orchestrator selected, one of two subagents active, and six stages with Done collapsed](docs/terminal.png)
+![Live board with agents and queued work on the left, running tasks in the center, and completions and fleet charts on the right](docs/mac-live.png)
 
-All screenshots use the isolated demo. Run `./tuneiform --demo` to explore the same projects without a T3 account.
+[Watch the five-second Live demo](docs/swarm-demo.mp4) to see tasks move from the queue to active work and completion. The video and screenshots use simulated projects. Run `./tuneiform --demo` to explore them without a T3 account.
 
 ## Install
 
@@ -14,14 +14,14 @@ Download a [release](https://github.com/spacemandev-git/tuneiform/releases/lates
 
 | Platform | Download | Try the isolated demo from the extracted folder |
 | --- | --- | --- |
-| macOS 15+ on Apple Silicon | [macOS arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.11/tuneiform-v0.11-macos-arm64.tar.gz) | `./tuneiform --demo` or `open Tuneiform.app --args --demo` |
-| Linux on Intel or AMD | [Linux x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.11/tuneiform-v0.11-linux-x64.tar.gz) | `./tuneiform --demo` |
-| Linux on Arm | [Linux arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.11/tuneiform-v0.11-linux-arm64.tar.gz) | `./tuneiform --demo` |
-| Windows on Intel or AMD | [Windows x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.11/tuneiform-v0.11-windows-x64.zip) | `.\tuneiform.exe --demo` in PowerShell |
+| macOS 15+ on Apple Silicon | [macOS arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.12/tuneiform-v0.12-macos-arm64.tar.gz) | `./tuneiform --demo` or `open Tuneiform.app --args --demo` |
+| Linux on Intel or AMD | [Linux x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.12/tuneiform-v0.12-linux-x64.tar.gz) | `./tuneiform --demo` |
+| Linux on Arm | [Linux arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.12/tuneiform-v0.12-linux-arm64.tar.gz) | `./tuneiform --demo` |
+| Windows on Intel or AMD | [Windows x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.12/tuneiform-v0.12-windows-x64.zip) | `.\tuneiform.exe --demo` in PowerShell |
 
 Linux downloads require glibc 2.34 or newer, available on Debian 12 and Ubuntu 22.04 or later. Windows support is experimental.
 
-These builds are unsigned and the macOS app is unnotarized. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.11/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
+These builds are unsigned and the macOS app is unnotarized. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.12/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
 
 ## Connect T3 Code
 
@@ -34,11 +34,13 @@ These builds are unsigned and the macOS app is unnotarized. Compare the archive'
 
 A fresh workspace has no machines, projects or credentials. Tuneiform discovers them through your T3 server, subject to its access rules. The demo uses synthetic data in memory and never connects to your T3 account.
 
-**Upgrading from v0.1.0?** Close both interfaces and stop any separate `tuneiform --server` before starting the new version. Restart a standalone server first if you use one. Keep the same data directory and port to reuse your sign-in and board.
+**Upgrading to v0.12?** Close both interfaces and stop any separate `tuneiform --server` before starting the new version. Restart a standalone server first if you use one. Keep the same data directory and port to reuse your sign-in and board.
 
 During initial discovery, **Syncing T3** shows the number of threads loaded so far. The board appears when the fleet scan finishes. Subsequent updates run in the background. **T3 error** means the upstream refresh failed and Tuneiform is retrying. **Local offline** means the interface has repeatedly failed to reach the local server.
 
 ## Run a swarm
+
+![Terminal board with four demo machines, queued tasks, active subagents and collapsed Done](docs/terminal.png)
 
 Each task or subagent has its own card. Choose **All work** or press **g** on the board to cycle between all work, subagents and tasks. A direct task keeps its original card when T3 assigns an agent. A shared orchestrator shows its active subagent count.
 
@@ -57,13 +59,16 @@ Click a stage heading to fold or expand it. The count stays visible. **Done** st
 
 ![Subagents filter showing three running cards across projects and one completed card, with the Atlas benchmark selected](docs/subagents.png)
 
-In the demo, open **Benchmark index writes under load** and choose **Parent** or press **u** to reach the Atlas project orchestrator. The same shortcut lets you steer a read-only subagent through its parent.
+In the demo, open **Benchmark index writes under load** and choose **Parent** or press **u** to reach the Atlas project orchestrator. Open the agent count on a card or press **F** to see its family, including siblings and outstanding questions. This uses the board snapshot and leaves each child’s transcript unread. When a child is read-only, **Message parent** lets you review the recipient and draft a message for its writable parent.
+
+Use **Jump** or **⌘K** on Mac, or **J** or **Ctrl+K** in the terminal, to find a project, task, agent or machine. Matches keep their order while you type, even if the board refreshes.
 
 Cards move with T3 status and agent reports. The default scan includes settled subagents from the last 24 hours. Other settled threads and archived threads stay hidden. [Configuration](docs/configuration.md) explains how to include older history.
 
 **Automatic dispatch is on by default. Creating a task in a writable T3 project can start paid work immediately.** Press **w**, then **y** to pause or resume. Pausing keeps existing threads running. Choose **Workspace** for a local task.
 
 - Press **n** or click **New task**. Click the project dropdown or press **p** in the terminal. Type a project or machine name to narrow the list. Use **↑** and **↓** to highlight a match, then press **Enter** to select it. **Esc** closes the list without changing the destination.
+- Choose **Prerequisites** while entering the brief, or press **Ctrl+G** in the terminal. A dependent task waits until every selected local task is Done. To edit the list later, open the unstarted task and choose **Prerequisites** or press **D**. Click a waiting reason or press **W** to inspect the blocker.
 - The picker includes writable projects even before their first thread. Destinations marked **Board only** keep tasks local. Check the project and machine, then choose **Continue** to enter the title and brief.
 - **Project orchestrator** is the default for a writable T3 project. The first dispatch creates one persistent thread marked **◆ Project orchestrator**. Later tasks go to the same thread, even after a restart. Each task asks the orchestrator to delegate independent work through T3, verify it and report back on its own board card. Actual delegation depends on the agent and its T3 permissions.
 - Choose **Use direct thread** or press **Space** in the destination step for a dedicated worktree and thread. The demo never dispatches.
@@ -77,17 +82,34 @@ Cards move with T3 status and agent reports. The default scan includes settled s
 
 To keep dispatch running with both interfaces closed, start `./tuneiform --server` or `.\tuneiform.exe --server` in a separate session first. Both interfaces reuse it. Otherwise closing the interface that started the server also stops polling and dispatch. T3 continues any work it already accepted.
 
+### Live view
+
+Switch from Kanban with **Live** or **⌘L** on Mac, or **L** in the terminal. Each task keeps its own cyberpunk portrait as it moves between stages. The Mac window animates changes to the board. The terminal shows the same activity with fixed-width portraits. Live follows your current project, search and scope while preserving the collapsed stages for your return to Kanban.
+
+![Terminal Live view with the active roster, task stream and CPU and RAM histories](docs/live.png)
+
 ### Work inside a card
 
 ![Orbit thread in the terminal with a formatted recommendation for retaining logs and summaries](docs/reader.png)
 
 Click a card on the board or in the inbox. In the terminal you can also select it with the arrows and press **Enter**. Use **Esc** to return to the same view.
 
-Both readers format Markdown in messages, task logs and **Catch up**. Headings, lists, checkboxes, quotes, tables and code blocks keep their structure. Links show their destinations inline. Rendering a message never opens a URL or downloads an image. Command and tool output stays in a monospaced block with its original indentation.
+- **Next in this thread** (**Q**) loads messages already queued in T3. In the terminal use **e** to edit, **u** or **d** to reorder, **x** to cancel and **s** to steer the active turn. Use **r** to refresh. Queued messages are separate from the board’s Queued tasks. This control requires T3’s queue tool. Try it on the Atlas orchestrator in the demo.
+- **PR review** (**V**) loads failing checks and unresolved comments on a linked pull request. Select items with **Space**, preview with **Enter**, then press **e** to put the feedback in the reply editor. Sending it is a separate action that can start paid work. If T3 requires a thread context or lacks review access, open the linked PR at its source. Try **Verify the new session refresh flow** in the demo.
 
-The newest message appears at the top. The open thread refreshes automatically, including messages sent from T3 Code. **Older**, **Newer** and **More text** let you read beyond a single T3 response. Older pages stay in place. Use **Latest** or **0** to return to live updates. **Activity** includes the tool and command details T3 exposes. Reading a child agent's final result can mark it delivered in T3.
+Both readers format Markdown in messages, task logs and **Catch up**. Click a link by its label. Unnamed web links show the host, and local documents show the filename. Text documents open in an editor on Mac. PDFs on Mac and supported documents on Windows open in the file manager. Linux opens the containing folder. Local files must be on the machine running the reader. Rendering a message never opens a URL or downloads an image. Command and tool output stays in a monospaced block with its original indentation.
 
-**Catch up** builds a short local summary from the goal, recent messages and current status or question. It does not start a model turn. **Reply** sends to the selected thread and can start paid work. For a linked local card, switch to **Task log** to see its brief, updates and board decisions. An unlinked task opens its board history. Read-only cards retain the actions allowed by their source.
+Drag to highlight text. On Mac, select within one message or summary section and press **⌘C**. In the terminal, drag across visible rows, then press **y** or **Ctrl+C** to copy using OSC 52. Your terminal must allow clipboard writes. Press **Esc** to clear the selection.
+
+Threads open **Oldest first**, with the latest message at the bottom. Click the order button on Mac or press **s** in the terminal to switch to **Newest first**. The setting applies to other cards until you quit. Direction arrows show which way leads to older messages. Click the edge controls or use **Home** and **End** in the terminal to jump within the page. **First** and **Latest** identify the ends of the thread. The live view follows incoming messages until you scroll away.
+
+Timestamps use the reader’s local time zone. Your own messages are inset with **You** on the right. Tuneiform labels subagents and parent agents using T3 sender metadata. If an agent can’t be identified by name, its message still has an agent label when T3 supplies the role.
+
+Use **Older**, **Newer** and **More text** to read beyond a single T3 response. Older pages stay in place. Use **Latest** or **0** to return to the live page. **Activity** includes the tool and command details T3 exposes. Reading a child agent's final result can mark it delivered in T3.
+
+**Catch up** puts pending questions first and lists up to five reported accomplishments. **Latest reply asks** highlights possible questions in the most recent agent reply. The summary uses local text matching, so it can miss results. It checks the latest page and, when needed, up to 100 earlier messages. **Recent accomplishments** indicates that the history may be incomplete. Catch up does not start a model turn.
+
+**Reply** sends to the selected thread and can start paid work. For a linked local card, switch to **Task log** to see its brief, updates and board decisions. An unlinked task opens its board history. Read-only cards retain the actions allowed by their source.
 
 ### Images and video
 
@@ -99,9 +121,21 @@ Use **View image** or **Play video** to inspect media on the current page. Image
 
 ![Demo inbox with the log retention question selected alongside blocked work and review requests](docs/inbox.png)
 
-The inbox collects questions, blocked tasks, failures, reviews and work quiet for two hours. A thread waiting on a command, monitor or subagent stays in **Running**. An interrupted run is labeled **Interrupted** and stays out of the inbox.
+The inbox collects completed runs, questions, blocked tasks, failures, reviews and work quiet for two hours. A thread waiting on a command, monitor or subagent stays in **Running**. An interrupted run is labeled **Interrupted** and stays out of the inbox.
 
-Answer a supported T3 question with **e**. The answer becomes a project decision. Handle or snooze items to organize your inbox. New activity brings them back. Use **o** for the source thread, including approvals labeled **T3 request**.
+Filter by **All**, **Needs you**, **Failed** or **Done**. **Handle done** (**A**) previews the number of open completions in the filtered view. Confirm to acknowledge up to 100 at once in Tuneiform. This leaves T3 threads open. If a selected run changed, the whole batch stays untouched.
+
+**Done** appears in the inbox even when the Done stage is collapsed. Opening the thread moves that completion to **Handled** once its messages load. A new completed run brings it back. Tuneiform skips settled or snoozed completions and avoids duplicating a linked review. T3’s MCP server omits the time you last viewed a thread, so Tuneiform tracks this locally. A thread already read in T3 can appear once in Tuneiform.
+
+Click **✓ Move to Done** or press **d** to settle an eligible T3 completion, review or failure. The item stays visible if T3 does not confirm settlement. For a local task, this records Done on the board and leaves the linked T3 thread alone. **Handle** and **Snooze** organize the local inbox. Use **o** for the source.
+
+### Answer a question
+
+![Question card in the Mac app with two retry options and a custom answer](docs/mac-question.png)
+
+Open a question on Mac or press **e** in the terminal. Click choices, use **Space** or press **1** through **9**. A question can allow several choices or a custom reply. Use **Next** for each question, then **Submit & record** to send the answers to T3 and save them as a project decision. In the terminal, **Enter** advances or submits. Try the retry policy question in **Demo** to practice without sending anything.
+
+For approvals and private requests, choose **Open in T3**. Paste secrets only in T3’s private card. Its MCP question API cannot submit a secret to that card. Ordinary answers and board decisions can appear in later task instructions.
 
 ### Fleet
 
@@ -117,13 +151,19 @@ The Services view lists environment MCP servers by name, transport and enabled s
 
 ![Native Mac window showing the fleet, task cards, project orchestrator and delegated agents](docs/macos.png)
 
-Move **Tuneiform.app** to Applications before connecting if you intend to keep it there. Double-click the title bar to maximize or restore the window. Use **⌘+** or **⌘=** to zoom in, **⌘−** to zoom out and **⌘0** to reset. The window scales from 80% to 150% and adjusts the number of cards across each stage. The compact layout keeps the board and conversation controls available. You can move the terminal executable to a directory on your PATH independently. Both interfaces use the same workspace, inbox and queue.
+Move **Tuneiform.app** to Applications before connecting if you intend to keep it there. Double-click the title bar to maximize or restore the window. Use **⌘+** or **⌘=** to zoom in, **⌘−** to zoom out and **⌘0** to reset. The window scales from 80% to 150% and adjusts the number of cards across each stage. When the machines wrap onto more rows, scroll within the fleet area above the board to reach every host. You can move the terminal executable to a directory on your PATH independently. Both interfaces use the same workspace, inbox and queue.
 
 | Compact board | Atlas subagent and its parent |
 | --- | --- |
 | ![Two-column board in a narrow Mac window](docs/mac-compact.png) | ![Atlas benchmark with Catch up and a Parent button in the compact Mac window](docs/mac-agent.png) |
 
 ![Native Tuneiform window showing a thread, Catch up and the reply composer](docs/mac-thread.png)
+
+### Appearance
+
+Graphite is the default, with a soft off-black background. Choose **Theme** or press **⌘,** on Mac, or **Y** in the terminal. Use the arrows to preview Graphite, Ink, Dusk, Forest, Ember, Paper, Sand or Mist. **Enter** applies the choice and **Esc** cancels. Both clients read the saved theme on startup. Demo sessions keep the choice in memory.
+
+![Appearance picker with eight palettes over the Graphite board](docs/mac-themes.png)
 
 ## Keyboard controls
 
@@ -133,11 +173,16 @@ Move **Tuneiform.app** to Applications before connecting if you intend to keep i
 | Arrows, `j` `k`, Home, End, Page Up / Down | Navigate |
 | `p` · `/` · Esc | Cycle active projects · search · back or clear filters |
 | `g` · `m` on board | All work, subagents or tasks · list or stage rows |
+| `L` · `Y` | Toggle Live on the board · open Appearance |
+| `J` or Ctrl+K · `F` | Jump to a project, machine or card · view a family |
+| `W` · `D` · Ctrl+G | Inspect blocker · edit prerequisites · choose prerequisites during a new task brief |
 | `1` – `6` · `a` on board | Fold or expand a stage · toggle Done |
 | `r` in Services | Set up board tools for the connected T3 server |
 | `n` · `v` · `t` | New task · change local stage · manually launch eligible work after confirmation |
 | `e` · `o` | Reply or answer · open the source |
 | `a` in inbox | Cycle open, snoozed and handled items |
+| `1` – `4` · `T` · `A` in inbox | Select or cycle a triage filter · acknowledge completed runs after confirmation |
+| `d` in inbox or thread | Move an eligible item to Done |
 | `x` · `z` · `r` in inbox | Handle · snooze for an hour · reopen |
 | `g` · `d` · `y` in workspace | Edit launch instructions · record a decision · pause or resume dispatch |
 | `h` · Enter | Cycle 5, 15 and 60 minute histories · open card or expand details |
@@ -148,8 +193,12 @@ Inside a card the keys change.
 | Keys | Thread action |
 | --- | --- |
 | `e` or Enter · `c` · `r` | Reply or answer · catch up · refresh |
+| `F` · `P` · `Q` · `V` | View family · message parent · inspect queued messages · review linked PR |
+| `s` | Switch between oldest first and newest first |
 | `[` · `]` · `0` · `+` | Older page · newer page · latest · continue long text |
 | Arrows, mouse wheel, Page Up / Down | Scroll the current page |
+| Home · End | Jump to the top or bottom of the page |
+| Mouse drag · `y` or Ctrl+C | Highlight visible text · copy selection |
 | `a` · `l` | Toggle activity · switch between linked thread and task log |
 | `p` · `m` · `<` / `>` | Attach media · view or play · select previous or next file |
 | `x` · `z` · `R` | Handle · snooze · reopen an inbox item |

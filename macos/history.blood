@@ -1,0 +1,76 @@
+namespace tuneiform
+
+@derive(Copy, Eq)
+priv enum HistoryEdge { Top, Bottom }
+
+@derive(Copy)
+priv struct HistoryAnchor {
+    id: ui.Id = ui.Id.none(), end: f32 = 0.0, atTop: bool = true, atBottom: bool = true,
+    jump: Option<HistoryEdge> = .None
+}
+
+priv fn history_key(v: View) -> str {
+    let r = v.reader
+    "history-${r.id}-${r.view}-${r.positions.len()}-${v.newestFirst}-${r.summary}-${v.preview.is_some()}"
+}
+
+// Catch up and image previews appear before the messages in both orders.
+priv fn history_bottom(v: View) -> bool { bottom_anchor(v) && v.preview.is_none() }
+
+// Keep page navigation outside the scroller. Older and Newer in the toolbar
+// can fetch another page, while these controls always stay on this page.
+priv fn history_control(mut v: ui.View<Event>, s: Desktop, edge: HistoryEdge) {
+    let top = edge == .Top
+    let name = if top { "top" } else { "bottom" }
+    let at = if top { s.history.atTop } else { s.history.atBottom }
+    let r = s.view.reader
+    let paged = !r.positions.is_empty() || r.page.earlierPosition.is_some()
+    let location = if paged { "page $name" } else { name.clone() }
+    let action = if at { "At $location" } else { "Jump to $location" }
+    let direction = if top { top_direction(s.view.newestFirst) } else { bottom_direction(s.view.newestFirst) }
+    let badge = strong(mut v, if top == s.view.newestFirst { 0x7adcbe } else { 0xb7bdce }, 12.0)
+    let status = type_style(mut v, if at { 0xadb1bb } else { 0x8cbeff }, 12.0)
+    let line = v.style(ui.Style { bg: rgb(0x2b2c31) })
+    let bar = v.style(ui.Style { hover_bg: rgb(0x1c1d22), radius: 5.0, pad: ui.Insets.xy(7.0, 3.0) })
+    v.row(name, ui.Box { align: .Center, gap: 9.0, style: bar }) { mut v =>
+        v.on_click(.JumpHistory { edge })
+        v.describe(0u8, "$direction, $action")
+        v.text("direction", direction, badge)
+        v.rect("divider", ui.Box { h: .Fixed { pt: 1.0 }, style: line })
+        v.text("action", action, status)
+    }
+}
+
+// The native layout knows the exact heights of wrapped text, code and images.
+// Follow a growing page only if the reader was at its previous bottom edge.
+priv fn follow_history(mut runner: ui.app.Runner<u64, Event>, v: View, mut anchor: HistoryAnchor) -> bool {
+    if v.reader.id.is_empty() { anchor = HistoryAnchor {}; return false }
+    let id = ui.key("root").child("timeline").child(history_key(v))
+    let .Some(index) = runner.find_slot(1) else { return false }
+    let .Some(slot) = runner.take_slot(index) else { return false }
+    defer runner.restore_slot(index, move slot)
+    let .Some(range) = slot.session.scene.scroll_range_of(id) else { return false }
+    if range.height <= 0.0 { return false }
+    let y = slot.session.scene.scroll_of(id)
+    let bottom = history_bottom(v)
+    let follow = id != anchor.id || (bottom && range.most > anchor.end && y + 1.0 >= anchor.end)
+    let target = match anchor.jump {
+        .Some(.Top) => 0.0,
+        .Some(.Bottom) => range.most,
+        .None => if !follow { y } else if bottom { range.most } else { 0.0 }
+    }
+    let moved = false
+    if target != y {
+        let now = slot.session.now_ns()
+        moved = slot.session.scene.eph.scroll_by(id, target - y, range.most, now)
+    }
+    // A wheel gesture needs a rebuild only when it crosses an edge.
+    let offset = slot.session.scene.scroll_of(id)
+    let atTop = offset <= 0.5
+    let atBottom = offset + 0.5 >= range.most
+    let changed = atTop != anchor.atTop || atBottom != anchor.atBottom
+    anchor = HistoryAnchor { id, end: range.most, atTop, atBottom }
+    if !moved && !changed { return false }
+    slot.session.invalidate()
+    true
+}

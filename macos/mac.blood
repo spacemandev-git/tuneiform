@@ -1,9 +1,17 @@
 namespace tuneiform
 
 priv enum Event {
+    Theme { code: u32 },
+    Navigate { action: NavAction }, Queue { action: QueueAction }, Review { action: ReviewAction },
+    Blocker { id: str }, Dependency { id: str }, Triage { filter: str },
+    OpenCard { id: str }, Live,
+    FinishInbox { id: str, version: str },
+    AnswerQuestion { key: str, action: AnswerAction },
     Key { code: u32 }, Pick { index: u64 }, Text { value: str }, ZoomIn, ZoomOut, ZoomReset,
     Project { name: str }, DismissProjects, SearchDestinations { query: str },
-    HighlightDestination { name: str, offset: f32 }, ScrollDestinations { offset: f32 }
+    HighlightDestination { name: str, offset: f32 }, ScrollDestinations { offset: f32 },
+    JumpHistory { edge: HistoryEdge }, OpenTarget { target: str },
+    SelectText { body: ui.Id, drag: ui.DragEvent, target: str }, CopySelection
 }
 
 priv struct Desktop {
@@ -13,7 +21,12 @@ priv struct Desktop {
     compact: bool = false,
     projectMenu: bool = false,
     destination: DestinationSearch = DestinationSearch {},
+    history: HistoryAnchor = HistoryAnchor {},
+    pendingTarget: str = "",
+    selection: NativeSelection = NativeSelection {},
     zoom: u64 = 1000,
+    viewport: Option<ui.Size> = .None,
+    liveStages: Map<str, u64> = Map.new(), moving: Set<str> = Set.new(),
     mark: Option<ui.ImageId> = .None,
     image: Option<ui.ImageId> = .None,
     actions: Vec<u32> = []
@@ -39,9 +52,42 @@ priv fn pick(mut state: Desktop, index: u64) {
 
 priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Event>) {
     match move event {
+        .Theme { code } => {
+            if state.view.theme.open { theme_key(mut state.view, code) }
+            else if code == 'Y' && !state.projectMenu { open_theme(mut state.view) }
+        },
+        .Navigate { action } => {
+            if state.projectMenu { return }
+            let opened = state.view.nav.open
+            nav_event(mut state, move action)
+            if !opened && state.view.nav.open {
+                state.selection = NativeSelection {}
+                cmds.focus(ui.key("root").child("navigator").child("search"))
+            }
+        },
+        .Queue { action } => queue_event(mut state, move action),
+        .Review { action } => review_event(mut state, move action),
+        .Blocker { id } => open_blocker(mut state.view, state.data, id),
+        .Dependency { id } => toggle_dependency(mut state.view, id),
+        .Triage { filter } => choose_triage(mut state.view, filter),
+        .OpenCard { id } => {
+            if !state.projectMenu && card_by_id(state.data, id) is .Some(t) { open_card(mut state.view, t) }
+        },
+        .Live => {
+            if !state.projectMenu && state.view.editing == .None {
+                switch_live(mut state.view)
+                track_live(mut state)
+            }
+        },
+        .FinishInbox { id, version } => finish_card(mut state, id, version),
+        .AnswerQuestion { key, action } => answer_question(mut state, key, move action),
         .ZoomIn => state.zoom = std.num.min(1500, state.zoom + 100),
         .ZoomOut => state.zoom = std.num.max(800, state.zoom - 100),
         .ZoomReset => state.zoom = 1000,
+        .JumpHistory { edge } => state.history.jump = .Some(edge),
+        .OpenTarget { target } => state.pendingTarget = move target,
+        .SelectText { body, drag, target } => drag_text(mut state, body, drag, target),
+        .CopySelection => state.selection.copy = true,
         .Project { name } => choose_project(mut state, name),
         .DismissProjects => state.projectMenu = false,
         .SearchDestinations { query } => state.destination = DestinationSearch { query: move query },
@@ -57,12 +103,15 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
                 return
             }
             if state.view.editing == .None || state.view.editing == .Destination || state.view.editing == .BoardTools ||
+                (code == 7 && state.view.editing == .Brief) ||
+                (code == 's' && !state.view.reader.id.is_empty()) ||
                 code == terminal.KEY_ENTER || code == terminal.KEY_ESCAPE {
                 state.actions.push(code)
             }
         },
         .Pick { index } => pick(mut state, index),
         .Text { value } => {
+            state.selection = NativeSelection {}
             if state.view.request.is_empty() && !sending(state.view.reader) {
                 if state.view.editing == .None && !state.view.reader.id.is_empty() { start_reply(mut state.view, state.data) }
                 if state.view.editing != .None { state.view.draft = move value }
@@ -109,9 +158,12 @@ priv fn lines_of(mut v: ui.View<Event>, text: str, cols: u64, limit: u64, style:
 }
 
 priv fn tile_style(mut v: ui.View<Event>, selected: bool) -> ui.StyleId {
+    // Move the card as one unit. A separate exit fade for the old text would
+    // draw over the new card during a handoff or a theme preview.
     v.style(ui.Style {
         bg: if selected { rgb(0x1c1d21) } else { rgb(0x161618) },
-        hover_bg: rgb(0x212125), radius: 10.0, border_w: 1.0,
+        hover_bg: rgb(0x212125), radius: 10.0, border_w: 1.0, animate: true,
+        fade_enter: true, fade_exit: true, snap_children: true, enter_dy: 7.0,
         border: if selected { rgb(0x468ce7) } else { rgb(0x2c2c30) }, pad: ui.Insets.all(14.0)
     })
 }
@@ -125,12 +177,28 @@ priv fn list_page(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
         for i in 0..rows.len() {
             let index = rows[i]
             let style = tile_style(mut v, s.view.cursor == i)
+            if s.view.page == .Inbox {
+                let c = s.data.cards[index]
+                let finish = can_finish(c)
+                let text_cols = if finish { cols - (if v.width() < 650.0 { 12 } else { 18 }) } else { cols }
+                // The checkmark and thread are siblings with distinct hit areas.
+                v.row(c.id, ui.Box { align: .Center, gap: 12.0, style }) { mut v =>
+                    v.col("open", ui.Box { gap: 7.0 }) { mut v =>
+                        v.on_click(.Pick { index: i })
+                        v.text_box("heading", "${c.reason}     ·     ${c.group}     ·     ${c.host}     ·     ${age(c.age)}", .Fill, .Hug, heading)
+                        v.text_box("title", c.title, .Fill, .Hug, body)
+                        lines_of(mut v, c.detail, text_cols, 3, muted_text)
+                    }
+                    if finish { finish_control(mut v, c) }
+                }
+                continue
+            }
             v.col(row_id(s.data, s.view.page, index), ui.Box { gap: 7.0, style }) { mut v =>
                 v.on_click(.Pick { index: i })
                 if s.view.page == .Fleet {
                     let h = s.data.hosts[index]
-                    v.text("name", "${h.name}     ·     ${h.model}     ·     ${h.status}     ·     ${h.slots} slots", heading)
-                    v.text("metrics", "CPU   ${usage(h.cpu)}      ${h.cores} cores           RAM   ${usage(h.memory)}      ${h.ram} GB           Disk   ${h.free} GB free      ${h.error}", body)
+                    v.text_box("name", "${h.name}     ·     ${h.model}     ·     ${h.status}     ·     ${h.slots} slots", .Fill, .Hug, heading)
+                    v.text_box("metrics", "CPU   ${usage(h.cpu)}      ${h.cores} cores           RAM   ${usage(h.memory)}      ${h.ram} GB           Disk   ${h.free} GB free      ${h.error}", .Fill, .Hug, body)
                     usage_chart(mut v, h, cols, s.view.minutes)
                 } else if s.view.page == .Services {
                     let service = s.data.services[index]
@@ -140,11 +208,6 @@ priv fn list_page(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
                     let note = s.data.notes[index]
                     v.text("scope", note.label, heading)
                     lines_of(mut v, note.text, cols, 1000, body)
-                } else {
-                    let c = s.data.cards[index]
-                    v.text("heading", "${c.reason}     ·     ${c.group}     ·     ${c.host}     ·     ${age(c.age)}", heading)
-                    v.text_box("title", c.title, .Fill, .Hug, body)
-                    lines_of(mut v, c.detail, cols, 3, muted_text)
                 }
             }
         }
@@ -162,12 +225,16 @@ priv fn toolbar(mut v: ui.View<Event>, s: Desktop) {
         if width >= 550.0 { logo(mut v, s.mark) }
         control(mut v, "board", "Board", 'b', page == .Board)
         control(mut v, "inbox", if tight { "Inbox" } else { "Inbox   $count" }, 'i', page == .Inbox)
-        control(mut v, "fleet", if tight { "Fleet" } else { "Fleet   ${s.data.hosts.len()}" }, 'f', page == .Fleet)
+        control(mut v, "fleet", "Fleet   ${s.data.hosts.len()}", 'f', page == .Fleet)
         control(mut v, "services", "Services", 's', page == .Services)
         control(mut v, "workspace", "Workspace", 'w', page == .Workspace)
         v.spacer("gap", .Fill, .Hug)
+        if width >= 720.0 {
+            panel_button(mut v, "jump", if width < 900.0 { "Jump" } else { "Jump  ⌘K" }, .Navigate { action: .Jump })
+        }
+        panel_button(mut v, "themes", if width < 900.0 { "◐" } else { "◐  Theme" }, .Theme { code: 'Y' })
         let connection = connection_label(s.data, s.offline)
-        if (width >= 840.0 || (s.data.demo && !tight)) && (s.offline || !loading_fleet(s.data)) {
+        if width >= 1110.0 && (s.offline || !loading_fleet(s.data)) {
             v.text("status", "●   $connection", status)
         }
         if !s.data.demo {
@@ -191,10 +258,11 @@ priv fn toolbar(mut v: ui.View<Event>, s: Desktop) {
                 if page == .Inbox { control(mut v, "filter", "${s.view.box}   ›", 'a', false) }
                 else {
                     control(mut v, "scope", "${scope_name(s.view.scope)}  ›", 'g', s.view.scope != .All)
+                    panel_button(mut v, "live", if s.view.live { "Kanban" } else { "◉  Live" }, .Live, s.view.live)
                 }
             }
             v.spacer("gap", .Fill, .Hug)
-            if width >= 1020.0 { v.text("state", swarm_label(s.data), status) }
+            if width >= 1100.0 { v.text("state", swarm_label(s.data), status) }
             control(mut v, "new", if tight { "+ New" } else { "+  New task" }, 'n', true)
         } else if page == .Fleet { control(mut v, "history", "History    ${s.view.minutes} min   ›", 'h', false) }
         else {
@@ -226,6 +294,9 @@ priv fn inspector(mut v: ui.View<Event>, s: Desktop) {
                 destination_controls(mut v, s)
             } else if !s.view.request.is_empty() { control(mut v, "hide", "Hide", terminal.KEY_ESCAPE, false) }
             else {
+                if s.view.editing == .Brief {
+                    control(mut v, "prerequisites", "Prerequisites   ${s.view.prerequisites.selected.len()}", 7, false)
+                }
                 v.row("input", ui.Box { gap: 10.0, align: .Center }) { mut v =>
                     v.field("draft", "Type here", s.view.draft, ui.FieldSpec {}, { move text => Event.Text { value: move text } })
                     control(mut v, "cancel", "Cancel", terminal.KEY_ESCAPE, false)
@@ -247,12 +318,36 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
     v.key(.Char { ch: '+' }, ui.Mods { cmd: true }, .ZoomIn)
     v.key(.Char { ch: '-' }, ui.Mods { cmd: true }, .ZoomOut)
     v.key(.Char { ch: '0' }, ui.Mods { cmd: true }, .ZoomReset)
+    if !panel_open(s.view) && s.view.editing == .None && !s.projectMenu && !s.view.theme.open {
+        v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Theme { code: 'Y' })
+        v.key(.Char { ch: 'y' }, ui.Mods { shift: true }, .Theme { code: 'Y' })
+        v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Navigate { action: .Jump })
+        if s.view.page == .Board && s.view.reader.id.is_empty() {
+            v.key(.Char { ch: 'l' }, ui.Mods { cmd: true }, .Live)
+        }
+    }
     let width = v.width()
     let height = v.height()
     let root = v.style(ui.Style { bg: rgb(0x080809), pad: ui.Insets.all(if width < 940.0 { 12.0 } else { 20.0 }) })
     let gap: f32 = if height < 470.0 { 7.0 } else { 15.0 }
     v.col("root", ui.Box { style: root, h: .Fill, gap }) { mut v =>
+        if s.view.theme.open {
+            v.stack("appearance", ui.Box.fill()) { mut v =>
+                v.col("preview", ui.Box { h: .Fill, gap }) { mut v =>
+                    if !s.view.reader.id.is_empty() { thread_view(mut v, s, width) }
+                    else { toolbar(mut v, s); content(mut v, s, width, height) }
+                }
+                native_themes(mut v, s)
+            }
+            return
+        }
+        if s.view.nav.open { native_navigator(mut v, s); return }
+        if s.view.queue.open { native_queue(mut v, s); return }
+        if s.view.review.open { native_review(mut v, s); return }
+        if s.view.prerequisites.open { native_dependencies(mut v, s); return }
+        if !s.view.batch.is_empty() { native_batch(mut v, s); return }
         if !s.view.reader.id.is_empty() {
+            if !s.selection.text.is_empty() { v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopySelection) }
             thread_view(mut v, s, width)
             return
         }
@@ -263,6 +358,7 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
             if s.projectMenu { project_menu(mut v, s) }
         }
     }
+    style_window(mut v, theme_name(s.view.theme))
 }
 
 priv fn content(mut v: ui.View<Event>, s: Desktop, width: f32, height: f32) {
@@ -272,16 +368,19 @@ priv fn content(mut v: ui.View<Event>, s: Desktop, width: f32, height: f32) {
         let progress = strong(mut v, 0x77dfbc, 14.0)
         v.text("sync", "Syncing T3    ·    ${sync_count(s.data)}", progress)
     }
-    if s.view.page == .Board && !s.data.hosts.is_empty() && height > 670.0 && s.view.editing == .None {
-        overview_strip(mut v, s, width)
+    let live = s.view.page == .Board && s.view.live
+    if !live && s.view.page == .Board && !s.data.hosts.is_empty() && s.view.editing == .None {
+        overview_strip(mut v, s, width, height)
     }
     if s.view.page == .Fleet && !s.data.hosts.is_empty() { pool_summary(mut v, s.data, width) }
+    if s.view.page == .Inbox { native_triage(mut v, s, rows) }
     if s.view.page == .Services && !s.data.boardTools.is_empty() && s.data.boardTools != REGISTERING {
         let status = type_style(mut v, if s.data.boardTools == ENABLED { 0x77dfbc } else { 0xface91 }, 14.0)
         v.text_box("tools-status", "Board tools    ·    ${s.data.boardTools}", .Fill, .Hug, status)
     }
-    let groups: Vec<StageRow> = if s.view.page == .Board { stages(s.data, s.view, rows) } else { [] }
-    if !groups.is_empty() { kanban(mut v, s, rows, groups, width) }
+    let groups: Vec<StageRow> = if s.view.page == .Board && !live { stages(s.data, s.view, rows) } else { [] }
+    if live { native_live(mut v, s, rows, width) }
+    else if !groups.is_empty() { kanban(mut v, s, rows, groups, width) }
     else if rows.is_empty() {
         let help = if s.data.connection == "disconnected" && !s.data.demo { "Connect T3 using the MCP URL in Settings → Sharing & access." }
             else if loading_fleet(s.data) { "Discovering projects and linked machines…" }
@@ -297,16 +396,57 @@ priv fn content(mut v: ui.View<Event>, s: Desktop, width: f32, height: f32) {
     if s.view.editing == .Destination { inspector(mut v, s) }
 }
 
-priv fn desktop(initial: Snapshot, link: Link, capture: str) -> u8 needs { ui.WindowHost, AppKit, std.sys.Process, std.sys.Env } {
+priv fn desktop_input(mut v: View, data: Snapshot, code: u32) needs { std.sys.Process } {
+    if panel_open(v) { panel_key(mut v, data, code); return }
+    if !v.reader.id.is_empty() {
+        // Changing message order must leave a partially written reply alone.
+        if code == 's' { reader_key(mut v, data, code); return }
+        if code == 'c' && !v.reader.summary && (v.preview.is_some() || !v.picture.is_empty()) {
+            clear_picture(mut v)
+        }
+    }
+    let rows = visible(data, v)
+    input(mut v, data, rows, code)
+}
+
+// A shared card's in-flight rectangle is in the old viewport's coordinates.
+// Reset active transitions when the scale or window size changes. Further
+// lane changes can animate normally without disturbing scroll or text focus.
+priv fn desktop_frame(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) -> bool needs { ui.WindowHost } {
+    let old_zoom = s.zoom
+    if !r.next(mut s, window, paint, apply_event) { return false }
+    let .Some(index) = r.find_slot(1) else { return true }
+    let .Some(slot) = r.take_slot(index) else { return true }
+    defer r.restore_slot(index, move slot)
+    if s.zoom != old_zoom && !slot.sh.set_ui_scale(s.zoom) { s.zoom = old_zoom }
+    let w = slot.session.scene.slab.v.vw
+    let h = slot.session.scene.slab.v.vh
+    if s.zoom != old_zoom || (s.viewport is .Some(old) && (old.w != w || old.h != h)) {
+        slot.session.scene.reset_motion()
+        slot.session.invalidate()
+    }
+    s.viewport = .Some(ui.Size { w, h })
+    if !s.moving.is_empty() && slot.session.scene.motion.handoffs.is_empty() {
+        s.moving = Set.new()
+        slot.session.invalidate()
+    }
+    true
+}
+
+priv fn desktop(initial: Snapshot, link: Link, capture: str) -> u8 needs { ui.WindowHost, AppKit, std.sys.Process, std.sys.Env, std.sys.Fs } {
     let r = if capture.is_empty() { ui.app.Runner.open<u64, Event>() } else { ui.app.Runner.open_headless<u64, Event>() }
     defer r.close()
     let s = Desktop { data: initial.clone() }
+    load_theme(mut s.view, initial.demo)
     let rendered: u64 = 0
     let titlebar = false
     let .Some(mark) = brand_image() else { return 1 }
     if !capture.is_empty() && initial.demo {
         s.compact = (std.sys.Env.var("TUNEIFORM_DEMO_COMPACT") ?? "") == "1"
         let page = std.sys.Env.var("TUNEIFORM_DEMO_PAGE") ?? ""
+        if page == "themes" { open_theme(mut s.view) }
+        if page == "live" { s.view.live = true }
+        if page == "inbox" { s.view.page = .Inbox }
         if page == "fleet" { s.view.page = .Fleet }
         if page == "new" {
             s.view.editing = .Destination
@@ -323,9 +463,11 @@ priv fn desktop(initial: Snapshot, link: Link, capture: str) -> u8 needs { ui.Wi
             s.view.reader.summary = true
         }
     }
+    track_live(mut s)
     let poll = Poll { next: std.perf.now_ns() + overview_interval(s.data) }
     while true {
         if poll_board(link, mut poll, mut s.data, mut s.view, std.perf.now_ns()) {
+            track_live(mut s)
             s.offline = poll.misses >= 2
             r.invalidate_all()
         }
@@ -340,9 +482,10 @@ priv fn desktop(initial: Snapshot, link: Link, capture: str) -> u8 needs { ui.Wi
             rendered = s.view.pictureRev
             r.invalidate_all()
         }
-        r.set_idle_wait_ms(if poll.pending || loading_fleet(s.data) || s.view.reader.query.is_some() { 40 } else { 200 })
-        let old_zoom = s.zoom
-        if !r.next(mut s, window, paint, apply_event) { break }
+        r.set_idle_wait_ms(if poll.pending || s.view.panelBusy || loading_fleet(s.data) || s.view.reader.query.is_some() { 40 } else { 200 })
+        if !desktop_frame(mut r, mut s) { break }
+        follow_nav_host(mut r, mut s)
+        if follow_history(mut r, s.view, mut s.history) && !capture.is_empty() { continue }
         if !titlebar && capture.is_empty() { titlebar = install_titlebar(r.window_handle(1)) }
         if s.mark.is_none() {
             let _ = r.with_window(1, { mut win =>
@@ -350,12 +493,6 @@ priv fn desktop(initial: Snapshot, link: Link, capture: str) -> u8 needs { ui.Wi
             })
             r.invalidate_all()
             if !capture.is_empty() { continue }
-        }
-        if s.zoom != old_zoom {
-            let _ = r.with_window(1, { mut win =>
-                if !win.set_ui_scale(s.zoom) { s.zoom = old_zoom }
-            })
-            r.invalidate_all()
         }
         if !capture.is_empty() {
             if !s.data.demo { return 1 }
@@ -365,26 +502,47 @@ priv fn desktop(initial: Snapshot, link: Link, capture: str) -> u8 needs { ui.Wi
             if ui.WindowHost.screenshot(r.window_handle(1), path.view_of()) == 1 { return 0 }
             return 2
         }
+        sync_selection(mut r, mut s.selection)
+        if s.selection.copy {
+            s.selection.copy = false
+            if !s.selection.text.is_empty() && !ui.engine.host_clipboard_write(r.window_handle(1), s.selection.text) {
+                s.view.message = "Could not copy selection."
+                r.invalidate_all()
+            }
+        }
+        if !s.pendingTarget.is_empty() {
+            s.view.message = open_target(std.mem.take(mut s.pendingTarget))
+            r.invalidate_all()
+        }
         for code in s.actions {
-            let rows = visible(s.data, s.view)
-            input(mut s.view, s.data, rows, code)
+            desktop_input(mut s.view, s.data, code)
             r.invalidate_all()
         }
         s.actions.clear()
+        if s.view.theme.save {
+            flush_theme(mut s.view, initial.demo)
+            r.invalidate_all()
+        }
     }
     if r.open_error_count() > 0 { 2 } else { 0 }
 }
 
 priv fn window_ui(base: str, data: Snapshot) -> u8
-needs { ui.WindowHost, AppKit, std.sys.Env, std.sys.Process, http.Client, std.sys.Fs, std.tasks.Tasks } {
+needs { ui.WindowHost, AppKit, std.sys.Env, std.sys.Process, http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let requests = std.sync.Channel.new<Fetch>(1)
     defer std.sync.Channel.release(move requests)
     let replies = std.sync.Channel.new<Received>(1)
     defer std.sync.Channel.release(move replies)
+    let panelRequests = std.sync.Channel.new<PanelRequest>(1)
+    defer std.sync.Channel.release(move panelRequests)
+    let panelReplies = std.sync.Channel.new<PanelReply>(1)
+    defer std.sync.Channel.release(move panelReplies)
     let status: u8 = 0
     scope {
+        let panel = fork { panel_exchange(base, panelRequests, panelReplies) }
         let worker = fork { exchange(base, requests, replies) }
-        status = desktop(data, Link { requests, replies }, std.sys.Env.var("TUNEIFORM_DEMO_SCREENSHOT") ?? "")
+        status = desktop(data, Link { requests, replies, panelRequests, panelReplies }, std.sys.Env.var("TUNEIFORM_DEMO_SCREENSHOT") ?? "")
+        std.tasks.Task.cancel(move panel)
         std.tasks.Task.cancel(move worker)
     }
     status

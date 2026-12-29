@@ -1,0 +1,85 @@
+namespace tuneiform
+
+priv fn click_question_control(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, id: ui.Id) needs { ui.WindowHost } {
+    r.invalidate_all()
+    assert r.next(mut s, window, paint, apply_event)
+    click_control(mut r, mut s, id)
+}
+
+test "native decisions keep choices and drafts local until explicit submission" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: sample_board(), compact: true }
+        s.view.reader.id = "C"
+        s.data.cards[0].requestId = "prompt1"
+        s.data.cards[0].questions = [
+            Question { id: "mode", title: "Which mode?", multiple: false, options: ["off", "on"], labels: ["No", "Yes"] },
+            Question { id: "pick", title: "Which formats?", multiple: true, options: ["A, B", "C"], minimum: 2, custom: false },
+            Question { id: "other", title: "Any notes?", multiple: false, options: [] }
+        ]
+        let t = s.data.cards[0].clone()
+        let first = native_question_key(t, t.questions[0])
+        let second = native_question_key(t, t.questions[1])
+        let last = native_question_key(t, t.questions[2])
+        let panel = ui.key("root").child("question")
+        let actions = panel.child("actions")
+        let next = actions.child("confirm")
+        click_question_control(mut r, mut s, actions.child("other"))
+        click_question_control(mut r, mut s, actions.child("custom-$first"))
+        let host = r.window_handle(1)
+        assert ui.WindowHost.post_event(host, ui.engine.EV_TEXT.to_u64(), 0, 0, 'x') == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert s.view.editing == .Answer && s.view.draft == "x"
+        click_question_control(mut r, mut s, panel.child("choices-$first").child("option-1"))
+        assert s.view.picks.contains("on") && s.view.draft == "x" && s.view.request.is_empty()
+        click_question_control(mut r, mut s, next)
+        assert s.view.answers.len() == 1 && s.view.answers[0][0] == "on" && s.view.request.is_empty()
+        click_question_control(mut r, mut s, panel.child("choices-$second").child("option-0"))
+        click_question_control(mut r, mut s, next)
+        assert s.view.answers.len() == 1 && !s.view.message.is_empty()
+        click_question_control(mut r, mut s, panel.child("choices-$second").child("option-1"))
+        click_question_control(mut r, mut s, next)
+        assert s.view.answers.len() == 2 && s.view.answers[1][0] == "A, B" && s.view.answers[1][1] == "C"
+        click_question_control(mut r, mut s, actions.child("custom-$last"))
+        assert ui.WindowHost.post_event(host, ui.engine.EV_TEXT.to_u64(), 0, 0, 'y') == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert s.view.draft == "y" && s.view.request.is_empty()
+        answer_question(mut s, first, .Confirm)
+        assert s.view.request.is_empty()
+        click_question_control(mut r, mut s, next)
+        let .Ok(data) = try std.json.Value.parse(s.view.request) else { assert false; return }
+        let answers = field(data, "answers")
+        assert str_field(data, "type") == "answer" && str_field(data, "id") == "C"
+        assert str_field(answers, "mode") == "on" && str_field(answers, "other") == "y"
+        assert list_field(answers, "pick").len() == 2
+    }
+}
+
+test "native private requests expose only a T3 handoff and retain an existing draft" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: sample_board(), compact: true }
+        s.view.reader.id = "C"
+        s.view.editing = .Message
+        s.view.draft = "Unsent message"
+        s.data.cards[0].reply = true
+        s.data.cards[0].link = "t3-thread://example/demo"
+        let root = ui.key("root")
+        for secret in [true, false] {
+            s.view.reader.privateRequest = secret
+            if !secret { s.data.cards[0].reason = "T3 request" }
+            click_question_control(mut r, mut s, root.child("secure").child("open"))
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            assert slot.session.scene.rect_of(root.child("composer")).is_none()
+            assert slot.session.scene.rect_of(root.child("question")).is_none()
+            r.restore_slot(0, move slot)
+            assert s.pendingTarget == s.data.cards[0].link && s.view.request.is_empty()
+            assert s.view.draft == "Unsent message"
+            s.pendingTarget = ""
+        }
+    }
+}

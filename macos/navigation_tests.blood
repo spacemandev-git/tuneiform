@@ -1,0 +1,60 @@
+namespace tuneiform
+
+test "native navigator family opens from the count and filters from keyboard focus" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { compact: true, data: navigator_fixture() }
+        s.view.project = "studio:atlas"
+        assert r.next(mut s, window, paint, apply_event)
+        let board = ui.key("root").child("body").child("content").child("board")
+        click_control(mut r, mut s, board.child("Running-0").child("t3:studio:run").child("family"))
+        assert s.view.nav.open && s.view.nav.cursor == 1 && s.view.reader.query.is_none()
+        let host = r.window_handle(1)
+        assert r.next(mut s, window, paint, apply_event)
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 63233, 0) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert s.view.nav.cursor == 2
+        assert ui.WindowHost.post_event(host, ui.engine.EV_TEXT.to_u64(), 0, 0, 'q') == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert s.view.nav.query == "q"
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 127, 0) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert s.view.nav.query.is_empty()
+        assert ui.WindowHost.post_event(host, ui.engine.EV_TEXT.to_u64(), 0, 0, 'k') == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert s.view.nav.rows.len() == 1
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 13, 0) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert !s.view.nav.open && s.view.reader.id == "t3:nova:run"
+    }
+}
+
+test "native navigator command K targets a machine and reveals its fleet card" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { compact: true, data: demo_snapshot(2_000_000_000) }
+        assert r.next(mut s, window, paint, apply_event)
+        assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_KEY.to_u64(), 1, 'k', 0) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert s.view.nav.open
+        nav_paste(mut s.view, s.data, "machine edge-02")
+        r.invalidate_all()
+        assert r.next(mut s, window, paint, apply_event)
+        click_control(mut r, mut s, ui.key("root").child("navigator").child("results").child("Machine-edge-02"))
+        assert !s.view.nav.open && s.view.page == .Fleet && s.view.nav.revealHost == "edge-02"
+        assert r.next(mut s, window, paint, apply_event)
+        follow_nav_host(mut r, mut s)
+        assert s.view.nav.revealHost.is_empty()
+        assert r.next(mut s, window, paint, apply_event)
+        let list = ui.key("root").child("body").child("content").child("items")
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        defer r.restore_slot(0, move slot)
+        let .Some(port) = slot.session.scene.rect_of(list) else { assert false; return }
+        let .Some(card) = slot.session.scene.rect_of(list.child("edge-02")) else { assert false; return }
+        assert card.y >= port.y - 1.0 && card.y + card.h <= port.y + port.h + 1.0
+    }
+}

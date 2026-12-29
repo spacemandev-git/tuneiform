@@ -18,9 +18,14 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
         s.services.push(Endpoint { id: "docs/${h.id}", name: "docs", host: h.name.clone(), machine: h.id.clone(), transport: "HTTP", enabled: true })
     }
     s.cards.push(Card {
-        id: "REL-188", title: "Choose a retry policy for failed jobs", group: "Relay", project: "Relay",
+        id: "t3:nova:retry", title: "Choose a retry policy for failed jobs", group: "Relay", project: "Relay",
         lane: "Waiting", inbox: "Open", reason: "Question", agent: "coordinator",
-        host: "nova", branch: "work/rel-188", machine: "nova", kind: "external",
+        host: "nova", branch: "work/rel-188", machine: "nova", kind: "thread",
+        requestId: "retry-policy", questions: [Question {
+            id: "attempts", title: "How many attempts should a failed job get?", multiple: false,
+            options: ["5", "10"], labels: ["Five attempts", "Ten attempts"],
+            descriptions: ["Return failures sooner and reduce queue time.", "Keep the current retry window for transient errors."]
+        }],
         urgent: false, parent: "", detail: "Should we cap retries at five attempts or keep the existing ten?", age: 2,
         version: "1", link: "", linked: "", touched: now - 120000
     })
@@ -67,9 +72,9 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
         version: "1", link: "", linked: "", touched: now - 180000
     })
     s.cards.push(Card {
-        id: "ORB-190", title: "Verify the new session refresh flow", group: "Orbit", project: "Orbit",
+        id: "t3:studio:review", title: "Verify the new session refresh flow", group: "Orbit", project: "Orbit",
         lane: "Review", inbox: "Open", reason: "Review", agent: "reviewer",
-        host: "studio", branch: "work/orb-190", machine: "studio", kind: "external",
+        host: "studio", branch: "work/orb-190", machine: "studio", kind: "thread", canSettle: true,
         urgent: false, parent: "", detail: "Session rotation and the expiry tests passed. Ready for review.", age: 5,
         version: "1", link: "", linked: "", touched: now - 300000
     })
@@ -175,7 +180,23 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
         t.reply = true
         t.brief = t.title.clone()
         if t.kind == "thread" { t.threadId = t.id.clone(); t.attachments = true }
-        if t.id == "t3:forge-01:run-1-0" { t.title = "Project orchestrator · Atlas"; t.orchestrator = true }
+        if !t.questions.is_empty() { t.reply = false; t.attachments = false }
+        if t.id == "t3:forge-01:run-1-1" {
+            t.log.push(Note { id: "baseline", project: t.project.clone(), label: "Agent", text: "I measured the baseline and verified all 50,000 records after the first run." })
+        }
+        if t.id == "t3:forge-01:run-1-0" {
+            t.title = "Project orchestrator · Atlas"
+            t.orchestrator = true
+            t.canQueue = true
+            t.threadId = "run-1-0"
+            t.activeRunId = "demo-active"
+        }
+        if t.id == "t3:studio:review" {
+            t.canReview = true
+            t.pullRequests = demo_review_refs()
+            t.prCount = t.pullRequests.len()
+            if t.prCount > 0 { t.prUrl = t.pullRequests[0].url.clone() }
+        }
         if t.id == "t3:forge-01:run-1-2" { t.parent = "t3:forge-01:run-1-0" }
         if t.id == "t3:nova:run-2-1" { t.parent = "t3:studio:run-0-0" }
         if t.id == "t3:edge-02:run-3-0" { t.parent = "t3:studio:run-0-1" }

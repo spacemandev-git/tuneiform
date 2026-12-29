@@ -10,14 +10,50 @@ priv fn load_board(base: str) -> Option<Snapshot> needs { http.Client } {
 }
 
 priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.sys.Process } {
+    if v.theme.open { theme_key(mut v, code); return }
+    if panel_open(v) { panel_key(mut v, s, code); return }
+    if code == 'Y' && v.editing == .None { open_theme(mut v); return }
     if sending(v.reader) { return }
     if v.request.is_empty() { v.message = "" }
     if v.editing != .None {
-        if v.request.is_empty() { edit(mut v, s, code) }
+        if v.editing == .Brief && code == 7 && v.request.is_empty() { pick_dependencies(mut v, s, "") }
+        else if v.request.is_empty() { edit(mut v, s, code) }
         else if code == terminal.KEY_ESCAPE { finish_edit(mut v); v.message = "Request in progress…" }
         return
     }
-    if !v.reader.id.is_empty() { reader_key(mut v, s, code); return }
+    if v.request.is_empty() {
+        if code == 'J' { open_jump(mut v, s); return }
+        let id = v.reader.id.clone()
+        if id.is_empty() && (v.page == .Board || v.page == .Inbox) && v.cursor < rows.len() { id = s.cards[rows[v.cursor]].id.clone() }
+        if !id.is_empty() {
+            if code == 'F' { open_family(mut v, s, id); return }
+            if code == 'W' { open_blocker(mut v, s, id); return }
+            if code == 'D' { pick_dependencies(mut v, s, id); return }
+        }
+        if !v.reader.id.is_empty() {
+            if code == 'P' { message_parent(mut v, s, id); return }
+            if code == 'Q' { open_queue(mut v, s); return }
+            if code == 'V' && recipient(s, v.reader) is .Some(t) {
+                if t.canReview && !t.prUrl.is_empty() { open_review(mut v, s) }
+                else { v.message = open_target(if t.prUrl.is_empty() { t.link.clone() } else { t.prUrl.clone() }) }
+                return
+            }
+        }
+    }
+    if !v.reader.id.is_empty() {
+        reader_key(mut v, s, code)
+        if v.reader.id.is_empty() {
+            let remaining = visible(s, v)
+            if v.cursor >= remaining.len() { v.cursor = if remaining.is_empty() { 0 } else { remaining.len() - 1 } }
+        }
+        return
+    }
+    if v.page == .Board && code == 'L' { switch_live(mut v); return }
+    if v.page == .Inbox && v.request.is_empty() {
+        if code == 'A' { prepare_batch(mut v, s, rows); return }
+        if code == 'T' { cycle_triage(mut v); return }
+        if code >= '1' && code <= '4' { choose_triage(mut v, triage_names()[(code - '1').to_u64()]); return }
+    }
     if (code == terminal.KEY_ENTER || code == ' ') && (v.page == .Board || v.page == .Inbox) && v.cursor < rows.len() {
         open_card(mut v, s.cards[rows[v.cursor]])
         return
@@ -31,6 +67,7 @@ priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.s
     else if code == 'u' && !s.demo && s.connection != "disconnected" { v.editing = .Disconnect }
     else if code == 'n' {
         v.orchestrate = true
+        v.prerequisites = DependencyPicker {}
         v.previousProject = v.project.clone()
         v.revision = ""
         v.editing = .Title
@@ -52,6 +89,11 @@ priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.s
     } else if code == 'd' && v.page == .Workspace { v.editing = .Decision }
     else if !rows.is_empty() && (v.page == .Board || v.page == .Inbox) {
         let c = s.cards[rows[v.cursor]]
+        if code == 'd' && v.page == .Inbox { finish_inbox(mut v, c); return }
+        if code == 'e' && requires_t3(c) {
+            v.message = if c.link.is_empty() { "Complete the pending request in T3." } else { open_target(c.link) }
+            return
+        }
         if code == 'e' && (c.kind == "thread" || (s.demo && c.kind == "external")) {
             open_card(mut v, c)
             start_reply(mut v, s)
@@ -80,12 +122,15 @@ priv fn navigate(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) -> bool {
     else if code == 'i' { turn(mut v, .Inbox) }
     else if code == 'f' { turn(mut v, .Fleet) }
     else if code == 's' { turn(mut v, .Services) }
-    else if code == 'm' { v.list = !v.list }
+    else if code == 'm' {
+        if v.live && v.page == .Board { switch_live(mut v) }
+        v.list = !v.list
+    }
     else if code == 'g' && v.page == .Board {
         v.scope = match v.scope { .All => .Agents, .Agents => .Tasks, .Tasks => .All }
         v.cursor = 0
     }
-    else if v.page == .Board && (code == 'a' || (code >= '1' && code <= '6')) {
+    else if v.page == .Board && !v.live && (code == 'a' || (code >= '1' && code <= '6')) {
         let index = if code == 'a' { 5 } else { (code - '1').to_u64() }
         toggle_stage(mut v, s, rows, lanes()[index])
     }
@@ -100,6 +145,7 @@ priv fn navigate(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) -> bool {
             v.query = ""
             v.project = ""
             v.box = "Open"
+            v.triage = "All"
             v.scope = .All
             turn(mut v, .Board)
         }

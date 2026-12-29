@@ -1,0 +1,72 @@
+namespace tuneiform
+
+priv fn theme_option(mut v: ui.View<Event>, s: Desktop, name: str, index: u64, compact: bool) {
+    let active = s.view.theme.cursor == index
+    let selected = name == s.view.theme.applied
+    let dots = palette_swatches(name)
+    let row = v.style(ui.Style {
+        bg: rgb(if active { 0x18334e } else { 0x171719 }), hover_bg: rgb(if active { 0x1e405e } else { 0x222227 }),
+        border: rgb(if active { 0x4384da } else { 0x2d2d34 }), border_w: 1.0, radius: 7.0,
+        pad: ui.Insets.xy(9.0, 0.0)
+    })
+    let ink = strong(mut v, if active { 0xaed7ff } else { 0xececf3 }, 13.0)
+    let dim = type_style(mut v, 0xadaeb9, 12.0)
+    let accent = strong(mut v, 0x77dfbc, 13.0)
+    let height: f32 = if compact { 24.0 } else { 34.0 }
+    v.row("option-$index", ui.Box { h: .Fixed { pt: height }, style: row, gap: 6.0, align: .Center }) { mut v =>
+        v.on_click(.Theme { code: '1' + index.to_u32() })
+        v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, name)
+        v.text_box("mark", if selected { "✓" } else { "" }, .Fixed { pt: 12.0 }, .Hug, accent)
+        v.text_box("name", name, .Fill, .Hug, ink)
+        v.text_box("mode", if dots[0] > 0x808080 { "Light" } else { "Dark" }, .Fixed { pt: 36.0 }, .Hug, dim)
+        for j in 0..dots.len() {
+            let dot = v.style(ui.Style {
+                bg: rgb(dots[j]), corners: .Circle, border_w: 1.0, border: .Some(ui.Color.from_rgb(0x84848d, 0.38))
+            })
+            v.rect("swatch-$j", ui.Box { style: dot, w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 } })
+        }
+    }
+}
+
+priv fn native_themes(mut v: ui.View<Event>, s: Desktop) {
+    let names = palette_names()
+    let tight = v.height() < 460.0
+    let gap: f32 = if tight { 3.0 } else { 6.0 }
+    let title = strong(mut v, 0xf2f2f7, 16.0)
+    let dim = type_style(mut v, 0xafaeb8, 12.0)
+    let panel = v.style(ui.Style {
+        bg: rgb(0x1c1c20), border: rgb(0x414147), border_w: 1.0, radius: 12.0,
+        pad: ui.Insets.all(if tight { 9.0 } else { 14.0 }),
+        shadow_blur: 20.0, shadow_dy: 8.0, shadow_alpha: 0.35
+    })
+    let overlay = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("themes", ui.Box { h: .Fill, style: overlay }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Theme { code: terminal.KEY_ESCAPE })
+        v.key(.Enter, ui.Mods {}, .Theme { code: terminal.KEY_ENTER })
+        v.key(.Up, ui.Mods {}, .Theme { code: terminal.KEY_UP })
+        v.key(.Down, ui.Mods {}, .Theme { code: terminal.KEY_DOWN })
+        for i in 0..names.len() {
+            let digit = '1' + i.to_u32()
+            v.key(.Char { ch: digit }, ui.Mods {}, .Theme { code: digit })
+        }
+        v.rect("dismiss", ui.Box.fill())
+        v.on_click(.Theme { code: terminal.KEY_ESCAPE })
+        v.decorative()
+        v.row("align", ui.Box { justify: .End, align: .Start, h: .Fill }) { mut v =>
+            v.col("panel", ui.Box { style: panel, gap, w: .Fixed { pt: 318.0 } }) { mut v =>
+                v.row("heading", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    v.text("title", "Appearance", title)
+                    v.spacer("gap", .Fill, .Hug)
+                    v.text("hint", "↑↓   Preview", dim)
+                }
+                for i in 0..names.len() { theme_option(mut v, s, names[i], i, tight) }
+                v.row("buttons", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+                    v.text("saved", if s.data.demo { "Demo only" } else { "On this device" }, dim)
+                    v.spacer("space", .Fill, .Hug)
+                    panel_button(mut v, "cancel", "Cancel", .Theme { code: terminal.KEY_ESCAPE })
+                    panel_button(mut v, "apply", "Apply", .Theme { code: terminal.KEY_ENTER }, true)
+                }
+            }
+        }
+    }
+}

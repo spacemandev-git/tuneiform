@@ -1,0 +1,194 @@
+namespace tuneiform
+
+// Keep only the associations already reported by T3 in the board snapshot.
+// Checks and comment bodies live in a single on-demand response.
+@derive(std.Json)
+priv struct ReviewRef { host: str, repository: str, number: u64, url: str }
+
+@derive(std.Json)
+priv struct ReviewItem { kind: str, label: str, detail: str }
+
+@derive(std.Json)
+priv struct ReviewReport {
+    id: str, source: str, title: str = "", headSha: str = "", failed: u64 = 0,
+    unresolved: u64 = 0, partial: bool = false, items: Vec<ReviewItem> = [], error: str = ""
+}
+
+priv fn review_refs(row: std.json.Value) -> Vec<ReviewRef> {
+    let refs: Vec<ReviewRef> = []
+    let rows = list_field(row, "pullRequests")
+    // Older T3 versions supplied only linkedPullRequest. A modern empty
+    // open list with nonzero total count represents closed or merged PRs.
+    if rows.is_empty() && (!field(row, "pullRequests").is_array() || uint_field(row, "pullRequestCount") == 0) {
+        rows.push(field(row, "linkedPullRequest"))
+    }
+    let seen: Set<str> = Set.new()
+    for item in rows {
+        let state = str_field(item, "state")
+        if state == "merged" || state == "closed" { continue }
+        let url = str_field(item, "url")
+        let number = uint_field(item, "number")
+        let repository = str_field(item, "repository")
+        if number == 0 || repository.is_empty() || terminal.has_term_hazard(repository) ||
+            (!url.starts_with("https://") && !url.starts_with("http://")) { continue }
+        let .Some(destination) = link_destination(url) else { continue }
+        let host = str_field(item, "host")
+        if host.is_empty() { host = destination.label.clone() }
+        if !seen.insert(url.clone()) { continue }
+        refs.push(ReviewRef { host, repository, number, url })
+    }
+    refs
+}
+
+priv fn demo_review_refs() -> Vec<ReviewRef> {
+    [ReviewRef { host: "code.example", repository: "orbit/console", number: 42,
+        url: "https://code.example/orbit/console/pull/42" }]
+}
+
+priv fn demo_review(id: str, source: str) -> ReviewReport {
+    ReviewReport { id: id.clone(), source: source.clone(), title: "Rotate sessions on refresh",
+        headSha: "e290de1", failed: 1, unresolved: 2, items: [
+            ReviewItem { kind: "check", label: "Session tests · Linux", detail: "Refresh timed out on the second login." },
+            ReviewItem { kind: "comment", label: "auth/session.ts:86",
+                detail: "@iris Please invalidate the previous cookie after the rotation succeeds." },
+            ReviewItem { kind: "comment", label: "tests/session.ts:41",
+                detail: "@umi Can we cover a client retrying an expired token?" }
+        ] }
+}
+
+priv fn review_clip(text: str, limit: u64) -> str {
+    let safe = md_clean(text).replace("\n", " ").trim()
+    if safe.len() <= limit { return safe }
+    "${safe[0..safe.floor_char_boundary(limit)]}…"
+}
+
+priv fn review_matches(pr: ReviewRef, raw: std.json.Value) -> bool {
+    uint_field(raw, "number") == pr.number &&
+        std.text.lower(str_field(raw, "repository")) == std.text.lower(pr.repository) &&
+        std.text.lower(str_field(raw, "host")) == std.text.lower(pr.host)
+}
+
+priv fn review_checks(mut report: ReviewReport, raw: std.json.Value) {
+    let checks = field(raw, "checks")
+    let failed = list_field(checks, "failed")
+    report.failed = failed.len()
+    report.partial = bool_field(checks, "incomplete") || bool_field(raw, "unresolvedThreadsTruncated")
+    let descriptions: Map<str, str> = Map.new()
+    for run in list_field(raw, "checkRuns") {
+        let status = str_field(run, "status")
+        if status == "failure" || status == "cancelled" {
+            let _ = descriptions.insert(str_field(run, "name"), review_clip(str_field(run, "description"), 800))
+        }
+    }
+    for check in failed {
+        let name = check.as_str() ?? ""
+        if name.is_empty() || report.items.len() >= 100 { report.partial = true; continue }
+        report.items.push(ReviewItem { kind: "check", label: review_clip(name, 180),
+            detail: descriptions.lookup(name) ?? "" })
+    }
+}
+
+priv fn review_comments(mut report: ReviewReport, raw: std.json.Value, mut seen: Set<str>) -> str {
+    let conversation = field(raw, "conversation")
+    if bool_field(conversation, "truncated") { report.partial = true }
+    for thread in list_field(conversation, "reviewThreads") {
+        if field(thread, "isResolved").as_bool() != .Some(false) { continue }
+        let id = str_field(thread, "id")
+        if !id.is_empty() && !seen.insert(id.clone()) { continue }
+        if report.items.len() >= 100 { report.partial = true; break }
+        let path = review_clip(str_field(thread, "path"), 180)
+        let line = uint_field(thread, "line")
+        if path.is_empty() { path = "Review thread" }
+        if line > 0 { path.push(":$line") }
+        if bool_field(thread, "isOutdated") { path.push(" (outdated)") }
+        let detail = ""
+        for comment in list_field(thread, "comments") {
+            let author = review_clip(str_field(comment, "author"), 80)
+            let text = str_field(comment, "body")
+            if !detail.is_empty() { detail.push("  ·  ") }
+            if !author.is_empty() { detail.push("@$author ") }
+            detail.push(review_clip(text, 1400))
+            if detail.len() > 1400 { break }
+        }
+        if detail.len() > 1400 || bool_field(thread, "moreComments") { report.partial = true }
+        if detail.is_empty() { detail = "Read the discussion at the source." }
+        report.items.push(ReviewItem { kind: "comment", label: move path, detail: review_clip(detail, 1400) })
+    }
+    str_field(conversation, "nextCursor")
+}
+
+priv fn review_fallback(id: str, source: str) -> ReviewReport {
+    ReviewReport { id: id.clone(), source: source.clone(), error: "T3 could not read this review. Open the PR at its source." }
+}
+
+priv fn read_review(mut session: Session, owner: Card, pr: ReviewRef) -> ReviewReport needs { http.Client } {
+    // pull_request_read takes repository + number in the selected environment.
+    // It does not accept threadId, host, URL, or arbitrary client selectors.
+    let fields = "\"repository\":${quote(pr.repository)},\"number\":${pr.number}"
+    let args = scoped(session, owner.machine, "$fields,\"include\":[\"checks\",\"threads\"]")
+    let raw = call_tool(mut session, "pull_request_read", args)
+    if !review_matches(pr, raw) || !field(field(raw, "checks"), "failed").is_array() ||
+        field(raw, "unresolvedThreads").as_u64().is_none() {
+        return review_fallback(owner.id, pr.url)
+    }
+    let report = ReviewReport { id: owner.id.clone(), source: pr.url.clone(),
+        title: review_clip(str_field(raw, "title"), 240), headSha: review_clip(str_field(raw, "headSha"), 96),
+        unresolved: uint_field(raw, "unresolvedThreads") }
+    review_checks(mut report, raw)
+    let seen: Set<str> = Set.new()
+    let cursor = review_comments(mut report, raw, mut seen)
+    let pages: Set<str> = Set.new()
+    while !cursor.is_empty() && report.items.len() < 100 && pages.len() < 3 && pages.insert(cursor.clone()) {
+        let next = scoped(session, owner.machine, "$fields,\"cursor\":${quote(cursor)}")
+        let page = call_tool(mut session, "pull_request_read", next)
+        if !review_matches(pr, page) || str_field(page, "headSha") != report.headSha { break }
+        cursor = review_comments(mut report, page, mut seen)
+    }
+    if !cursor.is_empty() || seen.len() < report.unresolved { report.partial = true }
+    report
+}
+
+priv fn review_reply(report: ReviewReport) -> http.Response {
+    http.Response.json(200, report).with_header("Cache-Control", "no-store")
+}
+
+priv fn prepare_review(mut e: Engine, cmd: std.json.Value, now: u64) -> PanelWork {
+    let id = str_field(cmd, "id")
+    let url = str_field(cmd, "url")
+    let .Some(owner) = card_by_id(snapshot(e, now), id) else {
+        return .Reply { response: error_reply("Thread no longer on the board.") }
+    }
+    if owner.kind != "thread" || owner.version != str_field(cmd, "version") {
+        return .Reply { response: error_reply("Thread changed. Reopen review.") }
+    }
+    for pr in owner.pullRequests {
+        if pr.url != url { continue }
+        if e.demo { return .Reply { response: review_reply(demo_review(id, url)) } }
+        if !owner.canReview || e.data.connection != "connected" || !e.t3.tools.contains("pull_request_read") {
+            return .Reply { response: review_reply(review_fallback(id, url)) }
+        }
+        if e.reviewBusy { return .Reply { response: error_reply("A review is loading. Retry shortly.") } }
+        e.reviewBusy = true
+        let session = e.t3.clone()
+        session.lane = 4
+        return .Review { owner: owner.clone(), pr: pr.clone(), session, generation: e.generation }
+    }
+    .Reply { response: error_reply("Choose a PR linked to this thread.") }
+}
+
+priv fn execute_review(store: std.sync.Mutex<Engine>, owner: Card, pr: ReviewRef, move session: Session,
+    generation: u64) -> http.Response needs { http.Client } {
+    let report = read_review(mut session, owner, pr)
+    store.with { mut e =>
+        e.reviewBusy = false
+        if generation != e.generation { return error_reply("Connection changed. Reopen review.") }
+        e.t3.serial = std.num.max(e.t3.serial, session.serial)
+        if card_by_id(e.data, owner.id) is .Some(current) && current.machine == owner.machine &&
+            current.threadId == owner.threadId {
+            for linked in current.pullRequests {
+                if linked.url == pr.url { return review_reply(report) }
+            }
+        }
+        error_reply("PR link changed. Reopen review.")
+    }
+}

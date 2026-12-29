@@ -103,6 +103,7 @@ priv fn queue_upload(mut e: Engine, body: [u8], now: u64) -> http.Response needs
     let args = "\"threadId\":${quote(t.threadId)},\"clientRequestId\":${quote(ticket)}"
     if !text.is_empty() { args.push(",\"message\":${quote(text)}") }
     e.conversations.push(ConversationJob { generation: e.generation, ticket: ticket.clone(), id,
+        machine: t.machine.clone(), threadId: t.threadId.clone(),
         expires: now + 180000, tool: "t3_thread_send_attachments", args, upload: .Some(move upload) })
     json_reply(200, "{\"ticket\":${quote(ticket)}}")
 }
@@ -131,5 +132,5 @@ priv fn send_media(mut s: Session, fields: str, move file: Upload) -> Transcript
     let args = "{$fields,\"attachments\":[{\"id\":${quote(id)},$meta}]}"
     let result = call_tool(mut s, "t3_thread_send_attachments", args)
     if result.is_null() { return Transcript { error: "Attachment delivery unconfirmed. Check T3 before retrying." } }
-    Transcript { delivery: "attachment sent" }
+    Transcript { delivery: "attachment sent", messageId: str_field(result, "messageId") }
 }

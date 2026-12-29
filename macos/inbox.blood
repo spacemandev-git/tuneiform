@@ -1,0 +1,20 @@
+namespace tuneiform
+
+priv fn finish_control(mut v: ui.View<Event>, t: Card) {
+    let style = v.style(ui.Style {
+        color: rgb(0x8de7ca), bg: rgb(0x15332b), hover_bg: rgb(0x215341),
+        radius: 8.0, pad: ui.Insets.xy(10.0, 8.0),
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD }
+    })
+    let label = if v.width() < 650.0 { "✓  Done" } else { "✓  Move to Done" }
+    v.button_styled("done", label, style, .FinishInbox { id: t.id.clone(), version: t.version.clone() })
+    v.describe(0u8, "Move ${t.title} to Done")
+}
+
+priv fn finish_card(mut s: Desktop, id: str, version: str) {
+    if s.projectMenu { return }
+    // Refresh can reorder or replace an inbox row while a click is in flight.
+    if card_by_id(s.data, id) is .Some(t) && t.version == version && can_finish(t) {
+        finish_inbox(mut s.view, t)
+    } else { s.view.message = "This card changed. Review its current state before moving it to Done." }
+}

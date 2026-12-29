@@ -1,0 +1,115 @@
+namespace tuneiform
+
+// Keep the original target for the click. A local path is percent-decoded
+// exactly once, and only after the raw destination is known to be absolute.
+priv struct LinkDestination { target: str, label: str, document: str = "" }
+
+// Windows normalizes trailing dots/spaces and recognizes DOS device names
+// even with an extension. Do not hand such a path to Explorer.
+priv fn windows_document_component(part: str) -> bool {
+    if part.ends_with(".") || part.ends_with(" ") || part.contains("*") || part.contains("|") ||
+        part.contains("<") || part.contains(">") { return false }
+    let base = std.text.lower(part.split(".")[0].trim())
+    if base == "con" || base == "prn" || base == "aux" || base == "nul" { return false }
+    if base.starts_with("com") || base.starts_with("lpt") {
+        let tail = base[3..base.len()]
+        if tail.len() == 1 && tail.byte(0) >= '0' && tail.byte(0) <= '9' { return false }
+        if tail == "¹" || tail == "²" || tail == "³" { return false }
+    }
+    true
+}
+
+priv fn document_path(raw: str, windows: bool) -> Option<str> {
+    if windows {
+        if std.path.parse_win_prefix(raw).kind != .DriveAbs { return .None }
+    } else if !raw.starts_with("/") || raw.contains("\\") { return .None }
+    let source = raw.split("#")[0].clone()
+    let .Ok(bytes) = try std.enc.percent_decode_bytes(source) else { return .None }
+    let .Ok(path) = try std.text.from_utf8(bytes) else { return .None }
+    if terminal.has_term_hazard(path) || path.contains("?") || path.contains("\"") { return .None }
+    let normalized = if windows { path[2..path.len()].clone().replace("\\", "/") } else { path.clone() }
+    if normalized.contains("\\") || normalized.contains(":") || normalized.contains("//") ||
+        normalized.contains("/../") || normalized.contains("/./") { return .None }
+    if windows {
+        for part in normalized.split("/") { if !windows_document_component(part) { return .None } }
+    }
+    let name = std.text.lower(file_name(normalized))
+    for suffix in [".md", ".markdown", ".mdx", ".txt", ".rst", ".log", ".csv", ".json", ".toml", ".yaml", ".yml", ".pdf"] {
+        if name.ends_with(suffix) { return .Some(path) }
+    }
+    .None
+}
+
+priv fn link_destination(raw: str) -> Option<LinkDestination> {
+    if raw.is_empty() || raw.len() > 8192 || terminal.has_term_hazard(raw) { return .None }
+    if raw.starts_with("https://") || raw.starts_with("http://") {
+        let .Ok(url) = try http.parse_url(raw) else { return .None }
+        if url.host.is_empty() || url.host.contains("%") || raw.contains("\\") { return .None }
+        let label = if url.port == http.default_port(url.scheme) { url.host.clone() } else { "${url.host}:${url.port}" }
+        return .Some(LinkDestination { target: raw.clone(), label })
+    }
+    if raw.starts_with("t3-thread://") {
+        let .Ok(url) = try std.url.parse_view(raw) else { return .None }
+        if url.host.is_empty() || !url.userinfo.is_empty() || raw.contains("\\") { return .None }
+        return .Some(LinkDestination { target: raw.clone(), label: "T3 thread" })
+    }
+    let .Some(path) = document_path(raw, std.os.target() is .Windows) else { return .None }
+    .Some(LinkDestination { target: raw.clone(), label: file_name(path), document: path })
+}
+
+// Never dispatch an untrusted file to its executable association. Open text
+// in a text editor on macOS, otherwise reveal the file or its parent folder.
+priv fn document_command(path: str) -> std.sys.Command {
+    let mac = std.os.target() is .MacOs
+    let win = std.os.target() is .Windows
+    let cmd = std.sys.command(if mac { "/usr/bin/open" } else if win { "explorer.exe" } else { "xdg-open" })
+    if mac {
+        cmd.args.push(if std.text.lower(path).ends_with(".pdf") { "-R" } else { "-t" })
+        cmd.args.push(path.clone())
+    } else if win {
+        cmd.args.push("/select,")
+        cmd.args.push(path.replace("/", "\\"))
+    } else {
+        let folder = std.path.parent(path) ?? "/"
+        cmd.args.push(if folder == "/" { "/" } else { "$folder/" })
+    }
+    cmd.timeout_ns = 3_000_000_000
+    cmd
+}
+
+// Called only for an explicit user gesture. Recheck even a cached span.
+priv fn open_target(target: str) -> str needs { std.sys.Process } {
+    let .Some(link) = link_destination(target) else { return "Unsupported or invalid link." }
+    if link.document.is_empty() { return open_link(link.target) }
+    let cmd = document_command(link.document)
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if !(result is .Some(out) && out.status is .Code { code: 0 }) {
+        return "Could not open this document on this machine."
+    }
+    if std.os.target() is .MacOs && cmd.args[0] == "-t" { "Opened in text editor" } else { "Opened containing folder" }
+}
+
+test "thread links require a supported scheme and a valid destination" {
+    for bad in ["", "file:///tmp/readme.md", "javascript:alert(1)", "data:text/html,abc", "mailto:user@example.org",
+        "//server/share/guide.md", "guide.md", "http:///empty", "https://user@host/path", "https://host:0/",
+        "https://host/\npath", "t3-thread://", "t3-thread://user@server/one"] {
+        assert link_destination(bad).is_none()
+    }
+    for good in ["http://127.0.0.1:5173", "http://localhost:9000/x", "https://docs.example/a?b=c#here",
+        "http://[::1]:7777/", "t3-thread://workspace/thread"] {
+        assert link_destination(good).is_some()
+    }
+}
+
+test "only absolute local documents may be opened, even after decoding" {
+    assert document_path("/tmp/Project%20A/README.md#setup", false) == .Some("/tmp/Project A/README.md")
+    assert document_path("C:\\Docs\\Project Notes.md", true) == .Some("C:\\Docs\\Project Notes.md")
+    for bad in ["/tmp/script.sh", "/tmp/launch.command", "/tmp/guide.md.exe", "/tmp/%2E%2E/guide.md",
+        "/tmp/x%00.md", "/tmp/x%0A.md", "//host/share/file.md", "./README.md", "/tmp/guide.md?x"] {
+        assert document_path(bad, false).is_none()
+    }
+    for bad in ["\\\\server\\guide.md", "\\\\?\\C:\\guide.md", "C:relative.md", "C:\\program.exe:file.md",
+        "C:\\run.bat", "C:\\folder\\..\\file.md", "C:\\.. \\file.md", "C:\\nul.md", "C:\\COM2.txt"] {
+        assert document_path(bad, true).is_none()
+    }
+}

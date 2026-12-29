@@ -14,6 +14,8 @@ By default the board also checks the newest 100 settled threads per environment 
 
 ## Scheduling
 
+A local task can depend on up to 64 other local tasks. Each prerequisite must have status `done` before the dependent task can start. Review, failure, a dropped task or a missing prerequisite keeps it blocked. Use **Prerequisites** on the unstarted dependent card to change the list. The scheduler checks again before reserving work.
+
 Tuneiform calls `t3_environment_read` and `t3_environment_links` for machine load and access. It reads projects and threads through the same T3 MCP connection. The service inventory shows configured MCP servers, without probing them. There is no dependency on SSH or a machine list.
 
 For each writable environment the scheduler estimates one slot per idle logical core and per available GB of memory, taking the lower number. It limits concurrency by the number of cores less running, starting, preparing and queued T3 threads, including subagents. It deducts local launches that T3 has yet to list. A missing sample, a sample older than 30 seconds, failed project or thread discovery, or severe resource pressure suspends automatic launches on that machine. These estimates are scheduling hints. They cannot reserve system resources.
@@ -54,7 +56,7 @@ On Windows set `command` to the absolute path of `tuneiform.exe` and keep the sa
 - `tasks_list` lists local tasks, agents, stages and versions.
 - `task_claim` takes an `id` and an `agent` name. It moves an open local Backlog task to Running for an existing agent. The first claim wins and does not launch additional T3 work. If a claim fails, refresh before choosing another task.
 - `task_show` returns the task history, workspace instructions and applicable decisions.
-- `task_update` moves a card to Running with `progress`, Waiting with `ask` or `blocked`, Review with `review` and Done with `done`. Include verification in the completion text. An agent cannot bypass a pending operator question, drop a task or reopen completed work.
+- `task_update` moves a card to Running with `progress`, Waiting with `ask` or `blocked`, Review with `review` and Done with `done`. Include verification in the completion text. For dispatched work include the numeric `attempt` from the assignment and pass it to delegates. A stale attempt cannot complete a newer reservation. An agent cannot bypass a pending operator question, drop a task or reopen completed work.
 
 ## Connection security
 
@@ -62,8 +64,11 @@ Use only trusted MCP endpoints. Blood 0.0.26 is pre-alpha, including its native 
 
 ## Storage
 
+- `appearance.json` records the selected theme in the local data directory. Both clients default to Graphite when no saved choice is available. Demo mode skips this file.
+- Queue messages and PR check details are fetched on demand by separate workers. The server keeps a bounded in-memory response cache for up to 90 seconds. It discards responses on connection changes.
+
 - `connection.json` contains the selected endpoint, OAuth client registration and tokens. Treat it as a credential. Keep the data directory private. New data directories use mode 0700 on Unix. Changing the callback port can require a fresh sign-in.
-- `board.sqlite` stores local tasks, their updates, decisions, instructions and inbox marks. The directory is private by default on Unix. The database contains plaintext. Keep it out of source control and back it up with the service stopped.
+- `board.sqlite` stores local tasks, their updates, decisions, instructions and inbox marks. The `operator_sends` table stores environment, thread and message IDs returned by T3 so the reader can recognize your own sends after a restart. These receipts contain no message text or attachment data. The directory is private by default on Unix. The database contains plaintext. Keep it out of source control and back it up with the service stopped.
 - Discovery results and up to one hour of telemetry live in server memory. Thread pages and file transfers use a separate worker. Pages expire after 90 seconds and are invalidated when the T3 connection changes. The client remembers files sent while the card is open. Media previews require an explicit action. A decision or handoff you choose to save can include information from a thread.
 - Programs on this computer can start T3 work. Keep the loopback server on a trusted host. Origin checks protect browser writes. They do not authenticate local programs. Run isolated demo mode to explore without loading your connections.
 

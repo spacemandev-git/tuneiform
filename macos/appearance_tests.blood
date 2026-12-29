@@ -1,0 +1,108 @@
+namespace tuneiform
+
+test "native theme picker responds to Cmd comma, arrow preview, cancel, and explicit Apply" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { compact: true, data: demo_snapshot(2_000_000_000) }
+        assert r.next(mut s, window, paint, apply_event)
+        let host = r.window_handle(1)
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 1, 44, 0) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert s.view.theme.open
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 63233, 0) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert theme_name(s.view.theme) == "Ink" && s.view.theme.applied == "Graphite"
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 27, 0) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert !s.view.theme.open && theme_name(s.view.theme) == "Graphite" && !s.view.theme.save
+        let root = ui.key("root")
+        let menu = root.child("appearance").child("themes").child("align").child("panel")
+        click_question_control(mut r, mut s, root.child("navigation").child("themes"))
+        assert s.view.theme.open
+        zoom_key(mut r, mut s, '=', true, 1100)
+        zoom_key(mut r, mut s, '=', true, 1200)
+        zoom_key(mut r, mut s, '=', true, 1300)
+        zoom_key(mut r, mut s, '=', true, 1400)
+        zoom_key(mut r, mut s, '=', true, 1500)
+        click_question_control(mut r, mut s, menu.child("option-5"))
+        assert theme_name(s.view.theme) == "Paper" && !s.view.theme.save
+        click_question_control(mut r, mut s, menu.child("buttons").child("apply"))
+        assert s.view.theme.save && s.view.theme.applied == "Paper" && !s.view.theme.open
+    }
+}
+
+test "native theme overlay owns keyboard shortcuts in an open thread" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: sample_board(), compact: true }
+        s.view.reader.id = "B"
+        s.data.cards[1].reply = true
+        assert desktop_frame(mut r, mut s)
+        let host = r.window_handle(1)
+        for key in [27i64, 13] {
+            assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 1, 44, 0) == 1
+            assert desktop_frame(mut r, mut s)
+            assert s.view.theme.open
+            assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 54, 0) == 1
+            assert desktop_frame(mut r, mut s)
+            assert theme_name(s.view.theme) == "Paper"
+            assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, key, 0) == 1
+            assert desktop_frame(mut r, mut s)
+            assert !s.view.theme.open && s.view.reader.id == "B" && s.actions.is_empty()
+            assert s.view.theme.applied == (if key == 27 { "Graphite" } else { "Paper" })
+        }
+    }
+}
+
+priv fn contrast_luma(code: u32) -> f32 {
+    let c = ui.Color.from_rgb(code, 1.0)
+    0.05 + 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+priv fn palette_contrast(fg: u32, bg: u32) -> f32 {
+    let a = contrast_luma(fg)
+    let b = contrast_luma(bg)
+    std.num.max(a, b) / std.num.min(a, b)
+}
+
+test "appearance palettes keep body, status, disabled hints and primary controls legible" {
+    for name in palette_names() {
+        let p = app_palette(name)
+        let chips = palette_swatches(name)
+        assert chips.len() == 5 && chips[0] == p.base && chips[4] == p.secondary
+        for bg in [p.base, p.tile, p.raised] {
+            for fg in [p.text, p.subtle, p.accent, p.positive, p.caution, p.secondary] {
+                assert palette_contrast(fg, bg) >= 4.5
+            }
+        }
+        assert palette_contrast(0xffffff, p.primary) >= 4.5
+    }
+}
+
+test "appearance remaps style slots, fields and selected controls while keeping preview swatches literal" {
+    let v = ui.View.new<Event>(64, 720.0, 510.0)
+    for name in palette_names() {
+        v.begin()
+        let p = app_palette(name)
+        let root = v.style(ui.Style { bg: rgb(0x080809) })
+        let sample = v.style(ui.Style { bg: rgb(0x171719), corners: .Circle })
+        let ink = type_style(mut v, 0x6ab4ff, 15.0)
+        v.col("root", ui.Box { style: root }) { mut v =>
+            v.text("title", "Active", ink)
+            control(mut v, "queue", "Queue", 'Q', true)
+            v.rect("swatch", ui.Box { style: sample })
+            v.field("reply", "Reply", "", ui.FieldSpec {}, { move text => Event.Text { value: move text } })
+        }
+        style_window(mut v, name)
+        assert v.decl.style_of(0).bg == rgb(p.base)
+        assert v.decl.style_of(1).color == rgb(p.accent)
+        assert v.decl.style_of(2).bg == rgb(p.primary) && v.decl.style_of(2).color == rgb(0xffffff)
+        assert v.decl.style_of(3).bg == rgb(0x171719)
+        let field = v.decl.style_of(v.fields[0].node.to_u64())
+        assert field.color == rgb(p.subtle) && field.caret_ink == rgb(p.accent) && field.bg == rgb(p.raised)
+    }
+}

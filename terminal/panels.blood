@@ -1,0 +1,100 @@
+namespace tuneiform
+
+// The queue and PR panels can wait on slower remote services. Keep their
+// HTTP calls off the overview/reader worker. A revision belongs to exactly
+// one request and is retired even if a closed panel opens on the same card.
+priv struct PanelRequest { revision: u64, body: str }
+priv struct PanelReply { revision: u64, raw: std.json.Value }
+
+priv fn send_panel(mut v: View, kind: str, move body: str) {
+    if v.panelBusy { return }
+    v.panelRev += 1
+    v.panelBusy = true
+    v.panelKind = kind.clone()
+    v.panelBody = move body
+}
+
+priv fn cancel_panel(mut v: View) {
+    v.panelRev += 1
+    v.panelBody = ""
+    v.panelBusy = false
+    v.panelKind = ""
+}
+
+priv fn panel_exchange(base: str, requests: std.sync.Channel<PanelRequest>, replies: std.sync.Channel<PanelReply>)
+needs { http.Client, std.tasks.Tasks } {
+    while !std.tasks.scope_cancelled() {
+        let .Ok(req) = try requests.recv() else { break }
+        let result = try http.Client.post("$base/api/v1/command", .Json { data: move req.body }, http.RequestOptions {
+            headers: [("Origin", base.clone()), ("X-Tuneiform", "1")],
+            timeout: .Some(http.ClientTimeout { total_ms: 8000 }), max_response_bytes: .Some(16777216)
+        })
+        let raw = std.json.Value.Null
+        if result is .Ok(reply) { raw = std.json.Value.parse_bytes(reply.body) ?? .Null }
+        if !raw.is_object() {
+            raw = std.json.Value.parse(r#"{"error":"No confirmation. Refresh and check T3 before retrying."}"#) ?? .Null
+        }
+        if !str_field(raw, "ticket").is_empty() &&
+            (try std.tasks.sleep(std.time.Duration { ns: 80_000_000 })).is_err() { break }
+        if replies.send(PanelReply { revision: req.revision, raw: move raw }).is_err() { break }
+    }
+}
+
+priv fn poll_panel(link: Link, data: Snapshot, mut v: View) -> bool {
+    let changed = false
+    if link.panelReplies.try_recv() is .Ok(result) && v.panelBusy && v.panelRev == result.revision {
+        let ticket = str_field(result.raw, "ticket")
+        if !ticket.is_empty() {
+            // Only poll the receipt. Closing the panel retires its revision
+            // and no action fields or message bodies are ever resubmitted.
+            let id = if v.panelKind == "queue" { v.queue.id.clone() } else { v.review.owner.clone() }
+            v.panelBody = "{\"type\":${quote(v.panelKind)},\"id\":${quote(id)},\"ticket\":${quote(ticket)}}"
+        } else {
+            v.panelBusy = false
+            if v.panelKind == "queue" && v.queue.open { queue_response(mut v, data, result.raw) }
+            else if v.panelKind == "review" && v.review.open { review_response(mut v, data, result.raw) }
+            changed = true
+        }
+    }
+    if v.panelBusy && !v.panelBody.is_empty() &&
+        link.panelRequests.try_send(PanelRequest { revision: v.panelRev, body: v.panelBody.clone() }).is_ok() {
+        v.panelBody = ""
+    }
+    changed
+}
+
+priv fn panel_open(v: View) -> bool {
+    v.nav.open || v.queue.open || v.review.open || v.prerequisites.open || !v.batch.is_empty()
+}
+
+priv fn panel_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process } {
+    if v.nav.open { nav_key(mut v, s, code) }
+    else if v.queue.open { queue_key(mut v, s, code) }
+    else if v.review.open {
+        if code == 'o' { v.message = open_target(v.review.source) }
+        else { review_key(mut v, s, code) }
+    } else if v.prerequisites.open { dependency_key(mut v, s, code) }
+    else if !v.batch.is_empty() { batch_key(mut v, code) }
+}
+
+priv fn draw_panel(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: Vec<Hit>) {
+    if v.nav.open { draw_navigator(mut g, s, mut v, mut hits) }
+    else if v.queue.open { draw_queue(mut g, s, mut v, mut hits) }
+    else if v.review.open { draw_review(mut g, s, mut v, mut hits) }
+    else if v.prerequisites.open { draw_dependencies(mut g, s, v, mut hits) }
+    else { draw_batch(mut g, v, mut hits) }
+}
+
+priv fn panel_click(mut v: View, s: Snapshot, hits: Vec<Hit>, x: u64, y: u64) needs { std.sys.Process } {
+    if v.nav.open { nav_click(mut v, s, hits, x, y) }
+    else if v.queue.open { queue_click(mut v, s, hits, x, y) }
+    else if v.review.open { review_click(mut v, s, hits, x, y) }
+    else {
+        for hit in hits {
+            if hit.y != y || x < hit.x || x >= hit.x + hit.w { continue }
+            if hit.code == ' ' { v.prerequisites.cursor = hit.index }
+            panel_key(mut v, s, hit.code)
+            return
+        }
+    }
+}

@@ -1,0 +1,51 @@
+namespace tuneiform
+
+priv fn nav_click(mut v: View, s: Snapshot, hits: Vec<Hit>, x: u64, y: u64) {
+    if !v.nav.open { return }
+    for hit in hits {
+        if x < hit.x || x >= hit.x + hit.w || y < hit.y || y >= hit.y + hit.h { continue }
+        if hit.code == terminal.KEY_ESCAPE { v.nav = Navigator {} }
+        else if hit.code == terminal.KEY_ENTER { nav_choose(mut v, s, hit.index) }
+        return
+    }
+}
+
+priv fn draw_navigator(mut g: terminal.Grid, _s: Snapshot, mut v: View, mut hits: Vec<Hit>) {
+    hits.clear()
+    let w = g.cols
+    let h = g.rows
+    shade(mut g, 0, 0, w, h, canvas())
+    if w < 30 || h < 9 { label(mut g, 0, 0, w, "Resize or Esc to close", mint()); return }
+    let nav = v.nav
+    let count = nav.rows.len()
+    shade(mut g, 0, 0, w, 1, panel())
+    label(mut g, 2, 0, w - 15, nav.heading, mint(), true)
+    label(mut g, w - 11, 0, 10, "Esc close", muted())
+    hits.push(Hit { x: w - 12, y: 0, w: 12, code: terminal.KEY_ESCAPE })
+    shade(mut g, 1, 2, w - 2, 1, focus())
+    let query = ui.tokens.fit("${nav.query}▏", w - 5, .Left)
+    label(mut g, 2, 2, w - 4, "› $query", ink())
+    let size: u64 = if h >= 14 { 3 } else { 2 }
+    let slots = (h - 5) / size
+    let start = offset(nav.cursor, count, slots)
+    if count == 0 { label(mut g, 2, 4, w - 4, "No results in this overview", muted()) }
+    for i in start..std.num.min(count, start + slots) {
+        let index = nav.rows[i]
+        let item = nav.entries[index]
+        let y = 4 + (i - start) * size
+        let current = i == nav.cursor
+        let accent = if !item.prompt.is_empty() { amber() } else if item.lane.is_empty() { mint() } else { tone(item.lane) }
+        if current { shade(mut g, 1, y, w - 2, size, focus()) }
+        label(mut g, 2, y, 1, "●", accent)
+        label(mut g, 4, y, w - 20, item.title, ink(), current)
+        label(mut g, w - 15, y, 14, item.category, accent)
+        let question = !item.prompt.is_empty()
+        let detail = if question && size == 2 { "? ${item.prompt}" } else { item.info.clone() }
+        label(mut g, 4, y + 1, w - 6, detail, if question && size == 2 { amber() } else { muted() })
+        if question && size == 3 { label(mut g, 4, y + 2, w - 6, "? ${item.prompt}", amber()) }
+        hits.push(Hit { x: 1, y, w: w - 2, h: size, code: terminal.KEY_ENTER, index })
+    }
+    if nav.notice.is_empty() {
+        label(mut g, 2, h - 1, w - 4, "↑↓ move   Enter open   $count results", muted())
+    } else { label(mut g, 2, h - 1, w - 4, nav.notice, amber()) }
+}

@@ -21,7 +21,7 @@ BINARY = Path("terminal", "tuneiform.exe" if os.name == "nt" else "tuneiform").r
 TOOLS = ["t3_environment_read", "t3_environment_links", "t3_project_list", "t3_thread_list",
          "t3_pending_request", "t3_thread_launch", "t3_thread_read", "t3_thread_send",
          "t3_mcp_servers_read", "t3_mcp_server_update", "task_say", "t3_attachment_prepare_upload", "t3_attachment_discard",
-         "t3_thread_send_attachments"]
+         "t3_thread_send_attachments", "t3_thread_organize", "t3_queue", "pull_request_read"]
 calls = []
 uploads = []
 runs = {}
@@ -34,8 +34,18 @@ started = threading.Event()
 release = threading.Event()
 fail_read = threading.Event()
 board_fetched = threading.Event()
+sender_fixture = threading.Event()
+secret_fixture = threading.Event()
+fail_settle = threading.Event()
+fail_queue = threading.Event()
+fail_review = threading.Event()
+queues = {machine: [dict(queuedRunId="q1", text="queue-only-" + "x" * 1000 + " original"),
+                    dict(queuedRunId="q2", text="Queued second")] for machine in ("east", "west")}
+reviews = [dict(host="github.com", repository="demo/app", number=n, url=f"https://github.com/demo/app/pull/{n}",
+                state="open", source="agent", watching=False, watchStartedAt=None) for n in (41, 42)]
 child_phase = ""
 attention_phase = ""
+completion_rows = ()
 
 
 def hold(name, **args):
@@ -191,6 +201,9 @@ class T3(BaseHTTPRequestHandler):
                 # A page can overlap its predecessor when the sort order changes.
                 child = dict(thread, threadId="b", parentThreadId="a", readOnly=True, status="completed")
                 return value(dict(threads=[thread, child]))
+            if not east:
+                rows.extend(dict(thread, **row) for row in completion_rows
+                            if row["settled"] == args.get("settled", False))
             if attention_phase and not east and not args.get("settled"):
                 for kind in ("command", "monitor", "background_task"):
                     rows.append(dict(thread, threadId=kind, status="waiting",
@@ -205,9 +218,51 @@ class T3(BaseHTTPRequestHandler):
                          waitingForInput=attention_phase == "question",
                          pendingBackgroundTasks=[dict(kind="command", taskId="pending")]),
                 ])
-            if east and not answered:
-                thread.update(status="waiting", waitingForInput=True)
+            if east:
+                thread.update(pullRequests=reviews, openPullRequestCount=len(reviews), pullRequestCount=len(reviews))
+                if not answered:
+                    thread.update(status="waiting", waitingForInput=True)
             return value(dict(threads=[thread, *rows], nextCursor=1))
+        if name == "t3_queue":
+            assert args["threadId"] == "a"
+            queue = queues["east" if east else "west"]
+            action = args["action"]
+            if action == "list":
+                assert args["limit"] == 100
+                at = args["cursor"]
+                items = [dict(item, text=item["text"][:1000], truncated=len(item["text"]) > 1000)
+                         for item in queue[at:at+1]]
+                return value(dict(items=items, nextCursor=at + 1 if at + 1 < len(queue) else None))
+            item = next((q for q in queue if q["queuedRunId"] == args["queuedRunId"]), None)
+            if not item or fail_queue.is_set():
+                return result(dict(isError=True, content=[]))
+            if action == "read":
+                return value(dict(item, truncated=False))
+            assert east
+            if action == "edit":
+                item["text"] = args["text"]
+            elif action == "reorder":
+                queue.remove(item)
+                before = args["beforeRunId"]
+                queue.insert(next((i for i, q in enumerate(queue) if q["queuedRunId"] == before), len(queue)), item)
+            else:
+                assert action == "cancel" or (action == "promote_to_steer" and args["targetRunId"] == "active")
+                queue.remove(item)
+            return value(dict(sequence=32))
+        if name == "pull_request_read":
+            scope = dict(repository="demo/app", number=42, environmentId="east")
+            follow = "cursor" in args
+            assert args == (dict(scope, cursor="page2") if follow else dict(scope, include=["checks", "threads"]))
+            if fail_review.is_set():
+                return result(dict(isError=True, content=[]))
+            discussion = dict(id="r2" if follow else "r1", path="main.py", line=4, isResolved=not follow,
+                              isOutdated=False, moreComments=False,
+                              comments=[dict(author="alex", body="Check this" if follow else "Already fixed")])
+            return value(dict(reviews[1], title="Change labels", headSha="abc", unresolvedThreads=1,
+                              checks=dict(failed=["Unit"], passed=1, pending=0),
+                              checkRuns=[dict(name="Unit", status="failure", description="Failing tests")],
+                              conversation=dict(reviewThreads=[discussion], truncated=False,
+                                                nextCursor=None if follow else "page2")))
         if name == "t3_pending_request":
             if args["action"] == "list":
                 if args["threadId"] in ("no-input", "approval"):
@@ -219,6 +274,14 @@ class T3(BaseHTTPRequestHandler):
             assert args["answers"] == {"format": "CSV"}
             answered = True
             return value(dict(sequence=1))
+        if name == "t3_thread_organize":
+            assert args == {"threadId": "done", "action": "settle"}
+            if fail_settle.is_set():
+                return result(dict(isError=True, content=[]))
+            for row in completion_rows:
+                if row.get("threadId") == "done":
+                    row["settled"] = True
+            return value(dict(sequence=21))
         if name == "t3_thread_launch":
             if args["title"] == "Unconfirmed":
                 return result(dict(isError=True, content=[]))
@@ -234,6 +297,30 @@ class T3(BaseHTTPRequestHandler):
             assert args["attachments"][0]["id"] == "pending"
             return value(dict(messageId="m", runId="r", threadId=args["threadId"]))
         if name == "t3_thread_read":
+            if args.get("maxCharsPerItem") == 1:
+                assert args == dict(threadId="a", environmentId="east", limit=1, maxCharsPerItem=1)
+                return value(dict(thread=dict(activeRunId="active"), items=[]))
+            if secret_fixture.is_set():
+                assert east and args["threadId"] == "a"
+                if args["view"] == "messages":
+                    return value(dict(thread=dict(activeRunId="live"), items=[]))
+                return value(dict(thread=dict(activeRunId="live"), items=[
+                    dict(type="secret_request", runId="live", status="waiting", text="do-not-display")]))
+            if sender_fixture.is_set() and args.get("view") == "messages" and args["threadId"] in ("a", "b"):
+                own = dict(type="user_message", position=1, sourceThreadId=args["threadId"], itemId="item-local",
+                           messageId="m-local", createdBy="agent", creationSource="mcp", text="From Tuneiform")
+                if east or args["threadId"] == "b":
+                    return value(dict(items=[own]))
+                return value(dict(items=[
+                    own,
+                    dict(own, position=2, itemId="item-human", messageId="m-human", createdBy="user",
+                         creationSource="web", text="Run the formatter"),
+                    dict(own, position=3, itemId="item-child", messageId="m-child", senderThreadId="b",
+                         text="Formatting files"),
+                    dict(own, position=4, itemId="item-result", messageId="m-result", creationSource="server",
+                         text='Delegated task "Formatter" [completed] in child thread b (…abcd):\nReady'),
+                    dict(own, position=5, itemId="item-other", messageId="m-other"),
+                ]))
             if args["threadId"] == "concurrent":
                 return value(dict(thread=dict(threadId="concurrent", pendingRequestCount=0), items=[]))
             if args["maxCharsPerItem"] == 12000:
@@ -260,6 +347,9 @@ class T3(BaseHTTPRequestHandler):
                               earlierPosition=1, nextPosition=11, hasMore=False))
         if name == "t3_thread_send":
             assert args["mode"] == "auto"
+            if sender_fixture.is_set() and args["message"] == "From Tuneiform":
+                assert not east and args["threadId"] == "a"
+                return value(dict(delivery="steered", threadId="a", runId="next", messageId="m-local"))
             if args.get("clientRequestId", "").startswith("local-"):
                 return value(dict(delivery="queued", threadId=args["threadId"]))
             return value(dict(delivery="steered", threadId=args["threadId"], runId="next"))
@@ -276,12 +366,27 @@ def api(path="overview", data=None, status=200, origin=None):
     except HTTPError as exc:
         response = exc
     with response:
+        if status is None:
+            return response.status, json.load(response)
         assert response.status == status, (path, response.status, response.read())
         return json.load(response) if status == 200 else None
 
 
 def command(status=200, **data):
     return api("command", data, status)
+
+
+def panel_result(kind, owner, ticket, status=200):
+    poll = dict(type=kind, id=owner, ticket=ticket)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        code, result = command(status=None, **poll)
+        if "ticket" not in result:
+            assert code == status, (code, result)
+            return result
+        assert code == 200 and result == {"ticket": ticket}
+        time.sleep(0.04)
+    raise AssertionError(f"Timed out polling {kind}")
 
 
 @contextmanager
@@ -390,9 +495,172 @@ def test_conversations(s):
     print("Passed private history, pagination, long messages, activity, permissions and sending")
 
 
+def test_senders(s, *, restarted=False):
+    cards = {c["id"]: c for c in s["cards"]}
+    target = cards["t3:west:a"]
+    sender_fixture.set()
+    try:
+        if not restarted:
+            receipt = command(type="message", **ref(target), text="From Tuneiform")
+            assert history(target, ticket=receipt["ticket"])["delivery"] == "steered"
+        items = {m["messageId"]: m for m in history(target)["items"]}
+        child = items["m-child"]
+        assert child["author"] == "Subagent" and child["senderTitle"] == "Synthetic"
+        assert child["senderThreadId"] == "b" and child["sourceThreadId"] == "a"
+        result = items["m-result"]
+        assert result["author"] == "Subagent" and result["senderTitle"] == "Formatter"
+        assert items["m-human"]["author"] == items["m-local"]["author"] == "You"
+        # Same text with another message ID, or same ID in another machine/thread.
+        assert items["m-other"]["author"] == "Agent"
+        for key in ("t3:east:a", "t3:west:b"):
+            assert history(cards[key])["items"][0]["author"] == "Agent"
+    finally:
+        sender_fixture.clear()
+    print("Passed thread sender attribution" + (" after restart" if restarted else ""))
+
+
 def orchestrate(title, machine):
     return command(type="create", title=title, project="Atlas", brief="Run the test suite",
                    target=f"t3:{machine}:p", orchestrate=True)["id"]
+
+
+def test_private_card(s):
+    item = next(t for t in s["cards"] if t["machine"] == "east" and t["threadId"] == "a")
+    start = len(calls)
+    secret_fixture.set()
+    try:
+        page = history(item)
+        assert page["secretPending"] and "do-not-display" not in json.dumps(page)
+        assert not history(item, beforePosition=10)["secretPending"]
+        log = history(item, view="activity")
+        assert log["secretPending"] and "do-not-display" not in json.dumps(log)
+        assert [a["view"] for n, a in calls[start:] if n == "t3_thread_read"] == [
+            "messages", "activity", "messages", "activity"]
+        assert not any(n == "t3_thread_send" for n, a in calls[start:])
+    finally:
+        secret_fixture.clear()
+    print("Passed private card detection without sending, echoing or polling older pages for secrets")
+
+
+def test_queue():
+    def queue(action, owner="t3:east:a", **args):
+        expected = args.pop("status", 200)
+        code, reply = command(type="queue", id=owner, action=action, status=None, **args)
+        if code != 200:
+            assert code == expected and reply["error"]
+            return reply
+        return panel_result("queue", owner, reply["ticket"], expected)
+
+    def writes():
+        return [a for n, a in calls if n == "t3_queue" and a["action"] not in ("list", "read")]
+
+    start = len(calls)
+    board = api()
+    cards = {t["id"]: t for t in board["cards"]}
+    assert cards["t3:east:a"]["canQueue"] and not cards["t3:west:b"]["canQueue"]
+    queue("list", owner="t3:west:b", status=409)
+    assert not any(n == "t3_queue" for n, _ in calls)
+    page = queue("list")
+    assert page["id"] == "t3:east:a" and [item["queuedRunId"] for item in page["items"]] == ["q1", "q2"]
+    assert page["items"][0]["truncated"] and not page["items"][1]["truncated"]
+    assert [a["cursor"] for n, a in calls if n == "t3_queue"] == [0, 1]
+    full = queue("read", queuedRunId="q1")
+    assert not full["truncated"] and full["text"] == queues["east"][0]["text"]
+    assert "queue-only-" not in json.dumps(api("state"))
+    west = queue("list", owner="t3:west:a")
+    assert west["items"] == page["items"] and west["revision"] != page["revision"]
+    queue("cancel", queuedRunId="q2", revision=west["revision"], confirm=True, status=409)
+    rev = page["revision"]
+    queue("cancel", queuedRunId="q2", revision=rev, status=400)
+    queue("reorder", queuedRunId="q1", revision=rev, status=400)
+    queue("promote_to_steer", queuedRunId="q1", revision=rev, targetRunId="old", confirm=True, status=409)
+    # The preview still matches after a concurrent change beyond the text limit.
+    queues["east"][0]["text"] += " changed"
+    queue("edit", queuedRunId="q1", revision=rev, editRevision=full["editRevision"], text="New", status=409)
+    assert not writes()
+    current = queue("read", queuedRunId="q1")
+    edit = dict(type="queue", id=page["id"], action="edit", queuedRunId="q1", revision=rev,
+                editRevision=current["editRevision"], text="Revised")
+    hold("t3_queue", action="edit")
+    token = command(**edit)
+    def during_edit():
+        assert api()["slots"] == board["slots"]
+        command(**edit, status=409)
+        command(type="queue", id=west["id"], **token, status=409)
+        command(type="review", id=page["id"], **token, status=409)
+        assert command(type="queue", id=page["id"], **token) == token
+    while_blocked(during_edit)
+    assert panel_result("queue", page["id"], token["ticket"])["sequence"] == 32
+    assert command(**edit, **token)["sequence"] == 32
+    command(**edit, ticket="", status=409)
+    queue("cancel", queuedRunId="q1", revision=rev, confirm=True, status=409)
+    changed = queue("list")
+    assert changed["items"][0]["text"] == "Revised"
+    queue("reorder", queuedRunId="q1", revision=changed["revision"], beforeRunId=None)
+    moved = queue("list")
+    assert [q["queuedRunId"] for q in moved["items"]] == ["q2", "q1"]
+    fail_queue.set()
+    try:
+        queue("cancel", queuedRunId="q2", revision=moved["revision"], confirm=True, status=409)
+    finally:
+        fail_queue.clear()
+    assert queue("list") == moved
+    queue("cancel", queuedRunId="q2", revision=moved["revision"], confirm=True)
+    queue("promote_to_steer", queuedRunId="q1", revision=queue("list")["revision"],
+          targetRunId="active", confirm=True)
+    assert not queue("list")["items"] and queue("list", owner="t3:west:a") == west
+    assert [(a["action"], a["queuedRunId"]) for a in writes()] == [
+        ("edit", "q1"), ("reorder", "q1"), ("cancel", "q2"), ("cancel", "q2"), ("promote_to_steer", "q1")]
+    assert all(a["environmentId"] == "east" and a["threadId"] == "a" for a in writes())
+    assert not any(n in ("t3_thread_send", "t3_thread_launch") for n, _ in calls[start:])
+    assert api()["slots"] == board["slots"]
+    print("Passed paged T3 queues, full edit checks, move, cancellation, steering and machine isolation")
+
+
+def test_reviews():
+    start = len(calls)
+    cards = {t["id"]: t for t in api()["cards"]}
+    target = cards["t3:east:a"]
+    source = reviews[1]["url"]
+    assert target["canReview"] and target["prCount"] == 2 and target["prUrl"] == reviews[0]["url"]
+    assert target["pullRequests"][1]["url"] == source
+    command(type="review", **ref(cards["t3:west:a"]), url=source, status=409)
+    command(type="review", **ref(target), url=source + "9", status=409)
+    command(type="review", id=target["id"], version="stale", url=source, status=409)
+    assert not any(n == "pull_request_read" for n, _ in calls)
+    request = dict(type="review", **ref(target), url=source)
+    fail_review.set()
+    try:
+        unavailable = panel_result("review", target["id"], command(**request)["ticket"])
+        assert unavailable["error"] and unavailable["source"] == source and not unavailable["items"]
+    finally:
+        fail_review.clear()
+    # Keep the board usable while the PR tool is waiting on the remote machine.
+    hold("pull_request_read")
+    pending = command(**request)
+    def during_review():
+        assert api()["connection"] == "connected"
+        command(**request, status=409)
+        command(type="review", id="t3:west:a", **pending, status=409)
+        assert command(type="review", id=target["id"], **pending) == pending
+        queued = command(type="queue", id=target["id"], action="list")
+        assert not panel_result("queue", target["id"], queued["ticket"])["items"]
+    while_blocked(during_review)
+    report = panel_result("review", target["id"], pending["ticket"])
+    assert report["id"] == target["id"] and report["source"] == source and not report["partial"]
+    assert report["failed"] == report["unresolved"] == 1 and report["headSha"] == "abc"
+    assert report["items"] == [dict(kind="check", label="Unit", detail="Failing tests"),
+                               dict(kind="comment", label="main.py:4", detail="@alex Check this")]
+    assert [a.get("cursor") for n, a in calls if n == "pull_request_read"] == [None, None, "page2"]
+    state = json.dumps(api("state"))
+    assert "Failing tests" not in state and "Check this" not in state
+    assert not any(n in ("t3_thread_send", "t3_thread_launch") for n, _ in calls[start:])
+    text = "Please fix the selected check: " + report["items"][0]["label"]
+    receipt = command(type="message", **ref(target), text=text)
+    assert history(target, ticket=receipt["ticket"])["delivery"] == "steered"
+    assert [(a["environmentId"], a["threadId"], a["message"]) for n, a in calls[start:]
+            if n == "t3_thread_send"] == [("east", "a", text)]
+    print("Passed linked PR selection, fallback, pagination, isolated review and explicit owner follow-up")
 
 
 def test_attention():
@@ -425,6 +693,90 @@ def test_attention():
     refresh()
     wait_for(lambda s: "concurrent" not in lookup(s))
     print("Passed background waits, interruption, approvals, live questions and external resolution")
+
+
+def test_completion_inbox():
+    global completion_rows
+    start = len(calls)
+    completed = dict(status="completed", settled=False, updatedAt=datetime.now(timezone.utc).isoformat())
+
+    def lookup(s):
+        return {c["threadId"]: c for c in s["cards"] if c["machine"] == "west" and c["kind"] == "thread"}
+
+    def refresh():
+        source = lookup(api())["a"]
+        receipt = command(type="message", text="Refresh simulated completions", **ref(source))
+        history(source, ticket=receipt["ticket"])
+
+    def scan(phase, run):
+        global completion_rows
+        # The review thread changes on every scan so an unchanged Done card
+        # can't make the test pass before the new snapshot has been published.
+        completion_rows = (
+            dict(completed, threadId="done", latestRunId=run),
+            dict(completed, threadId="snoozed", snoozedUntil="2099-01-01T00:00:00Z"),
+            dict(completed, threadId="muted", snoozed=True),
+            dict(completed, threadId="awake", snoozedUntil="2020-01-01T00:00:00Z",
+                 itemCount=15 if run == "run2" else 14),
+            dict(completed, threadId="settled", latestRunId="closed", settled=True),
+            dict(completed, threadId="settled-child", latestRunId="child", settled=True,
+                 parentThreadId="a", relationshipToParent="subagent"),
+            dict(completed, threadId="background", latestRunId="busy",
+                 pendingBackgroundTasks=[dict(kind="command", taskId="command")]),
+            dict(completed, threadId="review", latestRunId=phase, openPullRequestCount=1),
+            dict(completed, threadId="question", latestRunId="ask", waitingForInput=True),
+        )
+        refresh()
+        return lookup(wait_for(lambda s: s if lookup(s).get("review", {}).get("runId") == phase else None))
+
+    try:
+        rows = scan("initial", "run1")
+        first = rows["done"]
+        assert (first["status"], first["lane"], first["reason"], first["inbox"]) == (
+            "completed", "Done", "Done", "Open")
+        assert not first["parent"] and not first["settled"]
+        assert not rows["snoozed"]["inbox"] and not rows["muted"]["inbox"] and "settled" not in rows
+        assert rows["awake"]["inbox"] == "Open"
+        assert rows["settled-child"]["settled"] and not rows["settled-child"]["inbox"]
+        assert rows["background"]["lane"] == "Running" and not rows["background"]["inbox"]
+        assert rows["review"]["lane"] == rows["review"]["reason"] == "Review"
+        assert rows["question"]["reason"] == "Question" and rows["question"]["questions"]
+        command(type="mark", action="view", **ref(rows["question"]))
+        command(type="mark", action="snooze", **ref(first))
+        command(type="mark", action="view", **ref(first))
+        assert lookup(api())["done"]["inbox"] == "Snoozed"
+        command(type="mark", action="reopen", **ref(first))
+        command(type="mark", action="view", **ref(first))
+        command(type="mark", action="handle", **ref(rows["awake"]))
+        refreshed = scan("refreshed", "run1")
+        assert refreshed["question"]["inbox"] == "Open" and refreshed["awake"]["inbox"] == "Handled"
+        same = refreshed["done"]
+        assert same["lane"] == "Done" and same["inbox"] == "Handled"
+        next_rows = scan("next", "run2")
+        assert next_rows["awake"]["inbox"] == "Open"
+        newer = next_rows["done"]
+        assert newer["touched"] == first["touched"] and newer["version"] != first["version"]
+        assert newer["lane"] == newer["reason"] == "Done" and newer["inbox"] == "Open"
+        command(type="mark", action="view", **ref(first), status=409)
+        assert lookup(api())["done"]["inbox"] == "Open"
+        assert not any(name == "t3_thread_read" for name, _ in calls[start:])
+        assert newer["canSettle"]
+        command(type="settle", **ref(first), status=409)
+        command(type="settle", **ref(next_rows["question"]), status=409)
+        command(type="settle", **ref(next_rows["background"]), status=409)
+        assert not any(name == "t3_thread_organize" for name, _ in calls[start:])
+        fail_settle.set()
+        command(type="settle", **ref(newer), status=409)
+        fail_settle.clear()
+        assert lookup(api())["done"]["inbox"] == "Open"
+        command(type="settle", **ref(newer))
+        wait_for(lambda s: "done" not in lookup(s))
+        assert sum(name == "t3_thread_organize" for name, _ in calls[start:]) == 2
+    finally:
+        completion_rows = ()
+    refresh()
+    wait_for(lambda s: "done" not in lookup(s))
+    print("Passed Done inbox priority, handling and reopening on a new run without reading transcripts")
 
 
 def test_child_cards():
@@ -604,7 +956,12 @@ def test_board():
     wait_for(lambda data: data["connection"] == "connected" and data["slots"] == 6)
     print("Passed retaining the last board through an MCP error and automatic recovery")
     test_conversations(api())
+    test_senders(api())
+    test_private_card(api())
+    test_queue()
+    test_reviews()
     test_attention()
+    test_completion_inbox()
     test_child_cards()
     imported = next(t for t in s["cards"] if t["id"] == "abc")
     assert [m["text"] for m in history(imported)["items"]] == ["Which format?", "Export logs"]
@@ -658,9 +1015,91 @@ def test_board():
     assert card(s, "Board only")["lane"] == "Backlog"
     assert len([n for n, _ in calls if n == "t3_thread_launch"]) == 8
     command(type="swarm", enabled=False)
+    review = card(api(), "Priority")
+    assert review["kind"] == "local" and review["inbox"] == "Open"
+    start = len(calls)
+    command(type="settle", **ref(review))
+    done = card(api(), "Priority")
+    assert done["lane"] == "Done" and not done["inbox"]
+    assert not any(n == "t3_thread_organize" for n, a in calls[start:])
     test_agent(local_id)
     test_orchestrators()
     print("Passed T3 OAuth, discovery, answers, scoped decisions, automatic refill and board MCP")
+
+
+def test_prerequisites(rpc, tool):
+    start = len(calls)
+    board = api()
+    assert not board["swarm"]
+    create = dict(type="create", project="Prerequisites", brief="Synthetic dependency test")
+    source = command(**create, title="Prepare inputs")["id"]
+    for invalid in (source, [1], ["missing"], ["abc"], ["t3:west:a"], [source, source]):
+        command(**create, title="Invalid dependency", dependsOn=invalid, status=409)
+    assert not any(c["title"] == "Invalid dependency" for c in api()["cards"])
+    local = command(**create, title="Validate inputs", dependsOn=[source])["id"]
+    target = command(**create, title="Publish report", target="t3:west:p", dependsOn=[local])["id"]
+
+    def card(task):
+        return tool("task_show", id=task)["task"]
+
+    # No task in the chain can depend on itself, directly or transitively.
+    original = card(source)
+    for invalid in ([source], [target], [local, local], ["missing"]):
+        command(type="dependencies", **ref(original), dependsOn=invalid, status=409)
+    assert ref(card(source)) == ref(original)
+    previous = card(target)
+    command(type="dependencies", **ref(previous), dependsOn=[source, local])
+    command(type="dependencies", **ref(previous), dependsOn=[], status=409)
+    blocked = card(target)
+    assert blocked["dependsOn"] == [source, local] and blocked["waitTarget"] == source
+    assert blocked["lane"] == "Waiting" and not blocked["dispatch"] and api()["queued"] == board["queued"]
+    command(type="dispatch", **ref(blocked), status=409)
+    command(type="update", **ref(blocked), state="doing", text="Skip prerequisites", status=409)
+    assert ref(card(target)) == ref(blocked)
+
+    waiting = card(local)
+    assert waiting["status"] == "open" and waiting["waitTarget"] == source
+    assert rpc("tools/call", name="task_claim", arguments=dict(id=local, agent="Reviewer"))["isError"]
+    assert rpc("tools/call", name="task_update", arguments=dict(id=local, kind="done", text="Skipped"))["isError"]
+    assert ref(card(local)) == ref(waiting)
+    # A dropped task is visually in Done but cannot unlock downstream work.
+    command(type="update", **ref(original), state="dropped", text="Unavailable")
+    assert card(source)["lane"] == "Done" and card(local)["waitReason"].startswith("Dropped")
+    assert not card(target)["dispatch"]
+    command(type="update", **ref(card(source)), state="open", text="Resume")
+    tool("task_update", id=source, kind="done", text="Inputs prepared")
+    assert card(local)["lane"] == "Backlog" and card(target)["waitTarget"] == local
+    tool("task_claim", id=local, agent="Reviewer")
+    assert card(local)["agent"] == "Reviewer"
+    command(type="dependencies", **ref(card(local)), dependsOn=[], status=409)
+    tool("task_update", id=local, kind="review", text="Inputs reviewed")
+    assert not card(target)["dispatch"]
+    tool("task_update", id=local, kind="done", text="Inputs verified")
+    released = card(target)
+    assert released["lane"] == "Queued" and released["dispatch"] and released["waitTarget"] == "workspace"
+    assert api()["queued"] == board["queued"] + 1
+    # Retire the synthetic task before the existing orchestrator test resumes dispatch.
+    command(type="update", **ref(released), state="dropped", text="Fixture complete")
+    assert api()["queued"] == board["queued"]
+    assert not any(n in ("t3_thread_launch", "t3_thread_send") for n, _ in calls[start:])
+    print("Passed prerequisite validation, cycle checks, blocked claims, updates and dispatch, and Done release")
+
+
+def test_dispatch_attempt(rpc, tool):
+    task = next(c for c in api()["cards"] if c["title"] == "East")
+    attempt = task["attempt"]
+    assert task["linked"] and task["lane"] == "Running" and attempt == 1
+    launches = [a for n, a in calls if n == "t3_thread_launch" and a["clientRequestId"] == task["id"]]
+    assert len(launches) == 1 and f"attempt {attempt}" in launches[0]["message"]
+    for stale in ({}, {"attempt": attempt - 1}, {"attempt": attempt + 1}):
+        args = dict(id=task["id"], kind="done", text="Stale completion", **stale)
+        assert rpc("tools/call", name="task_update", arguments=args)["isError"]
+    assert ref(tool("task_show", id=task["id"])["task"]) == ref(task)
+    tool("task_update", id=task["id"], kind="progress", text="Current assignment", attempt=attempt)
+    updated = tool("task_show", id=task["id"])["task"]
+    assert updated["detail"] == "Current assignment" and updated["linked"] == task["linked"]
+    assert updated["version"] != task["version"] and updated["attempt"] == attempt
+    print("Passed dispatched assignment checks for missing, stale, wrong and current attempts")
 
 
 def test_agent(task_id):
@@ -715,6 +1154,8 @@ def test_agent(task_id):
         assert item["inbox"] == "Open"
         command(type="mark", **ref(item), action="snooze")
         assert next(t for t in api()["cards"] if t["id"] == task_id)["inbox"] == "Snoozed"
+        test_prerequisites(rpc, tool)
+        test_dispatch_attempt(rpc, tool)
     finally:
         child.stdin.close()
         child.stdout.close()
@@ -741,6 +1182,7 @@ with tempfile.TemporaryDirectory() as temp:
                     s = wait_for(lambda s: s if s["connection"] == "connected" and s["hosts"] else None)
                     assert not s["swarm"] and len(s["notes"]) == 3
                     assert any(t["inbox"] == "Snoozed" for t in s["cards"])
+                    test_senders(s, restarted=True)
                     prior = next(c["linked"] for c in s["cards"] if c["title"] == "Prepare tests")
                     again = orchestrate("After restart", "west")
                     command(type="swarm", enabled=True)

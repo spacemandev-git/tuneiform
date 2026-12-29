@@ -24,7 +24,7 @@ GUI = TERMINAL / "tuneiform-mac"
 HOME = Path.home() / ".blood"
 VERSION = re.search(r'const VERSION: str = "([^"]+)"', (TERMINAL / "engine.blood").read_text())[1]
 # Blood requires three fields in the Windows VERSIONINFO resource. Keep
-# the release label (including a two-field label like 0.11) on downloads.
+# the release label (including a two-field label like 0.12) on downloads.
 PACKAGE_VERSION = VERSION + ".0" if VERSION.count(".") == 1 else VERSION
 for folder in (TERMINAL, MACOS):
     if re.search(r'version: "([^"]+)"', (folder / "package.blood").read_text())[1] != PACKAGE_VERSION:
@@ -83,6 +83,8 @@ def build_window(tests):
             if path.name not in ("package.blood", "main.blood"):
                 shutil.copy2(path, folder)
         for path in [*MACOS.glob("*.blood"), MACOS / "package.lock"]:
+            if (folder / path.name).exists():
+                raise RuntimeError(f"Native file would overwrite shared source: {path.name}")
             shutil.copy2(path, folder)
         # Embed the mark so the standalone executable needs no resource path.
         png = folder / "mark.png"
@@ -109,10 +111,11 @@ def verify(directory):
         exe = directory / "Tuneiform.app/Contents/MacOS/Tuneiform"
         sizes = []
         for screen, card, compact in [("board", "", "0"), ("narrow", "", "1"),
-                                      ("thread", "t3:studio:run-0-1", "0")]:
+                                      ("thread", "t3:studio:run-0-1", "0"),
+                                      ("live", "", "0"), ("themes", "", "1")]:
             capture = directory.parent / (screen + ".png")
             demo = dict(env, TUNEIFORM_DEMO_SCREENSHOT=str(capture), TUNEIFORM_DEMO_COMPACT=compact,
-                        TUNEIFORM_DEMO_CARD=card)
+                        TUNEIFORM_DEMO_CARD=card, TUNEIFORM_DEMO_PAGE=screen)
             subprocess.run([exe, "--demo"], env=demo, cwd=directory, timeout=45, check=True)
             if capture.stat().st_size < 10000:
                 raise RuntimeError(f"Native window did not render {screen}")

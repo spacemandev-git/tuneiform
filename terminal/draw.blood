@@ -98,10 +98,12 @@ priv fn lines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u
     let start = offset(v.cursor, rows.len(), slots)
     for i in start..std.num.min(rows.len(), start + slots) {
         let y = top + i - start
-        hits.push(Hit { x: 0, y, w, index: i })
         let active = i == v.cursor
         if active { shade(mut g, 0, y, w, 1, focus()) }
         let index = rows[i]
+        let finish = v.page == .Inbox && can_finish(s.cards[index])
+        if finish { hits.push(Hit { x: w - 5, y, w: 5, index: i, code: 'd' }) }
+        hits.push(Hit { x: 0, y, w, index: i })
         if v.page == .Fleet {
             machine(mut g, s.hosts[index], y, v.minutes, active)
         } else if v.page == .Workspace {
@@ -123,11 +125,12 @@ priv fn lines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u
             label(mut g, 3, y, 10, state, tone(c.lane))
             let title: u64 = if w >= 74 { 31 } else { 14 }
             if w >= 74 { label(mut g, 15, y, 15, c.group, muted()) }
-            let tail: u64 = if w >= 105 { 26 } else { 7 }
+            let tail: u64 = if w >= 105 { 31 } else { 12 }
             let marker = if subagent(c) { "↳ Subagent  ·  " } else { "" }
             label(mut g, title, y, w - title - tail, "$marker${c.title}", ink())
             if w >= 105 { label(mut g, w - tail + 1, y, 17, c.host, muted()) }
-            label(mut g, w - 6, y, 5, age(c.age), muted())
+            label(mut g, w - 11, y, 5, age(c.age), muted())
+            if finish { label(mut g, w - 4, y, 4, "✓ d", mint(), true) }
         }
     }
 }
@@ -169,7 +172,8 @@ priv fn details(mut g: terminal.Grid, s: Snapshot, v: View, index: u64, top: u64
         let owner = if c.agent.is_empty() { "Unassigned" } else { c.agent.clone() }
         let child = if subagent(c) { "  ↳ Subagent of ${c.parentTitle}" } else if !c.linked.is_empty() { "  ↗ linked" } else { "" }
         label(mut g, 2, top, w - 4, "${c.group}  /  ${c.title}", mint())
-        label(mut g, 2, top + 1, w - 4, "${c.lane}   $owner$child   ${c.host}   ${c.branch}   ${c.reason}", muted())
+        let reason = if c.reason == c.lane { "" } else { c.reason.clone() }
+        label(mut g, 2, top + 1, w - 4, "${c.lane}   $owner$child   ${c.host}   ${c.branch}   $reason", muted())
         wrap(mut g, top + 2, bottom, c.detail)
     }
 }
@@ -191,6 +195,7 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
         label(mut g, 0, 0, w, "Tuneiform · resize to 40×12 · q quit", mint())
         return
     }
+    if panel_open(v) { draw_panel(mut g, s, mut v, mut hits); return }
     if !v.reader.id.is_empty() {
         draw_reader(mut g, s, mut v, offline, mut hits)
         return
@@ -212,17 +217,23 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
         label(mut g, x, 0, names[i].len(), names[i], if pages[i] == v.page { blue() } else { muted() }, pages[i] == v.page)
         x += names[i].len() + 3
     }
-    if w > 48 { label(mut g, w - 16, 0, 16, "●  $status", if offline || s.connection == "error" { amber() } else { mint() }) }
+    if x + 19 < w - 16 {
+        action(mut g, mut hits, mut x, 0, 'J', "J Jump")
+        action(mut g, mut hits, mut x, 0, 'Y', "Y Theme")
+    }
+    let live = v.page == .Board && v.live
+    if v.page == .Board && x + 9 < w - 16 { action(mut g, mut hits, mut x, 0, 'L', "L Live", live) }
+    if w > 48 || live { label(mut g, w - 16, 0, 16, "●  $status", if offline || s.connection == "error" { amber() } else { mint() }) }
     if !offline && loading_fleet(s) {
         let count_text = sync_count(s)
         label(mut g, 1, 1, w - 2, if w > 48 { count_text } else { "Syncing T3  ·  $count_text" }, mint(), true)
     }
     let top: u64 = 2
-    if (v.page == .Fleet || (v.page == .Board && h >= 17)) && !s.hosts.is_empty() {
+    if (v.page == .Fleet || (v.page == .Board && !live && h >= 17)) && !s.hosts.is_empty() {
         fleet_header(mut g, s, top)
         top += 1
     }
-    if v.page == .Board && h >= 25 && !s.hosts.is_empty() {
+    if v.page == .Board && !live && h >= 25 && !s.hosts.is_empty() {
         let total = std.num.min(s.hosts.len(), std.num.min(6, h / 6))
         for i in 0..total { machine(mut g, s.hosts[i], top + i, v.minutes, false) }
         top += total + 1
@@ -237,7 +248,8 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
     let header = match v.page {
         .Workspace => "Workspace   /   $project    /    ${swarm_label(s)}",
         .Inbox => "${v.box} inbox    /    $project",
-        .Board => "$project    /    ${scope_name(v.scope)}    /    $projects    /    ${swarm_label(s)}",
+        .Board => if live { "Live  /  $project  /  ${scope_name(v.scope)}" }
+            else { "$project    /    ${scope_name(v.scope)}    /    $projects    /    ${swarm_label(s)}" },
         .Fleet => "Fleet    /    ${v.minutes} min history",
         .Services => "Services    /    T3 MCP servers",
     }
@@ -248,11 +260,18 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
     label(mut g, 1, top, w - 14, title, ink(), true)
     label(mut g, w - 12, top, 11, "$position / ${rows.len()}", muted())
     top += 1
+    if v.page == .Inbox {
+        triage_bar(mut g, s, v, rows, top, mut hits)
+        top += 1
+    }
     let footer = h - 2
-    let height: u64 = if v.page == .Board && !v.list && w >= 64 && h < 26 { 0 } else if v.detail { std.num.min((footer - top) / 2, 12) } else { 3 }
+    let height: u64 = if live || (v.page == .Board && !v.list && w >= 64 && h < 26) { 0 } else if v.detail { std.num.min((footer - top) / 2, 12) } else { 3 }
     let bottom = footer - height
     let board = false
-    if v.page == .Board && !v.list && w >= 64 && bottom >= top + 4 {
+    if live && !rows.is_empty() {
+        draw_live(mut g, s, v, rows, top, bottom, mut hits)
+        board = true
+    } else if v.page == .Board && !live && !v.list && w >= 64 && bottom >= top + 4 {
         v.across = std.num.max(2, g.cols / 33)
         board = bands(mut g, s, v, rows, top, bottom, mut hits)
     }
@@ -271,8 +290,9 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
     }
     let keys = match v.page {
         .Workspace => "y pause/resume swarm  d record decision  p project  g instructions  c connect  u disconnect",
-        .Inbox => "Enter thread   e reply   x handle   z snooze   r reopen   a change inbox   p project",
-        .Board => "Enter thread   1–6 fold stages   g filter   / search   p project   n new   t dispatch   e reply   v stage   m layout   a done",
+        .Inbox => "Enter thread   d move to Done   e reply   x handle   z snooze   r reopen   a change inbox   p project",
+        .Board => if live { "L Kanban   Enter open   J jump   F family   W blocker   g filter   / search   p project   n new   h history" }
+            else { "Enter thread   L Live   F family   J jump   1–6 fold   g filter   / search   p project   n new   D prerequisites   W blocker   m layout" },
         .Fleet => "h history   Enter charts",
         .Services => if s.demo || s.connection != "connected" { "Enter details" }
             else { "r set up board tools    ${s.boardTools}" },
@@ -289,7 +309,9 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
             draw_picker(mut g, s, mut v, footer, mut hits)
             return
         }
-        let help = if v.message.is_empty() { "$prompt    Enter save    Esc cancel" } else { v.message.clone() }
+        let help = if !v.message.is_empty() { v.message.clone() }
+            else if v.editing == .Brief { "Ctrl+G prerequisites (${v.prerequisites.selected.len()})   $prompt   Enter save" }
+            else { "$prompt    Enter save    Esc cancel" }
         label(mut g, 1, footer, w - 2, help, mint())
         if !v.request.is_empty() { return }
         let line = ui.tokens.fit("${v.draft}▏", w - 2, .Left)

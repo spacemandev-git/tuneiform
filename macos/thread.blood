@@ -7,23 +7,45 @@ priv fn logo(mut v: ui.View<Event>, mark: Option<ui.ImageId>) {
     }
 }
 
-priv fn message_panel(mut v: ui.View<Event>, m: Message, lines: Vec<MdLine>, i: u64, width: f32) {
-    let mine = m.author == "You" || m.author == "operator"
+priv fn message_badge(mut v: ui.View<Event>, edge: str, latest: bool) {
+    if edge.is_empty() { return }
+    let badge = v.style(ui.Style {
+        color: rgb(if latest { 0x88e5c7 } else { 0xcab4ff }),
+        bg: rgb(if latest { 0x17362f } else { 0x302642 }),
+        pad: ui.Insets.xy(8.0, 3.0), radius: 5.0,
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD }
+    })
+    v.text("edge", edge, badge)
+}
+
+priv fn message_panel(mut v: ui.View<Event>, r: Reader, i: u64, width: f32, selection: NativeSelection) {
+    let m = r.page.items[i]
+    let edge = message_edge(r, i)
+    let latest = i == 0 && r.positions.is_empty()
+    let mine = is_mine(m)
+    let inset: f32 = if mine { std.num.clamp(width * 0.055, 18.0, 64.0) } else { 0.0 }
     let by = strong(mut v, if mine { 0x7ebcff } else if m.literal { 0xf0c288 } else { 0x74dbbb }, 13.0)
     let dim = type_style(mut v, 0xa9a9b1, 12.0)
     let style = v.style(ui.Style { bg: if mine { rgb(0x1e1e24) } else { rgb(0x161618) },
         pad: ui.Insets.all(16.0), radius: 12.0 })
-    v.col("post-$i", ui.Box { gap: 8.0, style }) { mut v =>
-        v.row("by", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            v.text("author", author_label(m), by)
-            if !m.time.is_empty() { v.text("time", message_time(m.time), dim) }
+    v.col("post-$i", ui.Box { pad: ui.Insets { left: inset } }) { mut v =>
+        v.col("panel", ui.Box { gap: 8.0, style }) { mut v =>
+            v.row("by", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                if mine {
+                    message_badge(mut v, edge, latest)
+                    v.spacer("gap", .Fill, .Hug)
+                } else { v.text_box("author", author_label(m), .Fill, .Hug, by) }
+                if !m.localTime.is_empty() { v.text("time", m.localTime, dim) }
+                if mine { v.text("author", author_label(m), by) }
+                else { message_badge(mut v, edge, latest) }
+            }
+            rich_body(mut v, r.lines[i], width - inset, 15.0, selection)
+            if m.nextTextOffset.is_some() { v.text("long", "More text available above", dim) }
         }
-        rich_body(mut v, lines, width, 15.0)
-        if m.nextTextOffset.is_some() { v.text("long", "More text available above", dim) }
     }
 }
 
-priv fn summary_panel(mut v: ui.View<Event>, t: Card, r: Reader, width: f32) {
+priv fn summary_panel(mut v: ui.View<Event>, t: Card, r: Reader, width: f32, selection: NativeSelection) {
     let heading = strong(mut v, 0xc3abff, 13.0)
     let title = strong(mut v, 0xe9defe, 16.0)
     let style = v.style(ui.Style { bg: rgb(0x1c1923), border: rgb(0x3b344a), border_w: 1.0,
@@ -33,9 +55,21 @@ priv fn summary_panel(mut v: ui.View<Event>, t: Card, r: Reader, width: f32) {
         let notes = briefing(t, r)
         for i in 0..notes.len() {
             let note = notes[i]
+            if i < 2 {
+                let pending = note.author != "Questions"
+                let color: u32 = if i == 1 { 0x80e1be } else if pending { 0xffcb81 } else { 0xbdbdc8 }
+                let bg: u32 = if i == 1 { 0x132a25 } else if pending { 0x33271b } else { 0x24232c }
+                let section = v.style(ui.Style { bg: rgb(bg), pad: ui.Insets.all(12.0), radius: 8.0 })
+                let label = strong(mut v, color, 14.0)
+                v.col("note-$i", ui.Box { style: section, gap: 7.0 }) { mut v =>
+                    v.text("by", note.author, label)
+                    rich_body(mut v, message_lines(note), width - 24.0, 14.0, selection)
+                }
+                continue
+            }
             v.row("note-$i", ui.Box { gap: 12.0, align: .Baseline }) { mut v =>
                 v.text_box("by", note.author, .Fixed { pt: 92.0 }, .Hug, heading)
-                rich_body(mut v, message_lines(note), width - 104.0, 14.0)
+                rich_body(mut v, message_lines(note), width - 104.0, 14.0, selection)
             }
         }
     }
@@ -59,7 +93,11 @@ priv fn thread_actions(mut v: ui.View<Event>, t: Card, s: Desktop) {
         if !t.link.is_empty() { control(mut v, "source", if t.kind == "external" { "Source ↗" } else { "Open in T3 ↗" }, 'o', false) }
     }
     let title = strong(mut v, 0xf2f6ff, 21.0)
-    v.text_box("subject", t.title, .Fill, .Hug, title)
+    v.row("heading", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        v.text_box("subject", t.title, .Fill, .Hug, title)
+        if can_finish(t) { finish_control(mut v, t) }
+        control(mut v, "order", "${order_label(s.view.newestFirst)}   ↕", 's', s.view.newestFirst)
+    }
     if !t.parentTitle.is_empty() { v.text_box("parent-title", "Delegated by    ${t.parentTitle}", .Fill, .Hug, dim) }
     v.row("tools", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
         control(mut v, "summary", "Catch up", 'c', r.summary)
@@ -73,7 +111,7 @@ priv fn thread_actions(mut v: ui.View<Event>, t: Card, s: Desktop) {
             control(mut v, "newer", "Newer", ']', false)
         } else if v.width() > 850.0 {
             let label = if r.view == "board" { "Task log" } else if r.view == "activity" { "Activity" } else { "Messages" }
-            v.text("order", "$label    ·    newest first", dim)
+            v.text("mode", label, dim)
         }
         if r.page.earlierPosition.is_some() { control(mut v, "older", "Older", '[', false) }
     }
@@ -86,16 +124,21 @@ priv fn composer(mut v: ui.View<Event>, s: Desktop) {
         v.text("gone", "This thread is unavailable. Check the source or task log.", style)
         return
     }
+    if requires_t3(target) || secret_pending(s.view.reader) {
+        secure_request(mut v, target, secret_pending(s.view.reader))
+        v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
+        return
+    }
+    if !target.questions.is_empty() || edit == .Answer {
+        question_panel(mut v, s, target)
+        v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
+        return
+    }
     if edit != .None && edit != .Message && edit != .Reply {
         inspector(mut v, s)
         return
     }
-    if !target.questions.is_empty() {
-        v.row("decision", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-            v.text_box("ask", target.detail, .Fill, .Hug, style)
-            control(mut v, "answer", "Answer & record", 'e', true)
-        }
-    } else if target.reply {
+    if target.reply {
         let attached = !s.view.attachment.is_empty()
         let hint = if attached { prompt(s.data, s.view) }
             else if s.data.demo { "Demo · replies stay in memory" }
@@ -128,6 +171,7 @@ priv fn thread_view(mut v: ui.View<Event>, s: Desktop, width: f32) {
     }
     let target = recipient(s.data, r) ?? t.clone()
     thread_actions(mut v, t, s)
+    if s.view.editing == .None { native_thread_tools(mut v, s, t, target) }
     let media = available_media(r)
     if !media.is_empty() {
         let index = r.mediaIndex % media.len()
@@ -137,22 +181,28 @@ priv fn thread_view(mut v: ui.View<Event>, s: Desktop, width: f32) {
                 control(mut v, "prev", "‹", '<', false)
                 control(mut v, "next", "›", '>', false)
             }
-            v.text_box("file", "${index + 1}/${media.len()}    ${m.name}    ${m.source}", .Fill, .Hug, dim)
+            v.text_box("file", "${index + 1}/${media.len()}    ${m.name}", .Fill, .Hug, dim)
             let label = if m.mime.starts_with("video/") { "Play video" } else if s.image.is_some() { "Close image" } else { "View image" }
             control(mut v, "open", label, 'm', true)
         }
     }
     let body_width = width - (if width < 940.0 { 24.0 } else { 40.0 }) - 48.0
-    v.scroll("history-${r.id}-${r.view}-${r.positions.len()}-${r.summary}", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
-        if s.image is .Some(id) && s.view.preview is .Some(img) {
-            let w = std.num.min(img.w.to_f32(), width - 65.0)
-            v.image("preview", ui.Size { w, h: w * img.h.to_f32() / img.w.to_f32() }, id)
+    v.col("timeline", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+        history_control(mut v, s, .Top)
+        v.scroll(history_key(s.view), ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+            if history_bottom(s.view) && !r.page.items.is_empty() { v.spacer("lead", .Fill, .Fill) }
+            if s.image is .Some(id) && s.view.preview is .Some(img) {
+                let w = std.num.min(img.w.to_f32(), width - 65.0)
+                v.image("preview", ui.Size { w, h: w * img.h.to_f32() / img.w.to_f32() }, id)
+            }
+            if r.summary { summary_panel(mut v, target, r, body_width, s.selection) }
+            for position in 0..r.page.items.len() {
+                let i = message_index(r.page.items.len(), position, s.view.newestFirst)
+                message_panel(mut v, r, i, body_width, s.selection)
+            }
+            if r.page.items.is_empty() { v.text("empty", if r.query.is_some() { "Loading history…" } else { "No messages yet." }, dim) }
         }
-        if r.summary { summary_panel(mut v, target, r, body_width) }
-        for i in 0..r.page.items.len() {
-            message_panel(mut v, r.page.items[i], r.lines[i], i, body_width)
-        }
-        if r.page.items.is_empty() { v.text("empty", if r.query.is_some() { "Loading history…" } else { "No messages yet." }, dim) }
+        history_control(mut v, s, .Bottom)
     }
     let notice = type_style(mut v, 0xf6c27c, 13.0)
     if !r.error.is_empty() { v.text("error", r.error, notice) }

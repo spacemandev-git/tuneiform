@@ -21,7 +21,10 @@ priv struct Endpoint {
 }
 
 @derive(std.Json)
-priv struct Question { id: str, title: str, multiple: bool, options: Vec<str>, custom: bool = true, minimum: u64 = 1 }
+priv struct Question {
+    id: str, title: str, multiple: bool, options: Vec<str>, custom: bool = true, minimum: u64 = 1,
+    labels: Vec<str> = [], descriptions: Vec<str> = [], required: bool = true, initial: str = ""
+}
 
 @derive(std.Json)
 priv struct Card {
@@ -33,7 +36,11 @@ priv struct Card {
     brief: str = "", log: Vec<Note> = [], reserved: bool = false, created: u64 = 0,
     orchestrated: bool = false, orchestrator: bool = false, runId: str = "", attachments: bool = false,
     parentTitle: str = "", forked: bool = false, children: u64 = 0, activeChildren: u64 = 0,
-    pendingChildren: bool = false, covered: bool = false, itemCount: u64 = 0, settled: bool = false
+    pendingChildren: bool = false, covered: bool = false, itemCount: u64 = 0, settled: bool = false,
+    snoozed: bool = false, canSettle: bool = false,
+    canQueue: bool = false, activeRunId: str = "",
+    canReview: bool = false, prCount: u64 = 0, prUrl: str = "", pullRequests: Vec<ReviewRef> = [],
+    waitReason: str = "", waitTarget: str = "", dependsOn: Vec<str> = [], attempt: u64 = 0
 }
 
 @derive(std.Json)
@@ -63,6 +70,10 @@ priv enum Scope { All, Agents, Tasks }
 priv enum Editing { None, Search, Decision, Guide, Connect, BoardTools, Disconnect, Destination, Title, Brief, Dispatch, Reply, Answer, Update, Message, Attach }
 
 priv struct View {
+    theme: ThemePicker = ThemePicker {},
+    nav: Navigator = Navigator {}, queue: QueueState = QueueState {}, review: ReviewState = ReviewState {},
+    panelBusy: bool = false, panelBody: str = "", panelKind: str = "", panelRev: u64 = 0,
+    triage: str = "All", batch: Vec<InboxReceipt> = [], prerequisites: DependencyPicker = DependencyPicker {},
     page: Page = .Board,
     scope: Scope = .All,
     cursor: u64 = 0,
@@ -75,8 +86,10 @@ priv struct View {
     detail: bool = false,
     across: u64 = 0,
     reader: Reader = Reader {},
+    newestFirst: bool = false,
     serial: u64 = 0,
     list: bool = false,
+    live: bool = false,
     collapsed: Vec<str> = ["Done"],
     message: str = "",
     request: str = "",
@@ -90,7 +103,10 @@ priv struct View {
     title: str = "",
     selected: str = "",
     revision: str = "",
-    answers: Vec<str> = []
+    answers: Vec<Vec<str>> = [],
+    picks: Vec<str> = [],
+    customAnswer: bool = false,
+    choice: u64 = 0
 }
 
 priv fn lanes() -> Vec<str> { ["Backlog", "Queued", "Running", "Waiting", "Review", "Done"] }
@@ -132,6 +148,7 @@ priv fn on_board(c: Card, v: View) -> bool {
 }
 
 priv fn visible(s: Snapshot, v: View) -> Vec<u64> {
+    if v.page == .Board && v.live { return live_rows(s, v) }
     let rows: Vec<u64> = []
     if v.page == .Fleet || v.page == .Services {
         let n = if v.page == .Fleet { s.hosts.len() } else { s.services.len() }
@@ -144,7 +161,8 @@ priv fn visible(s: Snapshot, v: View) -> Vec<u64> {
     } else if v.page == .Inbox {
         for i in 0..s.cards.len() {
             let c = s.cards[i]
-            if c.inbox == v.box && matches(c, v) { rows.push(i) }
+            if (c.inbox == v.box || (c.id == v.reader.id && c.reason == "Done" && v.box == "Open" && c.inbox == "Handled")) &&
+                in_triage(c, v.triage) && matches(c, v) { rows.push(i) }
         }
     } else {
         for name in lanes() {

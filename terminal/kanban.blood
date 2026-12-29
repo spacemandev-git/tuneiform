@@ -5,11 +5,18 @@ namespace tuneiform
 priv struct Hit { x: u64, y: u64, w: u64, h: u64 = 1, index: u64 = 0, code: u32 = 0 }
 
 priv fn pointer(mut v: View, data: Snapshot, hits: Vec<Hit>, x: u64, y: u64) needs { std.sys.Process } {
+    if v.nav.open { nav_click(mut v, data, hits, x, y); return }
     if v.editing != .None { return }
     let rows = visible(data, v)
     for hit in hits {
         if x < hit.x || x >= hit.x + hit.w || y < hit.y || y >= hit.y + hit.h { continue }
-        if hit.code != 0 { input(mut v, data, rows, hit.code) }
+        if (hit.code == 'F' || hit.code == 'W') && v.page == .Board && v.reader.id.is_empty() && hit.index < rows.len() {
+            v.cursor = hit.index
+            if hit.code == 'F' { open_family(mut v, data, data.cards[rows[hit.index]].id) }
+            else { input(mut v, data, rows, 'W') }
+        } else if hit.code == 'd' && v.page == .Inbox && v.reader.id.is_empty() && hit.index < rows.len() {
+            finish_inbox(mut v, data.cards[rows[hit.index]])
+        } else if hit.code != 0 { input(mut v, data, rows, hit.code) }
         else if hit.index < rows.len() {
             v.cursor = hit.index
             input(mut v, data, rows, terminal.KEY_ENTER)
@@ -46,7 +53,7 @@ priv fn stripe(mut g: terminal.Grid, x: u64, y: u64, w: u64, color: terminal.Col
     label(mut g, x, y, w, std.text.repeat("─", w), color)
 }
 
-priv fn task_tile(mut g: terminal.Grid, c: Card, x: u64, y: u64, w: u64, selected: bool) {
+priv fn task_tile(mut g: terminal.Grid, c: Card, x: u64, y: u64, w: u64, selected: bool, family: FamilyCounts) {
     let edge = if selected { blue() } else { tone(c.lane) }
     shade(mut g, x, y, w, 3, if selected { focus() } else { panel() })
     for j in 0..3 { label(mut g, x, y + j, 1, if selected { "▌" } else { "│" }, edge) }
@@ -56,21 +63,30 @@ priv fn task_tile(mut g: terminal.Grid, c: Card, x: u64, y: u64, w: u64, selecte
     let pos: u64 = 0
     let row = ui.tokens.next_wrapped_line(title, w - 3, mut pos)
     label(mut g, x + 2, y, w - 3, title[row.start..row.end], if c.urgent { amber() } else { ink() }, selected)
-    if pos < title.len() { label(mut g, x + 2, y + 1, w - 3, title[pos..title.len()], ink(), selected) }
+    if !c.waitReason.is_empty() { label(mut g, x + 2, y + 1, w - 3, "› ${c.waitReason}", amber()) }
+    else if needs_decision(c) { label(mut g, x + 2, y + 1, w - 3, "? Needs you", amber(), true) }
+    else if pos < title.len() { label(mut g, x + 2, y + 1, w - 3, title[pos..title.len()], ink(), selected) }
     else if !c.reason.is_empty() { label(mut g, x + 2, y + 1, w - 3, c.reason, edge) }
+    if family.total > 0 {
+        label(mut g, x + 2, y + 2, w - 3, family_label(family, w < 45),
+            if family.decisions > 0 { amber() } else { blue() }, true)
+        return
+    }
     let agent = if !c.agent.is_empty() { " · ${c.agent}" } else { "" }
     let host = if !c.host.is_empty() { " @ ${c.host}" } else { "" }
     let info = if subagent(c) { "Subagent · ${c.group}$agent" }
-        else if c.children > 0 { "${c.group} · ${c.activeChildren}/${c.children} subagents active" }
         else if c.kind != "thread" && c.agent.is_empty() { "${c.group} · Task" }
         else { "${c.group}$agent$host" }
-    label(mut g, x + 2, y + 2, w - 9, info, if selected || subagent(c) { blue() } else { muted() })
+    let mark: u64 = if w >= 36 { 4 } else { 0 }
+    if mark > 0 { label(mut g, x + 2, y + 2, 3, avatar_glyph(c.id), live_ink(c.id)) }
+    label(mut g, x + 2 + mark, y + 2, w - 9 - mark, info, if selected || subagent(c) { blue() } else { muted() })
     label(mut g, x + w - 6, y + 2, 5, age(c.age), muted())
 }
 
 priv fn bands(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u64, bottom: u64, mut hits: Vec<Hit>) -> bool {
     let groups = stages(s, v, rows)
     if groups.is_empty() { return false }
+    let families = family_index(s)
     let chosen: u64 = 0
     for i in 0..groups.len() {
         let b = groups[i]
@@ -120,7 +136,11 @@ priv fn bands(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u
             let w = (col + 1) * g.cols / v.across - x - 1
             let cy = y + 1 + (k - skip) / v.across * 4
             let index = band.first + k
-            task_tile(mut g, s.cards[rows[index]], x, cy, w, v.cursor == index)
+            let card = s.cards[rows[index]]
+            let family = families.get_cloned(family_owner(card)) ?? FamilyCounts {}
+            task_tile(mut g, card, x, cy, w, v.cursor == index, family)
+            if !card.waitReason.is_empty() { hits.push(Hit { x, y: cy + 1, w, index, code: 'W' }) }
+            if family.total > 0 { hits.push(Hit { x, y: cy + 2, w, index, code: 'F' }) }
             hits.push(Hit { x, y: cy, w, h: 3, index })
         }
         y += gap + if band.tall == 0 { 1 } else { 4 * band.tall }

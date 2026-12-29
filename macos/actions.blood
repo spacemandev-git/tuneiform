@@ -1,0 +1,93 @@
+namespace tuneiform
+
+priv fn panel_button(mut v: ui.View<Event>, key: str, label: str, move event: Event, active: bool = false) {
+    let style = v.style(ui.Style {
+        bg: rgb(if active { 0x243c56 } else { 0x1b1b1e }), color: rgb(if active { 0x90c4ff } else { 0xd2d2d7 }),
+        hover_bg: rgb(0x313238), radius: 7.0, pad: ui.Insets.xy(if v.width() < 750.0 { 6.0 } else { 10.0 }, 7.0),
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }, animate: true
+    })
+    v.button_styled(key, label, style, move event)
+}
+
+priv fn native_triage(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
+    v.row("triage", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+        for name in triage_names() {
+            panel_button(mut v, name, name, .Triage { filter: name.clone() }, name == s.view.triage)
+        }
+        let count: u64 = 0
+        for i in rows { if acknowledgeable(s.data.cards[i]) { count += 1 } }
+        if count > 0 {
+            v.spacer("gap", .Fill, .Hug)
+            control(mut v, "handle", "Handle ${std.num.min(count, 100)} done", 'A', false)
+        }
+    }
+}
+
+priv fn native_batch(mut v: ui.View<Event>, s: Desktop) {
+    let title = strong(mut v, 0xf4f4f8, 19.0)
+    let body = type_style(mut v, 0xc4c4cb, 14.0)
+    v.text("title", "Acknowledge ${s.view.batch.len()} completions?", title)
+    v.text_box("info", "Move these runs to Handled in Tuneiform. Their threads stay open in T3. Questions and failures are unchanged.", .Fill, .Hug, body)
+    v.scroll("completions", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+        for item in s.view.batch {
+            if card_by_id(s.data, item.id) is .Some(t) { v.text_box(t.id, "${t.group}    /    ${t.title}", .Fill, .Hug, body) }
+        }
+    }
+    v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+        control(mut v, "cancel", "Cancel", terminal.KEY_ESCAPE, false)
+        control(mut v, "apply", "Mark handled", terminal.KEY_ENTER, true)
+    }
+    v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
+    v.key(.Enter, ui.Mods {}, .Key { code: terminal.KEY_ENTER })
+}
+
+priv fn native_dependencies(mut v: ui.View<Event>, s: Desktop) {
+    let p = s.view.prerequisites
+    let title = strong(mut v, 0xf4f4f8, 19.0)
+    let body = type_style(mut v, 0xb4b4bf, 14.0)
+    let mint = strong(mut v, 0x7fddbc, 14.0)
+    v.text_box("title", "Prerequisites   /   ${p.title}", .Fill, .Hug, title)
+    v.text_box("explain", "Work starts when every selected task is Done. If a prerequisite is dropped, remove or replace it here.", .Fill, .Hug, body)
+    v.scroll("options", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+        if p.options.is_empty() { v.text("empty", "Create another local task to choose a prerequisite.", body) }
+        for i in 0..p.options.len() {
+            let t = p.options[i]
+            let picked = p.selected.contains(t.id)
+            let style = tile_style(mut v, picked)
+            v.row(t.id, ui.Box { style, gap: 10.0, align: .Center }) { mut v =>
+                v.on_click(.Dependency { id: t.id.clone() })
+                v.text("mark", if picked { "✓" } else { "○" }, if picked { mint } else { body })
+                v.text_box("task", "${t.group}   /   ${t.title}", .Fill, .Hug, if picked { mint } else { body })
+                v.text("lane", t.lane, body)
+            }
+        }
+    }
+    v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+        control(mut v, "cancel", "Cancel", terminal.KEY_ESCAPE, false)
+        control(mut v, "apply", "Apply   ·   ${p.selected.len()} selected", terminal.KEY_ENTER, true)
+    }
+    v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
+    v.key(.Enter, ui.Mods {}, .Key { code: terminal.KEY_ENTER })
+}
+
+priv fn native_thread_tools(mut v: ui.View<Event>, s: Desktop, task: Card, target: Card) {
+    let family = target.children > 0 || subagent(target)
+    let parent = can_message_parent(s.data, target)
+    let review = target.prCount > 0 || !target.prUrl.is_empty()
+    let dependencies = can_depend(task)
+    if !family && !target.canQueue && !review && !dependencies && task.waitReason.is_empty() { return }
+    let compact = v.width() < 790.0
+    v.row("swarm-actions", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+        if family {
+            let text = if subagent(target) { "Siblings" } else { "Agents   ${target.children}" }
+            panel_button(mut v, "family", text, .Navigate { action: .Family { id: target.id.clone() } })
+        }
+        if parent { panel_button(mut v, "to-parent", "Message parent", .Navigate { action: .Parent { id: target.id.clone() } }) }
+        if target.canQueue { control(mut v, "queue", if compact { "Queue" } else { "Next in this thread" }, 'Q', false) }
+        if review { control(mut v, "review", if target.canReview && !target.prUrl.is_empty() { "PR review" } else { "Source ↗" }, 'V', false) }
+        if dependencies { control(mut v, "depends", "Prerequisites   ${task.dependsOn.len()}", 'D', false) }
+        if !task.waitReason.is_empty() && !needs_decision(task) && (!compact || (!family && !review)) {
+            board_action(mut v, "waiting", "› ${task.waitReason}", true, .Blocker { id: task.id.clone() })
+        }
+    }
+}

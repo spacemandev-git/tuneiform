@@ -1,0 +1,118 @@
+namespace tuneiform
+
+priv fn queue_preview(item: QueuedItem) -> str {
+    let text = terminal.sanitize(item.text).replace("\n", " ").replace("\r", " ").trim()
+    if text.is_empty() { "Attachment" } else if item.truncated { "$text…" } else { text }
+}
+
+priv fn queue_prompt(q: QueueState) -> str {
+    match q.mode {
+        .Steer => "Send this to the active turn now?",
+        .Cancel => "Cancel this queued message?",
+        .Discard => "Discard your unsaved changes?",
+        .Edit => if q.stale { "Unsaved draft · Queue changed" } else { "Edit message · Attachments stay" },
+        .Browse => "",
+    }
+}
+
+priv fn queue_button(q: QueueState) -> str {
+    match q.mode {
+        .Steer => "Steer now", .Cancel => "Cancel message", .Discard => "Discard",
+        .Edit => if q.stale { "Recheck" } else { "Save edit" }, .Browse => "Edit",
+    }
+}
+
+priv fn queue_progress(q: QueueState) -> str {
+    if q.pending == "list" { "Loading queue…" } else if q.pending == "read" { "Reading message…" }
+    else if !q.pending.is_empty() { "Updating queue…" } else { q.notice.clone() }
+}
+
+priv fn queue_click(mut v: View, s: Snapshot, hits: Vec<Hit>, x: u64, y: u64) {
+    if !v.queue.open { return }
+    for hit in hits {
+        if x < hit.x || x >= hit.x + hit.w || y < hit.y || y >= hit.y + hit.h { continue }
+        if hit.code == 0 {
+            if !v.panelBusy && v.queue.mode == .Browse && hit.index < v.queue.items.len() {
+                v.queue.cursor = hit.index
+                v.queue.notice = ""
+            }
+        } else { queue_key(mut v, s, hit.code) }
+        return
+    }
+}
+
+priv fn queue_rows(mut g: terminal.Grid, q: QueueState, mut hits: Vec<Hit>, bottom: u64) {
+    let n = q.items.len()
+    if n == 0 {
+        if q.pending.is_empty() && q.notice.is_empty() { label(mut g, 2, 4, g.cols - 4, "No queued messages.", muted()) }
+        return
+    }
+    let step: u64 = if bottom >= 12 { 3 } else { 2 }
+    let room = std.num.min(n, (bottom - 2) / step)
+    let start = std.num.min(n - room, std.u64.saturating_sub(q.cursor, room / 2))
+    for i in start..start + room {
+        let y = 2 + (i - start) * step
+        let selected = i == q.cursor
+        let w = g.cols - 2
+        shade(mut g, 1, y, w, step - 1, if selected { focus() } else { panel() })
+        label(mut g, 2, y, 4, "${i + 1}", if selected { mint() } else { muted() }, selected)
+        let text = queue_preview(q.items[i])
+        let pos: u64 = 0
+        for j in 0..step - 1 {
+            if pos >= text.len() { break }
+            let line = ui.tokens.next_wrapped_line(text, w - 7, mut pos)
+            let tail = if pos < text.len() && j + 2 == step { "…" } else { "" }
+            label(mut g, 7, y + j, w - 7, "${text[line.start..line.end]}$tail", ink())
+        }
+        hits.push(Hit { x: 1, y, w, h: step - 1, index: i })
+    }
+}
+
+priv fn draw_queue(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: Vec<Hit>) {
+    hits.clear()
+    let w = g.cols
+    let h = g.rows
+    if w < 40 || h < 12 { return }
+    shade(mut g, 0, 0, w, h, canvas())
+    let q = v.queue
+    let n = q.items.len()
+    let x: u64 = 1
+    shade(mut g, 0, 0, w, 1, panel())
+    action(mut g, mut hits, mut x, 0, terminal.KEY_ESCAPE, "Esc Back")
+    label(mut g, x, 0, w - x, "Next in this thread · $n", mint(), true)
+    label(mut g, 2, 1, w - 4, q.title, muted())
+    let bottom = h - 4
+    shade(mut g, 0, bottom, w, 4, panel())
+    x = 1
+    if q.mode == .Browse {
+        queue_rows(mut g, q, mut hits, bottom)
+        if !v.panelBusy {
+            action(mut g, mut hits, mut x, bottom, 'r', "r Refresh")
+            if n > 0 && !q.revision.is_empty() {
+                action(mut g, mut hits, mut x, bottom, 'e', "e Edit", true)
+                action(mut g, mut hits, mut x, bottom, 'x', "x Cancel")
+                x = 1
+                if q.cursor > 0 { action(mut g, mut hits, mut x, bottom + 1, 'u', "u Up") }
+                if q.cursor + 1 < n { action(mut g, mut hits, mut x, bottom + 1, 'd', "d Down") }
+                if !queue_active(s, v).is_empty() { action(mut g, mut hits, mut x, bottom + 1, 's', "s Steer now", true) }
+                label(mut g, 2, bottom + 2, w - 4, "↑↓ select     ${q.cursor + 1} / $n   in send order", muted())
+            }
+        }
+    } else {
+        label(mut g, 2, 3, w - 4, queue_prompt(q), if q.mode == .Edit { mint() } else { amber() }, true)
+        let edit = q.mode == .Edit || q.mode == .Discard
+        if edit {
+            wrap(mut g, 4, bottom, terminal.sanitize(q.draft))
+            label(mut g, 2, bottom, w - 4, ui.tokens.fit("${q.draft.replace("\n", " ")}▏", w - 4, .Left), ink())
+        } else if q.cursor < n { wrap(mut g, 4, bottom, queue_preview(q.items[q.cursor])) }
+        if !v.panelBusy {
+            let check = q.mode == .Edit && q.stale
+            let key = if check { "Tab" } else { "Enter" }
+            action(mut g, mut hits, mut x, bottom + 1, if check { terminal.KEY_TAB } else { terminal.KEY_ENTER },
+                "$key ${queue_button(q)}", true)
+            action(mut g, mut hits, mut x, bottom + 1, terminal.KEY_ESCAPE, "Esc Back")
+            if q.mode == .Edit { label(mut g, 2, bottom + 2, w - 4, "Ctrl+U clear   Backspace delete", muted()) }
+        }
+    }
+    label(mut g, 2, h - 1, w - 4, queue_progress(q), amber())
+}

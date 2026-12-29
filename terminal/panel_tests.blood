@@ -1,0 +1,70 @@
+namespace tuneiform
+
+test "panel polling sends only the ticket and ignores results from a closed drawer" {
+    let requests = std.sync.Channel.new<Fetch>(1)
+    defer std.sync.Channel.release(move requests)
+    let replies = std.sync.Channel.new<Received>(1)
+    defer std.sync.Channel.release(move replies)
+    let panelRequests = std.sync.Channel.new<PanelRequest>(1)
+    defer std.sync.Channel.release(move panelRequests)
+    let panelReplies = std.sync.Channel.new<PanelReply>(1)
+    defer std.sync.Channel.release(move panelReplies)
+    let link = Link { requests, replies, panelRequests, panelReplies }
+    let s = review_fixture()
+    let v = View { reader: Reader { id: "B" }, queue: QueueState { id: "B", open: true } }
+    send_panel(mut v, "queue", r#"{"type":"queue","id":"B","action":"edit","text":"private"}"#)
+    assert !poll_panel(link, s, mut v)
+    let .Ok(first) = panelRequests.try_recv() else { assert false; return }
+    assert first.body.contains("private") && v.panelBusy && v.panelBody.is_empty()
+    let raw = std.json.Value.parse(r#"{"ticket":"queue-1"}"#) ?? .Null
+    assert panelReplies.try_send(PanelReply { revision: first.revision, raw: move raw }).is_ok()
+    assert !poll_panel(link, s, mut v)
+    let .Ok(poll) = panelRequests.try_recv() else { assert false; return }
+    assert poll.revision == first.revision && poll.body == r#"{"type":"queue","id":"B","ticket":"queue-1"}"#
+    cancel_panel(mut v)
+    v.queue = QueueState {}
+    open_review(mut v, s)
+    assert panelReplies.try_send(PanelReply { revision: first.revision, raw: .Null }).is_ok()
+    assert !poll_panel(link, s, mut v) && v.panelBusy && v.review.error.is_empty()
+    let .Ok(second) = panelRequests.try_recv() else { assert false; return }
+    assert second.revision != first.revision && second.body.contains("review")
+    let receipt = std.json.Value.parse(r#"{"ticket":"review-1"}"#) ?? .Null
+    assert panelReplies.try_send(PanelReply { revision: second.revision, raw: move receipt }).is_ok()
+    assert !poll_panel(link, s, mut v)
+    assert panelRequests.try_recv() is .Ok(req) && req.body == r#"{"type":"review","id":"B","ticket":"review-1"}"#
+    let report = demo_review("B", s.cards[1].prUrl)
+    let response = std.json.Value.parse(std.json.encode(report)) ?? .Null
+    assert panelReplies.try_send(PanelReply { revision: second.revision, raw: move response }).is_ok()
+    assert poll_panel(link, s, mut v) && !v.panelBusy && v.review.report.failed == 1
+    assert panelRequests.try_recv().is_err()
+}
+
+test "unstarted panel jobs expire on disconnect and cannot be picked up by the next connection" {
+    provide { std.sys.Host } {
+        let e = Engine { demo: false, port: 1, data: queue_fixture() }
+        e.data.demo = false
+        e.data.connection = "connected"
+        e.t3.tools = ["t3_queue"]
+        let request = std.json.Value.parse(r#"{"type":"queue","action":"list","id":"B"}"#) ?? .Null
+        assert panel_command(mut e, "queue", request, 1).status == 200
+        assert e.queueBusy && e.panelJobs.len() == 1
+        let tick = quote(e.panelJobs[0].ticket)
+        let ticket = std.json.Value.parse("{\"type\":\"queue\",\"id\":\"B\",\"ticket\":$tick}") ?? .Null
+        assert panel_command(mut e, "queue", ticket, 2).status == 200
+        e.generation += 1
+        assert panel_command(mut e, "queue", ticket, 3).status == 409
+        assert next_panel(mut e, "queue", 3).is_none() && !e.queueBusy && e.panelJobs.is_empty()
+        assert panel_command(mut e, "queue", request, 4).status == 200
+        assert next_panel(mut e, "review", 5).is_none()
+        assert next_panel(mut e, "queue", 90005).is_none() && !e.queueBusy
+        // A full cache must retain a just-finished review while its UI is
+        // waiting to poll, even when another client starts a queue command.
+        for i in 0..12 {
+            e.panelJobs.push(PanelJob { kind: "review", ticket: "r$i", id: "B", generation: e.generation,
+                expires: 180000, work: .None, result: .Some(json_reply(200, "{}")) })
+        }
+        assert panel_command(mut e, "queue", request, 91000).status == 200
+        assert e.panelJobs.len() == 12 && e.panelJobs[0].ticket == "r1" && e.panelJobs[10].ticket == "r11"
+        assert next_panel(mut e, "queue", 91001).is_some() && next_panel(mut e, "queue", 91002).is_none()
+    }
+}
