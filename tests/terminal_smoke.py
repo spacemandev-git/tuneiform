@@ -58,9 +58,12 @@ def smoke(demo, interrupt=False, stall=False):
         env["TUNEIFORM_CONFIG"] = "tuneiform.example.json"
         command = ["terminal/tuneiform"] + (["--demo"] if demo else [])
         if stall:
-            # Hold each request until the terminal proves that input still works.
-            entered = threading.Event()
-            resume = threading.Event()
+            # A periodic overview can arrive between any two keystrokes. Only
+            # a POST can prove the command was delivered to the blocked writer.
+            read_started = threading.Event()
+            resume_reads = threading.Event()
+            write_started = threading.Event()
+            resume_writes = threading.Event()
             writes = []
 
             class SlowServer(BaseHTTPRequestHandler):
@@ -80,8 +83,8 @@ def smoke(demo, interrupt=False, stall=False):
 
                 def do_GET(self):
                     if self.server.loaded:
-                        entered.set()
-                        resume.wait(10)
+                        read_started.set()
+                        resume_reads.wait(10)
                     self.server.loaded = True
                     self.send_json(dict(demo=False, refreshing=False, connection="connected",
                                         swarm=True, error="", projects=[], hosts=[], cards=[],
@@ -89,8 +92,8 @@ def smoke(demo, interrupt=False, stall=False):
 
                 def do_POST(self):
                     writes.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-                    entered.set()
-                    resume.wait(10)
+                    write_started.set()
+                    resume_writes.wait(10)
                     self.send_json({"ok": True})
 
             server = ThreadingHTTPServer(("127.0.0.1", port), SlowServer)
@@ -104,18 +107,15 @@ def smoke(demo, interrupt=False, stall=False):
             assert "π".encode() in frame and b"TUNEIFORM" in frame
             if stall:
                 assert b"37 threads loaded" in frame
-                assert entered.wait(5)
+                assert read_started.wait(5)
                 send("f")
                 assert b"OFFLINE" not in expect(b"min history", timeout=1)
-                entered.clear()
-                resume.set()
-                time.sleep(0.2)
-                resume.clear()
+                resume_reads.set()
                 send("wyy")
-                assert entered.wait(2)
+                assert write_started.wait(2), writes
                 send("s")
                 expect(b"T3 MCP servers", timeout=1)
-                assert writes == [dict(type="swarm", enabled=False)]
+                assert writes == [dict(type="swarm", enabled=False)], writes
                 send("q")
                 assert proc.wait(timeout=2) == 0
                 return
@@ -247,7 +247,8 @@ def smoke(demo, interrupt=False, stall=False):
             assert after[:3] == before[:3] and after[4:] == before[4:]
         finally:
             if stall:
-                resume.set()
+                resume_reads.set()
+                resume_writes.set()
                 server.shutdown()
                 server.server_close()
             if proc.poll() is None:
