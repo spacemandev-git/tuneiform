@@ -41,11 +41,30 @@ priv fn reload(mut v: View) {
     begin_read(mut v, move query)
 }
 
+priv fn reader_revision(task: Card, source: Card) -> str {
+    "${task.version}/${source.version}/${source.runId}/${source.itemCount}"
+}
+
+// The fleet snapshot can lag behind a send or omit changes within a run.
+// Only revisit the open, latest page. Leave older pages and previews alone.
+priv fn refresh_reader(mut v: View, s: Snapshot, t: Card, submitted: bool, now: u64) {
+    if v.reader.query.is_some() || !v.reader.positions.is_empty() || v.reader.scroll != 0 ||
+        !v.picture.is_empty() || v.preview.is_some() { return }
+    let target = recipient(s, v.reader) ?? t.clone()
+    let revision = reader_revision(t, target)
+    let due = v.reader.view != "board" && !s.demo && s.connection == "connected" &&
+        !target.threadId.is_empty() && now >= v.reader.due
+    if submitted || revision != v.reader.revision || due {
+        v.reader.revision = revision
+        reload(mut v)
+    }
+}
+
 priv fn open_card(mut v: View, t: Card) {
     if v.editing != .None || !v.request.is_empty() { return }
     let view = if t.kind == "thread" || !t.linked.is_empty() { "messages" } else { "board" }
     v.message = ""
-    v.reader = Reader { id: t.id.clone(), view, revision: "${t.version}/${t.version}" }
+    v.reader = Reader { id: t.id.clone(), view, revision: reader_revision(t, t) }
     reload(mut v)
 }
 
@@ -101,6 +120,18 @@ priv fn accept_page(mut v: View, move page: Transcript, now: u64) {
         }
         v.reader.error = "T3 could not return the next part. Refresh and try again."
         return
+    }
+    // A long older message must not block new turns, or lose text expanded
+    // with More text when the same item is returned on the refreshed page.
+    for m in mut page.items {
+        if m.nextTextOffset.is_none() || m.itemId.is_empty() { continue }
+        for old in v.reader.page.items {
+            if m.itemId == old.itemId && m.time == old.time && old.text.len() > m.text.len() && old.text.starts_with(m.text) {
+                m.text = old.text.clone()
+                m.nextTextOffset = old.nextTextOffset
+                break
+            }
+        }
     }
     v.reader.page = move page
 }

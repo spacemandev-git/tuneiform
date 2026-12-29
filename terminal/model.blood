@@ -29,7 +29,7 @@ priv struct Card {
     brief: str = "", log: Vec<Note> = [], reserved: bool = false, created: u64 = 0,
     orchestrated: bool = false, orchestrator: bool = false, runId: str = "", attachments: bool = false,
     parentTitle: str = "", forked: bool = false, children: u64 = 0, activeChildren: u64 = 0,
-    pendingChildren: bool = false, covered: bool = false
+    pendingChildren: bool = false, covered: bool = false, itemCount: u64 = 0
 }
 
 @derive(std.Json)

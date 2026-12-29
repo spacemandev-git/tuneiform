@@ -198,7 +198,7 @@ needs { http.Client, std.sys.Fs, std.sys.Clock } {
     } else if kind == "report" && t.kind == "thread" {
         let args = scoped(e.t3, t.machine, "\"threadId\":${quote(t.threadId)},\"view\":\"messages\",\"limit\":6,\"maxCharsPerItem\":12000")
         let result = call_tool(mut e.t3, "t3_thread_read", args)
-        for item in list_field(result, "items") {
+        for item in newest_items(result) {
             if str_field(item, "type").contains("assistant") {
                 let report = str_field(item, "text")
                 return json_reply(200, "{\"report\":${quote(report)}}")

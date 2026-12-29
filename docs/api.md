@@ -30,6 +30,7 @@ Start with `overview`. Use each host ID as a machine and each card ID as a work 
 | `age` | Minutes since the last change |
 | `link` | Source link for opening a T3 thread or external task, or an empty string |
 | `version` | Opaque revision to echo on writes |
+| `itemCount` · `runId` | Number of T3 timeline items and latest run ID on a thread. Either can change while the stage stays the same. |
 
 A parent, linked thread or host can be absent from a snapshot. Keep the item visible even when the other end of the relationship is offline or filtered. Count running thread cards to avoid counting both the local task and the agent it launched.
 
@@ -83,7 +84,7 @@ Refresh before handling a 409 conflict. For a timeout or server error, inspect t
 
 Send `{"type":"thread","id":"<card ID>","view":"messages"}` to the command endpoint on explicit selection. Use `activity` for the wider T3 timeline, or `board` to see a linked task’s own log. A response can be a page or a pending ticket. For a nonempty ticket, poll with `{"type":"thread","id":"<same card ID>","ticket":"<ticket>"}` until the ticket is empty. Check `error` before consuming results. Tickets are ephemeral and tied to the connection and card. The overview never contains the fetched T3 transcript.
 
-Pages contain `items` with author, text, time, optional media references and an item ID. Pass `earlierPosition` as `beforePosition` to fetch the next older page. For a truncated item, request its `itemId` and set `textOffset` to its `nextTextOffset`. Reading a child result can mark it delivered.
+Pages contain `items` in descending T3 position order, newest first, with author, text, time, optional media references and an item ID. Pass `earlierPosition` as `beforePosition` to fetch the next older page. For a truncated item, request its `itemId` and set `textOffset` to its `nextTextOffset`. Reading a child result can mark it delivered.
 
 To message a writable T3 thread use `type: "message"`, its current thread card `id`, `version` and `text`. Resolve a local card’s `linked` ID first. This may start paid work. Poll the returned ticket for `delivery`. Never repeat the original send to poll for its result.
 

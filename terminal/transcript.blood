@@ -113,7 +113,7 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
         let local = if t.kind == "local" { "   v change stage" } else { "" }
         let launch = if t.dispatch { "   t launch" } else { "" }
         let info = if !r.error.is_empty() { r.error.clone() } else if !v.message.is_empty() { v.message.clone() }
-            else if r.query.is_some() { "Loading history…" } else { "$name   ·   page ${r.positions.len() + 1}   ·   newest first" }
+            else if r.query.is_some() && r.page.items.is_empty() { "Loading history…" } else { "$name   ·   page ${r.positions.len() + 1}   ·   newest first" }
         label(mut g, 1, footer, w - 2, info, if r.error.is_empty() { blue() } else { amber() }, true)
         label(mut g, 1, footer + 1, w - 2, "↑↓ scroll   [ older   ] newer   0 latest   + more text$inbox$local$launch", ink())
         label(mut g, 1, footer + 2, w - 2, "Esc back   e reply   c catch up   r refresh   a activity   o source   q quit", muted())

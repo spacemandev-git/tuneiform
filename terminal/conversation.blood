@@ -1,7 +1,7 @@
 namespace tuneiform
 
 // Conversation content is requested explicitly, never part of a fleet scan.
-// Messages are newest first, in the order returned by T3.
+// Both clients and Catch up expect the most recent message at index zero.
 @derive(std.Json)
 priv struct Message {
     author: str, text: str, time: str = "", itemId: str = "", nextTextOffset: Option<u64> = .None,
@@ -33,11 +33,20 @@ priv fn board_history(t: Card) -> Transcript {
     page
 }
 
+// T3 selects the latest page but can return the items in chronological order.
+// An edit to an old message can also give it the newest updatedAt timestamp.
+priv fn newest_items(raw: std.json.Value) -> Vec<std.json.Value> {
+    let items = list_field(raw, "items")
+    for item in items { if field(item, "position").as_u64().is_none() { return items } }
+    items.sort_by { a, b => uint_field(b, "position").cmp(uint_field(a, "position")) }
+    items
+}
+
 priv fn thread_history(raw: std.json.Value) -> Transcript {
     if !field(raw, "items").is_array() { return Transcript { error: "Could not load history from T3. Try Refresh." } }
-    let page = Transcript {}
-    if bool_field(raw, "hasMore") { page.earlierPosition = field(raw, "earlierPosition").as_u64() }
-    for item in list_field(raw, "items") {
+    // hasMore describes the forward cursor. The latest page can still have older messages.
+    let page = Transcript { earlierPosition: field(raw, "earlierPosition").as_u64() }
+    for item in newest_items(raw) {
         let kind = str_field(item, "type")
         let by = str_field(item, "createdBy")
         let author = if kind.contains("assistant") { "Agent" }

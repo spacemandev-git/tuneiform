@@ -94,13 +94,7 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
                     v.serial += 1
                 } else if !v.reader.id.is_empty() && v.reader.query.is_none() {
                     if card_by_id(data, v.reader.id) is .Some(t) {
-                        let current = recipient(data, v.reader)
-                        let revision = if current is .Some(c) { "${t.version}/${c.version}" } else { t.version.clone() }
-                        if (reply.message.is_some() || revision != v.reader.revision) &&
-                            v.reader.positions.is_empty() && v.reader.scroll == 0 && !has_continuation(v.reader) {
-                            reload(mut v)
-                        }
-                        v.reader.revision = revision.clone()
+                        refresh_reader(mut v, data, t, reply.message.is_some(), now)
                     } else if data.connection == "disconnected" {
                         finish_edit(mut v)
                         clear_picture(mut v)

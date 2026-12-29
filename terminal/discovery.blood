@@ -75,6 +75,7 @@ priv fn from_thread(mut s: Session, data: Snapshot, h: Node, raw: std.json.Value
     if t.agent.is_empty() { t.agent = str_field(raw, "providerInstanceId") }
     t.status = str_field(raw, "status")
     t.runId = str_field(raw, "latestRunId")
+    t.itemCount = uint_field(raw, "itemCount")
     t.lane = stage(t.status)
     if t.lane.is_empty() { t.lane = "Queued" }
     t.link = thread_link(str_field(raw, "link"))

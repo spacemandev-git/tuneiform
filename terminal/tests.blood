@@ -203,6 +203,54 @@ test "the thread reader follows a card through sorting and walks back through lo
     assert !briefing(s.cards[1], v.reader).is_empty()
 }
 
+test "messages and Catch up use T3 position even when timestamps or page order disagree" {
+    let raw = std.json.Value.parse("{\"items\":[{\"position\":2,\"type\":\"user_message\",\"text\":\"old\"},{\"position\":5,\"type\":\"assistant_message\",\"text\":\"recent\"},{\"position\":8,\"type\":\"user_message\",\"text\":\"latest\"}],\"hasMore\":false,\"earlierPosition\":2}") ?? .Null
+    let page = thread_history(raw)
+    assert page.earlierPosition == .Some(2) && page.items[0].text == "latest"
+    let summary = briefing(test_card("A", "Running", "one"), Reader { page })
+    assert summary[1].text == "latest" && summary[2].text == "recent"
+    let descending = std.json.Value.parse("{\"items\":[{\"position\":9,\"text\":\"new\"},{\"position\":0,\"text\":\"old\",\"updatedAt\":\"later\"}],\"hasMore\":true}") ?? .Null
+    let older = thread_history(descending)
+    assert older.items[0].text == "new" && older.earlierPosition.is_none()
+}
+
+test "an open card follows new turns without losing expanded text, drafts or older pages" {
+    let s = sample_board()
+    s.demo = false
+    s.connection = "connected"
+    s.cards[1].threadId = "T"
+    let v = View {}
+    open_card(mut v, s.cards[1])
+    let part = Message { author: "Agent", text: "long", itemId: "p", nextTextOffset: .Some(4) }
+    accept_page(mut v, Transcript { items: [part.clone()] }, 1)
+    refresh_reader(mut v, s, s.cards[1], false, 2)
+    assert v.reader.query.is_none()
+    s.cards[1].itemCount += 1
+    refresh_reader(mut v, s, s.cards[1], false, 3)
+    assert v.reader.query is .Some(q) && q.type == "thread" && q.id == "B"
+    accept_page(mut v, Transcript { items: [part.clone()] }, 4)
+    read_more(mut v)
+    accept_page(mut v, Transcript { items: [Message { author: "Agent", itemId: "p", text: " message" }] }, 5)
+    v.draft = "Still typing"
+    let due = v.reader.due
+    refresh_reader(mut v, s, s.cards[1], false, due)
+    assert v.reader.query.is_some()
+    accept_page(mut v, Transcript { items: [Message { author: "You", text: "new" }, part] }, due + 1)
+    assert v.draft == "Still typing" && v.reader.page.items[0].text == "new"
+    assert v.reader.page.items[1].text == "long message" && !has_continuation(v.reader)
+    s.cards[1].runId = "next"
+    v.reader.positions.push(2)
+    refresh_reader(mut v, s, s.cards[1], false, due + 2)
+    assert v.reader.query.is_none()
+    v.reader.positions.clear()
+    v.reader.scroll = 3
+    refresh_reader(mut v, s, s.cards[1], false, due + 3)
+    assert v.reader.query.is_none()
+    v.reader.scroll = 0
+    refresh_reader(mut v, s, s.cards[1], false, due + 4)
+    assert v.reader.query.is_some()
+}
+
 test "new project work defaults to its orchestrator and board-only tasks stay local" {
     let s = sample_board()
     s.projects[0].target = true

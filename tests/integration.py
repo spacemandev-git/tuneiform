@@ -156,7 +156,7 @@ class T3(BaseHTTPRequestHandler):
                 return value(dict(projects=[dict(id="empty", title="Empty")]))
             return value(dict(projects=[dict(id="p", title="Atlas")], nextCursor=1))
         if name == "t3_thread_list":
-            thread = dict(title="Synthetic", threadId="a", status="running", projectId="p",
+            thread = dict(title="Synthetic", threadId="a", status="running", projectId="p", itemCount=14,
                           updatedAt="2026-01-01T12:00:00Z", model="Test")
             rows = [dict(thread, threadId=r["id"], status=r["status"], settled=r["status"] == "completed")
                     for rid, r in runs.items() if r["east"] == east and
@@ -207,19 +207,28 @@ class T3(BaseHTTPRequestHandler):
             assert args["attachments"][0]["id"] == "pending"
             return value(dict(messageId="m", runId="r", threadId=args["threadId"]))
         if name == "t3_thread_read":
+            if args["maxCharsPerItem"] == 12000:
+                return value(dict(items=[dict(type="assistant_message", position=1, text="Old report"),
+                                         dict(type="assistant_message", position=5, text="Latest report"),
+                                         dict(type="user_message", position=9, text="Keep going")]))
             assert args["maxCharsPerItem"] == 20000
             if args["view"] == "activity":
-                return value(dict(items=[dict(type="command", commandInput="run tests", commandOutput="pass")]))
+                return value(dict(items=[dict(type="command", position=12, commandOutput="fail"),
+                                         dict(type="command", position=13, commandInput="run tests", commandOutput="pass")]))
             if "beforePosition" in args:
                 assert args["beforePosition"] == 1
-                return value(dict(items=[dict(type="user_message", itemId="u", text="Original goal")]))
+                return value(dict(items=[dict(type="user_message", itemId="u", position=0, text="Original goal")], hasMore=True))
             if "itemId" in args:
                 assert args["itemId"] == "a1" and args["textOffset"] == 20000
                 return value(dict(items=[dict(type="assistant_message", itemId="a1", text=" end")]))
-            return value(dict(items=[dict(type="assistant_message", text="x"*20000, itemId="a1",
+            # T3 returns the most recent page in ascending position order.
+            # Its forward cursor is exhausted even though earlier pages exist.
+            return value(dict(items=[dict(type="assistant_message", position=1, text="Old answer"),
+                                     dict(type="assistant_message", position=6, text="x"*20000, itemId="a1",
                                           attachments=[dict(name="Result", mimeType="image/png", url="https://example.com/demo.png")],
-                                          textTruncated=True, nextTextOffset=20000)],
-                              earlierPosition=1, hasMore=True))
+                                          textTruncated=True, nextTextOffset=20000),
+                                     dict(type="user_message", position=11, itemId="u2", text="New request from T3")],
+                              earlierPosition=1, nextPosition=11, hasMore=False))
         if name == "t3_thread_send":
             assert args["mode"] == "auto"
             return value(dict(delivery="steered", threadId=args["threadId"], runId="next"))
@@ -298,12 +307,16 @@ def test_conversations(s):
     token = command(type="thread", id=target["id"])["ticket"]
     while_blocked(lambda: command(type="swarm", enabled=False))
     page = history(target, ticket=token)
-    assert page["earlierPosition"] == 1 and page["items"][0]["author"] == "Agent"
-    assert page["items"][0]["nextTextOffset"] == 20000
-    assert page["items"][0]["media"][0]["name"] == "Result"
+    assert target["itemCount"] == 14 and page["earlierPosition"] == 1
+    assert page["items"][0]["author"] == "You" and page["items"][0]["text"] == "New request from T3"
+    assert page["items"][1]["nextTextOffset"] == 20000
+    assert page["items"][1]["media"][0]["name"] == "Result"
+    assert page["items"][2]["text"] == "Old answer"
     assert history(target, itemId="a1", textOffset=20000)["items"][0]["text"] == " end"
-    assert history(target, beforePosition=1)["items"][0]["text"] == "Original goal"
+    older = history(target, beforePosition=1)
+    assert older["items"][0]["text"] == "Original goal" and older.get("earlierPosition") is None
     assert "pass" in history(target, view="activity")["items"][0]["text"]
+    assert command(type="report", **ref(target))["report"] == "Latest report"
     assert all(a["environmentId"] == "east" and a["threadId"] == "a" for n, a in calls if n == "t3_thread_read")
     assert "x"*20000 not in json.dumps(api("state"))
     command(type="thread", id=locked["id"], ticket=token, status=409)

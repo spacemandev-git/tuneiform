@@ -53,7 +53,9 @@ To keep dispatch running with both interfaces closed, start `./tuneiform --serve
 
 ![Tuneiform terminal showing a local catch-up summary and thread messages](docs/reader.png)
 
-Click a card on the board or in the inbox. In the terminal you can also select it with the arrows and press **Enter**. Use **Esc** to return to the same view. The thread opens newest first. **Older**, **Newer** and **More text** let you read beyond a single T3 response. **Activity** includes the tool and command details T3 exposes. Opening a child agent's final result can mark it delivered in T3.
+Click a card on the board or in the inbox. In the terminal you can also select it with the arrows and press **Enter**. Use **Esc** to return to the same view.
+
+The newest message appears at the top. The open thread refreshes automatically, including messages sent from T3 Code. **Older**, **Newer** and **More text** let you read beyond a single T3 response. Older pages stay in place. Use **Latest** or **0** to return to live updates. **Activity** includes the tool and command details T3 exposes. Reading a child agent's final result can mark it delivered in T3.
 
 **Catch up** builds a short local summary from the goal, recent messages and current status or question. It does not start a model turn. **Reply** sends to the selected thread and can start paid work. For a linked local card, switch to **Task log** to see its brief, updates and board decisions. An unlinked task opens its board history. Read-only cards retain the actions allowed by their source.
 
