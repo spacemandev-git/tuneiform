@@ -1,0 +1,113 @@
+namespace tuneiform
+
+priv fn settings_shortcuts(mut v: ui.View<Event>, s: Desktop) {
+    // The theme preview renders Settings underneath. Its own shortcuts take priority.
+    if s.view.theme.open { return }
+    v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
+    v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Key { code: ',' })
+    v.key(.Char { ch: 'y' }, ui.Mods { shift: true }, .Key { code: 'Y' })
+    for i in 0..4 {
+        let ch = '0' + i.to_u32()
+        v.key(.Char { ch }, ui.Mods {}, .Key { code: ch })
+    }
+    if s.data.demo { return }
+    v.key(.Char { ch: 'm' }, ui.Mods { shift: true }, .Key { code: 'M' })
+    v.key(.Char { ch: 'y' }, ui.Mods {}, .Key { code: 'y' })
+    v.key(.Char { ch: 'c' }, ui.Mods {}, .Key { code: 'c' })
+    v.key(.Char { ch: 'u' }, ui.Mods {}, .Key { code: 'u' })
+}
+
+priv fn settings_connection(mut v: ui.View<Event>, s: Desktop, tile: ui.StyleId) {
+    let label = strong(mut v, 0xeaf1f7, 14.0)
+    let dim = type_style(mut v, 0xb6b6bf, 13.0)
+    let connected = s.data.connection == "connected" && !s.offline
+    let status = type_style(mut v, if connected { 0x85e2c5 } else { 0xb6b6bf }, 13.0)
+    let url = s.view.settings.url
+    v.col("connection", ui.Box { style: tile, gap: 6.0 }) { mut v =>
+        v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text("title", "T3 MCP URL", label)
+            v.text("status", connection_label(s.data, s.offline), status)
+            v.spacer("gap", .Fill, .Hug)
+            if !s.view.panelBusy && s.view.settings.error.is_empty() && !url.is_empty() {
+                panel_button(mut v, "copy", "Copy URL", .Key { code: 'y' })
+            }
+        }
+        if s.view.panelBusy { v.text("loading", "Reading T3 settings…", dim) }
+        else if !s.view.settings.error.is_empty() {
+            let alert = type_style(mut v, 0xffbd77, 13.0)
+            v.text_box("error", s.view.settings.error, .Fill, .Hug, alert)
+        } else if url.is_empty() {
+            v.text_box("empty", "Find the MCP URL in T3 under Settings → Sharing & access.", .Fill, .Hug, dim)
+        } else {
+            let mono = live_type(mut v, 0x90c4ff, 13.0)
+            v.text_box("url", url, .Fill, .Hug, mono)
+        }
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            panel_button(mut v, "connect", "Connect T3", .Key { code: 'c' }, !connected)
+            if s.data.connection != "disconnected" {
+                panel_button(mut v, "disconnect", "Disconnect", .Key { code: 'u' })
+            }
+        }
+    }
+    v.row("board", ui.Box { style: tile, gap: 10.0, align: .Center }) { mut v =>
+        v.col("summary", ui.Box { gap: 5.0 }) { mut v =>
+            v.text("title", "Board MCP", label)
+            v.text_box("description", "Share the board with a local client over stdio.", .Fill, .Hug, dim)
+        }
+        panel_button(mut v, "mcp", "View configuration   ›", .Key { code: 'M' }, true)
+    }
+}
+
+priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
+    let width = std.num.min(640.0, v.width() - 40.0)
+    let panel = v.style(ui.Style { bg: rgb(0x19191c), border: rgb(0x39393e), border_w: 1.0,
+        radius: 14.0, pad: ui.Insets.all(16.0) })
+    let tile = v.style(ui.Style { bg: rgb(0x212125), radius: 9.0, pad: ui.Insets.xy(12.0, 11.0) })
+    let title = strong(mut v, 0xf2f2f7, 18.0)
+    let label = strong(mut v, 0xeaf1f7, 14.0)
+    let dim = type_style(mut v, 0xb6b6bf, 13.0)
+    settings_shortcuts(mut v, s)
+    v.row("settings", ui.Box { justify: .Center, align: .Center, h: .Fill }) { mut v =>
+        v.col("panel", ui.Box { style: panel, w: .Fixed { pt: width }, h: .Fill,
+            max_h: if s.data.demo { 282.0 } else { 444.0 }, gap: 12.0 }) { mut v =>
+            v.row("heading", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.text("title", "Settings", title)
+                if s.data.demo { v.text("demo", "Demo only", dim) }
+                v.spacer("gap", .Fill, .Hug)
+                panel_button(mut v, "close", "Esc   Close", .Key { code: terminal.KEY_ESCAPE })
+            }
+            v.scroll("details", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+                v.col("inbox", ui.Box { style: tile, gap: 6.0 }) { mut v =>
+                    v.row("retention", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        v.text("title", "Hide Done after", label)
+                        v.spacer("gap", .Fill, .Hug)
+                        let days = [7u64, 30, 90, 0]
+                        for i in 0..days.len() {
+                            let d = days[i]
+                            let caption = if d == 0 { "Off" } else { "$d days" }
+                            let code = if d == 0 { '0' } else { '1' + i.to_u32() }
+                            let active = s.data.doneDays == d
+                            panel_button(mut v, "days-$d", caption, .Key { code }, active)
+                            v.describe(if active { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, caption)
+                        }
+                    }
+                    v.text_box("help", "Hide older Done items from Inbox. Board cards and T3 threads stay unchanged.", .Fill, .Hug, dim)
+                }
+                v.row("appearance", ui.Box { style: tile, gap: 6.0, align: .Center }) { mut v =>
+                    v.text("title", "Theme", label)
+                    v.spacer("gap", .Fill, .Hug)
+                    let name = theme_name(s.view.theme)
+                    let dots = palette_swatches(name)
+                    for i in 0..dots.len() {
+                        let style = v.style(ui.Style { bg: rgb(dots[i]), corners: .Circle,
+                            border_w: 1.0, border: .Some(ui.Color.from_rgb(0x84848d, 0.38)) })
+                        v.rect("color-$i", ui.Box { style, w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 } })
+                    }
+                    panel_button(mut v, "theme", "$name   ▾", .Key { code: 'Y' })
+                }
+                if !s.data.demo { settings_connection(mut v, s, tile) }
+            }
+            if !s.view.message.is_empty() { v.text_box("notice", s.view.message, .Fill, .Hug, dim) }
+        }
+    }
+}

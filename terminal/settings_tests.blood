@@ -1,0 +1,39 @@
+namespace tuneiform
+
+test "only the local settings command can show a credential-free connection URL" {
+    let s = Snapshot { connection: "connected" }
+    let v = View { settings: SettingsPanel { open: true } }
+    let url = "http://127.0.0.1:10224/mcp"
+    let e = Engine { demo: false, port: 7400, t3: Session { login: Login {
+        endpoint: url.clone(), access: "private-token", refresh: "private-refresh" } } }
+    let data = std.json.encode(snapshot(e, 1))
+    assert !data.contains(url) && !data.contains("private-token")
+    assert settings_response(e).status == 200
+    read_settings(mut v, std.json.Value.parse("{\"t3Url\":${quote(url)}}") ?? .Null)
+    assert v.settings.url == url && v.settings.error.is_empty()
+    settings_key(mut v, s, 'y')
+    assert v.mcp.copy == url && v.request.is_empty()
+    for unsafe in ["https://user:password@example.test/mcp", "https://example.test/mcp?key=abc",
+        "https://example.test/mcp#private", "http://example.test/mcp", "https://example.test/\n"] {
+        e.t3.login.endpoint = unsafe.clone()
+        assert settings_response(e).status == 409
+        read_settings(mut v, std.json.Value.parse("{\"t3Url\":${quote(unsafe)}}") ?? .Null)
+        assert v.settings.url.is_empty() && !v.settings.error.is_empty()
+    }
+}
+
+test "settings edits use the existing confirmation steps and do not connect on open" {
+    let s = Snapshot { connection: "connected" }
+    let v = View {}
+    open_settings(mut v, s)
+    assert v.request.is_empty() && v.settings.open && v.panelBusy
+    let url = "https://example.test/mcp"
+    v.panelBusy = false
+    v.settings.url = url.clone()
+    settings_key(mut v, s, 'c')
+    assert !v.settings.open && v.request.is_empty() && v.editing == .Connect && v.draft == url
+    submit(mut v, s)
+    assert v.editing == .BoardTools && v.request.is_empty()
+    edit(mut v, s, terminal.KEY_ESCAPE)
+    assert v.editing == .None && v.request.is_empty()
+}

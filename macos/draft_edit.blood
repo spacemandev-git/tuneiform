@@ -1,0 +1,161 @@
+namespace tuneiform
+
+// The parent owns the draft string. Each undo point also remembers which end of
+// the selection was active. Discard this editor when switching to another draft.
+priv struct DraftPoint { text: str, anchor: u64, caret: u64 }
+priv struct DraftStack {
+    points: std.VecDeque<DraftPoint> = std.VecDeque.new<DraftPoint>()
+    bytes: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum DraftGroup { Separate, Typing, Backspace, Delete }
+
+priv struct DraftEdit {
+    anchor: u64 = 0, caret: u64 = 0,
+    copy: str = "", cut: bool = false, paste: bool = false,
+    undo: DraftStack = DraftStack {}, redo: DraftStack = DraftStack {},
+    group: DraftGroup = .Separate, last: u64 = 0, at: u64 = 0
+}
+
+priv fn draft_remember(mut stack: DraftStack, text: str, anchor: u64, caret: u64) {
+    if text.len() > ui.FIELD_HISTORY_BYTES { stack = DraftStack {}; return }
+    while stack.points.len() >= 64 || stack.bytes + text.len() > ui.FIELD_HISTORY_BYTES {
+        let .Some(old) = stack.points.pop_front() else { break }
+        stack.bytes -= old.text.len()
+    }
+    stack.points.push_back(DraftPoint { text: text.clone(), anchor, caret })
+    stack.bytes += text.len()
+}
+
+priv fn draft_replay(mut d: DraftEdit, mut text: str, forward: bool) {
+    let .Some(point) = (if forward { d.redo.points.pop_back() } else { d.undo.points.pop_back() }) else { return }
+    if forward {
+        d.redo.bytes -= point.text.len()
+        draft_remember(mut d.undo, text, d.anchor, d.caret)
+    } else {
+        d.undo.bytes -= point.text.len()
+        draft_remember(mut d.redo, text, d.anchor, d.caret)
+    }
+    d.anchor = point.anchor
+    d.caret = point.caret
+    text = move point.text
+    d.group = .Separate
+}
+
+priv fn draft_snap(mut d: DraftEdit, text: str) {
+    d.anchor = ui.edit_snap(text, 0, text.len(), d.anchor)
+    d.caret = ui.edit_snap(text, 0, text.len(), d.caret)
+}
+
+priv fn draft_step(text: str, from: u64, right: bool, unit: ui.CaretUnit) -> u64 {
+    if unit != .Line { return ui.edit_step(text, 0, text.len(), from, right, unit) }
+    // Command-arrow and Command-delete stop at the current hard line break.
+    let pos = from
+    if right { while pos < text.len() && text.byte(pos) != '\n' { pos += 1 } }
+    else { while pos > 0 && text.byte(pos - 1) != '\n' { pos -= 1 } }
+    pos
+}
+
+priv fn draft_replace(mut d: DraftEdit, mut text: str, lo: u64, hi: u64, value: str, group: DraftGroup, ns: u64) {
+    if text[lo..hi] != value {
+        let merge = group != .Separate && group == d.group && d.anchor == d.caret && d.caret == d.at &&
+            ns >= d.last && ns - d.last <= 750_000_000
+        if !merge { draft_remember(mut d.undo, text, d.anchor, d.caret) }
+        d.redo = DraftStack {}
+        if lo == text.len() { text.push(value) }
+        else {
+            let next = ""
+            std.text.reserve(mut next, text.len() - (hi - lo) + value.len())
+            next.push(text[0..lo])
+            next.push(value)
+            next.push(text[hi..text.len()])
+            text = move next
+        }
+    }
+    // An inserted joiner or a deletion can merge its neighbors into one grapheme.
+    let end = lo + value.len()
+    let snapped = ui.edit_snap(text, 0, text.len(), end)
+    d.caret = if snapped < end { ui.edit_step(text, 0, text.len(), snapped, true, .Grapheme) } else { end }
+    d.anchor = d.caret
+    d.at = d.caret
+    d.group = group
+    d.last = ns
+}
+
+priv fn draft_insert(mut d: DraftEdit, mut text: str, value: str, typing: bool, ns: u64) {
+    let clean = ""
+    let cr = false
+    std.text.reserve(mut clean, value.len())
+    for ch in value.chars() {
+        if ch == '\n' && cr { cr = false; continue }
+        cr = ch == '\r'
+        if cr || ch == '\n' || ch == 0x85 || ch == 0x2028 || ch == 0x2029 { clean.push("\n") }
+        else if ch == '\t' || (ch >= 32 && (ch < 127 || ch >= 160)) { std.text.push_scalar(mut clean, ch) }
+    }
+    if clean.is_empty() { return }
+    let group: DraftGroup = if typing && clean != "\n" && clean.next_grapheme(0) == clean.len() { .Typing } else { .Separate }
+    let lo = std.num.min(d.anchor, d.caret)
+    let hi = std.num.max(d.anchor, d.caret)
+    draft_replace(mut d, mut text, lo, hi, clean, group, ns)
+}
+
+priv fn draft_paste(mut d: DraftEdit, mut text: str, value: str) {
+    d.paste = false
+    draft_snap(mut d, text)
+    draft_insert(mut d, mut text, value, false, 0)
+}
+
+// Defer deletion until the clipboard write succeeds. A later edit may have
+// invalidated the selected range before the host could process the request.
+priv fn draft_cut(mut d: DraftEdit, mut text: str) {
+    d.cut = false
+    draft_snap(mut d, text)
+    let lo = std.num.min(d.anchor, d.caret)
+    let hi = std.num.max(d.anchor, d.caret)
+    if lo < hi && text[lo..hi] == d.copy { draft_replace(mut d, mut text, lo, hi, "", .Separate, 0) }
+    d.copy = ""
+}
+
+priv fn draft_input(mut d: DraftEdit, mut text: str, move event: ui.InputEvent) -> bool {
+    let mods = event.mods
+    let ns = event.time_ns
+    draft_snap(mut d, text)
+    let key = match move event.kind {
+        .Text { text: value } => { draft_insert(mut d, mut text, value, true, ns); return true },
+        .Key { key, .. } => key,
+        _ => return false,
+    }
+    if !mods.cmd && !mods.ctrl {
+        if key == .Space { draft_insert(mut d, mut text, " ", true, ns); return true }
+        if key == .Enter && mods.shift { draft_insert(mut d, mut text, "\n", false, ns); return true }
+    }
+    let lo = std.num.min(d.anchor, d.caret)
+    let hi = std.num.max(d.anchor, d.caret)
+    let edit = ui.edit_key(key, mods)
+    match edit {
+        .Pass => return false,
+        .SelectAll => { d.anchor = 0; d.caret = text.len(); d.group = .Separate },
+        .Move { right, extend, unit } => {
+            d.caret = if !extend && unit == .Grapheme && lo < hi { if right { hi } else { lo } }
+                else { draft_step(text, d.caret, right, unit) }
+            if !extend { d.anchor = d.caret }
+            d.group = .Separate
+        },
+        .Delete { right, unit } => {
+            if lo < hi { draft_replace(mut d, mut text, lo, hi, "", .Separate, ns) }
+            else {
+                let to = draft_step(text, d.caret, right, unit)
+                let group: DraftGroup = if unit != .Grapheme { .Separate } else if right { .Delete } else { .Backspace }
+                if to != lo { draft_replace(mut d, mut text, std.num.min(lo, to), std.num.max(hi, to), "", group, ns) }
+            }
+        },
+        .Cut | .Copy => {
+            if lo < hi { d.copy = text[lo..hi].clone(); d.cut = edit == .Cut }
+        },
+        .Paste => d.paste = true,
+        .Undo => draft_replay(mut d, mut text, false),
+        .Redo => draft_replay(mut d, mut text, true),
+    }
+    true
+}

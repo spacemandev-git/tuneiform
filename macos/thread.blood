@@ -75,12 +75,42 @@ priv fn summary_panel(mut v: ui.View<Event>, t: Card, r: Reader, width: f32, sel
     }
 }
 
-priv fn thread_actions(mut v: ui.View<Event>, t: Card, s: Desktop) {
+priv fn thread_title_editor(mut v: ui.View<Event>, s: Desktop) {
+    let label = strong(mut v, 0xb2b2bc, 13.0)
+    let title = strong(mut v, 0xf2f6ff, 17.0)
+    let busy = !s.view.request.is_empty()
+    v.text("rename-label", if s.data.demo { "Rename thread    ·    Demo only" } else { "Rename thread in T3" }, label)
+    v.row("heading", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+        if busy {
+            v.text_box("subject", s.view.draft, .Fill, .Hug, title)
+            control(mut v, "hide", "Hide", terminal.KEY_ESCAPE, false)
+            return
+        }
+        let style = v.style(ui.Style {
+            bg: rgb(0x17171c), color: rgb(0xf2f6ff), border: rgb(0x468ce7), border_w: 1.0,
+            radius: 8.0, pad: ui.Insets.xy(10.0, 6.0), font: ui.Font { size_pt: 17.0, face: ui.FACE_MEDIUM }
+        })
+        v.text_field("thread-title", "Thread title", s.threadTitle, ui.FieldSpec { style },
+            { move change => Event.EditThreadTitle { change: move change } })
+        v.on_key(.Enter, ui.Mods {}, .Key { code: terminal.KEY_ENTER })
+        control(mut v, "cancel", "Cancel", terminal.KEY_ESCAPE, false)
+        control(mut v, "save", "Save", terminal.KEY_ENTER, true)
+    }
+    if !s.view.message.is_empty() {
+        let notice = type_style(mut v, if busy { 0xb2b2bc } else { 0xf6c27c }, 13.0)
+        v.text_box("rename-notice", s.view.message, .Fill, .Hug, notice)
+    }
+    v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
+}
+
+priv fn thread_actions(mut v: ui.View<Event>, t: Card, target: Card, s: Desktop) {
     let r = s.view.reader
     let dim = type_style(mut v, 0xb2b2bc, 13.0)
     v.row("navigation", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
         control(mut v, "back", if s.view.page == .Inbox { "‹  Inbox" } else { "‹  Board" }, terminal.KEY_ESCAPE, false)
-        v.text_box("project", "  ${t.group}   /   ${card_role(t)}   /   ${t.lane}     ${t.host}    ${t.agent}", .Fill, .Hug, dim)
+        let context = if target.id != t.id { "Task   /   ${t.title}" }
+            else { "${t.lane}     ${t.host}    ${t.agent}" }
+        v.text_box("project", "  ${target.group}   /   ${role_label(target)}   /   $context", .Fill, .Hug, dim)
         if !t.parent.is_empty() { control(mut v, "parent", "↑ Parent", 'u', false) }
         if !t.inbox.is_empty() {
             if t.inbox == "Open" {
@@ -94,7 +124,11 @@ priv fn thread_actions(mut v: ui.View<Event>, t: Card, s: Desktop) {
     }
     let title = strong(mut v, 0xf2f6ff, 21.0)
     v.row("heading", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-        v.text_box("subject", t.title, .Fill, .Hug, title)
+        v.text_box("subject", target.title, .Fill, .Hug, title)
+        if target.kind == "thread" && target.canRename && s.view.editing == .None && s.view.request.is_empty() {
+            panel_button(mut v, "rename", "Rename", .RenameThread { id: target.id.clone() })
+            v.describe(0u8, "Rename thread")
+        }
         if can_finish(t) { finish_control(mut v, t) }
         control(mut v, "order", "${order_label(s.view.newestFirst)}   ↕", 's', s.view.newestFirst)
     }
@@ -147,11 +181,16 @@ priv fn composer(mut v: ui.View<Event>, s: Desktop) {
             else if target.kind == "external" { "Post to the external board" }
             else if target.reason == "Question" { "Record decision on the board" }
             else { "Post to the task log" }
-        v.text("destination", hint, style)
+        v.row("reply-hint", ui.Box { gap: 10.0 }) { mut v =>
+            v.text_box("destination", hint, .Fill, .Hug, style)
+            if v.width() >= 800.0 && s.compose.focused {
+                let dim = type_style(mut v, 0xa4a4ae, 12.0)
+                v.text("newline", "⇧ Return for a new line", dim)
+            }
+        }
         v.row("composer", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
             if edit == .None && target.attachments { control(mut v, "attach", "+ Attach", 'p', false) }
-            v.field("message", if attached { "Optional caption" } else { "Write a reply…" }, s.view.draft,
-                ui.FieldSpec {}, { move text => Event.Text { value: move text } })
+            growing_input(mut v, s, "message", if attached { "Optional caption" } else { "Write a reply…" })
             if edit != .None { control(mut v, "cancel", "Cancel", terminal.KEY_ESCAPE, false) }
             control(mut v, "send", if sending(s.view.reader) { "Sending…" } else { "Send  ↑" }, terminal.KEY_ENTER, true)
         }
@@ -170,10 +209,12 @@ priv fn thread_view(mut v: ui.View<Event>, s: Desktop, width: f32) {
         return
     }
     let target = recipient(s.data, r) ?? t.clone()
-    thread_actions(mut v, t, s)
+    let renaming = s.view.editing == .Rename
+    if renaming { thread_title_editor(mut v, s) }
+    else { thread_actions(mut v, t, target, s) }
     if s.view.editing == .None { native_thread_tools(mut v, s, t, target) }
     let media = available_media(r)
-    if !media.is_empty() {
+    if !renaming && !media.is_empty() {
         let index = r.mediaIndex % media.len()
         let m = media[index]
         v.row("media", ui.Box { gap: 8.0, align: .Center }) { mut v =>
@@ -204,6 +245,7 @@ priv fn thread_view(mut v: ui.View<Event>, s: Desktop, width: f32) {
         }
         history_control(mut v, s, .Bottom)
     }
+    if renaming { return }
     let notice = type_style(mut v, 0xf6c27c, 13.0)
     if !r.error.is_empty() { v.text("error", r.error, notice) }
     else if !s.view.message.is_empty() { v.text("notice", s.view.message, dim) }

@@ -1,0 +1,135 @@
+namespace tuneiform
+
+// Only index refers to the snapshot. Parent and end address the projected
+// rows, so both renderers can follow a path or skip a subtree in one step.
+@derive(Copy)
+priv struct SwarmNode {
+    index: u64, depth: u64, parent: Option<u64> = .None,
+    end: u64, children: u64, last: bool, orphan: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum SwarmVisit { New, Visiting, Linked }
+
+// Slot zero is the virtual parent of all roots. Every other slot represents
+// one scoped T3 ID, including a thread covered by its local task on the board.
+priv struct SwarmBranch {
+    index: u64 = 0, parent: u64 = 0, children: Vec<u64> = [],
+    visit: SwarmVisit = .New, inProject: bool = false, keep: bool = false,
+    rank: u64 = 0, touched: u64 = 0, age: u64 = 0
+}
+
+priv fn swarm_branches(s: Snapshot) -> Vec<SwarmBranch> {
+    let ids: Map<str, u64> = Map.new()
+    let branches: Vec<SwarmBranch> = [SwarmBranch { visit: .Linked }]
+    for i in 0..s.cards.len() {
+        let c = s.cards[i]
+        if c.kind != "thread" || c.id.is_empty() || ids.contains(c.id) { continue }
+        ids.insert(c.id.clone(), branches.len())
+        branches.push(SwarmBranch { index: i, touched: c.touched, age: c.age,
+            rank: if needs_decision(c) { 0 } else { 1 + live_rank(c.lane) } })
+    }
+    for i in 1..branches.len() {
+        let c = s.cards[branches[i].index]
+        if subagent(c) { branches[i].parent = ids.get_cloned(c.parent) ?? 0 }
+    }
+    branches
+}
+
+priv fn swarm_filter(s: Snapshot, v: View, mut branches: Vec<SwarmBranch>) {
+    let search = View { query: std.text.lower(v.query) }
+    let path: Vec<u64> = []
+    let order: Vec<u64> = []
+    for seed in 1..branches.len() {
+        if branches[seed].visit == .Linked { continue }
+        let next = seed
+        while branches[next].visit == .New {
+            branches[next].visit = .Visiting
+            path.push(next)
+            next = branches[next].parent
+        }
+        // Cut just the back edge, even for a self-link. Its child becomes
+        // an orphan root and the rest of the family remains navigable.
+        if branches[next].visit == .Visiting { branches[path[path.len() - 1]].parent = 0 }
+        while !path.is_empty() {
+            let .Ok(i) = try path.pop() else { break }
+            let c = s.cards[branches[i].index]
+            let parent = branches[i].parent
+            let member = v.project.is_empty() || c.project == v.project || branches[parent].inProject
+            branches[i].inProject = member
+            let helper = branches[parent].parent != 0
+            branches[i].keep = member && (v.mapDone || c.lane != "Done" || needs_decision(c)) &&
+                (matches(c, search) || (helper && "helper".contains(search.query)))
+            branches[i].visit = .Linked
+            order.push(i)
+        }
+    }
+    // Reduce in child-first order. A restored ancestor supplies context,
+    // without admitting unrelated siblings into a filtered project or search.
+    for n in 0..order.len() {
+        let i = order[order.len() - n - 1]
+        if !branches[i].keep { continue }
+        let parent = branches[i].parent
+        branches[parent].children.push(i)
+        branches[parent].keep = true
+        branches[parent].rank = std.num.min(branches[parent].rank, branches[i].rank)
+        branches[parent].touched = std.num.max(branches[parent].touched, branches[i].touched)
+        branches[parent].age = std.num.min(branches[parent].age, branches[i].age)
+    }
+}
+
+priv fn swarm_sort(s: Snapshot, mut branches: Vec<SwarmBranch>) {
+    for i in 0..branches.len() {
+        if branches[i].children.len() < 2 { continue }
+        let children = std.mem.take(mut branches[i].children)
+        children.sort_by { a, b =>
+            let left = branches[a]
+            let right = branches[b]
+            if i == 0 && left.children.is_empty() != right.children.is_empty() {
+                right.children.len().cmp(left.children.len())
+            } else if left.rank != right.rank { left.rank.cmp(right.rank) }
+            else if left.touched != right.touched { right.touched.cmp(left.touched) }
+            else if left.age != right.age { left.age.cmp(right.age) }
+            else { s.cards[left.index].id.cmp(s.cards[right.index].id) }
+        }
+        branches[i].children = move children
+    }
+}
+
+@derive(Copy)
+priv struct SwarmFrame { branch: u64, row: Option<u64> = .None, next: u64 = 0 }
+
+priv fn swarm_tree(s: Snapshot, v: View) -> Vec<SwarmNode> {
+    let branches = swarm_branches(s)
+    swarm_filter(s, v, mut branches)
+    swarm_sort(s, mut branches)
+    let nodes: Vec<SwarmNode> = []
+    let stack: Vec<SwarmFrame> = [SwarmFrame { branch: 0 }]
+    while !stack.is_empty() {
+        let depth = stack.len() - 1
+        let frame = stack[depth]
+        let siblings = branches[frame.branch].children
+        if frame.next == siblings.len() {
+            if frame.row is .Some(row) { nodes[row].end = nodes.len() }
+            let .Ok(_) = try stack.pop() else { break }
+            continue
+        }
+        stack[depth].next += 1
+        let i = siblings[frame.next]
+        let index = branches[i].index
+        let children = branches[i].children.len()
+        let row = nodes.len()
+        nodes.push(SwarmNode { index, depth, parent: frame.row, end: row + 1, children,
+            last: frame.next + 1 == siblings.len(), orphan: depth == 0 && subagent(s.cards[index]) })
+        if children > 0 && (!v.query.is_empty() || !v.mapFolded.contains(s.cards[index].id)) {
+            stack.push(SwarmFrame { branch: i, row: .Some(row) })
+        }
+    }
+    nodes
+}
+
+priv fn swarm_rows(nodes: Vec<SwarmNode>) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    for node in nodes { rows.push(node.index) }
+    rows
+}

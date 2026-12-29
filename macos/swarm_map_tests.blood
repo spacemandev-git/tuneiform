@@ -1,0 +1,184 @@
+namespace tuneiform
+
+priv fn map_frame(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) needs { ui.WindowHost } {
+    assert desktop_frame(mut r, mut s)
+    follow_agent(mut r, mut s)
+    assert desktop_frame(mut r, mut s)
+}
+
+priv fn map_press(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, key: i64, mods: u64 = 0) needs { ui.WindowHost } {
+    assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_KEY.to_u64(), mods, key, 0) == 1
+    assert desktop_frame(mut r, mut s)
+    map_frame(mut r, mut s)
+}
+
+// Locate actual rendered cards, including descendants nested in a narrower tier.
+priv fn rendered_agent(scene: ui.Scene<Event>, id: str) -> Option<ui.Id> {
+    let plot = ui.key("root").child("body").child("content").child("map").child("plot")
+    let found: Option<ui.Id> = .None
+    for i in 0..4 {
+        let key = plot.child("tier-$i").child(id).child("card")
+        if scene.rect_of(key).is_some() {
+            assert found.is_none()
+            found = .Some(key)
+        }
+    }
+    found
+}
+
+test "native swarm map folds a branch and opens its helper with the mouse" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: swarm_fixture() }
+        s.data.cards[4].lane = "Done"
+        let root = ui.key("root")
+        let toggle = root.child("actions").child("map")
+        let heading = root.child("body").child("content").child("map-heading")
+        assert desktop_frame(mut r, mut s)
+        click_control(mut r, mut s, toggle)
+        map_frame(mut r, mut s)
+        assert s.view.mapOpen && !s.view.live
+        let .Some(visible) = r.take_slot(0) else { assert false; return }
+        let .Some(child) = rendered_agent(visible.session.scene, "t3:east:child") else { assert false; return }
+        assert rendered_agent(visible.session.scene, "t3:east:helper").is_some()
+        assert rendered_agent(visible.session.scene, "t3:west:solo").is_none()
+        r.restore_slot(0, move visible)
+        let fold = child.child("foot").child("branch")
+        click_control(mut r, mut s, fold)
+        map_frame(mut r, mut s)
+        assert s.view.reader.id.is_empty() && s.view.mapFolded.contains("t3:east:child")
+        let .Some(folded) = r.take_slot(0) else { assert false; return }
+        assert rendered_agent(folded.session.scene, "t3:east:helper").is_none()
+        assert rendered_agent(folded.session.scene, "t3:west:second").is_some()
+        r.restore_slot(0, move folded)
+        click_control(mut r, mut s, fold)
+        map_frame(mut r, mut s)
+        assert s.view.mapFolded.is_empty() && s.view.reader.id.is_empty()
+        click_control(mut r, mut s, heading.child("fold"))
+        map_frame(mut r, mut s)
+        assert s.view.mapFolded.contains("t3:west:main")
+        click_control(mut r, mut s, heading.child("fold"))
+        map_frame(mut r, mut s)
+        assert s.view.mapFolded.is_empty()
+        click_control(mut r, mut s, heading.child("done"))
+        map_frame(mut r, mut s)
+        let .Some(expanded) = r.take_slot(0) else { assert false; return }
+        assert s.view.mapDone && rendered_agent(expanded.session.scene, "t3:west:solo").is_some()
+        let .Some(helper) = rendered_agent(expanded.session.scene, "t3:east:helper") else { assert false; return }
+        r.restore_slot(0, move expanded)
+        click_control(mut r, mut s, helper)
+        assert s.view.reader.id == "t3:east:helper" && s.view.cursor == 2
+        assert desktop_frame(mut r, mut s)
+        desktop_click(mut r, mut s, root.child("navigation").child("back"))
+        assert s.view.reader.id.is_empty() && s.view.mapOpen && s.view.cursor == 2 && s.view.mapDone
+        click_control(mut r, mut s, toggle)
+        assert !s.view.mapOpen && !s.view.live
+    }
+}
+
+test "native swarm map Command G, arrows, Return and Escape stay within the selected family" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: swarm_fixture() }
+        assert desktop_frame(mut r, mut s)
+        map_press(mut r, mut s, 'g', 1)
+        assert s.view.mapOpen && s.view.cursor == 0
+        map_press(mut r, mut s, 63235)
+        assert s.view.cursor == 1
+        map_press(mut r, mut s, 63235)
+        assert s.view.cursor == 2
+        map_press(mut r, mut s, 63234)
+        assert s.view.cursor == 1
+        map_press(mut r, mut s, 63233)
+        assert s.view.cursor == 2
+        map_press(mut r, mut s, 13)
+        assert s.view.reader.id == "t3:east:helper" && s.actions.is_empty()
+        map_press(mut r, mut s, 27)
+        assert s.actions.len() == 1 && s.actions[0] == terminal.KEY_ESCAPE
+        desktop_input(mut s.view, s.data, s.actions[0])
+        s.actions.clear()
+        r.invalidate_all()
+        map_frame(mut r, mut s)
+        assert s.view.mapOpen && s.view.reader.id.is_empty()
+        map_press(mut r, mut s, 27)
+        assert !s.view.mapOpen && s.view.page == .Board && s.actions.is_empty()
+        map_press(mut r, mut s, 'l', 1)
+        assert s.view.live
+        map_press(mut r, mut s, 'g', 1)
+        assert s.view.mapOpen && !s.view.live
+        map_press(mut r, mut s, 'g', 1)
+        assert !s.view.mapOpen && !s.view.live
+    }
+}
+
+priv fn check_map_bounds(scene: ui.Scene<Event>, s: Desktop) {
+    let root = ui.key("root")
+    let content = root.child("body").child("content")
+    let list = content.child("map")
+    let heading = content.child("map-heading")
+    let actions = root.child("actions")
+    let .Some(port) = scene.rect_of(list) else { assert false; return }
+    let .Some(range) = scene.scroll_range_of(list) else { assert false; return }
+    let scroll = scene.scroll_of(list)
+    assert port.h > 110.0 && port.w > 400.0
+    for key in [actions.child("map"), actions.child("live"), actions.child("new"), heading.child("fold"), heading.child("done")] {
+        let .Some(rect) = scene.rect_of(key) else { assert false; return }
+        assert rect.x >= 0.0 && rect.right() <= scene.slab.v.vw + 1.0 && rect.bottom() <= port.y + 1.0
+    }
+    let cards: Vec<ui.Rect> = []
+    for c in s.data.cards {
+        let .Some(id) = rendered_agent(scene, c.id) else { assert false; return }
+        let .Some(card) = scene.rect_of(id) else { assert false; return }
+        assert card.x >= port.x && card.right() <= port.right() + 1.0
+        assert card.y + scroll >= port.y - 1.0 && card.bottom() + scroll <= port.y + range.height + range.most + 1.0
+        for previous in cards {
+            assert previous.bottom() <= card.y || card.bottom() <= previous.y ||
+                previous.right() <= card.x || card.right() <= previous.x
+        }
+        cards.push(card)
+        let meta = id.child("meta")
+        let .Some(role) = scene.rect_of(meta.child("role")) else { assert false; return }
+        let .Some(status) = scene.rect_of(meta.child("stage")) else { assert false; return }
+        assert role.w > 40.0 && role.right() <= status.x && status.right() <= card.right()
+        if c.id == "t3:west:main" || c.id == "t3:east:child" {
+            let .Some(branch) = scene.rect_of(id.child("foot").child("branch")) else { assert false; return }
+            assert branch.w >= 24.0 && branch.right() <= card.right() && branch.bottom() <= card.bottom()
+        }
+    }
+}
+
+test "native swarm map keeps all nodes and controls reachable through 150 percent zoom" {
+    provide { ui.WindowHost } {
+        for compact in [true, false] {
+            let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            let s = Desktop { compact, data: swarm_fixture() }
+            assert desktop_frame(mut r, mut s)
+            map_press(mut r, mut s, 'g', 1)
+            for step in 0..6 {
+                if step > 0 { zoom_key(mut r, mut s, '=', true, 1000 + step * 100) }
+                map_frame(mut r, mut s)
+                let .Some(slot) = r.take_slot(0) else { assert false; return }
+                check_map_bounds(slot.session.scene, s)
+                r.restore_slot(0, move slot)
+            }
+            for i in 1..s.data.cards.len() {
+                map_press(mut r, mut s, 63233)
+                assert s.view.cursor == i
+                let .Some(slot) = r.take_slot(0) else { assert false; return }
+                let scene = slot.session.scene
+                let list = ui.key("root").child("body").child("content").child("map")
+                let .Some(port) = scene.rect_of(list) else { assert false; return }
+                let .Some(id) = rendered_agent(scene, s.data.cards[i].id) else { assert false; return }
+                let .Some(rect) = scene.rect_of(id) else { assert false; return }
+                assert rect.y >= port.y - 1.0 && rect.bottom() <= port.bottom() + 1.0
+                r.restore_slot(0, move slot)
+            }
+        }
+    }
+}

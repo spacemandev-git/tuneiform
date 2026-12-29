@@ -31,6 +31,58 @@ priv fn navigator_fixture() -> Snapshot {
     s
 }
 
+test "main agents and project orchestrators share portraits but keep distinct roles and titles" {
+    let s = navigator_fixture()
+    let root = s.cards[0].clone()
+    assert root.children == 2 && role_label(root) == "Main agent" && main_agent(root)
+    assert matches(root, View { query: "main agent" }) && agent_card(root).role == "Agent"
+    assert nav_card(root, true).info.contains("Main agent")
+    root.orchestrator = true
+    assert main_agent(root) && role_label(root) == "Orchestrator"
+    assert board_title(root) == root.title
+    root.title = "Project orchestrator · ${root.group}"
+    assert board_title(root) == root.group
+    root.orchestrator = false
+    assert board_title(root) == root.title
+    root.orchestrator = true
+    root.kind = "local"
+    assert role_label(root) == "Task" && !main_agent(root)
+    let child = s.cards[1].clone()
+    child.children = 7
+    assert role_label(child) == "↳ Subagent" && !main_agent(child)
+    assert agent_card(child).role == "Subagent"
+    assert role_label(s.cards[3]) == "Fork" && !main_agent(s.cards[3])
+}
+
+test "top level keeps tasks and forks, family decisions and inbox reachability" {
+    let s = navigator_fixture()
+    s.cards[0].orchestrator = true
+    let task = test_card("job", "Queued", "studio:atlas")
+    task.kind = "local"
+    s.cards.push(move task)
+    let hidden = test_card("hidden", "Running", "studio:atlas")
+    hidden.covered = true
+    s.cards.push(move hidden)
+    for live in [true, false] {
+        let v = View { live, collapsed: [] }
+        for expected in [Scope.Agents, Scope.Tasks, Scope.Top] {
+            assert navigate(mut v, s, [], 'g') && v.scope == expected
+        }
+        let rows = visible(s, v)
+        assert rows.len() == 3 && rows.contains(0) && rows.contains(3) && rows.contains(4)
+        let family = family_index(s).get_cloned(s.cards[0].id) ?? FamilyCounts {}
+        assert family_label(family, true) == "› 2 subagents · 1 needs you"
+        open_family(mut v, s, s.cards[0].id)
+        assert v.nav.entries.len() == 3 && v.nav.entries[0].info.contains("Orchestrator")
+        assert v.nav.entries[1].prompt == "Which migration?"
+        v.nav = Navigator {}
+        v.page = .Inbox
+        assert visible(s, v).len() == 1 && visible(s, v)[0] == 1
+        v.page = .Board
+        assert navigate(mut v, s, rows, 'g') && v.scope == .All && visible(s, v).len() == 5
+    }
+}
+
 test "navigator family uses scoped ids and opens no transcript until a child is chosen" {
     let s = navigator_fixture()
     let v = View { reader: Reader { id: "t3:studio:trace" } }
@@ -100,6 +152,8 @@ test "navigator board family and waiting hits are distinct from opening the card
         draw_navigator(mut g, s, mut v, mut hits)
         let child = hits[2]
         assert child.code == terminal.KEY_ENTER && child.index == 1
+        assert terminal.cell_style(g, 4, hits[1].y).bg == agent_surface(false)
+        assert terminal.cell_style(g, 4, child.y).bg == focus()
         pointer(mut v, s, hits, child.x, child.y)
         assert !v.nav.open && v.reader.id == "t3:nova:run"
     }

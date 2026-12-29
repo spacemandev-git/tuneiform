@@ -1,0 +1,70 @@
+namespace tuneiform
+
+// Wrap MCP paths and URLs literally to preserve spaces and wide characters.
+priv fn mcp_value(mut g: terminal.Grid, title: str, text: str, scroll: u64, top: u64, room: u64) -> u64 {
+    let width = g.cols - 4
+    let breaks: Vec<u64> = [0]
+    let pos: u64 = 0
+    while pos < text.len() {
+        pos = literal_break(text, pos, width, g.width_method).next
+        breaks.push(pos)
+    }
+    let total = breaks.len() - 1
+    let rows = std.num.min(total, room)
+    let start = std.num.min(scroll, total - rows)
+    label(mut g, 2, top, 10, title, muted())
+    if total > rows {
+        label(mut g, 14, top, width - 12, "↑↓ scroll   ${start + 1}–${start + rows} / $total", blue())
+    }
+    shade(mut g, 1, top + 1, g.cols - 2, rows, panel())
+    for i in start..start + rows {
+        label(mut g, 2, top + 1 + i - start, width, text[breaks[i]..breaks[i + 1]], ink())
+    }
+    start
+}
+
+priv fn draw_board_mcp(mut g: terminal.Grid, mut v: View, mut hits: Vec<Hit>) {
+    hits.clear()
+    let w = g.cols
+    let h = g.rows
+    if w < 40 || h < 12 { return }
+    shade(mut g, 0, 0, w, h, canvas())
+    shade(mut g, 0, 0, w, 1, panel())
+    let x: u64 = 1
+    action(mut g, mut hits, mut x, 0, terminal.KEY_ESCAPE, "Esc Back")
+    label(mut g, x + 1, 0, w - x - 14, "Board MCP", mint(), true)
+    if !v.panelBusy {
+        x = w - 12
+        action(mut g, mut hits, mut x, 0, 'r', if v.mcp.error.is_empty() { "r Refresh" } else { "r Retry" })
+    }
+    let compact = h < 16
+    let info = if compact { 1u64 } else { 2 }
+    let bottom = h - 4
+    let local = if w >= 74 { "Local only · Add this stdio server to your MCP client on this machine." }
+        else { "Local only · Use stdio on this host." }
+    label(mut g, 2, bottom, w - 4, local, mint(), true)
+    label(mut g, 2, bottom + 1, w - 4, "Keep Tuneiform running.", muted())
+    if v.panelBusy { label(mut g, 2, info, w - 4, "Loading board MCP settings…", muted()); return }
+    if !v.mcp.error.is_empty() || v.mcp.command.is_empty() || v.mcp.port.is_empty() {
+        let error = if v.mcp.error.is_empty() { "Board MCP settings unavailable." } else { v.mcp.error.clone() }
+        wrap(mut g, info, bottom, error)
+        return
+    }
+    let wide = w >= 56
+    let value: u64 = if wide { 14 } else { 9 }
+    let right: u64 = if wide { 30 } else { 20 }
+    label(mut g, 2, info, value - 2, "Name", muted())
+    label(mut g, value, info, 10, "tuneiform", ink(), true)
+    label(mut g, right, info, 10, "Transport", muted())
+    label(mut g, right + 11, info, 5, "stdio", ink(), true)
+    label(mut g, 2, info + 1, value - 2, if wide { "Arguments" } else { "Args" }, muted())
+    label(mut g, value, info + 1, 10, "--mcp", ink(), true)
+    label(mut g, right, info + 1, 10, "Env · PORT", muted())
+    label(mut g, right + 11, info + 1, 5, v.mcp.port, ink(), true)
+    let top = info + if compact { 2 } else { 3 }
+    v.mcp.scroll = mcp_value(mut g, "Command", v.mcp.command, v.mcp.scroll, top, bottom - top - 1)
+    x = 1
+    action(mut g, mut hits, mut x, h - 2, 'y', "y Copy command", true)
+    action(mut g, mut hits, mut x, h - 2, 'j', "j Copy JSON", true)
+    label(mut g, 2, h - 1, w - 4, v.message, muted())
+}

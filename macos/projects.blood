@@ -27,9 +27,26 @@ priv fn project_button(mut v: ui.View<Event>, s: Desktop, width: f32) {
 
 priv fn destination_controls(mut v: ui.View<Event>, s: Desktop) {
     let queue = will_queue(s.data, s.view)
-    let route = if !queue { "Board only" } else if s.view.orchestrate { "Project orchestrator" } else { "Direct thread" }
+    let scratch = scratch_destination(s.data, s.view)
+    let route = if !queue { "Board only" } else if s.view.orchestrate && !scratch { "Project orchestrator" } else { "Direct thread" }
     let title = strong(mut v, 0xeaf1f7, 14.0)
-    v.text("title", "New task    ·    $route", title)
+    v.row("heading", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.text("title", if v.width() < 650.0 { route.clone() } else { "New task    ·    $route" }, title)
+        if scratch && v.width() >= 850.0 {
+            let detail = type_style(mut v, 0xb6b6bf, 13.0)
+            v.text("scratch", "New Scratch folder", detail)
+        }
+        if model_available(s.data, s.view) {
+            v.spacer("gap", .Fill, .Hug)
+            model_control(mut v, s)
+        } else if !queue {
+            v.spacer("gap", .Fill, .Hug)
+            panel_button(mut v, "choose-provider", provider_hint(s.data, s.view), .Key { code: 'p' })
+        } else {
+            let hint = type_style(mut v, 0xb6b6bf, 13.0)
+            v.text_box("provider-hint", provider_hint(s.data, s.view), .Fill, .Hug, hint)
+        }
+    }
     v.row("destination", ui.Box { gap: 8.0, align: .Center }) { mut v =>
         let tight = v.width() < 650.0
         let label = project_name(s.data, s.view)
@@ -51,7 +68,7 @@ priv fn destination_controls(mut v: ui.View<Event>, s: Desktop) {
                 v.text("icon", if s.projectMenu { "▾" } else { "▴" }, icon)
             }
         }
-        if queue {
+        if queue && !scratch {
             let direct = if tight { "Use direct" } else { "Use direct thread" }
             control(mut v, "delivery", if s.view.orchestrate { direct } else { "Use orchestrator" }, 'm', false)
         }

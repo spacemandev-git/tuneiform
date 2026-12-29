@@ -1,0 +1,258 @@
+namespace tuneiform
+
+priv struct ModelPicker {
+    shown: Vec<ModelSelection> = [], providerId: str = "", providerName: str = "", direct: bool = false,
+    open: bool = false, destination: str = "", machine: str = "",
+    query: str = "", cursor: u64 = 0, options: Vec<LaunchModel> = [],
+    error: str = "", omitted: u64 = 0, base: ModelCatalog = ModelCatalog {},
+    requested: str = "", due: u64 = 0
+}
+
+priv fn scratch_destination(s: Snapshot, v: View) -> bool {
+    for p in s.projects { if p.name == v.project { return p.scratch } }
+    false
+}
+
+priv fn using_existing_agent(s: Snapshot, v: View) -> bool {
+    if !v.orchestrate || !will_queue(s, v) || scratch_destination(s, v) { return false }
+    for c in s.cards {
+        if c.project != v.project { continue }
+        if c.orchestrator || (c.kind == "local" && c.orchestrated && (dispatchable(c) || c.reserved)) { return true }
+    }
+    false
+}
+
+priv fn supports_models(s: Snapshot, machine: str) -> bool {
+    for h in s.hosts {
+        if h.id == machine { return h.canSelectModel && h.status == "live" && !h.readonly }
+    }
+    false
+}
+
+priv fn model_available(s: Snapshot, v: View) -> bool {
+    let .Some(p) = target_of(s, v.project) else { return false }
+    supports_models(s, p.machine)
+}
+
+priv fn provider_hint(s: Snapshot, v: View) -> str {
+    if !will_queue(s, v) { return "Choose a T3 destination for providers" }
+    if s.connection != "connected" { return "Reconnect T3 for providers" }
+    if !s.providerPicker { return "Restart Tuneiform for providers" }
+    "T3 providers unavailable"
+}
+
+priv fn model_label(v: View) -> str {
+    if v.modelLabel.is_empty() { "T3 default" } else { v.modelLabel.clone() }
+}
+
+priv fn clear_model(mut v: View) {
+    v.modelSelection = .None
+    v.modelLabel = ""
+}
+
+priv fn model_matches(row: LaunchModel, words: Vec<str>) -> bool {
+    let text = std.text.lower("${row.provider} ${row.instanceId} ${row.label} ${row.model}")
+    for word in words { if !word.is_empty() && !text.contains(word) { return false } }
+    true
+}
+
+priv fn hidden_models(catalog: ModelCatalog, account: str) -> u64 {
+    if account.is_empty() || catalog.omittedByProvider.is_empty() { return catalog.omitted }
+    catalog.omittedByProvider.get_cloned(account) ?? 0
+}
+
+priv fn filter_models(mut v: View) {
+    let words = std.text.lower(v.models.query.trim()).split(" ")
+    let accounts = v.models.providerId.is_empty()
+    let search = !v.models.query.trim().is_empty()
+    let choices: Vec<LaunchModel> = []
+    let cursor: u64 = 0
+    // One entry per connected account. The launch API requires an exact
+    // provider/model pair, so choosing the account only opens its models.
+    if accounts {
+        choices.push(LaunchModel { instanceId: "", provider: "", model: "",
+            label: if v.models.direct { "Current agent" } else { "T3 default" } })
+        let seen: Set<str> = Set.new()
+        for item in v.models.base.models {
+            if !seen.insert(item.instanceId.clone()) { continue }
+            let account = LaunchModel { instanceId: item.instanceId.clone(), provider: item.provider.clone(),
+                model: "", label: item.provider.clone() }
+            if !model_matches(account, words) { continue }
+            if v.modelSelection is .Some(pick) && pick.instanceId == account.instanceId { cursor = choices.len() }
+            choices.push(move account)
+        }
+    }
+    for row in v.models.base.models {
+        if accounts && !search { break }
+        if !accounts && row.instanceId != v.models.providerId { continue }
+        if !model_matches(row, words) { continue }
+        if !search && v.modelSelection is .Some(pick) &&
+            pick.model == row.model && pick.instanceId == row.instanceId { cursor = choices.len() }
+        choices.push(row.clone())
+    }
+    if accounts && search && choices.len() > 1 { cursor = 1 }
+    v.models.options = move choices
+    v.models.cursor = cursor
+    v.models.omitted = hidden_models(v.models.base, v.models.providerId)
+}
+
+priv fn request_models(mut v: View, query: str, refresh: bool = false) {
+    if !v.models.open || v.panelBusy { return }
+    v.models.error = ""
+    v.models.due = 0
+    v.models.requested = query.clone()
+    let id = v.models.destination.clone()
+    let extra = if refresh { ",\"refresh\":true" } else { "" }
+    let body = "{\"type\":\"models\",\"id\":${quote(id)},\"search\":${quote(query)}$extra}"
+    send_panel(mut v, "models", id, move body)
+}
+
+priv fn model_retry(mut v: View) { request_models(mut v, "", true) }
+
+priv fn open_models(mut v: View, s: Snapshot) {
+    if v.editing != .Destination || v.panelBusy || !model_available(s, v) { return }
+    let .Some(p) = target_of(s, v.project) else { return }
+    v.message = ""
+    v.models = ModelPicker { open: true, destination: p.name.clone(), machine: p.machine.clone(),
+        direct: using_existing_agent(s, v) }
+    filter_models(mut v)
+    request_models(mut v, "")
+}
+
+priv fn close_models(mut v: View) {
+    cancel_panel(mut v)
+    v.models = ModelPicker {}
+}
+
+priv fn same_model_source(s: Snapshot, v: View) -> bool {
+    if v.project != v.models.destination || !model_available(s, v) ||
+        v.models.direct != using_existing_agent(s, v) { return false }
+    target_of(s, v.project) is .Some(p) && p.machine == v.models.machine
+}
+
+priv fn show_account(mut v: View, id: str, name: str) {
+    v.models.providerId = id.clone()
+    v.models.providerName = name.clone()
+    v.models.query = ""
+    v.models.due = 0
+    v.models.error = ""
+    filter_models(mut v)
+}
+
+priv fn model_pick(mut v: View, s: Snapshot, index: u64) {
+    if !v.models.open || index >= v.models.options.len() { return }
+    if !same_model_source(s, v) {
+        close_models(mut v)
+        clear_model(mut v)
+        v.message = "Destination changed. Choose a destination again."
+        return
+    }
+    let row = v.models.options[index]
+    if row.instanceId.is_empty() { clear_model(mut v) }
+    else if row.model.is_empty() {
+        let id = row.instanceId.clone()
+        let provider = row.provider.clone()
+        show_account(mut v, id, provider)
+        return
+    }
+    else {
+        if v.models.direct { v.orchestrate = false }
+        v.modelSelection = .Some(ModelSelection { instanceId: row.instanceId.clone(), model: row.model.clone() })
+        v.modelLabel = "${row.provider} · ${row.label}"
+        for other in v.models.base.models {
+            if other.provider == row.provider && other.instanceId != row.instanceId {
+                v.modelLabel.push(" · ${row.instanceId}")
+                break
+            }
+        }
+    }
+    close_models(mut v)
+}
+
+priv fn model_search(mut v: View, query: str) {
+    if !v.models.open { return }
+    let clean = ""
+    for ch in query.chars() {
+        if clean.len() >= 509 { break }
+        if !std.text.is_term_hazard(ch) { std.text.push_scalar(mut clean, ch) }
+    }
+    if clean == v.models.query { return }
+    v.models.query = move clean
+    filter_models(mut v)
+    // Complete catalogs are filtered locally. Only ask T3 for omitted
+    // entries after the user pauses typing, never once per keystroke.
+    v.models.due = if v.models.omitted > 0 && !v.models.query.trim().is_empty() {
+        std.perf.now_ns() + 240_000_000
+    } else { 0 }
+}
+
+priv fn models_response(mut v: View, s: Snapshot, raw: std.json.Value) {
+    if !same_model_source(s, v) {
+        close_models(mut v)
+        clear_model(mut v)
+        v.message = "Destination changed. Choose a destination again."
+        return
+    }
+    let search = v.models.requested.clone()
+    if !search.is_empty() && search != v.models.query.trim() { return }
+    let error = str_field(raw, "error")
+    if !error.is_empty() { v.models.error = error; return }
+    let .Ok(page) = try std.json.decode<ModelCatalog>(raw.encode()) else {
+        v.models.error = "Could not read T3 models."
+        return
+    }
+    if search.is_empty() {
+        v.models.base = move page
+        filter_models(mut v)
+        if v.models.omitted > 0 && !v.models.query.trim().is_empty() {
+            v.models.due = std.perf.now_ns() + 240_000_000
+        }
+        return
+    }
+    for row in page.models {
+        if !v.models.providerId.is_empty() && row.instanceId != v.models.providerId { continue }
+        let duplicate = for old in v.models.options {
+            if old.instanceId == row.instanceId && old.model == row.model { break true }
+        } else { false }
+        if !duplicate { v.models.options.push(row.clone()) }
+    }
+    v.models.omitted = hidden_models(page, v.models.providerId)
+    if v.models.providerId.is_empty() && v.models.cursor == 0 && v.models.options.len() > 1 { v.models.cursor = 1 }
+}
+
+// A quick Return while a search is pending must never substitute the
+// default for a model the operator specifically searched for.
+priv fn model_accepts_enter(v: View) -> bool {
+    v.models.cursor < v.models.options.len() &&
+        (!v.models.providerId.is_empty() || v.models.query.trim().is_empty() || v.models.options.len() > 1)
+}
+
+priv fn model_key(mut v: View, s: Snapshot, code: u32) {
+    if !v.models.open { return }
+    let count = v.models.options.len()
+    if code == terminal.KEY_ESCAPE && !v.models.providerId.is_empty() {
+        let id = v.models.providerId.clone()
+        show_account(mut v, "", "")
+        for i in 0..v.models.options.len() {
+            if v.models.options[i].instanceId == id { v.models.cursor = i; break }
+        }
+    }
+    else if code == terminal.KEY_ESCAPE { close_models(mut v) }
+    else if code == 18 { model_retry(mut v) }
+    else if code == terminal.KEY_ENTER {
+        if model_accepts_enter(v) { model_pick(mut v, s, v.models.cursor) }
+    }
+    else if code == terminal.KEY_UP && count > 0 { v.models.cursor = (v.models.cursor + count - 1) % count }
+    else if code == terminal.KEY_DOWN && count > 0 { v.models.cursor = (v.models.cursor + 1) % count }
+    else if code == terminal.KEY_HOME { v.models.cursor = 0 }
+    else if code == terminal.KEY_END && count > 0 { v.models.cursor = count - 1 }
+    else if code == 21 { model_search(mut v, "") }
+    else if code == terminal.KEY_BACKSPACE && !v.models.query.is_empty() {
+        let text = v.models.query.clone()
+        model_search(mut v, text[0..text.floor_char_boundary(text.len() - 1)])
+    } else if code <= 0x10ffff && (code < 0xe000 || code > 0xf8ff) && !std.text.is_term_hazard(code) {
+        let query = v.models.query.clone()
+        std.text.push_scalar(mut query, code)
+        model_search(mut v, query)
+    }
+}

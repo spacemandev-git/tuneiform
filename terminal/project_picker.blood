@@ -68,6 +68,7 @@ priv fn picker_click(mut v: View, s: Snapshot, hits: Vec<Hit>, x: u64, y: u64) {
     for hit in hits {
         if y != hit.y || x < hit.x || x >= hit.x + hit.w { continue }
         if !v.picker.open && hit.code == 'p' { open_picker(mut v) }
+        else if !v.picker.open && hit.code == 'M' { open_models(mut v, s) }
         else if v.picker.open && hit.code == terminal.KEY_ENTER && hit.index < v.picker.shown.len() {
             // Use the key that was drawn, even if the project order changes.
             let key = v.picker.shown[hit.index].clone()
@@ -83,18 +84,37 @@ priv fn draw_picker(mut g: terminal.Grid, s: Snapshot, mut v: View, footer: u64,
     let w = g.cols
     let wide = w >= 68
     let target = will_queue(s, v)
-    let mode = if !target { "Board only" } else if !v.orchestrate { "Direct thread" }
+    let scratch = scratch_destination(s, v)
+    let models = model_available(s, v)
+    let mode = if !target { "Board only" } else if scratch || !v.orchestrate { "Direct thread" }
         else if wide { "Project orchestrator" } else { "Orchestrator" }
-    let end = std.num.min(81, if wide { w - 23 } else { w - 15 })
-    shade(mut g, 0, footer, w, 2, panel())
-    label(mut g, 1, footer, 9, "New task", ink(), true)
-    shade(mut g, 11, footer, end - 11, 1, focus())
-    label(mut g, 12, footer, end - 15, project_name(s, v), mint(), true)
-    label(mut g, end - 2, footer, 1, if v.picker.open { "▴" } else { "▾" }, mint())
-    label(mut g, end + 1, footer, w - end - 2, mode, if target { blue() } else { muted() }, true)
+    let stack = w < 96
+    let y = if stack { footer - 1 } else { footer }
+    let room = if stack { w } else { std.num.min(104, w * 3 / 5) }
+    let end = std.num.min(81, if wide { room - 23 } else { room - 15 })
+    let left: u64 = if w < 56 && target { 1 } else { 11 }
+    shade(mut g, 0, y, w, footer + 2 - y, panel())
+    if left > 1 { label(mut g, 1, y, 9, "New task", ink(), true) }
+    shade(mut g, left, y, end - left, 1, focus())
+    label(mut g, left + 1, y, end - left - 4, project_name(s, v), mint(), true)
+    label(mut g, end - 2, y, 1, if v.picker.open { "▴" } else { "▾" }, mint())
+    label(mut g, end + 1, y, room - end - 2, mode, if target { blue() } else { muted() }, true)
+    let x = if stack { 1 } else { room }
+    let width = std.num.min(72, w - x - 1)
+    if models {
+        shade(mut g, x, footer, width, 1, focus())
+        let field: u64 = if width >= 50 { 21 } else { 13 }
+        let choice = if using_existing_agent(s, v) { "Current agent" } else { model_label(v) }
+        label(mut g, x + 1, footer, field - 1, if width >= 50 { "M Provider & model" } else { "M Provider" }, blue(), true)
+        label(mut g, x + field, footer, width - field - 3, choice, ink())
+        label(mut g, x + width - 2, footer, 1, "▾", blue())
+        if !v.picker.open { hits.push(Hit { x, y: footer, w: width, code: 'M' }) }
+    } else {
+        label(mut g, x, footer, width, provider_hint(s, v), muted())
+    }
     if !v.picker.open {
-        hits.push(Hit { x: 11, y: footer, w: end - 11, code: 'p' })
-        let help = if !target { "p project  Enter continue  Esc cancel" }
+        hits.push(Hit { x: left, y, w: end - left, code: 'p' })
+        let help = if !target || scratch { "p project  Enter continue  Esc cancel" }
             else if wide { "p project   Space orchestrator/direct   Enter continue   Esc cancel" }
             else { "p pick  Space mode  ↵ next  Esc cancel" }
         label(mut g, 1, footer + 1, w - 2, if v.message.is_empty() { help } else { v.message }, ink())
@@ -102,10 +122,10 @@ priv fn draw_picker(mut g: terminal.Grid, s: Snapshot, mut v: View, footer: u64,
     }
     let options = destination_options(s, v.picker.query)
     let row = picker_row(v.picker, options)
-    let size = std.num.min(std.num.min(8, footer - 4), std.num.max(1, options.len()))
+    let size = std.num.min(std.num.min(8, y - 4), std.num.max(1, options.len()))
     let first = if row > size / 2 { std.num.min(row - size / 2, options.len() - size) } else { 0 }
     let width = std.num.min(80, w - 2)
-    let top = footer - size - 2
+    let top = y - size - 2
     shade(mut g, 1, top, width, size + 2, panel())
     stripe(mut g, 1, top, width, border())
     let count = if options.is_empty() { 0 } else { row + 1 }
@@ -168,15 +188,15 @@ test "clicking a scrolled dropdown selects the rendered project key at minimum s
     let g = terminal.new_grid(40, 12)
     let hits: Vec<Hit> = []
     render(mut g, s, mut v, [], "", false, mut hits)
-    picker_click(mut v, s, hits, 13, 10)
+    picker_click(mut v, s, hits, 13, 9)
     assert v.picker.open
     assert picker_key(mut v, s, terminal.KEY_END)
     assert picker_key(mut v, s, terminal.KEY_UP) && v.picker.highlight == "p18"
     assert picker_key(mut v, s, terminal.KEY_DOWN) && v.picker.highlight == "p19"
     render(mut g, s, mut v, [], "", false, mut hits)
-    assert terminal.cell_text(g, 2, 9) == "›"
+    assert terminal.cell_text(g, 2, 8) == "›"
     s.projects[0].target = false
-    picker_click(mut v, s, hits, 3, 9)
+    picker_click(mut v, s, hits, 3, 8)
     assert !v.picker.open && v.project == "p19" && v.editing == .Destination
     open_picker(mut v)
     picker_text(mut v.picker, 'z')

@@ -1,0 +1,101 @@
+namespace tuneiform
+
+priv fn draft_key_test(key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) -> ui.InputEvent {
+    ui.InputEvent { kind: .Key { key, repeat: false }, mods, time_ns: 1, x: 0.0, y: 0.0, rect: ui.Rect.zero() }
+}
+
+priv fn draft_type_test(value: str, time_ns: u64 = 1) -> ui.InputEvent {
+    ui.InputEvent { kind: .Text { text: value.clone() }, mods: ui.Mods {}, time_ns, x: 0.0, y: 0.0, rect: ui.Rect.zero() }
+}
+
+test "native draft editing preserves hard breaks, spaces, IME commits and undo groups" {
+    let text = ""
+    let d = DraftEdit {}
+    let shift = ui.Mods { shift: true }
+    let cmd = ui.Mods { cmd: true }
+    assert draft_input(mut d, mut text, draft_type_test("a"))
+    assert draft_input(mut d, mut text, draft_key_test(.Space))
+    assert draft_input(mut d, mut text, draft_type_test("b"))
+    assert draft_input(mut d, mut text, draft_type_test("!", 1_000_000_000))
+    assert draft_input(mut d, mut text, draft_key_test(.Enter, shift))
+    assert draft_input(mut d, mut text, draft_type_test("中文"))
+    assert text == "a b!\n中文" && d.caret == text.len() && d.anchor == d.caret
+    for expected in ["a b!\n", "a b!", "a b", ""] {
+        assert draft_input(mut d, mut text, draft_key_test(.Char { ch: 'z' }, cmd))
+        assert text == expected && d.caret == text.len()
+    }
+    assert draft_input(mut d, mut text, draft_key_test(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }))
+    assert text == "a b"
+    assert draft_input(mut d, mut text, draft_type_test("x"))
+    assert draft_input(mut d, mut text, draft_key_test(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }))
+    assert text == "a bx"
+    for key in [ui.KeyIn.Enter, .Escape, .Up, .Down, .Tab] {
+        assert !draft_input(mut d, mut text, draft_key_test(key))
+    }
+    assert !draft_input(mut d, mut text, draft_key_test(.Space, cmd))
+}
+
+test "native draft editing snaps to graphemes and honors line and word shortcuts" {
+    let text = "A👩‍💻é\nword test\nend"
+    let d = DraftEdit { anchor: 3, caret: 3 }
+    let shift = ui.Mods { shift: true }
+    let cmd = ui.Mods { cmd: true }
+    assert draft_input(mut d, mut text, draft_key_test(.Right, shift))
+    assert d.anchor == 1 && d.caret == "A👩‍💻".len()
+    assert draft_input(mut d, mut text, draft_key_test(.Right))
+    assert d.caret == "A👩‍💻".len() && d.anchor == d.caret
+    assert draft_input(mut d, mut text, draft_key_test(.Delete))
+    assert text == "A👩‍💻\nword test\nend"
+    assert draft_input(mut d, mut text, draft_key_test(.Backspace))
+    assert text == "A\nword test\nend" && d.caret == 1
+    assert draft_input(mut d, mut text, draft_key_test(.Right))
+    assert draft_input(mut d, mut text, draft_key_test(.Right, cmd))
+    assert d.caret == "A\nword test".len()
+    assert draft_input(mut d, mut text, draft_key_test(.Left, ui.Mods { opt: true, shift: true }))
+    assert d.anchor == "A\nword test".len() && d.caret == "A\nword ".len()
+    assert draft_input(mut d, mut text, draft_key_test(.Char { ch: 'c' }, cmd))
+    assert d.copy == "test" && !d.cut
+    assert draft_input(mut d, mut text, draft_key_test(.Left))
+    assert draft_input(mut d, mut text, draft_key_test(.Backspace, cmd))
+    assert text == "A\ntest\nend" && d.caret == 2
+    assert draft_input(mut d, mut text, draft_key_test(.End))
+    assert d.caret == 6
+    assert draft_input(mut d, mut text, draft_key_test(.Home))
+    assert d.caret == 2
+}
+
+test "native draft editing replaces reversed selections and commits a cut only after copying" {
+    let text = "one\ntwo"
+    let d = DraftEdit { anchor: text.len(), caret: 4 }
+    let cmd = ui.Mods { cmd: true }
+    assert draft_input(mut d, mut text, draft_key_test(.Char { ch: 'x' }, cmd))
+    assert text == "one\ntwo" && d.copy == "two" && d.cut
+    draft_cut(mut d, mut text)
+    assert text == "one\n" && d.caret == 4 && !d.cut && d.copy.is_empty()
+    assert draft_input(mut d, mut text, draft_key_test(.Char { ch: 'z' }, cmd))
+    assert text == "one\ntwo" && d.anchor == 7 && d.caret == 4
+    assert draft_input(mut d, mut text, draft_key_test(.Char { ch: 'v' }, cmd))
+    assert d.paste && text == "one\ntwo"
+    draft_paste(mut d, mut text, "")
+    assert !d.paste && text == "one\ntwo" && d.caret == 4 && d.anchor == 7
+    draft_paste(mut d, mut text, "α\r\n\r\tβ\n")
+    assert text == "one\nα\n\n\tβ\n" && d.caret == text.len()
+    assert draft_input(mut d, mut text, draft_key_test(.Char { ch: 'a' }, cmd))
+    assert draft_input(mut d, mut text, draft_key_test(.Char { ch: 'x' }, cmd))
+    assert d.copy == text
+    assert draft_input(mut d, mut text, draft_type_test("replacement"))
+    draft_cut(mut d, mut text)
+    assert text == "replacement" && !d.cut
+}
+
+test "native draft editing undo handles fused clusters and limits retained snapshots" {
+    let d = DraftEdit { anchor: "👩".len(), caret: "👩".len() }
+    let text = "👩💻"
+    draft_paste(mut d, mut text, "‍")
+    assert text == "👩‍💻" && d.caret == text.len()
+    let undo = ui.Mods { cmd: true }
+    assert draft_input(mut d, mut text, draft_key_test(.Char { ch: 'z' }, undo))
+    assert text == "👩💻" && d.caret == "👩".len()
+    for i in 0..100 { draft_paste(mut d, mut text, "$i") }
+    assert d.undo.points.len() == 64 && d.undo.bytes <= ui.FIELD_HISTORY_BYTES
+}

@@ -12,7 +12,7 @@ test "panel polling sends only the ticket and ignores results from a closed draw
     let link = Link { requests, replies, panelRequests, panelReplies }
     let s = review_fixture()
     let v = View { reader: Reader { id: "B" }, queue: QueueState { id: "B", open: true } }
-    send_panel(mut v, "queue", r#"{"type":"queue","id":"B","action":"edit","text":"private"}"#)
+    send_panel(mut v, "queue", "B", r#"{"type":"queue","id":"B","action":"edit","text":"private"}"#)
     assert !poll_panel(link, s, mut v)
     let .Ok(first) = panelRequests.try_recv() else { assert false; return }
     assert first.body.contains("private") && v.panelBusy && v.panelBody.is_empty()

@@ -32,7 +32,7 @@ priv fn register_tools(mut job: Registration, current: () -> bool) -> str needs 
     let state = registered(field(before, "servers"), job)
     if !state.is_empty() { return state }
     if !job.session.tools.contains("t3_mcp_server_update") || !current() { return MANUAL_SETUP }
-    let options = "{\"command\":${quote(job.path)},\"args\":[\"--mcp\"],\"env\":{\"PORT\":${quote(job.port)}},\"enabled\":true}"
+    let options = board_server(job.path, job.port, true)
     let _ = call_tool(mut job.session, "t3_mcp_server_update", "{\"name\":\"tuneiform\",\"server\":$options}")
     // Check the actual configuration even if the update receipt got lost.
     let after = call_tool(mut job.session, "t3_mcp_servers_read", "{}")

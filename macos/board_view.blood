@@ -26,10 +26,8 @@ priv fn usage_chart(mut v: ui.View<Event>, host: Node, width: u64, minutes: u64)
     }
 }
 
-// Host names come from T3 and may be longer than a tile, even with no
-// spaces. Measure in points so a zoom or font change cannot add a row.
-priv fn fleet_name(mut v: ui.View<Event>, name: str, width: f32) -> str {
-    let font = ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD }
+// A long host or parent name should stay on one line at every zoom level.
+priv fn fit_caption(mut v: ui.View<Event>, name: str, width: f32, font: ui.Font) -> str {
     let text = terminal.sanitize(name).replace("\n", " ")
     if v.measure_text(text, font) <= width { return text }
     let prefix = ""
@@ -68,7 +66,8 @@ priv fn overview_strip(mut v: ui.View<Event>, s: Desktop, width: f32, height: f3
                     let color = if h.status == "live" { live } else { failed }
                     v.row("name", ui.Box { gap: 5.0, align: .Center }) { mut v =>
                         v.text("dot", "●", color)
-                        let title = fleet_name(mut v, h.name, tile - (if compact { 42.0 } else { 126.0 }))
+                        let title = fit_caption(mut v, h.name, tile - (if compact { 42.0 } else { 126.0 }),
+                            ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD })
                         v.text("host", title, label)
                         if !compact {
                             v.spacer("gap", .Fill, .Hug)
@@ -109,6 +108,13 @@ priv fn pool_summary(mut v: ui.View<Event>, data: Snapshot, width: f32) {
     }
 }
 
+priv fn native_role(mut v: ui.View<Event>, c: Card) {
+    let ink = if card_role(c) == "Orchestrator" { 0xc4acfe } else if subagent(c) { 0x79baff }
+        else if c.kind == "thread" { 0xe0e0e9 } else { 0xb4b4bd }
+    let style = strong(mut v, ink, 12.0)
+    v.text("role", role_label(c), style)
+}
+
 priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<StageRow>, width: f32) {
     let families = family_index(s.data)
     let title = strong(mut v, 0xf0f4fb, 15.0)
@@ -116,6 +122,7 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
     let alert = strong(mut v, 0xffb96b, 12.0)
     let rule = v.style(ui.Style { bg: rgb(0x303033) })
     let across = std.num.max(1, (width / 265.0).to_u64())
+    let inner = (width - (if width < 940.0 { 24.0 } else { 40.0 }) + 10.0) / across.to_f32() - 40.0
     let chars = ((width / across.to_f32() - 58.0) / 8.2).to_u64()
     let lane_style = v.style(ui.Style { hover_bg: rgb(0x1b1b1e), radius: 6.0, animate: true, pad: ui.Insets.xy(6.0, 4.0) })
     v.scroll("board", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
@@ -149,31 +156,34 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
                         let i = start + line * across + col
                         if i >= end { v.spacer("space-$col", .Fill, .Hug); continue }
                         let c = s.data.cards[rows[i]]
-                        let style = tile_style(mut v, s.view.cursor == i)
+                        let main = main_agent(c)
+                        let style = tile_style(mut v, s.view.cursor == i, main)
                         let family = families.get_cloned(family_owner(c)) ?? FamilyCounts {}
                         let waiting = !c.waitReason.is_empty()
                         v.col(c.id, ui.Box { style, gap: 5.0, h: .Fixed { pt: height } }) { mut v =>
                             v.shared("work-${c.id}")
                             v.col("open", ui.Box { h: .Fill, gap: 5.0 }) { mut v =>
                                 v.on_click(.Pick { index: i })
+                                v.describe(0u8, "${role_label(c)} · ${c.group} · ${c.title} · ${c.lane}")
                                 v.row("info", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
-                                    native_avatar(mut v, "avatar", c.id, 20.0)
+                                    if main { native_avatar(mut v, "avatar", c.id, 20.0) }
                                     if c.urgent { v.text("priority", "▲", alert) }
-                                    if c.kind == "thread" && c.orchestrator { v.text("lead", "◆", project) }
-                                    v.text_box("group", c.group, .Fill, .Hug, project)
+                                    native_role(mut v, c)
+                                    if project_heading(c) { v.spacer("gap", .Fill, .Hug) }
+                                    else { v.text_box("group", "·   ${c.group}", .Fill, .Fixed { pt: 16.0 }, dim) }
                                     if needs_decision(c) { v.text("decision", "Needs you", alert) }
-                                    else if subagent(c) { v.text("role", "↳  Subagent", project) }
-                                    else if !c.reason.is_empty() && c.reason != c.lane { v.text("reason", c.reason, project) }
-                                    else if c.kind != "thread" { v.text("task", "Task", dim) }
-                                    v.text("age", age(c.age), dim)
+                                    else if !c.reason.is_empty() && c.reason != c.lane && !waiting { v.text("reason", c.reason, project) }
+                                    else { v.text("age", age(c.age), dim) }
                                 }
                                 v.col("subject", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
-                                    lines_of(mut v, c.title, chars, 2, title)
+                                    lines_of(mut v, board_title(c), chars, 2, title)
                                 }
                                 if !waiting && family.total == 0 {
                                     let actor = if c.agent.is_empty() { "Unassigned" } else { c.agent.clone() }
                                     let host = if c.host.is_empty() { "" } else { "    ·    ${c.host}" }
-                                    v.text_box("worker", "$actor$host", .Fill, .Hug, dim)
+                                    let caption = if subagent(c) && !c.parentTitle.is_empty() { parent_caption(c) } else { "$actor$host" }
+                                    let line = fit_caption(mut v, caption, inner, ui.Font { size_pt: 12.0 })
+                                    v.text_box("worker", line, .Fill, .Fixed { pt: 16.0 }, dim)
                                 }
                             }
                             if waiting {

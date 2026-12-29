@@ -261,6 +261,24 @@ priv fn read_more(mut v: View) {
     }
 }
 
+priv fn start_rename(mut v: View, s: Snapshot) {
+    if v.editing != .None || !v.request.is_empty() || v.panelBusy || sending(v.reader) ||
+        !v.draft.is_empty() || !v.attachment.is_empty() { return }
+    let .Some(t) = recipient(s, v.reader) else { v.message = "Thread unavailable."; return }
+    if t.kind != "thread" || !t.canRename {
+        v.message = "Renaming is unavailable for this card."
+        return
+    }
+    v.message = ""
+    v.selected = t.id.clone()
+    // New messages can advance the run version during a title edit.
+    // Pin the destination and original title, then submit the latest version.
+    v.revision = t.threadId.clone()
+    v.title = t.title.clone()
+    v.draft = t.title.clone()
+    v.editing = .Rename
+}
+
 priv fn start_reply(mut v: View, s: Snapshot) {
     let .Some(t) = recipient(s, v.reader) else { v.message = "Open the source to continue this thread."; return }
     if requires_t3(t) || secret_pending(v.reader) { v.message = "Use Open in T3 to respond privately."; return }
@@ -340,6 +358,7 @@ priv fn reader_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process 
         v.reader.positions.clear()
         reset_page(mut v)
     } else if !v.request.is_empty() { return }
+    else if code == 'N' { start_rename(mut v, s) }
     else if code == 'e' || code == terminal.KEY_ENTER { start_reply(mut v, s) }
     else if card_by_id(s, v.reader.id) is .Some(t) {
         if code == 'u' && !t.parent.is_empty() {

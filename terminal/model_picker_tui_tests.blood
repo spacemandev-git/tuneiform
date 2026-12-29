@@ -1,0 +1,127 @@
+namespace tuneiform
+
+test "New task keeps No project direct and its provider picker clickable at every layout boundary" {
+    let s = Snapshot { connection: "connected", projects: [
+        Project { name: "scratch:east", machine: "east", title: "No project · East", target: true, scratch: true }
+    ], hosts: [
+        Node { id: "east", name: "East", status: "live", canSelectModel: true, model: "", error: "",
+            cpu: 0, memory: 0, ram: 16, cores: 4, free: 64, history: [] }
+    ] }
+    for w in [40u64, 67, 68, 95, 96, 140] {
+        let v = View { editing: .Destination, project: "scratch:east" }
+        let g = terminal.new_grid(w, 12)
+        let hits: Vec<Hit> = []
+        draw_picker(mut g, s, mut v, 10, mut hits)
+        let header = role_row(g, if w < 96 { 9 } else { 10 })
+        assert header.contains("No project · East") && header.contains("Direct thread")
+        assert !role_row(g, 11).contains("Space") && role_row(g, 10).contains("T3 default")
+        let model = for hit in hits { if hit.code == 'M' { break hit.x } } else { 0 }
+        assert model > 0 && terminal.cell_text(g, model + 1, 10) == "M"
+        picker_click(mut v, s, hits, model + 1, 10)
+        assert v.models.open && !v.picker.open
+        draw_models(mut g, mut v, mut hits)
+        assert role_row(g, 0).contains("Provider & model") && role_row(g, 10).contains("Loading")
+        model_click(mut v, s, hits, w - 5, 0)
+        assert !v.models.open && v.editing == .Destination && v.project == "scratch:east"
+    }
+}
+
+test "a project agent can keep its provider or start a direct thread from the first model row" {
+    let s = launch_options_fixture()
+    s.cards[0].project = "t3:studio:p"
+    s.cards[0].orchestrator = true
+    let v = View { editing: .Destination, project: "t3:studio:p" }
+    let hits: Vec<Hit> = []
+    let g = terminal.new_grid(40, 12)
+    draw_picker(mut g, s, mut v, 10, mut hits)
+    assert role_row(g, 10).contains("M Provider") && role_row(g, 10).contains("Current agent")
+    edit(mut v, s, 'M')
+    v.panelBusy = false
+    v.models.base.models.push(LaunchModel { instanceId: "lab-1", provider: "My lab", model: "a", label: "Test model" })
+    filter_models(mut v)
+    draw_models(mut g, mut v, mut hits)
+    assert role_row(g, 1).contains("Connected providers") && role_row(g, 3).contains("starts a direct thread")
+    assert role_row(g, 4).contains("Current agent") && role_row(g, 4).contains("✓")
+    assert role_row(g, 6).contains("My lab") && role_row(g, 6).contains("Models ›") && role_row(g, 7).contains("lab-1")
+    model_key(mut v, s, terminal.KEY_DOWN)
+    model_key(mut v, s, terminal.KEY_ENTER)
+    draw_models(mut g, mut v, mut hits)
+    assert v.models.providerId == "lab-1" && role_row(g, 0).contains("Esc back")
+    assert role_row(g, 1).contains("My lab") && role_row(g, 1).contains("lab-1")
+    assert role_row(g, 3).contains("direct thread") && role_row(g, 4).contains("Test model")
+    assert !role_row(g, 4).contains("✓") && !role_row(g, 10).contains("No ")
+    model_click(mut v, s, hits, 35, 0)
+    assert v.models.providerId.is_empty() && v.models.open && v.orchestrate
+    model_key(mut v, s, terminal.KEY_HOME)
+    model_key(mut v, s, terminal.KEY_ENTER)
+    assert v.orchestrate && !v.models.open && v.modelSelection.is_none()
+    edit(mut v, s, 'M')
+    v.panelBusy = false
+    v.models.base.models.push(LaunchModel { instanceId: "lab-1", provider: "My lab", model: "a", label: "Test model" })
+    filter_models(mut v)
+    draw_models(mut g, mut v, mut hits)
+    model_click(mut v, s, hits, 8, 7)
+    draw_models(mut g, mut v, mut hits)
+    model_click(mut v, s, hits, 8, 4)
+    assert !v.orchestrate && !v.models.open && v.modelSelection is .Some(pick) && pick.instanceId == "lab-1" && pick.model == "a"
+    draw_picker(mut g, s, mut v, 10, mut hits)
+    assert role_row(g, 9).contains("Direct thread") && role_row(g, 10).contains("My lab · Test model")
+}
+
+test "provider results preserve account identity across resize, search and a refresh before a click" {
+    let s = launch_options_fixture()
+    let v = View { editing: .Destination, project: "scratch:studio",
+        modelSelection: .Some(ModelSelection { instanceId: "lab-5", model: "test" }) }
+    open_models(mut v, s)
+    v.panelBusy = false
+    for i in 1..7 {
+        v.models.base.models.push(LaunchModel { instanceId: "lab-$i", provider: "My lab", model: "test", label: "Test model" })
+    }
+    v.models.base.omitted = 8
+    filter_models(mut v)
+    model_key(mut v, s, terminal.KEY_END)
+    let g = terminal.new_grid(40, 12)
+    let hits: Vec<Hit> = []
+    draw_models(mut g, mut v, mut hits)
+    assert role_row(g, 6).contains("My lab") && role_row(g, 6).contains("✓") && role_row(g, 7).contains("lab-5")
+    assert role_row(g, 8).contains("›") && !role_row(g, 8).contains("✓") && role_row(g, 9).contains("lab-6")
+    assert role_row(g, 10).contains("8 more models")
+    v.models.error = "Could not load models from T3."
+    draw_models(mut g, mut v, mut hits)
+    assert role_row(g, 10).contains(v.models.error) && role_row(g, 0).contains("Ctrl+R")
+    v.models.error = ""
+    let large = terminal.new_grid(145, 30)
+    draw_models(mut large, mut v, mut hits)
+    assert role_row(large, 17).contains("lab-6") && role_row(large, 16).contains("Models ›")
+    draw_models(mut g, mut v, mut hits)
+    // The refresh removed the account that used to be under the pointer.
+    v.models.base.models.clear()
+    v.models.base.models.push(LaunchModel { instanceId: "lab-a", provider: "My lab", model: "test", label: "Test model" })
+    filter_models(mut v)
+    model_click(mut v, s, hits, 5, 9)
+    assert v.models.open && v.models.providerId.is_empty()
+    model_search(mut v, "test")
+    draw_models(mut g, mut v, mut hits)
+    assert role_row(g, 6).contains("Test model") && role_row(g, 7).contains("lab-a")
+    // The old model now appears after a new search result.
+    v.models.options.insert(1, LaunchModel { instanceId: "lab-b", provider: "My lab", model: "test", label: "Test model" })?
+    model_click(mut v, s, hits, 5, 7)
+    assert !v.models.open && v.modelSelection is .Some(pick) && pick.instanceId == "lab-a" && pick.model == "test"
+    assert picker_pair("My lab", "account-0123456789abcdef-9876543210", 34).ends_with("9876543210")
+}
+
+test "board only and unsupported destinations explain how to access providers" {
+    let s = launch_options_fixture()
+    s.hosts[0].canSelectModel = false
+    let v = View { editing: .Destination }
+    let hits: Vec<Hit> = []
+    for w in [40u64, 95, 96, 140] {
+        let g = terminal.new_grid(w, 12)
+        assert choose_destination(mut v, s, "")
+        draw_picker(mut g, s, mut v, 10, mut hits)
+        assert role_row(g, 10).contains("T3 destination for providers")
+        assert choose_destination(mut v, s, "scratch:studio")
+        draw_picker(mut g, s, mut v, 10, mut hits)
+        assert role_row(g, 10).contains(provider_hint(s, v)) && hits.len() == 1 && hits[0].code == 'p'
+    }
+}

@@ -1,0 +1,149 @@
+namespace tuneiform
+
+// Exercise the real layout twice because the measured field width is supplied
+// by the first frame and may change as reply controls appear.
+priv fn input_area(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) -> ui.Rect needs { ui.WindowHost } {
+    r.invalidate_all()
+    assert desktop_frame(mut r, mut s)
+    assert desktop_frame(mut r, mut s)
+    let .Some(slot) = r.take_slot(0) else { assert false; return ui.Rect.zero() }
+    defer r.restore_slot(0, move slot)
+    let .Some(area) = slot.session.scene.rect_of(composer_id(s.view)) else { assert false; return ui.Rect.zero() }
+    assert area.w == s.compose.width && area.w > 100.0
+    assert area.y >= 0.0 && area.bottom() <= slot.session.scene.slab.v.vh
+    area
+}
+
+priv fn input_press(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, code: i64, mods: u64 = 0) needs { ui.WindowHost } {
+    assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_KEY.to_u64(), mods, code, 0) == 1
+    assert desktop_frame(mut r, mut s)
+}
+
+test "native growing input wraps, caps and shrinks within the thread at both window sizes" {
+    provide { ui.WindowHost } {
+        for compact in [false, true] {
+            let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            let s = reader_for_selection("Recent reply")
+            s.compact = compact
+            s.view.draft = ""
+            let limit: u64 = if compact { 3 } else { 6 }
+            for i in 0..8 {
+                if i > 0 { s.view.draft.push("\n") }
+                let area = input_area(mut r, mut s)
+                assert area.h == 14.0 + 20.0 * std.num.min(limit, i + 1).to_f32()
+            }
+            let long = std.text.repeat("unbroken", 400)
+            s.view.draft = long.clone()
+            let wrapped = input_area(mut r, mut s)
+            assert wrapped.h == 14.0 + 20.0 * limit.to_f32() && s.view.draft == long
+            let id = composer_id(s.view)
+            click_control(mut r, mut s, id)
+            assert desktop_frame(mut r, mut s)
+            assert s.compose.focused
+            input_press(mut r, mut s, 'a', 1)
+            assert s.compose.edit.anchor == 0 && s.compose.edit.caret == long.len()
+            input_press(mut r, mut s, 8)
+            assert s.view.draft.is_empty() && input_area(mut r, mut s).h == 34.0
+            assert s.actions.is_empty() && s.view.reader.query.is_none()
+        }
+    }
+}
+
+test "native growing input Shift Return inserts a break and Return queues exactly one reply" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = reader_for_selection("Question")
+        s.view.editing = .None
+        s.view.draft = ""
+        assert input_area(mut r, mut s).h == 34.0
+        let id = composer_id(s.view)
+        click_control(mut r, mut s, id)
+        assert desktop_frame(mut r, mut s)
+        let host = r.window_handle(1)
+        assert s.compose.focused
+        assert ui.WindowHost.post_event(host, ui.engine.EV_TEXT.to_u64(), 0, 0, 'A') == 1
+        assert desktop_frame(mut r, mut s)
+        assert s.view.editing == .Message && s.view.draft == "A"
+        input_press(mut r, mut s, 13, 2)
+        assert s.actions.is_empty() && s.view.draft == "A\n" && s.view.reader.query.is_none()
+        assert input_area(mut r, mut s).h == 54.0
+        assert ui.WindowHost.post_event(host, ui.engine.EV_TEXT.to_u64(), 0, 0, 'B') == 1
+        assert desktop_frame(mut r, mut s)
+        assert s.view.draft == "A\nB"
+        input_press(mut r, mut s, 13)
+        assert s.actions.len() == 1 && s.actions[0] == terminal.KEY_ENTER
+        desktop_input(mut s.view, s.data, s.actions[0])
+        s.actions.clear()
+        assert s.view.reader.query is .Some(q) && q.type == "message" && q.id == "B" && q.text == "A\nB"
+        assert desktop_frame(mut r, mut s)
+        assert s.actions.is_empty()
+    }
+}
+
+test "native growing input moves a task brief selection across lines from the clicked row" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: sample_board(), view: View { title: "Example", editing: .Brief, draft: "abc\ndef\nghi" } }
+        let area = input_area(mut r, mut s)
+        assert area.h == 74.0
+        let host = r.window_handle(1)
+        for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
+            assert ui.WindowHost.post_event(host, kind.to_u64(), 0, ((area.x + 120.0) * 16.0).to_i64(),
+                ((area.y + 17.0) * 16.0).to_i64()) == 1
+        }
+        assert desktop_frame(mut r, mut s)
+        assert desktop_frame(mut r, mut s)
+        assert s.compose.focused && s.compose.edit.caret == 3 && s.compose.edit.anchor == 3
+        input_press(mut r, mut s, 63233, 2)
+        assert s.compose.edit.caret == 7 && s.compose.edit.anchor == 3
+        input_press(mut r, mut s, 8)
+        assert s.view.draft == "abc\nghi" && input_area(mut r, mut s).h == 54.0
+        assert s.actions.is_empty() && s.view.request.is_empty()
+        input_press(mut r, mut s, 13)
+        assert s.actions.len() == 1 && s.actions[0] == terminal.KEY_ENTER
+        desktop_input(mut s.view, s.data, s.actions[0])
+        let task = std.json.Value.parse(s.view.request) ?? .Null
+        assert str_field(task, "brief") == "abc\nghi" && str_field(task, "title") == "Example"
+    }
+}
+
+test "native growing input scrolls by wheel and scrollbar without changing the caret or conversation" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = reader_for_selection("History")
+        s.view.draft = "First\nTwo\nThree\nFour\nFive\nSix\nSeven\nLast"
+        let area = input_area(mut r, mut s)
+        let host = r.window_handle(1)
+        let x = ((area.right() - 8.0) * 16.0).to_i64()
+        let y = ((area.y + 10.0) * 16.0).to_i64()
+        let bottom = ((area.bottom() - 9.0) * 16.0).to_i64()
+        for kind in [ui.engine.EV_DOWN, ui.engine.EV_MOVE, ui.engine.EV_UP] {
+            assert ui.WindowHost.post_event(host, kind.to_u64(), 0, x, if kind == ui.engine.EV_DOWN { y } else { bottom }) == 1
+            assert desktop_frame(mut r, mut s)
+            assert s.compose.manual
+            assert s.compose.top == (if kind == ui.engine.EV_DOWN { 0 } else { 2 })
+        }
+        assert !s.compose.dragging && s.compose.edit.caret == s.view.draft.len()
+        assert ui.WindowHost.post_event(host, ui.engine.EV_SCROLL.to_u64(), 0, 0, 48 * 16) == 1
+        assert desktop_frame(mut r, mut s)
+        assert s.compose.top == 0 && s.compose.manual
+        assert ui.WindowHost.post_event(host, ui.engine.EV_TEXT.to_u64(), 0, 0, '!') == 1
+        assert desktop_frame(mut r, mut s)
+        assert s.view.draft.ends_with("Last!") && !s.compose.manual
+        assert s.actions.is_empty() && s.view.reader.scroll == 0 && s.view.reader.query.is_none()
+        assert desktop_frame(mut r, mut s)
+        let id = composer_id(s.view)
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        defer r.restore_slot(0, move slot)
+        assert slot.session.scene.rect_of(id.child("line-7")).is_some()
+        assert slot.session.scene.rect_of(id.child("line-0")).is_none()
+    }
+}

@@ -11,6 +11,9 @@ priv fn destination_label(p: Project) -> str {
 priv fn destination_options(s: Snapshot, query: str) -> Vec<Project> {
     let terms = std.text.lower(query.trim()).split(" ")
     let matches: Vec<Project> = []
+    // Keep the local board first, then Scratch on each machine. These
+    // choices should be reachable even with hundreds of regular projects.
+    let projects: Vec<Project> = []
     let workspace = Project { name: "", title: "Workspace" }
     for i in 0..(s.projects.len() + 1) {
         let p = if i == 0 { workspace } else { s.projects[i - 1] }
@@ -21,8 +24,11 @@ priv fn destination_options(s: Snapshot, query: str) -> Vec<Project> {
         let found = for word in terms {
             if !word.is_empty() && !text.contains(word) { break false }
         } else { true }
-        if found { matches.push(p.clone()) }
+        if !found { continue }
+        if i == 0 || (p.scratch && p.target) { matches.push(p.clone()) }
+        else { projects.push(p.clone()) }
     }
+    for project in move projects { matches.push(move project) }
     matches
 }
 
@@ -35,6 +41,7 @@ priv fn valid_destination(s: Snapshot, name: str) -> bool {
 priv fn choose_destination(mut v: View, s: Snapshot, name: str) -> bool {
     // Recheck by stable key in case the list changed while the picker was open.
     if v.editing != .Destination || !valid_destination(s, name) { return false }
+    if v.project != name { clear_model(mut v) }
     v.project = name.clone()
     v.cursor = 0
     v.message = ""

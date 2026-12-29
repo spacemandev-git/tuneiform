@@ -76,16 +76,17 @@ priv fn explain_wait(mut t: Card, e: Engine, now: u64) {
     if t.target.is_empty() { t.waitReason = "Awaiting pickup"; return }
     if e.data.connection != "connected" { t.waitReason = "T3 unavailable"; return }
     if !e.ledger.enabled { t.waitReason = "Dispatch paused"; t.waitTarget = "workspace"; return }
-    if t.orchestrated && project_thread(e.ledger, t) is .Some(root) && root.threadId.is_empty() {
-        t.waitReason = "Waiting for orchestrator"
+    if t.orchestrated && project_thread(e.ledger, t) is .Some(root) && (root.threadId.is_empty() || t.modelSelection.is_some()) {
+        t.waitReason = if t.modelSelection.is_some() { "Orchestrator already has a model" } else { "Waiting for orchestrator" }
         t.waitTarget = root.id.clone()
+        t.dispatch = false
         return
     }
     if t.orchestrated && !e.t3.tools.contains("t3_thread_send") { t.waitReason = "T3 messaging unavailable"; return }
     let .Some(p) = target_of(e.data, t.target) else {
-        t.waitReason = "Project unavailable"
+        t.waitReason = if t.target.starts_with("scratch:") { "Scratch unavailable" } else { "Project unavailable" }
         for h in e.data.hosts {
-            if !t.target.starts_with("t3:${h.id}:") { continue }
+            if !t.target.starts_with("t3:${h.id}:") && t.target != "scratch:${h.id}" { continue }
             if h.status != "live" || h.readonly {
                 t.waitReason = if h.readonly { "Host is read-only" } else { "Host unavailable" }
                 t.waitTarget = "host:${h.id}"
@@ -99,6 +100,7 @@ priv fn explain_wait(mut t: Card, e: Engine, now: u64) {
         if host.id != p.machine { continue }
         if host.readonly { t.waitReason = "Host is read-only" }
         else if host.status != "live" || now < host.at || now - host.at > 30000 { t.waitReason = "Host unavailable" }
+        else if t.modelSelection.is_some() && !host.canSelectModel { t.waitReason = "Model selection unavailable" }
         else if host.pressure == "severe" { t.waitReason = "Memory pressure" }
         else if host.slots == 0 { t.waitReason = "Waiting for capacity" }
         else { t.waitReason = "Ready to dispatch" }

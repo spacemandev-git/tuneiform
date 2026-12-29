@@ -10,7 +10,10 @@ priv fn pointer(mut v: View, data: Snapshot, hits: Vec<Hit>, x: u64, y: u64) nee
     let rows = visible(data, v)
     for hit in hits {
         if x < hit.x || x >= hit.x + hit.w || y < hit.y || y >= hit.y + hit.h { continue }
-        if (hit.code == 'F' || hit.code == 'W') && v.page == .Board && v.reader.id.is_empty() && hit.index < rows.len() {
+        if hit.code == 'C' && v.mapOpen && v.page == .Board && v.reader.id.is_empty() && hit.index < rows.len() {
+            v.cursor = hit.index
+            let _ = swarm_key(mut v, data, rows, 'C')
+        } else if (hit.code == 'F' || hit.code == 'W') && v.page == .Board && v.reader.id.is_empty() && hit.index < rows.len() {
             v.cursor = hit.index
             if hit.code == 'F' { open_family(mut v, data, data.cards[rows[hit.index]].id) }
             else { input(mut v, data, rows, 'W') }
@@ -53,13 +56,63 @@ priv fn stripe(mut g: terminal.Grid, x: u64, y: u64, w: u64, color: terminal.Col
     label(mut g, x, y, w, std.text.repeat("─", w), color)
 }
 
-priv fn task_tile(mut g: terminal.Grid, c: Card, x: u64, y: u64, w: u64, selected: bool, family: FamilyCounts) {
+priv fn role_ink(c: Card) -> terminal.Color {
+    if card_role(c) == "Orchestrator" { lilac() } else if subagent(c) { blue() } else { muted() }
+}
+
+// Leave the role intact when a family action shares the row. Shorten the
+// action before sacrificing its count or a pending decision.
+priv fn tile_family(f: FamilyCounts, room: u64) -> str {
+    let full = family_label(f, room < 43)
+    if std.text.str_width(full) <= room { return full }
+    let count = if f.total == 1 { "1 subagent" } else { "${f.total} subagents" }
+    let note = if f.decisions > 0 { "  ${f.decisions}?" } else { "" }
+    let short = "› $count$note"
+    if std.text.str_width(short) <= room { return short }
+    "↳ ${f.total}$note"
+}
+
+// The returned width is the clickable family count at the right edge.
+priv fn tile_info(mut g: terminal.Grid, c: Card, x: u64, y: u64, room: u64, family: FamilyCounts, show_age: bool) -> u64 {
+    let role = role_label(c)
+    let width = std.text.str_width(role)
+    label(mut g, x, y, room, role, role_ink(c), card_role(c) == "Orchestrator")
+    let limit = std.u64.saturating_sub(room, width + 1)
+    // Prefer a project's name to the running subtotal. The generated
+    // orchestrator heading already names the project in the title.
+    let heading = project_heading(c)
+    let reserve = if heading { 0 } else { std.num.min(std.text.str_width(c.group), 10) + 2 }
+    let tail = if family.total > 0 { tile_family(family, std.u64.saturating_sub(limit, reserve)) }
+        else if show_age { age(c.age) } else { "" }
+    let size = std.num.min(limit, std.text.str_width(tail))
+    label(mut g, x + room - size, y, size, tail,
+        if family.decisions > 0 { amber() } else if family.total > 0 { blue() } else { muted() }, family.total > 0)
+    let hit = if family.total > 0 { size } else { 0 }
+    if limit <= size + 4 { return hit }
+    let available = limit - size - 2
+    let info = if heading { "" } else { c.group.clone() }
+    if info.is_empty() {
+        if std.text.str_width(c.agent) <= available { info = c.agent.clone() }
+    }
+    else if !c.agent.is_empty() && std.text.str_width(info) + 3 + std.text.str_width(c.agent) <= available {
+        info.push(" · ${c.agent}")
+    }
+    if !c.host.is_empty() || !c.machine.is_empty() {
+        let host = live_host(c)
+        if info.is_empty() {
+            if std.text.str_width(host) <= available { info = host }
+        }
+        else if std.text.str_width(info) + 3 + std.text.str_width(host) <= available { info.push(" @ $host") }
+    }
+    label(mut g, x + width + 2, y, available, info, muted())
+    hit
+}
+
+priv fn task_tile(mut g: terminal.Grid, c: Card, x: u64, y: u64, w: u64, selected: bool, family: FamilyCounts) -> u64 {
     let edge = if selected { blue() } else { tone(c.lane) }
-    shade(mut g, x, y, w, 3, if selected { focus() } else { panel() })
+    shade(mut g, x, y, w, 3, card_surface(c, selected, panel()))
     for j in 0..3 { label(mut g, x, y + j, 1, if selected { "▌" } else { "│" }, edge) }
-    let prefix = if c.urgent { "▲ " } else if c.orchestrator && c.kind == "thread" { "◆ " }
-        else if !c.parent.is_empty() { "↳ " } else { "" }
-    let title = "$prefix${c.title}"
+    let title = if c.urgent { "▲ ${board_title(c)}" } else { board_title(c) }
     let pos: u64 = 0
     let row = ui.tokens.next_wrapped_line(title, w - 3, mut pos)
     label(mut g, x + 2, y, w - 3, title[row.start..row.end], if c.urgent { amber() } else { ink() }, selected)
@@ -67,20 +120,10 @@ priv fn task_tile(mut g: terminal.Grid, c: Card, x: u64, y: u64, w: u64, selecte
     else if needs_decision(c) { label(mut g, x + 2, y + 1, w - 3, "? Needs you", amber(), true) }
     else if pos < title.len() { label(mut g, x + 2, y + 1, w - 3, title[pos..title.len()], ink(), selected) }
     else if !c.reason.is_empty() { label(mut g, x + 2, y + 1, w - 3, c.reason, edge) }
-    if family.total > 0 {
-        label(mut g, x + 2, y + 2, w - 3, family_label(family, w < 45),
-            if family.decisions > 0 { amber() } else { blue() }, true)
-        return
-    }
-    let agent = if !c.agent.is_empty() { " · ${c.agent}" } else { "" }
-    let host = if !c.host.is_empty() { " @ ${c.host}" } else { "" }
-    let info = if subagent(c) { "Subagent · ${c.group}$agent" }
-        else if c.kind != "thread" && c.agent.is_empty() { "${c.group} · Task" }
-        else { "${c.group}$agent$host" }
-    let mark: u64 = if w >= 36 { 4 } else { 0 }
+    else if subagent(c) && !c.parentTitle.is_empty() { label(mut g, x + 2, y + 1, w - 3, parent_caption(c), muted()) }
+    let mark: u64 = if main_agent(c) { 4 } else { 0 }
     if mark > 0 { label(mut g, x + 2, y + 2, 3, avatar_glyph(c.id), live_ink(c.id)) }
-    label(mut g, x + 2 + mark, y + 2, w - 9 - mark, info, if selected || subagent(c) { blue() } else { muted() })
-    label(mut g, x + w - 6, y + 2, 5, age(c.age), muted())
+    tile_info(mut g, c, x + 2 + mark, y + 2, w - 3 - mark, family, true)
 }
 
 priv fn bands(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u64, bottom: u64, mut hits: Vec<Hit>) -> bool {
@@ -138,9 +181,9 @@ priv fn bands(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u
             let index = band.first + k
             let card = s.cards[rows[index]]
             let family = families.get_cloned(family_owner(card)) ?? FamilyCounts {}
-            task_tile(mut g, card, x, cy, w, v.cursor == index, family)
+            let family_w = task_tile(mut g, card, x, cy, w, v.cursor == index, family)
             if !card.waitReason.is_empty() { hits.push(Hit { x, y: cy + 1, w, index, code: 'W' }) }
-            if family.total > 0 { hits.push(Hit { x, y: cy + 2, w, index, code: 'F' }) }
+            if family_w > 0 { hits.push(Hit { x: x + w - 1 - family_w, y: cy + 2, w: family_w, index, code: 'F' }) }
             hits.push(Hit { x, y: cy, w, h: 3, index })
         }
         y += gap + if band.tall == 0 { 1 } else { 4 * band.tall }

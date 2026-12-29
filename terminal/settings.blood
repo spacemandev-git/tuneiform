@@ -1,0 +1,74 @@
+namespace tuneiform
+
+priv struct SettingsPanel {
+    open: bool = false, url: str = "", error: str = "", scroll: u64 = 0
+}
+
+// The operator can inspect the configured MCP endpoint. Keep login tokens,
+// callback details and the endpoint itself out of public board snapshots.
+priv fn display_endpoint(url: str) -> bool {
+    valid_thread_title(url) && !url.contains("@") && !url.contains("?") &&
+        !url.contains("#") && permitted(url)
+}
+
+priv fn settings_response(e: Engine) -> http.Response {
+    let url = e.t3.login.endpoint
+    if e.demo || url.is_empty() { return json_reply(200, r#"{"t3Url":""}"#) }
+    if !display_endpoint(url) { return error_reply("Cannot show this MCP URL.") }
+    json_reply(200, "{\"t3Url\":${quote(url)}}")
+}
+
+priv fn read_settings(mut v: View, raw: std.json.Value) {
+    let url = str_field(raw, "t3Url")
+    v.settings.url = ""
+    v.settings.scroll = 0
+    v.settings.error = str_field(raw, "error")
+    if !v.settings.error.is_empty() || url.is_empty() { return }
+    if display_endpoint(url) { v.settings.url = url.clone() }
+    else { v.settings.error = "Cannot show this MCP URL." }
+}
+
+priv fn open_settings(mut v: View, s: Snapshot) {
+    if panel_open(v) || v.theme.open || v.editing != .None || !v.reader.id.is_empty() ||
+        !v.request.is_empty() || v.panelBusy { return }
+    v.message = ""
+    v.settings = SettingsPanel { open: true }
+    if !s.demo { send_panel(mut v, "settings", "", r#"{"type":"settings"}"#) }
+}
+
+priv fn close_settings(mut v: View) {
+    cancel_panel(mut v)
+    v.settings = SettingsPanel {}
+    v.message = ""
+}
+
+priv fn settings_key(mut v: View, s: Snapshot, code: u32) {
+    if !v.settings.open { return }
+    if code == terminal.KEY_ESCAPE || code == ',' { close_settings(mut v); return }
+    if code == terminal.KEY_UP && v.settings.scroll > 0 { v.settings.scroll -= 1 }
+    else if code == terminal.KEY_DOWN { v.settings.scroll += 1 }
+    else if code == terminal.KEY_HOME { v.settings.scroll = 0 }
+    else if code == terminal.KEY_END { v.settings.scroll = 1_000_000 }
+    if !v.request.is_empty() { return }
+    if code == 'Y' { open_theme(mut v); return }
+    if code >= '0' && code <= '3' {
+        let days: u64 = match code { '1' => 7, '2' => 30, '3' => 90, _ => 0 }
+        if s.doneDays == days { return }
+        v.request = "{\"type\":\"retention\",\"days\":$days}"
+        v.message = "Saving inbox settings…"
+        return
+    }
+    if s.demo { return }
+    if code == 'y' && !v.settings.url.is_empty() { v.mcp.copy = v.settings.url.clone() }
+    else if code == 'M' {
+        if v.panelBusy { cancel_panel(mut v) }
+        open_board_mcp(mut v, s)
+    } else if code == 'c' {
+        v.draft = v.settings.url.clone()
+        close_settings(mut v)
+        v.editing = .Connect
+    } else if code == 'u' && s.connection != "disconnected" {
+        close_settings(mut v)
+        v.editing = .Disconnect
+    }
+}

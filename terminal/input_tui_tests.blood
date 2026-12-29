@@ -1,0 +1,88 @@
+namespace tuneiform
+
+test "draft layout counts terminal cells, explicit newlines, blank lines and the cursor" {
+    let g = terminal.new_grid(40, 12)
+    let v = View { editing: .Brief }
+    let empty = draft_layout(g, v)
+    assert empty.height == 1 && empty.lines == ["▏"]
+    v.draft = "One\n\n  indented\n"
+    let lines = draft_layout(g, v)
+    assert lines.height == 3 && lines.lines == ["One", "", "  indented", "▏"]
+    v.draft = "${std.text.repeat("界", 17)}é"
+    let exact = draft_layout(g, v)
+    assert exact.height == 2 && exact.lines.len() == 2
+    assert "${exact.lines[0]}${exact.lines[1]}" == "${v.draft}▏"
+    assert !exact.lines[1].starts_with("́")
+    let large = terminal.new_grid(80, 24)
+    assert draft_layout(large, v).height == 1
+    v.draft = std.text.repeat("test ", 120)
+    for kind in [Editing.Message, .Brief, .Decision, .Reply, .Guide] {
+        v.editing = kind
+        assert draft_layout(large, v).height == 6
+    }
+    for kind in [Editing.Title, .Update, .Rename, .Attach, .Connect, .Search] {
+        v.editing = kind
+        assert draft_layout(large, v).height == 1
+    }
+}
+
+test "thread draft grows, scrolls independently, and follows edits at the minimum size" {
+    let s = sample_board()
+    let v = View {}
+    open_card(mut v, s.cards[1])
+    accept_page(mut v, Transcript { items: [Message { author: "Agent", text: std.text.repeat("History\n", 20) }] }, 1)
+    v.reader.scroll = 2
+    v.reader.recent = [Media { name: "Example", source: "/tmp/sample.png", mime: "image/png" }]
+    v.editing = .Message
+    let g = terminal.new_grid(40, 12)
+    let hits: Vec<Hit> = []
+    v.draft = "First"
+    render(mut g, s, mut v, [], "", false, mut hits)
+    assert role_row(g, 9).contains("Demo message") && role_row(g, 10).contains("First▏")
+    v.draft = "First\nSecond\nThird\nFourth\nLast"
+    render(mut g, s, mut v, [], "", false, mut hits)
+    assert role_row(g, 7).contains("Demo message") && role_row(g, 8).contains("Third")
+    assert role_row(g, 10).contains("Last▏") && terminal.cell_text(g, 38, 10) == "▌"
+    assert role_row(g, 11).contains("scroll")
+    edit(mut v, s, terminal.KEY_UP)
+    render(mut g, s, mut v, [], "", false, mut hits)
+    assert role_row(g, 8).contains("Second") && v.reader.scroll == 2
+    edit(mut v, s, terminal.KEY_HOME)
+    render(mut g, s, mut v, [], "", false, mut hits)
+    assert role_row(g, 8).contains("First") && terminal.cell_text(g, 38, 8) == "▌"
+    edit(mut v, s, '!')
+    render(mut g, s, mut v, [], "", false, mut hits)
+    assert role_row(g, 10).contains("Last!▏") && v.draftScroll == 0
+    edit(mut v, s, terminal.KEY_PAGE_UP)
+    edit(mut v, s, terminal.KEY_BACKSPACE)
+    assert v.draftScroll == 0 && v.draft.ends_with("Last")
+    let larger = terminal.new_grid(92, 30)
+    render(mut larger, s, mut v, [], "", false, mut hits)
+    assert role_row(larger, 24).contains("First") && role_row(larger, 28).contains("Last▏")
+    assert !role_row(larger, 28).contains("▌") && !role_row(larger, 29).contains("scroll")
+}
+
+test "task briefs stay bounded on each board and preserve the submitted text" {
+    let s = demo_snapshot(2_000_000_000)
+    let text = "First\n${std.text.repeat("Code example\n", 8)}  End"
+    for w in [40u64, 64, 146] {
+        for h in [12u64, 16, 25, 44] {
+            let g = terminal.new_grid(w, h)
+            for page in [Page.Board, .Fleet, .Inbox, .Workspace, .Services] {
+                let v = View { page, editing: .Brief, title: "New task", draft: text.clone(), live: w == 64 }
+                let rows = visible(s, v)
+                let hits: Vec<Hit> = []
+                render(mut g, s, mut v, rows, "", false, mut hits)
+                assert role_row(g, h - 1).contains("  End▏") && terminal.cell_text(g, w - 2, h - 1) == "▌"
+                edit(mut v, s, terminal.KEY_HOME)
+                render(mut g, s, mut v, rows, "", false, mut hits)
+                assert role_row(g, h - std.num.min(6, h / 4)).contains("First")
+                edit(mut v, s, terminal.KEY_END)
+                assert v.draftScroll == 0
+                edit(mut v, s, terminal.KEY_ENTER)
+                let create = std.json.Value.parse(v.request) ?? .Null
+                assert str_field(create, "brief") == text
+            }
+        }
+    }
+}

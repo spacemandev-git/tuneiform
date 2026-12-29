@@ -1,0 +1,61 @@
+namespace tuneiform
+
+test "Board MCP is available in empty Services before sign-in and hidden in demo" {
+    provide { std.sys.Host } {
+        for w in [40u64, 48, 146] {
+            let g = terminal.new_grid(w, 12)
+            let hits: Vec<Hit> = []
+            let s = Snapshot { connection: "disconnected" }
+            let v = View { page: .Services }
+            render(mut g, s, mut v, [], "", false, mut hits)
+            assert role_row(g, 2).contains("T3 MCP servers") && role_row(g, 2).contains("M Board MCP")
+            let x = for hit in hits { if hit.code == 'M' { break hit.x } } else { 0 }
+            assert x > 0
+            pointer(mut v, s, hits, x, 2)
+            assert v.mcp.open && v.panelBusy && v.panelKind == "boardConfig"
+            render(mut g, s, mut v, [], "", false, mut hits)
+            assert role_row(g, 1).contains("Loading") && hits.len() == 1
+            v.panelBusy = false
+            v.mcp.error = "Settings unavailable"
+            render(mut g, s, mut v, [], "", false, mut hits)
+            assert role_row(g, 1).contains(v.mcp.error) && hits.len() == 2
+            panel_click(mut v, s, hits, w - 8, 0)
+            assert v.panelBusy && v.mcp.error.is_empty()
+            panel_click(mut v, s, hits, 2, 0)
+            assert !v.mcp.open && !v.panelBusy
+            s.demo = true
+            render(mut g, s, mut v, [], "", false, mut hits)
+            assert !role_row(g, 2).contains("Board MCP")
+            input(mut v, s, [], 'M')
+            assert !v.mcp.open
+        }
+    }
+}
+
+test "Board MCP preserves paths through wrapping, scrolling, resizing and both copy actions" {
+    provide { std.sys.Host } {
+        let path = "/Applications/${std.text.repeat("Workspace 自 /", 15)}Tuneiform.app/Contents/MacOS/Tuneiform"
+        let v = View { page: .Services, mcp: BoardMcp { open: true, command: path.clone(), port: "52924" } }
+        let s = Snapshot {}
+        let hits: Vec<Hit> = []
+        let g = terminal.new_grid(40, 12)
+        render(mut g, s, mut v, [], "", false, mut hits)
+        assert role_row(g, 1).contains("tuneiform") && role_row(g, 1).contains("stdio")
+        assert role_row(g, 2).contains("--mcp") && role_row(g, 2).contains("PORT") && role_row(g, 2).contains("52924")
+        assert role_row(g, 3).contains("scroll") && role_row(g, 4).contains("/Applications/")
+        assert role_row(g, 8).contains("Local only")
+        panel_key(mut v, s, terminal.KEY_END)
+        render(mut g, s, mut v, [], "", false, mut hits)
+        assert v.mcp.scroll > 0 && role_row(g, 7).trim().ends_with("Tuneiform")
+        panel_click(mut v, s, hits, 2, 10)
+        assert v.mcp.copy == path
+        panel_click(mut v, s, hits, 22, 10)
+        let settings = std.json.Value.parse(v.mcp.copy) ?? .Null
+        let server = field(field(settings, "mcpServers"), "tuneiform")
+        assert str_field(server, "command") == path && str_field(field(server, "env"), "PORT") == "52924"
+        let large = terminal.new_grid(145, 30)
+        render(mut large, s, mut v, [], "", false, mut hits)
+        assert v.mcp.scroll == 0 && !role_row(large, 5).contains("scroll")
+        assert role_row(large, 6).contains("/Applications/")
+    }
+}

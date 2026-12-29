@@ -77,6 +77,10 @@ priv fn overview_interval(s: Snapshot) -> u64 {
 }
 
 priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, now: u64) -> bool {
+    if v.models.open && !v.panelBusy && v.models.due != 0 && std.perf.now_ns() >= v.models.due {
+        let query = v.models.query.trim()
+        request_models(mut v, query)
+    }
     let changed = poll_panel(link, data, mut v)
     if poll.overview == 0 { poll.overview = poll.next }
     if poll.pending && link.replies.try_recv() is .Ok(reply) {
@@ -131,13 +135,22 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
         }
         changed = true
     }
+    // Rename uses the panel worker. Keep the editor locked until its
+    // receipt arrives, but never send the same write on the board worker.
+    let renaming = v.panelBusy && v.panelKind == "rename"
+    if !poll.pending && !v.panelBusy && v.panelKind == "rename" {
+        v.panelKind = ""
+        v.panelId = ""
+        poll.overview = now
+    }
     poll.next = poll.overview
     if !poll.pending {
         if v.request.is_empty() && !v.reader.receipt.is_empty() {
             poll.pending = link.requests.try_send(Fetch { body: v.reader.receipt.clone(), receipt: true }).is_ok()
             if poll.pending { v.reader.receipt = "" }
-        } else if !v.request.is_empty() || now >= poll.overview {
-            poll.pending = link.requests.try_send(Fetch { body: v.request.clone() }).is_ok()
+        } else if (!renaming && !v.request.is_empty()) || now >= poll.overview {
+            let body = if renaming { "" } else { v.request.clone() }
+            poll.pending = link.requests.try_send(Fetch { body }).is_ok()
         } else if !v.picture.is_empty() {
             poll.pending = link.requests.try_send(Fetch { file: v.picture.clone(), pictureRev: v.pictureRev }).is_ok()
         } else if v.reader.query is .Some(q) {
@@ -149,6 +162,6 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
         }
     }
     if poll.pending { poll.next = now + 40_000_000 }
-    else if v.panelBusy { poll.next = std.num.min(poll.next, now + 40_000_000) }
+    else if v.panelBusy || (v.models.open && v.models.due != 0) { poll.next = std.num.min(poll.next, now + 40_000_000) }
     changed
 }

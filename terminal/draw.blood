@@ -16,6 +16,10 @@ priv fn tone(lane: str) -> terminal.Color {
     else if lane == "Review" { lilac() } else if lane == "Done" { mint() } else { muted() }
 }
 
+priv fn card_surface(c: Card, selected: bool, normal: terminal.Color) -> terminal.Color {
+    if main_agent(c) { agent_surface(selected) } else if selected { focus() } else { normal }
+}
+
 priv fn shade(mut g: terminal.Grid, x: u64, y: u64, w: u64, h: u64, bg: terminal.Color) {
     terminal.clear_rect(mut g, terminal.rect(x, y, w, h), terminal.style_fg_bg(ink(), bg))
 }
@@ -99,8 +103,10 @@ priv fn lines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u
     for i in start..std.num.min(rows.len(), start + slots) {
         let y = top + i - start
         let active = i == v.cursor
-        if active { shade(mut g, 0, y, w, 1, focus()) }
         let index = rows[i]
+        if v.page == .Board || v.page == .Inbox {
+            shade(mut g, 0, y, w, 1, card_surface(s.cards[index], active, canvas()))
+        } else if active { shade(mut g, 0, y, w, 1, focus()) }
         let finish = v.page == .Inbox && can_finish(s.cards[index])
         if finish { hits.push(Hit { x: w - 5, y, w: 5, index: i, code: 'd' }) }
         hits.push(Hit { x: 0, y, w, index: i })
@@ -123,13 +129,13 @@ priv fn lines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u
             let badge = if active { "▌" } else if c.urgent || c.inbox == "Open" { "!" } else { " " }
             label(mut g, 1, y, 1, badge, if active { mint() } else { amber() })
             label(mut g, 3, y, 10, state, tone(c.lane))
-            let title: u64 = if w >= 74 { 31 } else { 14 }
-            if w >= 74 { label(mut g, 15, y, 15, c.group, muted()) }
-            let tail: u64 = if w >= 105 { 31 } else { 12 }
-            let marker = if subagent(c) { "↳ Subagent  ·  " } else { "" }
-            label(mut g, title, y, w - title - tail, "$marker${c.title}", ink())
+            label(mut g, 14, y, 12, role_label(c), role_ink(c), card_role(c) == "Orchestrator")
+            let title: u64 = if w >= 80 { 45 } else { 28 }
+            if w >= 80 && !project_heading(c) { label(mut g, 28, y, 15, c.group, muted()) }
+            let tail: u64 = if w >= 105 { 31 } else if w >= 56 { 12 } else if finish { 5 } else { 1 }
+            label(mut g, title, y, w - title - tail, board_title(c), ink())
             if w >= 105 { label(mut g, w - tail + 1, y, 17, c.host, muted()) }
-            label(mut g, w - 11, y, 5, age(c.age), muted())
+            if w >= 56 { label(mut g, w - 11, y, 5, age(c.age), muted()) }
             if finish { label(mut g, w - 4, y, 4, "✓ d", mint(), true) }
         }
     }
@@ -170,10 +176,11 @@ priv fn details(mut g: terminal.Grid, s: Snapshot, v: View, index: u64, top: u64
     } else {
         let c = s.cards[index]
         let owner = if c.agent.is_empty() { "Unassigned" } else { c.agent.clone() }
-        let child = if subagent(c) { "  ↳ Subagent of ${c.parentTitle}" } else if !c.linked.is_empty() { "  ↗ linked" } else { "" }
-        label(mut g, 2, top, w - 4, "${c.group}  /  ${c.title}", mint())
+        let child = if subagent(c) && !c.parentTitle.is_empty() { " of ${c.parentTitle}" }
+            else if !c.linked.is_empty() { "  ↗ linked" } else { "" }
+        label(mut g, 2, top, w - 4, if project_heading(c) { c.group.clone() } else { "${c.group}  /  ${c.title}" }, mint())
         let reason = if c.reason == c.lane { "" } else { c.reason.clone() }
-        label(mut g, 2, top + 1, w - 4, "${c.lane}   $owner$child   ${c.host}   ${c.branch}   $reason", muted())
+        label(mut g, 2, top + 1, w - 4, "${role_label(c)}$child   ${c.lane}   $owner   ${c.host}   ${c.branch}   $reason", muted())
         wrap(mut g, top + 2, bottom, c.detail)
     }
 }
@@ -222,18 +229,26 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
         action(mut g, mut hits, mut x, 0, 'Y', "Y Theme")
     }
     let live = v.page == .Board && v.live
+    let graph = v.page == .Board && v.mapOpen
     if v.page == .Board && x + 9 < w - 16 { action(mut g, mut hits, mut x, 0, 'L', "L Live", live) }
+    if v.page == .Board && x + 8 < w - 16 { action(mut g, mut hits, mut x, 0, 'G', "G Map", graph) }
     if w > 48 || live { label(mut g, w - 16, 0, 16, "●  $status", if offline || s.connection == "error" { amber() } else { mint() }) }
+    // Keep every existing navigation control available on compact screens.
+    let second = x > w - 30
+    if v.editing == .None {
+        let right = if second { w - 13 } else { w - 30 }
+        action(mut g, mut hits, mut right, if second { 1 } else { 0 }, ',', ", Settings")
+    }
     if !offline && loading_fleet(s) {
-        let count_text = sync_count(s)
-        label(mut g, 1, 1, w - 2, if w > 48 { count_text } else { "Syncing T3  ·  $count_text" }, mint(), true)
+        let count_text = if w <= 48 { "Syncing · ${s.loadedThreads} loaded" } else { sync_count(s) }
+        label(mut g, 1, 1, if second { w - 15 } else { w - 2 }, count_text, mint(), true)
     }
     let top: u64 = 2
-    if (v.page == .Fleet || (v.page == .Board && !live && h >= 17)) && !s.hosts.is_empty() {
+    if (v.page == .Fleet || (v.page == .Board && !live && !graph && h >= 17)) && !s.hosts.is_empty() {
         fleet_header(mut g, s, top)
         top += 1
     }
-    if v.page == .Board && !live && h >= 25 && !s.hosts.is_empty() {
+    if v.page == .Board && !live && !graph && h >= 25 && !s.hosts.is_empty() {
         let total = std.num.min(s.hosts.len(), std.num.min(6, h / 6))
         for i in 0..total { machine(mut g, s.hosts[i], top + i, v.minutes, false) }
         top += total + 1
@@ -248,27 +263,37 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
     let header = match v.page {
         .Workspace => "Workspace   /   $project    /    ${swarm_label(s)}",
         .Inbox => "${v.box} inbox    /    $project",
-        .Board => if live { "Live  /  $project  /  ${scope_name(v.scope)}" }
+        .Board => if graph { "Swarm map  /  $project" }
+            else if live { "Live  /  $project  /  ${scope_name(v.scope)}" }
             else { "$project    /    ${scope_name(v.scope)}    /    $projects    /    ${swarm_label(s)}" },
         .Fleet => "Fleet    /    ${v.minutes} min history",
-        .Services => "Services    /    T3 MCP servers",
+        .Services => if w < 60 { "T3 MCP servers" } else { "Services    /    T3 MCP servers" },
     }
     let position = if rows.is_empty() { 0 } else { v.cursor + 1 }
     let title = if !v.query.is_empty() && (v.page == .Board || v.page == .Inbox) {
         "$header    /    Search · ${v.query}"
     } else { header.clone() }
     label(mut g, 1, top, w - 14, title, ink(), true)
-    label(mut g, w - 12, top, 11, "$position / ${rows.len()}", muted())
+    let mcp = v.page == .Services && !s.demo && v.editing == .None
+    if mcp {
+        let start = if w >= 48 { w - 27 } else { w - 14 }
+        action(mut g, mut hits, mut start, top, 'M', "M Board MCP", true)
+    }
+    if !mcp || w >= 48 { label(mut g, w - 12, top, 11, "$position / ${rows.len()}", muted()) }
     top += 1
     if v.page == .Inbox {
         triage_bar(mut g, s, v, rows, top, mut hits)
         top += 1
     }
-    let footer = h - 2
-    let height: u64 = if live || (v.page == .Board && !v.list && w >= 64 && h < 26) { 0 } else if v.detail { std.num.min((footer - top) / 2, 12) } else { 3 }
+    let draft = draft_layout(g, v)
+    let footer = h - 1 - draft.height
+    let height: u64 = if live || graph || (v.page == .Board && !v.list && w >= 64 && h < 26) { 0 } else if v.detail { std.num.min((footer - top) / 2, 12) } else { 3 }
     let bottom = footer - height
     let board = false
-    if live && !rows.is_empty() {
+    if graph {
+        draw_swarm(mut g, s, v, rows, top, bottom, mut hits)
+        board = true
+    } else if live && !rows.is_empty() {
         draw_live(mut g, s, v, rows, top, bottom, mut hits)
         board = true
     } else if v.page == .Board && !live && !v.list && w >= 64 && bottom >= top + 4 {
@@ -291,8 +316,9 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
     let keys = match v.page {
         .Workspace => "y pause/resume swarm  d record decision  p project  g instructions  c connect  u disconnect",
         .Inbox => "Enter thread   d move to Done   e reply   x handle   z snooze   r reopen   a change inbox   p project",
-        .Board => if live { "L Kanban   Enter open   J jump   F family   W blocker   g filter   / search   p project   n new   h history" }
-            else { "Enter thread   L Live   F family   J jump   1–6 fold   g filter   / search   p project   n new   D prerequisites   W blocker   m layout" },
+        .Board => if graph { "←→ branch  Enter open  F family  / search  p project  L Live  G Kanban" }
+            else if live { "L Kanban   G Map   Enter open   J jump   F family   W blocker   g filter   / search   p project   n new   h history" }
+            else { "Enter thread   L Live   G Map   F family   J jump   1–6 fold   g filter   / search   p project   n new   D prerequisites   W blocker   m layout" },
         .Fleet => "h history   Enter charts",
         .Services => if s.demo || s.connection != "connected" { "Enter details" }
             else { "r set up board tools    ${s.boardTools}" },
@@ -312,10 +338,13 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
         let help = if !v.message.is_empty() { v.message.clone() }
             else if v.editing == .Brief { "Ctrl+G prerequisites (${v.prerequisites.selected.len()})   $prompt   Enter save" }
             else { "$prompt    Enter save    Esc cancel" }
+        let hint = if draft.lines.is_empty() { "" } else if draft.lines.len() > draft.height { "Ctrl+N newline   ↑↓ scroll" }
+            else { "Ctrl+N newline" }
+        let right = w - 1 - std.text.str_width(hint)
         label(mut g, 1, footer, w - 2, help, mint())
+        if !hint.is_empty() && std.text.str_width(help) + 3 <= right { label(mut g, right, footer, w - right, hint, muted()) }
         if !v.request.is_empty() { return }
-        let line = ui.tokens.fit("${v.draft}▏", w - 2, .Left)
-        label(mut g, 1, footer + 1, w - 2, line, ink())
+        draw_draft(mut g, mut v, draft, footer + 1)
         return
     }
     shade(mut g, 0, footer, w, 2, panel())

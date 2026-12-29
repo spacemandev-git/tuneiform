@@ -7,7 +7,8 @@ priv enum NavKind { Card, Project, Machine }
 // Rows index this frozen collection, not a subsequently refreshed overview.
 priv struct NavItem {
     kind: NavKind, id: str, title: str, category: str, info: str, search: str,
-    prompt: str = "", lane: str = "", rank: u64 = 2, touched: u64 = 0, age: u64 = 0
+    prompt: str = "", lane: str = "", rank: u64 = 2, touched: u64 = 0, age: u64 = 0,
+    mainAgent: bool = false
 }
 
 priv struct Navigator {
@@ -42,7 +43,7 @@ priv fn family_owner(c: Card) -> str {
 }
 
 priv fn family_label(f: FamilyCounts, compact: bool) -> str {
-    let agents = if f.total == 1 { "1 agent" } else { "${f.total} agents" }
+    let agents = if f.total == 1 { "1 subagent" } else { "${f.total} subagents" }
     let note = if f.decisions == 1 { " · 1 needs you" } else if f.decisions > 0 { " · ${f.decisions} need you" } else { "" }
     if f.decisions > 0 && compact { return "› $agents$note" }
     "› $agents · ${f.running} running$note"
@@ -53,15 +54,16 @@ priv fn nav_ready(v: View) -> bool {
 }
 
 priv fn nav_card(t: Card, parent: bool) -> NavItem {
-    let category = if parent { "Parent" } else { card_role(t) }
+    let category = if parent { "Parent" } else { role_label(t) }
     let prompt = if !needs_decision(t) { "" } else if !t.questions.is_empty() { t.questions[0].title.clone() }
         else if !t.detail.is_empty() { excerpt(t.detail) } else { "Needs your decision" }
     let host = if t.host.is_empty() { "" } else { " · ${t.host}" }
-    let info = "${t.lane} · ${t.group}$host · ${age(t.age)}"
+    let role = if parent { "${role_label(t)} · " } else { "" }
+    let info = "$role${t.lane} · ${t.group}$host · ${age(t.age)}"
     let search = std.text.lower("${t.title} ${t.agent} $category $info ${t.parentTitle} $prompt ${t.machine} ${t.id}")
     NavItem { kind: .Card, id: t.id.clone(), title: t.title.clone(), category, info, search, prompt,
         lane: t.lane.clone(), rank: if parent { 0 } else if needs_decision(t) { 1 } else { 2 },
-        touched: t.touched, age: t.age }
+        touched: t.touched, age: t.age, mainAgent: main_agent(t) }
 }
 
 priv fn filter_nav(mut nav: Navigator, query: str) {

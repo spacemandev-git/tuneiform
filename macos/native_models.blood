@@ -1,0 +1,176 @@
+namespace tuneiform
+
+priv enum ModelAction {
+    Open, Search { query: str }, Move { code: u32 }, Retry,
+    Pick { instanceId: str, model: str }
+}
+
+priv fn model_event(mut s: Desktop, move action: ModelAction, mut cmds: ui.Cmds<Event>) {
+    if s.projectMenu || s.view.editing != .Destination { return }
+    if !s.view.models.open && !(action is .Open) { return }
+    let search = ui.key("root").child("models").child("catalog").child("search")
+    let account = s.view.models.providerId.clone()
+    match move action {
+        .Open => {
+            if s.view.models.open || !model_available(s.data, s.view) { return }
+            open_models(mut s.view, s.data)
+            if s.view.models.open { cmds.focus(search) }
+        },
+        .Retry => { model_retry(mut s.view); cmds.focus(search) },
+        .Search { query } => model_search(mut s.view, query),
+        // Recheck the cursor in model_key if search and Return arrive in the same frame.
+        .Move { code } => model_key(mut s.view, s.data, code),
+        .Pick { instanceId, model } => {
+            // A live search can replace the row under the pointer before release.
+            for i in 0..s.view.models.options.len() {
+                let row = s.view.models.options[i]
+                if row.instanceId == instanceId && row.model == model {
+                    model_pick(mut s.view, s.data, i)
+                    break
+                }
+            }
+        }
+    }
+    if s.view.models.open && account != s.view.models.providerId { cmds.focus(search) }
+}
+
+priv fn model_control(mut v: ui.View<Event>, s: Desktop) {
+    let small = v.width() < 650.0
+    let label = type_style(mut v, 0xb6b6bf, 13.0)
+    v.text("field", if small { "Provider" } else { "Provider & model" }, label)
+    let value = if using_existing_agent(s.data, s.view) { "Current agent" } else { model_label(s.view) }
+    let font = ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
+    let width = std.num.min(360.0, v.width() - (if small { 306.0 } else { 478.0 }))
+    let caption = fit_caption(mut v, value, width, font)
+    let style = v.style(ui.Style { bg: rgb(0x243c56), hover_bg: rgb(0x284769), color: rgb(0x90c4ff),
+        pad: ui.Insets.xy(9.0, 7.0), radius: 7.0, font })
+    v.button_styled("model", "$caption   ▾", style, .Models { action: .Open })
+    v.describe(0u8, "Provider & model · $value")
+    if !s.projectMenu { v.key(.Char { ch: 'm' }, ui.Mods { shift: true }, .Models { action: .Open }) }
+}
+
+priv fn model_choice(item: LaunchModel) -> Event {
+    .Models { action: .Pick { instanceId: item.instanceId.clone(), model: item.model.clone() } }
+}
+
+priv fn model_row(mut v: ui.View<Event>, s: Desktop, i: u64, width: f32) {
+    let item = s.view.models.options[i]
+    let account = !item.instanceId.is_empty() && item.model.is_empty()
+    let scoped = !s.view.models.providerId.is_empty()
+    let highlight = i == s.view.models.cursor
+    let selected = if s.view.modelSelection is .Some(chosen) {
+        item.instanceId == chosen.instanceId && (account || item.model == chosen.model)
+    } else { item.instanceId.is_empty() }
+    let style = v.style(ui.Style {
+        bg: rgb(if highlight { 0x1a2b43 } else { 0x202024 }), hover_bg: rgb(0x263346),
+        border: if highlight { rgb(0x4b94eb) } else { .None }, border_w: 1.0,
+        radius: 8.0, pad: ui.Insets.xy(10.0, 5.0)
+    })
+    let name = strong(mut v, 0xf0f0f4, 14.0)
+    let provider = strong(mut v, 0x85e2c5, 13.0)
+    let dim = type_style(mut v, 0xb6b6bf, 12.0)
+    let room = width - (if account { 154.0 } else { 84.0 })
+    let info = if item.instanceId.is_empty() {
+        if s.view.models.direct { "Keep the project orchestrator" } else { "Let T3 choose for this thread" }
+    } else if account { item.instanceId.clone() }
+    else if scoped { item.model.clone() }
+    else { "${item.instanceId}    /    ${item.model}" }
+    v.row("model-$i", ui.Box { style, h: .Fixed { pt: 48.0 }, align: .Center, gap: 5.0 }) { mut v =>
+        v.on_click(model_choice(item))
+        v.describe(if selected { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE },
+            if account { "${item.provider} · $info · Show models" } else { "${item.label} · $info" })
+        v.text_box("mark", if selected { "✓" } else { "" }, .Fixed { pt: 16.0 }, .Hug, provider)
+        v.col("details", ui.Box { gap: 2.0 }) { mut v =>
+            v.row("title", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                if !scoped && !item.model.is_empty() {
+                    let company = fit_caption(mut v, item.provider, room * 0.40, ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD })
+                    v.text("provider", company, provider)
+                }
+                v.text_box("model", item.label, .Fill, .Fixed { pt: 18.0 }, name)
+            }
+            let id = fit_caption(mut v, info, room, ui.Font { size_pt: 12.0 })
+            v.text("id", id, dim)
+        }
+        if account { v.text("open", "Models   ›", provider) }
+    }
+}
+
+priv fn native_models(mut v: ui.View<Event>, s: Desktop) {
+    let models = s.view.models
+    let scoped = !models.providerId.is_empty()
+    let count = models.options.len()
+    let width = std.num.min(660.0, v.width() - 40.0)
+    let capacity = std.num.min(10, (std.num.max(52.0, v.height() - 211.0) / 52.0).to_u64())
+    let first = offset(models.cursor, count, capacity)
+    let title = strong(mut v, 0xf2f2f7, 18.0)
+    let dim = type_style(mut v, 0xb6b6bf, 13.0)
+    let alert = type_style(mut v, 0xffbd77, 13.0)
+    let panel = v.style(ui.Style { bg: rgb(0x19191c), border: rgb(0x39393e), border_w: 1.0,
+        radius: 14.0, pad: ui.Insets.all(14.0) })
+    let search = v.style(ui.Style { bg: rgb(0x101012), color: rgb(0xf3f4f9), border: rgb(0x468ce7),
+        pad: ui.Insets.xy(10.0, 8.0), radius: 8.0, border_w: 1.0, font: ui.Font { size_pt: 14.0 } })
+    // Keep the search field still as asynchronous results change the row count.
+    let inset = std.num.max(0.0, (v.height() - 212.0 - capacity.to_f32() * 52.0) / 2.0)
+    v.row("models", ui.Box { justify: .Center, align: .Start, h: .Fill, pad: ui.Insets { top: inset } }) { mut v =>
+        v.col("catalog", ui.Box { style: panel, w: .Fixed { pt: width }, gap: 8.0 }) { mut v =>
+            v.row("heading", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                if scoped {
+                    v.text("title", "Choose a model", title)
+                    let account = strong(mut v, 0x85e2c5, 14.0)
+                    let name = fit_caption(mut v, models.providerName, width - 300.0, ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD })
+                    v.text("account", name, account)
+                    v.spacer("gap", .Fill, .Hug)
+                    panel_button(mut v, "back", "Esc   Back", .Models { action: .Move { code: terminal.KEY_ESCAPE } })
+                } else {
+                    v.text("title", "Connected providers", title)
+                    v.spacer("gap", .Fill, .Hug)
+                    panel_button(mut v, "cancel", "Esc   Cancel", .Models { action: .Move { code: terminal.KEY_ESCAPE } })
+                }
+            }
+            v.row("context", ui.Box { gap: 8.0, align: .Center, h: .Fixed { pt: 17.0 } }) { mut v =>
+                let context = if scoped { models.providerId.clone() } else { project_name(s.data, s.view) }
+                let room = width - (if models.direct { 292.0 } else { 36.0 })
+                let caption = fit_caption(mut v, context, room, ui.Font { size_pt: 13.0 })
+                v.text_box("destination", caption, .Fill, .Hug, dim)
+                if models.direct { v.text("direct", "Picking a model starts a direct thread.", alert) }
+            }
+            v.field("search", if scoped { "Search models" } else { "Search providers or models" }, models.query, ui.FieldSpec { style: search },
+                { move query => Event.Models { action: .Search { query: move query } } })
+            v.on_key(.Up, ui.Mods {}, .Models { action: .Move { code: terminal.KEY_UP } })
+            v.on_key(.Down, ui.Mods {}, .Models { action: .Move { code: terminal.KEY_DOWN } })
+            if model_accepts_enter(s.view) {
+                v.on_key(.Enter, ui.Mods {}, .Models { action: .Move { code: terminal.KEY_ENTER } })
+            }
+            v.key(.Escape, ui.Mods {}, .Models { action: .Move { code: terminal.KEY_ESCAPE } })
+            v.col("results", ui.Box { gap: 4.0 }) { mut v =>
+                for i in first..std.num.min(count, first + capacity) { model_row(mut v, s, i, width) }
+            }
+            v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+                match ev.kind {
+                    .Wheel { dy, .. } => .Send(.Models { action: .Move {
+                        code: if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP } } }),
+                    _ => .Pass,
+                }
+            }
+            v.row("footer", ui.Box { align: .Center, gap: 8.0, h: .Fixed { pt: 30.0 } }) { mut v =>
+                if !models.error.is_empty() {
+                    v.text_box("error", models.error, .Fill, .Fixed { pt: 30.0 }, alert)
+                    panel_button(mut v, "retry", "Retry", .Models { action: .Retry }, true)
+                } else {
+                    let empty = if scoped { count == 0 } else { count <= 1 }
+                    let help = if s.view.panelBusy && !scoped { "Loading providers from T3…" }
+                        else if s.view.panelBusy { "Loading models from T3…" }
+                        else if models.omitted > 0 { "Search to find more models" }
+                        else if empty && !scoped && models.query.is_empty() { "No connected providers available" }
+                        else if empty && !scoped { "No matching providers or models" }
+                        else if empty { "No matching models" }
+                        else { "↑↓  Move     Return  Select" }
+                    v.text("help", help, dim)
+                    v.spacer("gap", .Fill, .Hug)
+                    if !empty { v.text("position", "${models.cursor + 1} of $count", dim) }
+                    if !s.view.panelBusy { panel_button(mut v, "refresh", "Refresh", .Models { action: .Retry }) }
+                }
+            }
+        }
+    }
+}

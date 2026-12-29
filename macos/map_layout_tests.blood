@@ -1,0 +1,40 @@
+namespace tuneiform
+
+test "swarm layout spans visible generations and keeps nodes in bounds at deep, narrow and wide sizes" {
+    let s = swarm_fixture()
+    for i in 0..80 {
+        let c = test_card("helper-$i", "Running", "east")
+        c.parent = if i == 0 { s.cards[2].id.clone() } else { "helper-${i - 1}" }
+        s.cards.push(move c)
+    }
+    for width in [444.0f32, 568.0, 684.0, 920.0, 1288.0, 2100.0] {
+        let nodes = swarm_tree(s, View {})
+        let layout = map_layout(nodes, width)
+        let next = Vec.filled<f32>(layout.columns, 0.0)
+        for i in 0..nodes.len() {
+            let pos = layout.places[i]
+            assert pos.y >= next[pos.column] && pos.y + NODE_H <= layout.height
+            assert pos.x >= 0.0 && pos.x + layout.width - pos.indent <= width + 0.1
+            assert layout.width - pos.indent >= 210.0
+            next[pos.column] = pos.y + NODE_H
+            if nodes[i].parent is .Some(parent) {
+                let source = layout.places[parent]
+                assert pos.column >= source.column
+                if source.column == pos.column { assert pos.y > source.y && pos.indent > 0.0 }
+            }
+        }
+    }
+}
+
+test "swarm layout centers a parent between branches and packs independent roots" {
+    let s = swarm_fixture()
+    let v = View {}
+    let layout = map_layout(swarm_tree(s, v), 1288.0)
+    assert layout.columns == 3
+    assert layout.places[0].y * 2.0 == layout.places[1].y + layout.places[3].y
+    assert layout.places[2].y == layout.places[1].y
+    let _ = v.mapFolded.insert(s.cards[0].id.clone())
+    let folded = map_layout(swarm_tree(s, v), 1288.0)
+    assert folded.places.len() == 2 && folded.places[0].y == folded.places[1].y
+    assert folded.places[0].column < folded.places[1].column
+}

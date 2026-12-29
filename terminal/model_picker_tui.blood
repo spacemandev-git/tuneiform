@@ -1,0 +1,104 @@
+namespace tuneiform
+
+priv fn model_click(mut v: View, s: Snapshot, hits: Vec<Hit>, x: u64, y: u64) {
+    if !v.models.open { return }
+    for hit in hits {
+        if x < hit.x || x >= hit.x + hit.w || y < hit.y || y >= hit.y + hit.h { continue }
+        if hit.code != terminal.KEY_ENTER { model_key(mut v, s, hit.code); return }
+        // A catalog refresh can replace or reorder results before the next
+        // frame. Resolve the exact account and model that the user saw.
+        if hit.index >= v.models.shown.len() { return }
+        let key = v.models.shown[hit.index]
+        for i in 0..v.models.options.len() {
+            let row = v.models.options[i]
+            if row.instanceId == key.instanceId && row.model == key.model {
+                model_pick(mut v, s, i)
+                return
+            }
+        }
+        return
+    }
+}
+
+priv fn picker_pair(name: str, id: str, width: u64) -> str {
+    if name == id || name.is_empty() { return id.clone() }
+    // Long IDs often differ only at the end. Leave a readable suffix even
+    // when two accounts have the same provider display name.
+    let room = width - 3
+    let side = std.num.min(std.text.str_width(name), room - std.num.min(room / 2, std.text.str_width(id)))
+    let caption = ui.tokens.fit(name, side, .Right)
+    let key = ui.tokens.fit(id, room - side, .Left)
+    "$caption · $key"
+}
+
+priv fn draw_models(mut g: terminal.Grid, mut v: View, mut hits: Vec<Hit>) {
+    hits.clear()
+    let w = g.cols
+    let h = g.rows
+    if w < 40 || h < 12 { return }
+    let m = v.models
+    let accounts = m.providerId.is_empty()
+    shade(mut g, 0, 0, w, h, canvas())
+    shade(mut g, 0, 0, w, 1, panel())
+    label(mut g, 2, 0, 16, if accounts { "Provider & model" } else { "Models" }, mint(), true)
+    if !v.panelBusy {
+        let size: u64 = if w < 49 { 9 } else { 17 }
+        let left = w - 12 - size
+        label(mut g, left + 1, 0, size - 1, if w < 49 { "Ctrl+R" } else { "Ctrl+R refresh" }, blue())
+        hits.push(Hit { x: left, y: 0, w: size, code: 18 })
+    }
+    label(mut g, w - 11, 0, 10, if accounts { "Esc close" } else { "Esc back" }, muted())
+    hits.push(Hit { x: w - 12, y: 0, w: 12, code: terminal.KEY_ESCAPE })
+    let heading = if accounts { "Connected providers" } else { picker_pair(m.providerName, m.providerId, w - 4) }
+    label(mut g, 2, 1, w - 4, heading, ink(), true)
+    let count = m.options.len()
+    let current = if count == 0 { 0 } else { m.cursor + 1 }
+    shade(mut g, 1, 2, w - 2, 1, focus())
+    let query = if !m.query.is_empty() { ui.tokens.fit("${m.query}▏", w - 16, .Left) }
+        else if accounts { "Find provider or model" } else { "Find model" }
+    label(mut g, 2, 2, 1, "›", mint(), true)
+    label(mut g, 4, 2, w - 16, query, if m.query.is_empty() { muted() } else { ink() })
+    label(mut g, w - 11, 2, 9, "$current/$count", muted())
+    if m.direct { label(mut g, 1, 3, w - 2, "Picking a model starts a direct thread", amber()) }
+
+    // Show both the provider and its instance ID, even for identical model
+    // names on different accounts. Make either line of a row clickable.
+    let slots = (h - 6) / 2
+    let start = offset(m.cursor, count, slots)
+    let shown: Vec<ModelSelection> = []
+    for i in start..std.num.min(count, start + slots) {
+        let item = m.options[i]
+        let fallback = item.instanceId.is_empty()
+        let account = !fallback && item.model.is_empty()
+        let y = 4 + 2 * (i - start)
+        let active = m.cursor == i
+        let chosen = if v.modelSelection is .Some(pick) {
+            pick.instanceId == item.instanceId && (account || pick.model == item.model)
+        } else { fallback }
+        if active {
+            shade(mut g, 1, y, w - 2, 2, focus())
+            label(mut g, 2, y, 1, "›", mint(), true)
+        }
+        if chosen { label(mut g, w - 3, y, 1, "✓", blue(), true) }
+        let title = if fallback || account { item.label.clone() } else { picker_pair(item.label, item.model, w - 8) }
+        let detail = if fallback && m.direct { "Keep the project orchestrator" }
+            else if fallback { "Use T3’s configured model" }
+            else if account { ui.tokens.fit(item.instanceId, w - 6, .Left) }
+            else { picker_pair(item.provider, item.instanceId, w - 6) }
+        label(mut g, 4, y, if account { w - 18 } else { w - 8 }, title, if active { mint() } else { ink() }, active)
+        if account { label(mut g, w - 13, y, 8, "Models ›", blue()) }
+        label(mut g, 4, y + 1, w - 6, detail, muted())
+        hits.push(Hit { x: 1, y, w: w - 2, h: 2, index: shown.len(), code: terminal.KEY_ENTER })
+        shown.push(ModelSelection { instanceId: item.instanceId.clone(), model: item.model.clone() })
+    }
+    let empty = count == 0 || (count == 1 && m.options[0].instanceId.is_empty())
+    let status = if !m.error.is_empty() { m.error.clone() }
+        else if v.panelBusy || m.due > 0 { if accounts { "Loading providers…" } else { "Loading models…" } }
+        else if m.omitted > 0 { "Search to find ${m.omitted} more models" }
+        else if empty && !m.query.is_empty() { if accounts { "No matching providers or models" } else { "No matching models" } }
+        else if empty { if accounts { "No connected providers available" } else { "No models available" } }
+        else { "" }
+    label(mut g, 2, h - 2, w - 4, status, if m.error.is_empty() { muted() } else { amber() })
+    label(mut g, 2, h - 1, w - 4, "↑↓ move   Enter choose  Ctrl+U clear", ink())
+    v.models.shown = move shown
+}

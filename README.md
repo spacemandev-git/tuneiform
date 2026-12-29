@@ -2,11 +2,13 @@
 
 A terminal and native macOS control board for [T3 Code](https://github.com/pingdotgg/t3code) swarms. Follow each task and subagent on a Kanban board across projects and machines. Open a card to read its thread, answer questions in one inbox, and send queued work to available compute through T3.
 
-[Install](#install) · [Connect T3](#connect-t3-code) · [Subagents](#run-a-swarm) · [Threads](#work-inside-a-card) · [Mac app](#native-macos-window) · [Controls](#keyboard-controls) · [Contributing](#contributing)
+[Install](#install) · [Connect T3](#connect-t3-code) · [Subagents](#run-a-swarm) · [Swarm map](#swarm-map) · [Threads](#work-inside-a-card) · [Mac app](#native-macos-window) · [Controls](#keyboard-controls) · [Contributing](#contributing)
 
 ![Live board with agents and queued work on the left, running tasks in the center, and completions and fleet charts on the right](docs/mac-live.png)
 
 [Watch the five-second Live demo](docs/swarm-demo.mp4) to see tasks move from the queue to active work and completion. The video and screenshots use simulated projects. Run `./tuneiform --demo` to explore them without a T3 account.
+
+**New in v0.13** · Trace delegation across machines in the [Swarm map](#swarm-map). Press **G** in the terminal or **⌘G** on Mac. You can also start a thread without a project, choose a connected provider and model, rename threads and manage inbox cleanup in [Settings](#settings).
 
 ## Install
 
@@ -14,14 +16,14 @@ Download a [release](https://github.com/spacemandev-git/tuneiform/releases/lates
 
 | Platform | Download | Try the isolated demo from the extracted folder |
 | --- | --- | --- |
-| macOS 15+ on Apple Silicon | [macOS arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.12/tuneiform-v0.12-macos-arm64.tar.gz) | `./tuneiform --demo` or `open Tuneiform.app --args --demo` |
-| Linux on Intel or AMD | [Linux x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.12/tuneiform-v0.12-linux-x64.tar.gz) | `./tuneiform --demo` |
-| Linux on Arm | [Linux arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.12/tuneiform-v0.12-linux-arm64.tar.gz) | `./tuneiform --demo` |
-| Windows on Intel or AMD | [Windows x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.12/tuneiform-v0.12-windows-x64.zip) | `.\tuneiform.exe --demo` in PowerShell |
+| macOS 15+ on Apple Silicon | [macOS arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.13/tuneiform-v0.13-macos-arm64.tar.gz) | `./tuneiform --demo` or `open Tuneiform.app --args --demo` |
+| Linux on Intel or AMD | [Linux x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.13/tuneiform-v0.13-linux-x64.tar.gz) | `./tuneiform --demo` |
+| Linux on Arm | [Linux arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.13/tuneiform-v0.13-linux-arm64.tar.gz) | `./tuneiform --demo` |
+| Windows on Intel or AMD | [Windows x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.13/tuneiform-v0.13-windows-x64.zip) | `.\tuneiform.exe --demo` in PowerShell |
 
 Linux downloads require glibc 2.34 or newer, available on Debian 12 and Ubuntu 22.04 or later. Windows support is experimental.
 
-These builds are unsigned and the macOS app is unnotarized. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.12/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
+These builds are unsigned and the macOS app is unnotarized. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.13/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
 
 ## Connect T3 Code
 
@@ -29,12 +31,12 @@ These builds are unsigned and the macOS app is unnotarized. Compare the archive'
 2. In T3 Code, copy the MCP URL from **Settings → Sharing & access**. On a headless host, use `t3 mcp url`. See [T3's external client guide](https://github.com/pingdotgg/t3code/blob/main/docs/user/outside-agents.md).
 3. Press **c** or click **Connect T3**, paste the URL and continue.
 4. If T3 runs on this machine, choose **Enable board tools** or press **y** to let agents in all projects read the shared board and update local tasks. Choose **Connect only** or press **n** to skip registration. Finish authorization in your browser if prompted.
-5. Open **Services** to check registration or run **Set up board tools** later with **r**. See [agent access](docs/configuration.md#agent-access) for permissions and remote setups.
+5. Open **Services → Board MCP** to see the local server command, argument and port. Choose **Copy JSON** for manual setup. To register automatically, choose **Set up board tools** in Services. See [agent access](docs/configuration.md#agent-access) for permissions and remote setups.
 6. Open **Fleet** to see linked environments. On the board, click **All projects** on Mac or press **p** in the terminal to browse projects with active threads.
 
 A fresh workspace has no machines, projects or credentials. Tuneiform discovers them through your T3 server, subject to its access rules. The demo uses synthetic data in memory and never connects to your T3 account.
 
-**Upgrading to v0.12?** Close both interfaces and stop any separate `tuneiform --server` before starting the new version. Restart a standalone server first if you use one. Keep the same data directory and port to reuse your sign-in and board.
+**Upgrading to v0.13?** Close both interfaces and stop any separate `tuneiform --server` before starting the new version. Restart a standalone server first if you use one. Keep the same data directory and port to reuse your sign-in and board.
 
 During initial discovery, **Syncing T3** shows the number of threads loaded so far. The board appears when the fleet scan finishes. Subsequent updates run in the background. **T3 error** means the upstream refresh failed and Tuneiform is retrying. **Local offline** means the interface has repeatedly failed to reach the local server.
 
@@ -42,7 +44,9 @@ During initial discovery, **Syncing T3** shows the number of threads loaded so f
 
 ![Terminal board with four demo machines, queued tasks, active subagents and collapsed Done](docs/terminal.png)
 
-Each task or subagent has its own card. Choose **All work** or press **g** on the board to cycle between all work, subagents and tasks. A direct task keeps its original card when T3 assigns an agent. A shared orchestrator shows its active subagent count.
+**Main agents** and **Orchestrators** have tinted cards in Kanban, Live, the Swarm map, Inbox, Jump and the agent family view. On Kanban, Live and the map they also have pixel portraits. An orchestrator is the main agent Tuneiform reuses for new project tasks. Both can delegate work. Subagents have neutral backgrounds. Forks and tasks have their own labels.
+
+Click **All work** or press **g** to cycle through **All work**, **Subagents**, **Tasks** and **Top level**. Top level hides delegated cards while keeping their counts and pending decisions on their parent. Open the count to see the family. The filter leaves the inbox and scheduling unchanged.
 
 On Board, Inbox and Workspace, the project filter lists projects with queued, running, waiting or review threads, including subagents. **All projects** keeps standalone tasks and recent results visible. When the last active thread finishes, the filter returns to **All projects** once you leave the card or finish editing.
 
@@ -57,34 +61,63 @@ Click a stage heading to fold or expand it. The count stays visible. **Done** st
 | Review | Results ready for inspection |
 | Done | Finished work, including recent settled subagents |
 
-![Subagents filter showing three running cards across projects and one completed card, with the Atlas benchmark selected](docs/subagents.png)
+![Subagents filter showing four running cards across projects and one completed card, with the Atlas benchmark selected](docs/subagents.png)
 
-In the demo, open **Benchmark index writes under load** and choose **Parent** or press **u** to reach the Atlas project orchestrator. Open the agent count on a card or press **F** to see its family, including siblings and outstanding questions. This uses the board snapshot and leaves each child’s transcript unread. When a child is read-only, **Message parent** lets you review the recipient and draft a message for its writable parent.
+In the demo, open **Benchmark index writes under load** and choose **Parent** or press **u** to reach the Atlas project orchestrator. Press **F** to see the family, including siblings and outstanding questions. This uses the board snapshot and leaves each child’s transcript unread. When a child is read-only, **Message parent** lets you review the recipient and draft a message for its writable parent.
 
 Use **Jump** or **⌘K** on Mac, or **J** or **Ctrl+K** in the terminal, to find a project, task, agent or machine. Matches keep their order while you type, even if the board refreshes.
 
 Cards move with T3 status and agent reports. The default scan includes settled subagents from the last 24 hours. Other settled threads and archived threads stay hidden. [Configuration](docs/configuration.md) explains how to include older history.
 
-**Automatic dispatch is on by default. Creating a task in a writable T3 project can start paid work immediately.** Press **w**, then **y** to pause or resume. Pausing keeps existing threads running. Choose **Workspace** for a local task.
+**Automatic dispatch is on by default. Creating a task on a writable T3 machine can start paid work immediately, including with No project.** Press **w**, then **y** to pause or resume. Pausing keeps existing threads running. Choose **Workspace** for a local task.
 
 - Press **n** or click **New task**. Click the project dropdown or press **p** in the terminal. Type a project or machine name to narrow the list. Use **↑** and **↓** to highlight a match, then press **Enter** to select it. **Esc** closes the list without changing the destination.
-- Choose **Prerequisites** while entering the brief, or press **Ctrl+G** in the terminal. A dependent task waits until every selected local task is Done. To edit the list later, open the unstarted task and choose **Prerequisites** or press **D**. Click a waiting reason or press **W** to inspect the blocker.
-- The picker includes writable projects even before their first thread. Destinations marked **Board only** keep tasks local. Check the project and machine, then choose **Continue** to enter the title and brief.
-- **Project orchestrator** is the default for a writable T3 project. The first dispatch creates one persistent thread marked **◆ Project orchestrator**. Later tasks go to the same thread, even after a restart. Each task asks the orchestrator to delegate independent work through T3, verify it and report back on its own board card. Actual delegation depends on the agent and its T3 permissions.
-- Choose **Use direct thread** or press **Space** in the destination step for a dedicated worktree and thread. The demo never dispatches.
+- Choose **No project · machine name** to start a direct thread in a fresh T3 Scratch folder. This works even on a machine with no Git projects when T3 supports Scratch. Destinations marked **Board only** keep tasks local.
+- **Project orchestrator** is the default for a writable T3 project. The first dispatch creates one persistent thread. Later tasks go to the same thread, even after a restart. Each task asks the orchestrator to delegate independent work through T3, verify it and report back on its own board card. Actual delegation depends on the agent and its T3 permissions.
+- Choose **Use direct thread** or press **Space** on a project for a dedicated thread in a new Git worktree. The picker includes writable projects even before their first thread.
+- Open **Provider & model** or press **M**. Choose a connected account, then a model. Search by account or model name, or keep **T3 default**. The first orchestrator can use your selection. If a project already has an orchestrator, **Current agent** keeps using it. Picking another model switches this task to a new direct thread.
+- Check the destination and model, then choose **Continue** to enter the title and brief. Choose **Prerequisites** or press **Ctrl+G** while entering the brief to wait for selected local tasks to reach Done. To change the list later, open the unstarted task and choose **Prerequisites** or press **D**. Click a waiting reason or press **W** to inspect the blocker.
 - By default, Tuneiform waits five seconds between completed fleet scans and the next poll. When a slot opens, it offers queued work to that project's T3 environment. Urgent work goes first, then the oldest tasks. Projects with the same title on different machines stay distinct.
-- Each launch requests a separate Git worktree through T3. T3 chooses the model and provider and enforces permissions. The queue uses CPU and memory availability without a token budget. [Scheduling details](docs/configuration.md#scheduling) explain how slots are estimated.
+- T3 enforces permissions. The queue uses CPU and memory availability without a token budget. [Scheduling details](docs/configuration.md#scheduling) explain how slots are estimated. The demo never dispatches.
 - If a thread finishes without an explicit completion report, its linked task goes to **Review**. Failures and uncertain launches go to **Waiting**. Check T3 before requeuing an uncertain launch. Operators resolve decisions and can reopen or drop work.
 
 | New task in the terminal | New task on macOS |
 | --- | --- |
 | ![Terminal project search with Orbit highlighted](docs/new-task.png) | ![Native project dropdown filtered to Orbit](docs/mac-new-task.png) |
 
+<details>
+<summary>Choose a provider and model for a new Scratch thread</summary>
+
+| Connected accounts on the chosen machine | Models for the selected account |
+| --- | --- |
+| ![Provider picker showing two separate Codex accounts](docs/mac-providers.png) | ![Models for the selected Codex account](docs/mac-models.png) |
+
+</details>
+
 To keep dispatch running with both interfaces closed, start `./tuneiform --server` or `.\tuneiform.exe --server` in a separate session first. Both interfaces reuse it. Otherwise closing the interface that started the server also stops polling and dispatch. T3 continues any work it already accepted.
+
+### Swarm map
+
+On the board, choose **Swarm map** or press **⌘G** on Mac. Press **G** in the terminal. The map follows T3 delegation links across machines. In the demo, follow **Atlas** → **Benchmark index writes under load** → **Backfill historical embeddings**. A **Helper** is a thread delegated by another subagent. The map follows further generations as long as T3 reports their parent links.
+
+![Mac Swarm map with the Atlas orchestrator connected to a benchmark subagent and its backfill helper](docs/mac-swarm-map.png)
+
+- Click a node or press **Enter** to open its thread. Use **↑** and **↓** to move through the visible threads. **→** expands a branch or moves to its first child. **←** collapses it or moves to its parent.
+- Click a branch count on Mac or a disclosure arrow in the terminal to fold or expand that branch. Search temporarily reveals the path to each match. Try searching for **helper** to see nested delegates and their parents. Clearing the search restores your collapsed branches.
+- **Show Done** or **a** in the terminal includes completed threads in the current snapshot. By default, completed threads stay visible only when they have a pending decision or lead to visible descendants.
+
+The map reads the board snapshot without opening transcripts. A thread with a missing parent appears separately. Forks stay independent. Provider-internal helpers without their own T3 threads are invisible to Tuneiform.
+
+<details>
+<summary>Swarm map in the terminal</summary>
+
+![Terminal Swarm map with the helper selected under Atlas](docs/swarm-map.png)
+
+</details>
 
 ### Live view
 
-Switch from Kanban with **Live** or **⌘L** on Mac, or **L** in the terminal. Each task keeps its own cyberpunk portrait as it moves between stages. The Mac window animates changes to the board. The terminal shows the same activity with fixed-width portraits. Live follows your current project, search and scope while preserving the collapsed stages for your return to Kanban.
+Switch from Kanban with **Live** or **⌘L** on Mac, or **L** in the terminal. The Mac window animates tasks moving between stages. Both interfaces mark subagents with a branch arrow and show their parent when space permits. Live follows your current project, search and scope while preserving the collapsed stages for your return to Kanban.
 
 ![Terminal Live view with the active roster, task stream and CPU and RAM histories](docs/live.png)
 
@@ -94,6 +127,7 @@ Switch from Kanban with **Live** or **⌘L** on Mac, or **L** in the terminal. E
 
 Click a card on the board or in the inbox. In the terminal you can also select it with the arrows and press **Enter**. Use **Esc** to return to the same view.
 
+- **Rename** changes a writable thread’s title in T3 without starting a turn. On Mac, click **Rename** beside the title. In the terminal, press **N**, then **Ctrl+U** to clear the current title. Press **Enter** to save or **Esc** to cancel. A linked task keeps its own name. Renaming the project orchestrator keeps its routing intact. Demo changes last until you close the demo.
 - **Next in this thread** (**Q**) loads messages already queued in T3. In the terminal use **e** to edit, **u** or **d** to reorder, **x** to cancel and **s** to steer the active turn. Use **r** to refresh. Queued messages are separate from the board’s Queued tasks. This control requires T3’s queue tool. Try it on the Atlas orchestrator in the demo.
 - **PR review** (**V**) loads failing checks and unresolved comments on a linked pull request. Select items with **Space**, preview with **Enter**, then press **e** to put the feedback in the reply editor. Sending it is a separate action that can start paid work. If T3 requires a thread context or lacks review access, open the linked PR at its source. Try **Verify the new session refresh flow** in the demo.
 
@@ -111,11 +145,15 @@ Use **Older**, **Newer** and **More text** to read beyond a single T3 response. 
 
 **Reply** sends to the selected thread and can start paid work. For a linked local card, switch to **Task log** to see its brief, updates and board decisions. An unlinked task opens its board history. Read-only cards retain the actions allowed by their source.
 
+Replies, task briefs, workspace instructions and decisions grow as you type or paste. The input shows up to six lines, fewer in a short window. For longer drafts, scroll inside the box or drag the scrollbar on Mac. In the terminal, use **↑** and **↓** to scroll the draft. **Shift+Return** on Mac or **Ctrl+N** in the terminal inserts a line break. **Enter** submits.
+
+![A multiline reply with its own scrollbar in a compact Mac window](docs/mac-draft.png)
+
 ### Images and video
 
 In a writable thread on the directly connected T3 server, choose **+ Attach** or press **p**. Paste the file path, confirm it, add an optional caption and send. Images can be PNG, JPEG, GIF or WebP up to 10 MiB. Videos can be MP4, M4V, MOV, WebM or MKV up to 50 MiB. T3 accepts videos as files. Provider support for interpreting them varies.
 
-Use **View image** or **Play video** to inspect media on the current page. Image previews are inline in both interfaces. Local videos open in your system player and web links open in your browser. Tuneiform recognizes media links in messages and attachment metadata when T3 supplies it. Files referenced by local paths must exist on the client. For older files missing from MCP history, or to attach files on a linked machine, use **Open in T3**.
+Use **View image** or **Play video** to inspect media on the current page. Image previews are inline in both interfaces. Local videos open in your system player and web links open in your browser. Local paths must exist on this machine. If MCP history only supplies a `t3-context://` reference or omits the attachment, Tuneiform has no file to preview. Choose **Open in T3** to view the original or attach files on a linked machine.
 
 ### Operator inbox
 
@@ -145,7 +183,7 @@ The pool summary adds up used and total cores, used and total RAM, free disk and
 
 ![Native Fleet showing pooled usage and available slots above per-machine histories](docs/mac-fleet.png)
 
-The Services view lists environment MCP servers by name, transport and enabled state when T3 allows it. It excludes URLs, commands, credentials and arguments.
+Services lists the name, transport and enabled state of MCP servers when T3 allows it. **Board MCP** shows the settings for Tuneiform’s own local server, even before sign-in. Run `./tuneiform --mcp-config` to print the JSON for that executable. The server inventory keeps other commands, arguments and credentials private.
 
 ### Native macOS window
 
@@ -159,9 +197,15 @@ Move **Tuneiform.app** to Applications before connecting if you intend to keep i
 
 ![Native Tuneiform window showing a thread, Catch up and the reply composer](docs/mac-thread.png)
 
-### Appearance
+### Settings
 
-Graphite is the default, with a soft off-black background. Choose **Theme** or press **⌘,** on Mac, or **Y** in the terminal. Use the arrows to preview Graphite, Ink, Dusk, Forest, Ember, Paper, Sand or Mist. **Enter** applies the choice and **Esc** cancels. Both clients read the saved theme on startup. Demo sessions keep the choice in memory.
+Open **Settings** with **⌘,** on Mac or **,** in the terminal.
+
+- **Hide Done after** keeps 30 days of completed runs in the inbox by default. Choose 7, 30 or 90 days, or **Off** to see all of them again. This applies to Open and Handled notifications. Questions, reviews, active snoozes, board cards and T3 threads stay intact.
+- **T3 MCP URL** shows the connection Tuneiform uses to read T3. Copy the URL, connect to a different server or disconnect. **Board MCP** shows the local command that gives T3 agents access to Tuneiform.
+- **Theme** opens the appearance picker. You can also press **Y**. Use the arrows to preview Graphite, Ink, Dusk, Forest, Ember, Paper, Sand or Mist. **Enter** applies the choice and **Esc** cancels. Graphite is the default. Both clients read the saved theme on startup. Demo sessions keep changes in memory.
+
+![Settings showing Done inbox cleanup, theme, T3 connection and board MCP configuration](docs/mac-settings.png)
 
 ![Appearance picker with eight palettes over the Graphite board](docs/mac-themes.png)
 
@@ -170,16 +214,21 @@ Graphite is the default, with a soft off-black background. Choose **Theme** or p
 | Keys | Action |
 | --- | --- |
 | `b` `i` `f` `s` `w` | Board, inbox, fleet, services, workspace |
+| `,` · `1` `2` `3` `0` in Settings | Open Settings · hide Done after 7, 30 or 90 days, or turn cleanup off |
 | Arrows, `j` `k`, Home, End, Page Up / Down | Navigate |
 | `p` · `/` · Esc | Cycle active projects · search · back or clear filters |
-| `g` · `m` on board | All work, subagents or tasks · list or stage rows |
+| `g` · `m` on board | Cycle All work, Subagents, Tasks and Top level · toggle list or stage rows |
 | `L` · `Y` | Toggle Live on the board · open Appearance |
+| `G` on board · `←` `→` · `a` in map | Toggle Swarm map · navigate or fold branches · toggle Done |
 | `J` or Ctrl+K · `F` | Jump to a project, machine or card · view a family |
 | `W` · `D` · Ctrl+G | Inspect blocker · edit prerequisites · choose prerequisites during a new task brief |
 | `1` – `6` · `a` on board | Fold or expand a stage · toggle Done |
 | `r` in Services | Set up board tools for the connected T3 server |
+| `M` in Services · `y` · `j` | View Board MCP · copy command · copy JSON |
+| `M` in New task · Ctrl+R | Choose a provider and model for the selected machine · refresh the catalog |
 | `n` · `v` · `t` | New task · change local stage · manually launch eligible work after confirmation |
 | `e` · `o` | Reply or answer · open the source |
+| Ctrl+N · ↑ ↓ · Enter in a draft | Insert a line break · scroll the draft · submit |
 | `a` in inbox | Cycle open, snoozed and handled items |
 | `1` – `4` · `T` · `A` in inbox | Select or cycle a triage filter · acknowledge completed runs after confirmation |
 | `d` in inbox or thread | Move an eligible item to Done |
@@ -193,6 +242,7 @@ Inside a card the keys change.
 | Keys | Thread action |
 | --- | --- |
 | `e` or Enter · `c` · `r` | Reply or answer · catch up · refresh |
+| `N` | Rename the open thread |
 | `F` · `P` · `Q` · `V` | View family · message parent · inspect queued messages · review linked PR |
 | `s` | Switch between oldest first and newest first |
 | `[` · `]` · `0` · `+` | Older page · newer page · latest · continue long text |

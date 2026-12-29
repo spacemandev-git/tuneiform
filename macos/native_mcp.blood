@@ -1,0 +1,79 @@
+namespace tuneiform
+
+priv fn mcp_field(mut v: ui.View<Event>, key: str, name: str, value: str) {
+    let label = type_style(mut v, 0xb6b6bf, 12.0)
+    let mono = live_type(mut v, 0xe9e9ee, 13.0)
+    v.col(key, ui.Box { gap: 3.0 }) { mut v =>
+        v.text("name", name, label)
+        v.text("value", value, mono)
+    }
+}
+
+priv fn mcp_code(mut v: ui.View<Event>, key: str, name: str, text: str) {
+    let label = strong(mut v, 0xd2d2d7, 13.0)
+    let mono = v.style(ui.Style { color: rgb(0x90c4ff),
+        font: ui.Font { face: ui.FACE_MONO, size_pt: 12.0, line_height: 17.0 } })
+    let inset = v.style(ui.Style { bg: rgb(0x101012), radius: 8.0, pad: ui.Insets.xy(12.0, 9.0) })
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        v.text("heading", name, label)
+        v.col("block", ui.Box { style: inset }) { mut v =>
+            v.text_box("text", text, .Fill, .Hug, mono)
+        }
+    }
+}
+
+priv fn native_board_mcp(mut v: ui.View<Event>, s: Desktop) {
+    let m = s.view.mcp
+    let ready = !s.view.panelBusy && m.error.is_empty() && !m.command.is_empty()
+    let width = std.num.min(680.0, v.width() - 40.0)
+    let title = strong(mut v, 0xf2f2f7, 18.0)
+    let dim = type_style(mut v, 0xb6b6bf, 13.0)
+    let mint = strong(mut v, 0x85e2c5, 13.0)
+    let alert = type_style(mut v, 0xffbd77, 13.0)
+    let panel = v.style(ui.Style { bg: rgb(0x19191c), border: rgb(0x39393e), border_w: 1.0,
+        radius: 14.0, pad: ui.Insets.all(16.0) })
+    v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
+    v.row("mcp", ui.Box { justify: .Center, align: .Center, h: .Fill }) { mut v =>
+        v.col("panel", ui.Box { style: panel, w: .Fixed { pt: width }, h: .Fill,
+            max_h: if ready { 510.0 } else { 186.0 }, gap: 12.0 }) { mut v =>
+            v.row("heading", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                v.text("title", "Board MCP", title)
+                v.text("scope", "Local only", mint)
+                v.spacer("gap", .Fill, .Hug)
+                panel_button(mut v, "close", "Esc   Close", .Key { code: terminal.KEY_ESCAPE })
+            }
+            // Long paths and small windows can scroll without hiding the copy or close controls.
+            v.scroll("details", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+                if s.view.panelBusy {
+                    v.text("loading", "Loading board settings…", dim)
+                } else if !ready {
+                    v.text_box("error", m.error, .Fill, .Hug, alert)
+                } else {
+                    v.text_box("help", "Use these settings in an MCP client on this Mac. Keep Tuneiform running to share the board.", .Fill, .Hug, dim)
+                    v.row("fields", ui.Box { gap: 10.0 }) { mut v =>
+                        mcp_field(mut v, "server", "Server name", "tuneiform")
+                        mcp_field(mut v, "transport", "Transport", "stdio")
+                        mcp_field(mut v, "argument", "Argument", "--mcp")
+                        mcp_field(mut v, "port", "Environment", "PORT=${m.port}")
+                    }
+                    mcp_code(mut v, "command", "Command", m.command)
+                    mcp_code(mut v, "json", "Client configuration", mcp_json(m))
+                }
+            }
+            if ready {
+                v.key(.Char { ch: 'y' }, ui.Mods {}, .Key { code: 'y' })
+                v.key(.Char { ch: 'j' }, ui.Mods {}, .Key { code: 'j' })
+                v.row("footer", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text_box("notice", s.view.message, .Fill, .Hug, dim)
+                    panel_button(mut v, "command", "Copy command", .Key { code: 'y' })
+                    panel_button(mut v, "json", "Copy JSON", .Key { code: 'j' }, true)
+                }
+            } else if !s.view.panelBusy {
+                v.key(.Char { ch: 'r' }, ui.Mods {}, .Key { code: 'r' })
+                v.row("footer", ui.Box { justify: .End }) { mut v =>
+                    panel_button(mut v, "retry", "Retry", .Key { code: 'r' }, true)
+                }
+            }
+        }
+    }
+}

@@ -34,6 +34,8 @@ priv fn appearance_button(code: u32) -> bool {
 priv fn appearance_fill(p: AppPalette, source: Option<ui.Color>) -> Option<ui.Color> {
     let .Some(c) = source else { return .None }
     let code = appearance_rgb(c)
+    if code == AGENT_CARD { return .Some(ui.Color.from_rgb(p.agent, c.a)) }
+    if code == AGENT_HIGHLIGHT { return .Some(ui.Color.from_rgb(p.agentFocus, c.a)) }
     let r = code >> 16
     let g = (code >> 8) & 255
     let b = code & 255

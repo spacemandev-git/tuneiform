@@ -1,0 +1,70 @@
+namespace tuneiform
+
+// Half-open UTF-8 byte ranges. Soft-wrapped rows touch. A hard break leaves
+// the newline between rows so the caret can land on either side of it.
+@derive(Copy, Eq)
+priv struct DraftLine { start: u64, end: u64 }
+
+priv fn draft_lines(text: str, cols: u64) -> Vec<DraftLine> {
+    let rows: Vec<DraftLine> = []
+    // The composer presents tabs as one space, preserving the source offsets.
+    let display = text.replace("\t", " ")
+    let start: u64 = 0
+    while true {
+        let lf = display.find_from("\n", start) ?? display.len()
+        let end = if lf < display.len() && lf > start && display.byte(lf - 1) == '\r' { lf - 1 } else { lf }
+        while true {
+            let part = literal_break(display[0..end], start, std.num.max(1, cols), .Unicode)
+            // Keep words together but never drop a space from the editable
+            // ranges. Identifiers wider than the field still wrap by cluster.
+            let stop = part.end
+            if stop < end && display.byte(stop) != ' ' && display.byte(stop - 1) != ' ' {
+                let split = stop
+                while split > start && display.byte(split - 1) != ' ' { split -= 1 }
+                if split > start && !display[start..split].trim().is_empty() { stop = split }
+            }
+            rows.push(DraftLine { start, end: stop })
+            start = stop
+            if start >= end { break }
+        }
+        if lf == display.len() { break }
+        start = lf + 1
+    }
+    rows
+}
+
+priv fn draft_row(rows: Vec<DraftLine>, caret: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = rows.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if rows[mid].start <= caret { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+// Use the same cluster walk for hit testing and caret placement. A click
+// halfway across a wide glyph moves the caret to its right edge.
+priv fn draft_point(text: str, line: DraftLine, caret: u64, column: u64) -> (u64, u64) {
+    let pos = line.start
+    let x: u64 = 0
+    while pos < line.end && pos < caret && x < column {
+        let next = std.text.cluster_bounded(text, pos, line.end).end
+        if next > caret { break }
+        let width = if text.byte(pos) == '\t' { 1u64 } else { ui.tokens.cluster_width_with(text, pos, next, .Unicode) }
+        if x + (width + 1) / 2 > column { break }
+        pos = next
+        x += width
+    }
+    (pos, x)
+}
+
+priv fn draft_column(text: str, line: DraftLine, caret: u64) -> u64 {
+    let (_, x) = draft_point(text, line, caret, std.u64.MAX)
+    x
+}
+
+priv fn draft_offset(text: str, line: DraftLine, column: u64) -> u64 {
+    let (pos, _) = draft_point(text, line, std.u64.MAX, column)
+    pos
+}

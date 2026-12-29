@@ -1,0 +1,95 @@
+namespace tuneiform
+
+priv fn desktop_click(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, id: ui.Id) needs { ui.WindowHost, std.sys.Process } {
+    click_control(mut r, mut s, id)
+    assert s.actions.len() == 1
+    desktop_input(mut s.view, s.data, s.actions[0])
+    s.actions.clear()
+    r.invalidate_all()
+    assert desktop_frame(mut r, mut s)
+}
+
+test "native board MCP opens offline, retries and copies just the local executable or client JSON" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { compact: true, data: Snapshot { connection: "disconnected" }, view: View { page: .Services } }
+        assert r.next(mut s, window, paint, apply_event)
+        let root = ui.key("root")
+        let panel = root.child("mcp").child("panel")
+        let footer = panel.child("footer")
+        desktop_click(mut r, mut s, root.child("actions").child("board-mcp"))
+        assert s.view.mcp.open && s.view.panelBusy && s.view.panelKind == "boardConfig"
+        let rev = s.view.panelRev
+        s.view.panelBusy = false
+        board_config_response(mut s.view, .Null)
+        r.invalidate_all()
+        assert r.next(mut s, window, paint, apply_event)
+        desktop_click(mut r, mut s, footer.child("retry"))
+        assert s.view.panelBusy && s.view.panelRev > rev && s.view.mcp.error.is_empty()
+        s.view.panelBusy = false
+        let path = "/Example Folder/Tuneiform"
+        board_config_response(mut s.view, std.json.Value.parse("{\"server\":${board_server(path, "7766")}}") ?? .Null)
+        r.invalidate_all()
+        assert r.next(mut s, window, paint, apply_event)
+        desktop_click(mut r, mut s, footer.child("command"))
+        assert s.view.mcp.copy == path
+        desktop_click(mut r, mut s, footer.child("json"))
+        assert s.view.mcp.copy == mcp_json(s.view.mcp) && s.view.mcp.copy.contains("7766")
+        desktop_click(mut r, mut s, panel.child("heading").child("close"))
+        assert s.view.page == .Services && !panel_open(s.view) && s.view.mcp.copy.is_empty()
+        assert s.view.request.is_empty() && !s.view.panelBusy
+    }
+}
+
+test "native board MCP is hidden in demo and keeps all controls visible at maximum zoom" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { compact: true, data: Snapshot { demo: true, connection: "connected" }, view: View { page: .Services } }
+        let root = ui.key("root")
+        let actions = root.child("actions")
+        assert r.next(mut s, window, paint, apply_event)
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        assert slot.session.scene.rect_of(actions.child("board-mcp")).is_none()
+        r.restore_slot(0, move slot)
+        s.data.demo = false
+        for step in 1..6 { zoom_key(mut r, mut s, '=', true, 1000 + step * 100) }
+        assert r.next(mut s, window, paint, apply_event)
+        assert r.next(mut s, window, paint, apply_event)
+        let .Some(bar) = r.take_slot(0) else { assert false; return }
+        assert bar.session.scene.rect_of(actions.child("register")).is_some()
+        assert bar.session.scene.rect_of(actions.child("board-mcp")).is_some()
+        r.restore_slot(0, move bar)
+        let host = r.window_handle(1)
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 2, 'm', 0) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert s.actions.len() == 1 && s.actions[0] == 'M'
+        desktop_input(mut s.view, s.data, s.actions[0])
+        s.actions.clear()
+        assert s.view.mcp.open
+        s.view.panelBusy = false
+        s.view.mcp.command = "/Applications/Tuneiform.app/Contents/MacOS/Tuneiform"
+        s.view.mcp.port = "65535"
+        r.invalidate_all()
+        assert r.next(mut s, window, paint, apply_event)
+        let panel = root.child("mcp").child("panel")
+        let .Some(details) = r.take_slot(0) else { assert false; return }
+        let .Some(scroll) = details.session.scene.scroll_range_of(panel.child("details")) else { assert false; return }
+        assert scroll.most > 0.0 && scroll.height > 100.0
+        for id in [panel.child("heading").child("close"), panel.child("footer").child("command"), panel.child("footer").child("json")] {
+            let .Some(rect) = details.session.scene.rect_of(id) else { assert false; return }
+            assert rect.x >= 20.0 && rect.x + rect.w <= 460.0 && rect.y >= 12.0 && rect.y + rect.h <= 322.0
+        }
+        r.restore_slot(0, move details)
+        desktop_click(mut r, mut s, panel.child("footer").child("json"))
+        assert s.view.mcp.copy.contains("65535")
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 27, 0) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert s.actions.len() == 1 && s.actions[0] == terminal.KEY_ESCAPE
+        desktop_input(mut s.view, s.data, s.actions[0])
+        assert !panel_open(s.view) && s.view.page == .Services
+    }
+}

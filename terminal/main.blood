@@ -19,6 +19,13 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
     let hits: Vec<Hit> = []
     while true {
         let _ = poll_board(link, mut poll, mut data, mut v, host.now())
+        if !v.mcp.copy.is_empty() {
+            let text = std.mem.take(mut v.mcp.copy)
+            let output = std.bytes.Bytes.with_capacity(text.len())
+            if terminal.write_clipboard_target(mut output, .Clipboard, text, screen.caps.mux) && host.write(output.view_of()) {
+                v.message = "Sent to terminal clipboard"
+            } else { v.message = "Unable to copy. Check clipboard support." }
+        }
         let rows = visible(data, v)
         render(mut screen.grid, data, mut v, rows, base, poll.misses >= 2, mut hits)
         if v.theme.open { draw_themes(mut screen.grid, v.theme, mut hits) }
@@ -58,25 +65,27 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
                 } else if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
                     let direction = if kind == terminal.MOUSE_SCROLL_UP { terminal.KEY_UP } else { terminal.KEY_DOWN }
                     if v.picker.open { let _ = picker_key(mut v, data, direction) }
-                    else if v.editing == .None || v.editing == .Answer { input(mut v, data, rows, direction) }
+                    else if v.editing == .None || v.editing == .Answer || multiline_input(v.editing) { input(mut v, data, rows, direction) }
                 }
             }
             if ev is .Paste { span } && (v.editing != .None || panel_open(v)) && v.request.is_empty() && !sending(v.reader) {
                 let a = span.off.to_u64()
                 let text = std.text.from_utf8_slice(screen.rx.view_of()[a..a + span.len.to_u64()]) ?? ""
-                if v.nav.open { nav_paste(mut v, data, text) }
+                if v.models.open { model_search(mut v, "${v.models.query}$text") }
+                else if v.nav.open { nav_paste(mut v, data, text) }
                 else if v.queue.open { queue_paste(mut v, data, text) }
                 else if panel_open(v) { continue }
                 else if v.editing == .Destination {
                     if !v.picker.open { open_picker(mut v) }
                     for ch in text.chars() { picker_text(mut v.picker, ch) }
                 } else if v.editing == .Answer { question_paste(mut v, data, text) }
-                else { for ch in text.chars() { append_input(mut v, ch) } }
+                else { paste_input(mut v, text) }
             }
             if ev is .Key { code, mods, kind, .. } {
                 if kind == terminal.KEY_RELEASE { continue }
                 if panel_open(v) {
-                    panel_key(mut v, data, if mods == terminal.MOD_CTRL && code == 'u' { 21 } else { code })
+                    panel_key(mut v, data, if mods == terminal.MOD_CTRL && code == 'u' { 21 }
+                        else if v.models.open && mods == terminal.MOD_CTRL && code == 'r' { 18 } else { code })
                     continue
                 }
                 if v.editing == .Brief && mods == terminal.MOD_CTRL && code == 'g' {
@@ -95,9 +104,17 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
                     else { v.message = "Unable to copy selection." }
                     continue
                 }
-                if mods == terminal.MOD_CTRL && code == 'u' && v.request.is_empty() && !sending(v.reader) {
+                // Legacy terminals report Ctrl+J as Enter. Ctrl+N also
+                // works when Shift+Enter is indistinguishable from Enter.
+                if multiline_input(v.editing) && v.request.is_empty() && !sending(v.reader)
+                    && (code == 14 || (mods == terminal.MOD_CTRL && code == 'n') ||
+                        (mods == terminal.MOD_SHIFT && code == terminal.KEY_ENTER)) {
+                    append_input(mut v, '\n')
+                    continue
+                }
+                if (code == 21 || (mods == terminal.MOD_CTRL && code == 'u')) && v.request.is_empty() && !sending(v.reader) {
                     if v.picker.open { v.picker = ProjectPicker { open: true } }
-                    else { v.draft = "" }
+                    else { v.draft = ""; v.draftScroll = 0 }
                     continue
                 }
                 if (code == 'q' && v.editing == .None) || code == 3 || (code == 'c' && mods == terminal.MOD_CTRL) { return }

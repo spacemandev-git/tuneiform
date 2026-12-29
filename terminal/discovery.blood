@@ -122,10 +122,13 @@ priv fn thread_attention(mut s: Session, mut t: Card, raw: std.json.Value, locke
     }
 }
 
-priv fn from_thread(mut s: Session, data: Snapshot, h: Node, raw: std.json.Value, now: u64) -> Card needs { http.Client } {
+priv fn from_thread(mut s: Session, data: Snapshot, h: Node, raw: std.json.Value, now: u64,
+    scratch_id: str = "") -> Card needs { http.Client } {
     let id = str_field(raw, "threadId")
-    let key = "t3:${h.id}:${str_field(raw, "projectId")}"
-    let group = "Unassigned"
+    let pid = str_field(raw, "projectId")
+    let scratch = pid.is_empty() || pid == scratch_id
+    let key = if scratch { "scratch:${h.id}" } else { "t3:${h.id}:$pid" }
+    let group = if scratch { "No project" } else { "Unassigned" }
     for p in data.projects { if p.name == key { group = p.group.clone(); break } }
     let touched = time_of(str_field(raw, "updatedAt"))
     let t = work_item("t3:${h.id}:$id", group, touched, key, str_field(raw, "title"))
@@ -156,6 +159,7 @@ priv fn from_thread(mut s: Session, data: Snapshot, h: Node, raw: std.json.Value
         if str_field(child, "kind") == "subagent" { t.pendingChildren = true }
     }
     let locked = h.readonly || bool_field(raw, "readOnly")
+    t.canRename = !locked && s.tools.contains("t3_thread_update")
     t.canSettle = !locked && s.tools.contains("t3_thread_organize")
     t.canQueue = !locked && s.tools.contains("t3_queue")
     t.activeRunId = str_field(raw, "activeRunId")
@@ -181,7 +185,8 @@ priv fn from_thread(mut s: Session, data: Snapshot, h: Node, raw: std.json.Value
 
 // A provider can finish and settle a child between two scans. Include a
 // bounded window of recent subagent results without walking the whole archive.
-priv fn completed_children(mut s: Session, mut data: Snapshot, h: Node, mut seen: Vec<str>, now: u64) needs { http.Client } {
+priv fn completed_children(mut s: Session, mut data: Snapshot, h: Node, mut seen: Vec<str>, now: u64,
+    scratch_id: str) needs { http.Client } {
     let args = scoped(s, h.id, "\"allProjects\":true,\"archived\":false,\"includeSubagents\":true,\"settled\":true,\"cursor\":0,\"limit\":100")
     let page = call_tool(mut s, "t3_thread_list", args)
     for raw in list_field(page, "threads") {
@@ -192,7 +197,7 @@ priv fn completed_children(mut s: Session, mut data: Snapshot, h: Node, mut seen
             str_field(field(raw, "delegatedFrom"), "threadId").is_empty()) { continue }
         let at = std.num.max(time_of(str_field(raw, "settledAt")), time_of(str_field(raw, "updatedAt")))
         if now > at && now - at > 86_400_000 { continue }
-        let child = from_thread(mut s, data, h, raw, now)
+        let child = from_thread(mut s, data, h, raw, now, scratch_id)
         if child.lane == "Running" || child.status == "queued" { continue }
         if child.status == "idle" && child.lane == "Queued" { child.lane = "Done" }
         seen.push(id.clone())
@@ -315,15 +320,27 @@ priv fn inventory(mut s: Session, mut data: Snapshot, h: Node) needs { http.Clie
     }
 }
 
+// T3 may list its managed Scratch folder as a project after the first
+// launch. A title alone is insufficient to identify it.
+priv fn managed_scratch(item: std.json.Value) -> bool {
+    if bool_field(item, "isScratchProject") { return true }
+    let path = str_field(item, "workspaceRoot").replace("\\", "/")
+    if !path.ends_with("/scratch") && !path.ends_with("/scratch/") { return false }
+    str_field(item, "title") == "No project" || str_field(field(item, "projectIcon"), "name") == "message-square-dashed"
+}
+
 priv fn inspect_host(mut s: Session, mut data: Snapshot, previous: Snapshot, raw: std.json.Value,
     id: str, name: str, locked: bool, include_settled: bool, running: Vec<Card>, now: u64, progress: u64 -> ()) needs { http.Client } {
     let h = machine_reading(raw, name, id, previous, now, locked)
     if h.status != "live" { data.hosts.push(move h); return }
     let writable = !locked && s.tools.contains("t3_thread_launch")
+    h.canSelectModel = writable && s.tools.contains("orchestrator_capabilities")
+    let scratch_id = ""
     if page_items(mut s, id, "projects", "", { _ => }) is .Some(projects) {
         for item in projects {
             if !field(item, "deletedAt").is_null() || !field(item, "archivedAt").is_null() { continue }
             let pid = str_field(item, "id")
+            if managed_scratch(item) { scratch_id = pid; continue }
             let key = "t3:$id:$pid"
             let title = str_field(item, "title")
             let found = false
@@ -333,7 +350,12 @@ priv fn inspect_host(mut s: Session, mut data: Snapshot, previous: Snapshot, raw
                     machine: id.clone(), projectId: pid, group: title })
             }
         }
-    } else { h.error = "Cannot read projects" }
+    } else if s.tools.contains("t3_project_list") || !s.scratch { h.error = "Cannot read projects" }
+    let scratch = writable && s.scratch
+    if scratch || !scratch_id.is_empty() {
+        data.projects.push(Project { name: "scratch:$id", title: "No project · $name", group: "No project",
+            target: scratch, machine: id.clone(), scratch: true })
+    }
     let flags = "\"allProjects\":true,\"archived\":false,\"includeSubagents\":true,"
     if !include_settled { flags.push("\"settled\":false,") }
     let active: u64 = 0
@@ -342,14 +364,14 @@ priv fn inspect_host(mut s: Session, mut data: Snapshot, previous: Snapshot, raw
     if page_items(mut s, id, "threads", flags, { n => progress(prior + n) }, include_settled) is .Some(threads) {
         for item in threads {
             seen.push(str_field(item, "threadId"))
-            let t = from_thread(mut s, data, h, item, now)
+            let t = from_thread(mut s, data, h, item, now, scratch_id)
             if t.lane == "Running" || t.status == "queued" { active += 1 }
             data.cards.push(move t)
         }
         let initial = seen.len()
         pending_cards(mut data, h, threads, mut seen)
         active += seen.len() - initial
-        if !include_settled { completed_children(mut s, mut data, h, mut seen, now) }
+        if !include_settled { completed_children(mut s, mut data, h, mut seen, now, scratch_id) }
         progress(data.cards.len())
         // A run may settle before the next poll. Resolve its original request ID.
         for t in running {
@@ -360,7 +382,7 @@ priv fn inspect_host(mut s: Session, mut data: Snapshot, previous: Snapshot, raw
             if page_items(mut s, id, "threads", query, { _ => }) is .Some(rows) {
                 for item in rows {
                     if str_field(item, "threadId") != t.threadId || !field(item, "movedTo").is_null() { continue }
-                    let row = from_thread(mut s, data, h, item, now)
+                    let row = from_thread(mut s, data, h, item, now, scratch_id)
                     if row.lane == "Running" || row.status == "queued" { active += 1 }
                     data.cards.push(move row)
                     progress(data.cards.len())

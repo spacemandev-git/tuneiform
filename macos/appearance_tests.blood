@@ -1,6 +1,6 @@
 namespace tuneiform
 
-test "native theme picker responds to Cmd comma, arrow preview, cancel, and explicit Apply" {
+test "native theme picker responds to Shift Y, arrow preview, cancel, and explicit Apply" {
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
         defer r.close()
@@ -8,7 +8,7 @@ test "native theme picker responds to Cmd comma, arrow preview, cancel, and expl
         let s = Desktop { compact: true, data: demo_snapshot(2_000_000_000) }
         assert r.next(mut s, window, paint, apply_event)
         let host = r.window_handle(1)
-        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 1, 44, 0) == 1
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 2, 'y', 0) == 1
         assert r.next(mut s, window, paint, apply_event)
         assert s.view.theme.open
         assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 63233, 0) == 1
@@ -44,7 +44,7 @@ test "native theme overlay owns keyboard shortcuts in an open thread" {
         assert desktop_frame(mut r, mut s)
         let host = r.window_handle(1)
         for key in [27i64, 13] {
-            assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 1, 44, 0) == 1
+            assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 2, 'y', 0) == 1
             assert desktop_frame(mut r, mut s)
             assert s.view.theme.open
             assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 54, 0) == 1
@@ -74,7 +74,8 @@ test "appearance palettes keep body, status, disabled hints and primary controls
         let p = app_palette(name)
         let chips = palette_swatches(name)
         assert chips.len() == 5 && chips[0] == p.base && chips[4] == p.secondary
-        for bg in [p.base, p.tile, p.raised] {
+        assert p.agent != p.agentFocus && p.agent != p.tile && p.agentFocus != p.raised
+        for bg in [p.base, p.tile, p.raised, p.agent, p.agentFocus] {
             for fg in [p.text, p.subtle, p.accent, p.positive, p.caution, p.secondary] {
                 assert palette_contrast(fg, bg) >= 4.5
             }
@@ -104,5 +105,32 @@ test "appearance remaps style slots, fields and selected controls while keeping 
         assert v.decl.style_of(3).bg == rgb(0x171719)
         let field = v.decl.style_of(v.fields[0].node.to_u64())
         assert field.color == rgb(p.subtle) && field.caret_ink == rgb(p.accent) && field.bg == rgb(p.raised)
+    }
+}
+
+test "Inbox keeps main and delegated backgrounds distinct when selected and hovered in every theme" {
+    let s = Desktop { data: navigator_fixture() }
+    s.view.page = .Inbox
+    s.data.cards[0].inbox = "Open"
+    let rows: Vec<u64> = [0, 1]
+    let v = ui.View.new<Event>(128, 940.0, 700.0)
+    for name in palette_names() {
+        let p = app_palette(name)
+        for selected in rows {
+            s.view.cursor = selected
+            v.begin()
+            list_page(mut v, s, rows)
+            style_window(mut v, name)
+            let items = ui.key("items")
+            let .Some(parent) = v.decl.find(items.child(s.data.cards[0].id)) else { assert false; return }
+            let .Some(child) = v.decl.find(items.child(s.data.cards[1].id)) else { assert false; return }
+            let main = v.decl.style_of(parent.to_u64())
+            let sub = v.decl.style_of(child.to_u64())
+            assert main.bg == rgb(if selected == 0 { p.agentFocus } else { p.agent })
+            assert main.hover_bg == rgb(p.agentFocus)
+            assert main.bg != sub.bg && main.hover_bg != sub.hover_bg
+            assert (main.border == rgb(p.accent)) == (selected == 0)
+            assert (sub.border == rgb(p.accent)) == (selected == 1)
+        }
     }
 }

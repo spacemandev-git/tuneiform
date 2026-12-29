@@ -31,6 +31,7 @@ priv struct InboxMark { id: str, version: str, state: str, until: u64 }
 @derive(std.Json)
 priv struct Ledger {
     tasks: Vec<Card> = [], decisions: Vec<Note> = [], marks: Vec<InboxMark> = [], enabled: bool = true,
+    doneDays: u64 = 30,
     guidance: str = "Keep progress, blockers and handoffs on the task board. Ask for decisions there. Treat recorded operator decisions as authoritative. Include verification and remaining risks when requesting review."
 }
 
@@ -88,8 +89,20 @@ priv fn dispatchable(t: Card) -> bool {
 }
 
 priv fn target_of(data: Snapshot, key: str) -> Option<Project> {
-    for p in data.projects { if p.name == key && p.target { return .Some(p.clone()) } }
+    for p in data.projects {
+        if p.name != key || !p.target { continue }
+        if p.scratch && !data.demo && data.connection != "connected" { return .None }
+        return .Some(p.clone())
+    }
     .None
+}
+
+// Queued choices survive a restart. Wait if the machine can no longer
+// honor a specific model, even when it can still launch default threads.
+priv fn launch_target(data: Snapshot, task: Card) -> Option<Project> {
+    let .Some(p) = target_of(data, task.target) else { return .None }
+    if task.modelSelection.is_some() && !supports_models(data, p.machine) { return .None }
+    .Some(move p)
 }
 
 priv fn active_thread(t: Card) -> bool {
@@ -101,6 +114,12 @@ priv fn active_thread(t: Card) -> bool {
 
 priv fn snapshot(e: Engine, now: u64) -> Snapshot {
     let s = e.data.clone()
+    s.doneDays = if valid_done_days(e.ledger.doneDays) { e.ledger.doneDays } else { 30 }
+    s.providerPicker = true
+    if !e.demo && s.connection != "connected" {
+        for p in mut s.projects { if p.scratch { p.target = false } }
+        for h in mut s.hosts { h.canSelectModel = false }
+    }
     s.boardTools = e.boardTools.clone()
     s.swarm = !e.demo && e.ledger.enabled
     s.notes.push(Note { id: "guide", project: "", label: "Agent instructions", text: e.ledger.guidance.clone() })
@@ -117,7 +136,6 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
             for row in mut s.cards {
                 if row.id == t.linked && row.project == t.project && row.kind == "thread" {
                     row.orchestrator = true
-                    row.title = "Project orchestrator · ${row.group}"
                 }
             }
         }
@@ -159,9 +177,10 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
     // activity, including covered direct threads and read-only subagents.
     let active: Set<str> = Set.new()
     for t in mut s.cards {
+        if !e.demo && s.connection != "connected" { t.canRename = false }
         if active_thread(t) { let _ = active.insert(t.project.clone()) }
         if now >= t.touched { t.age = (now - t.touched) / 60000 }
-        t.dispatch = dispatchable(t) && target_of(e.data, t.target).is_some()
+        t.dispatch = dispatchable(t) && launch_target(e.data, t).is_some()
         // Keep stored statuses compatible with existing ledgers. A task without
         // a dispatch target is available for pickup, not in the scheduler queue.
         if t.kind != "thread" && t.status == "open" && t.lane == "Queued" && t.target.is_empty() &&
@@ -187,6 +206,7 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
                 t.inbox = mark.state.clone()
             }
         }
+        if expired_completion(t, now, s.doneDays) { t.inbox = "" }
     }
     for p in mut s.projects { p.active = active.contains(p.name) }
     s
@@ -242,6 +262,13 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
     let text = str_field(cmd, "text").trim()
     let project = str_field(cmd, "project")
     let b = e.ledger.clone()
+    if kind == "retention" {
+        if field(cmd, "days").as_u64() is .Some(days) && valid_done_days(days) {
+            b.doneDays = days
+            return commit_board(mut e, move b)
+        }
+        return error_reply("Choose 7, 30 or 90 days, or 0 to keep all completions.", 400)
+    }
     if kind == "swarm" {
         if e.demo { return error_reply("Demo dispatch is disabled.") }
         let .Some(enabled) = field(cmd, "enabled").as_bool() else { return error_reply("Missing enabled flag.") }
@@ -269,7 +296,29 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
         let name = if target.is_empty() { project.clone() } else { target.clone() }
         let group = name.clone()
         for p in e.data.projects { if p.name == name { group = p.group.clone(); if group.is_empty() { group = p.title.clone() } } }
-        if !target.is_empty() && target_of(e.data, target).is_none() { return error_reply("Unknown T3 project.") }
+        let dest = target_of(e.data, target)
+        if !target.is_empty() && dest.is_none() { return error_reply("Unknown T3 destination.") }
+        let orchestrate = !target.is_empty() && bool_field(cmd, "orchestrate")
+        if orchestrate && dest is .Some(p) && p.scratch { return error_reply("No project starts a direct thread.") }
+        let selection: Option<ModelSelection> = .None
+        if (try cmd.get("modelSelection")) is .Ok(raw) {
+            let .Some(p) = dest else { return error_reply("Choose a T3 destination to select a model.") }
+            let .Ok(pick) = try std.json.decode<ModelSelection>(raw.encode()) else {
+                return error_reply("Select a provider and a model.", 400)
+            }
+            if e.data.connection != "connected" || !supports_models(e.data, p.machine) ||
+                pick.instanceId.is_empty() || pick.model.is_empty() || !offered_model(e, p.machine, pick) {
+                return error_reply("Model unavailable on this machine. Refresh the model list.")
+            }
+            if orchestrate {
+                for previous in b.tasks {
+                    if previous.target == target && (previous.orchestrator || (previous.orchestrated && dispatchable(previous))) {
+                        return error_reply("This project already has an orchestrator. Choose Direct thread to select a model.")
+                    }
+                }
+            }
+            selection = .Some(move pick)
+        }
         let key = random_key()
         if key.len() < 16 { return error_reply("Cannot create a task ID.") }
         let id = "local-${key[0..16]}"
@@ -281,7 +330,8 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
         t.detail = brief.clone()
         t.brief = brief.clone()
         t.target = target.clone()
-        t.orchestrated = !target.is_empty() && bool_field(cmd, "orchestrate")
+        t.orchestrated = orchestrate
+        t.modelSelection = move selection
         b.tasks.push(move t)
         return commit_board(mut e, move b, "{\"id\":${quote(id)}}")
     }

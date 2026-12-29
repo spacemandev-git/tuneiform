@@ -1,0 +1,50 @@
+namespace tuneiform
+
+priv fn draw_settings(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: Vec<Hit>) {
+    hits.clear()
+    let w = g.cols
+    let h = g.rows
+    if w < 40 || h < 12 { return }
+    let gap: u64 = if h >= 16 { 1 } else { 0 }
+    let wide = w >= 52
+    shade(mut g, 0, 0, w, h, canvas())
+    shade(mut g, 0, 0, w, 1, panel())
+    let x: u64 = 1
+    action(mut g, mut hits, mut x, 0, terminal.KEY_ESCAPE, "Esc Back")
+    label(mut g, x + 1, 0, 9, "Settings", mint(), true)
+    label(mut g, w - 16, 0, 15, connection_label(s, false), muted())
+    x = 1
+    action(mut g, mut hits, mut x, 1 + gap, 'Y', "Y Theme · ${theme_name(v.theme)}")
+    let top = 2 + 2 * gap
+    let days = s.doneDays
+    let title = if days == 0 { "Show all Done inbox items" } else { "Hide Done inbox items after $days days" }
+    label(mut g, 2, top, w - 4, title, ink(), true)
+    x = 1
+    action(mut g, mut hits, mut x, top + 1, '1', if wide { "1  7 days" } else { "1 7d" }, days == 7)
+    action(mut g, mut hits, mut x, top + 1, '2', if wide { "2  30 days" } else { "2 30d" }, days == 30)
+    action(mut g, mut hits, mut x, top + 1, '3', if wide { "3  90 days" } else { "3 90d" }, days == 90)
+    action(mut g, mut hits, mut x, top + 1, '0', "0 Off", days == 0)
+    label(mut g, 2, top + 2, w - 4, "T3 threads stay unchanged.", muted())
+    label(mut g, 1, h - 1, w - 2, v.message, mint())
+    let board = top + 3 + gap
+    if s.demo {
+        label(mut g, 2, board, w - 4, "Demo · Inbox changes are temporary.", muted())
+        return
+    }
+    x = 1
+    action(mut g, mut hits, mut x, board, 'M', "M Board MCP")
+    label(mut g, x + 1, board, w - x - 2, "Local only · stdio", muted())
+    let controls = board + 1 + gap
+    let show = !v.panelBusy && v.settings.error.is_empty() && !v.settings.url.is_empty()
+    x = 1
+    action(mut g, mut hits, mut x, controls, 'c', if wide { "c Connect T3" } else { "c Connect" })
+    if s.connection != "disconnected" { action(mut g, mut hits, mut x, controls, 'u', "u Disconnect") }
+    if show { action(mut g, mut hits, mut x, controls, 'y', if wide { "y Copy URL" } else { "y Copy" }) }
+    if show {
+        v.settings.scroll = mcp_value(mut g, "T3 MCP URL", v.settings.url, v.settings.scroll, controls + 1, h - controls - 3)
+    } else {
+        label(mut g, 2, controls + 1, w - 4, "T3 MCP URL", muted())
+        if !v.settings.error.is_empty() { wrap(mut g, controls + 2, h - 1, v.settings.error) }
+        else { label(mut g, 2, controls + 2, w - 4, if v.panelBusy { "Loading…" } else { "No URL configured" }, muted()) }
+    }
+}

@@ -1,16 +1,17 @@
 namespace tuneiform
 
-// The queue and PR panels can wait on slower remote services. Keep their
+// Queue, rename and PR requests can wait on slower remote services. Keep their
 // HTTP calls off the overview/reader worker. A revision belongs to exactly
 // one request and is retired even if a closed panel opens on the same card.
 priv struct PanelRequest { revision: u64, body: str }
 priv struct PanelReply { revision: u64, raw: std.json.Value }
 
-priv fn send_panel(mut v: View, kind: str, move body: str) {
+priv fn send_panel(mut v: View, kind: str, id: str, move body: str) {
     if v.panelBusy { return }
     v.panelRev += 1
     v.panelBusy = true
     v.panelKind = kind.clone()
+    v.panelId = id.clone()
     v.panelBody = move body
 }
 
@@ -18,7 +19,9 @@ priv fn cancel_panel(mut v: View) {
     v.panelRev += 1
     v.panelBody = ""
     v.panelBusy = false
+    if v.panelKind == "rename" { v.request = "" }
     v.panelKind = ""
+    v.panelId = ""
 }
 
 priv fn panel_exchange(base: str, requests: std.sync.Channel<PanelRequest>, replies: std.sync.Channel<PanelReply>)
@@ -47,12 +50,29 @@ priv fn poll_panel(link: Link, data: Snapshot, mut v: View) -> bool {
         if !ticket.is_empty() {
             // Only poll the receipt. Closing the panel retires its revision
             // and no action fields or message bodies are ever resubmitted.
-            let id = if v.panelKind == "queue" { v.queue.id.clone() } else { v.review.owner.clone() }
-            v.panelBody = "{\"type\":${quote(v.panelKind)},\"id\":${quote(id)},\"ticket\":${quote(ticket)}}"
+            v.panelBody = "{\"type\":${quote(v.panelKind)},\"id\":${quote(v.panelId)},\"ticket\":${quote(ticket)}}"
         } else {
             v.panelBusy = false
-            if v.panelKind == "queue" && v.queue.open { queue_response(mut v, data, result.raw) }
+            if v.panelKind == "boardConfig" && v.mcp.open { board_config_response(mut v, result.raw) }
+            else if v.panelKind == "settings" && v.settings.open {
+                read_settings(mut v, result.raw)
+                if !data.providerPicker && !v.settings.error.is_empty() {
+                    v.settings.error = "Restart all Tuneiform windows and the board server to use Settings."
+                }
+            }
+            else if v.panelKind == "models" && v.models.open { models_response(mut v, data, result.raw) }
+            else if v.panelKind == "queue" && v.queue.open { queue_response(mut v, data, result.raw) }
             else if v.panelKind == "review" && v.review.open { review_response(mut v, data, result.raw) }
+            else if v.panelKind == "rename" {
+                let error = str_field(result.raw, "error")
+                v.request = ""
+                if bool_field(result.raw, "ok") && error.is_empty() {
+                    finish_edit(mut v)
+                    v.message = if data.demo { "Thread renamed in demo" } else { "Thread renamed" }
+                } else {
+                    v.message = if error.is_empty() { "Rename unconfirmed. Check T3 before retrying." } else { error }
+                }
+            }
             changed = true
         }
     }
@@ -64,11 +84,14 @@ priv fn poll_panel(link: Link, data: Snapshot, mut v: View) -> bool {
 }
 
 priv fn panel_open(v: View) -> bool {
-    v.nav.open || v.queue.open || v.review.open || v.prerequisites.open || !v.batch.is_empty()
+    v.mcp.open || v.settings.open || v.models.open || v.nav.open || v.queue.open || v.review.open || v.prerequisites.open || !v.batch.is_empty()
 }
 
 priv fn panel_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process } {
-    if v.nav.open { nav_key(mut v, s, code) }
+    if v.mcp.open { mcp_key(mut v, s, code) }
+    else if v.settings.open { settings_key(mut v, s, code) }
+    else if v.models.open { model_key(mut v, s, code) }
+    else if v.nav.open { nav_key(mut v, s, code) }
     else if v.queue.open { queue_key(mut v, s, code) }
     else if v.review.open {
         if code == 'o' { v.message = open_target(v.review.source) }
@@ -78,7 +101,10 @@ priv fn panel_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process }
 }
 
 priv fn draw_panel(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: Vec<Hit>) {
-    if v.nav.open { draw_navigator(mut g, s, mut v, mut hits) }
+    if v.mcp.open { draw_board_mcp(mut g, mut v, mut hits) }
+    else if v.settings.open { draw_settings(mut g, s, mut v, mut hits) }
+    else if v.models.open { draw_models(mut g, mut v, mut hits) }
+    else if v.nav.open { draw_navigator(mut g, s, mut v, mut hits) }
     else if v.queue.open { draw_queue(mut g, s, mut v, mut hits) }
     else if v.review.open { draw_review(mut g, s, mut v, mut hits) }
     else if v.prerequisites.open { draw_dependencies(mut g, s, v, mut hits) }
@@ -86,7 +112,8 @@ priv fn draw_panel(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: Vec
 }
 
 priv fn panel_click(mut v: View, s: Snapshot, hits: Vec<Hit>, x: u64, y: u64) needs { std.sys.Process } {
-    if v.nav.open { nav_click(mut v, s, hits, x, y) }
+    if v.models.open { model_click(mut v, s, hits, x, y) }
+    else if v.nav.open { nav_click(mut v, s, hits, x, y) }
     else if v.queue.open { queue_click(mut v, s, hits, x, y) }
     else if v.review.open { review_click(mut v, s, hits, x, y) }
     else {

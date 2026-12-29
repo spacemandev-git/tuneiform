@@ -79,7 +79,7 @@ priv fn native_thread_tools(mut v: ui.View<Event>, s: Desktop, task: Card, targe
     let compact = v.width() < 790.0
     v.row("swarm-actions", ui.Box { gap: 5.0, align: .Center }) { mut v =>
         if family {
-            let text = if subagent(target) { "Siblings" } else { "Agents   ${target.children}" }
+            let text = if subagent(target) { "Siblings" } else { "Subagents   ${target.children}" }
             panel_button(mut v, "family", text, .Navigate { action: .Family { id: target.id.clone() } })
         }
         if parent { panel_button(mut v, "to-parent", "Message parent", .Navigate { action: .Parent { id: target.id.clone() } }) }

@@ -1,0 +1,101 @@
+namespace tuneiform
+
+test "Settings fits beside startup progress and exposes each action across display sizes" {
+    provide { std.sys.Host } {
+        let s = Snapshot { connection: "connected", loadedThreads: 77 }
+        for w in [40u64, 48, 49, 51, 52, 69, 102, 133, 152] {
+            let h: u64 = if w < 52 { 12 } else { 22 }
+            let g = terminal.new_grid(w, h)
+            let hits: Vec<Hit> = []
+            let v = View {}
+            render(mut g, s, mut v, [], "", false, mut hits)
+            assert role_row(g, 1).contains("77")
+            for hit in hits {
+                if hit.code == ',' {
+                    assert role_row(g, hit.y).contains(", Settings")
+                    pointer(mut v, s, hits, hit.x + 1, hit.y)
+                }
+            }
+            assert v.settings.open && v.panelBusy && v.panelKind == "settings"
+            v.panelBusy = false
+            v.settings.url = "https://example.test/mcp"
+            render(mut g, s, mut v, [], "", false, mut hits)
+            let keys: Vec<u32> = []
+            for hit in hits {
+                assert hit.x + hit.w <= w && hit.y < h
+                keys.push(hit.code)
+            }
+            for code in [terminal.KEY_ESCAPE, 'Y', '1', '2', '3', '0', 'M', 'c', 'u', 'y'] {
+                assert keys.contains(code)
+            }
+            let top: u64 = if h < 16 { 2 } else { 4 }
+            assert role_row(g, top).contains("Hide Done inbox items after 30 days")
+            assert role_row(g, top + 2).contains("T3 threads stay unchanged")
+            for hit in hits { if hit.code == '1' { panel_click(mut v, s, hits, hit.x, hit.y) } }
+            assert v.request.contains("retention") && v.request.contains("7")
+            render(mut g, s, mut v, [], "", false, mut hits)
+            assert role_row(g, h - 1).contains("Saving")
+        }
+    }
+}
+
+test "Settings wraps long URLs without changing copy, preserves the theme and returns from Board MCP" {
+    provide { std.sys.Host } {
+        let s = Snapshot { connection: "connected", doneDays: 0 }
+        let g = terminal.new_grid(40, 12)
+        let hits: Vec<Hit> = []
+        let v = View {}
+        v.theme.applied = "Forest"
+        input(mut v, s, [], ',')
+        render(mut g, s, mut v, [], "", false, mut hits)
+        assert role_row(g, 1).contains("Forest") && role_row(g, 2).contains("Show all")
+        assert role_row(g, 8).contains("Loading")
+        v.panelBusy = false
+        v.settings.url = "https://example.test/${std.text.repeat("long-path/", 12)}mcp"
+        render(mut g, s, mut v, [], "", false, mut hits)
+        assert role_row(g, 7).contains("scroll") && role_row(g, 8).contains("https://example.test")
+        panel_key(mut v, s, terminal.KEY_END)
+        render(mut g, s, mut v, [], "", false, mut hits)
+        assert v.settings.scroll > 0 && role_row(g, 10).contains("mcp")
+        for hit in hits { if hit.code == 'y' { panel_click(mut v, s, hits, hit.x, hit.y) } }
+        assert v.mcp.copy == v.settings.url
+        panel_key(mut v, s, 'M')
+        assert v.mcp.open
+        panel_key(mut v, s, terminal.KEY_ESCAPE)
+        assert !v.mcp.open && v.settings.open
+        panel_key(mut v, s, 'Y')
+        assert v.theme.open
+        input(mut v, s, [], terminal.KEY_ESCAPE)
+        assert !v.theme.open && v.settings.open
+        let large = terminal.new_grid(160, 36)
+        render(mut large, s, mut v, [], "", false, mut hits)
+        assert v.settings.scroll == 0 && !role_row(large, 11).contains("scroll")
+        panel_key(mut v, s, 'u')
+        assert !v.settings.open && v.editing == .Disconnect
+    }
+}
+
+test "Settings hides unavailable and live-only actions" {
+    provide { std.sys.Host } {
+        let g = terminal.new_grid(40, 12)
+        let hits: Vec<Hit> = []
+        let s = Snapshot { connection: "disconnected" }
+        let v = View {}
+        input(mut v, s, [], ',')
+        v.panelBusy = false
+        v.settings.error = "Cannot show this MCP URL."
+        render(mut g, s, mut v, [], "", false, mut hits)
+        assert role_row(g, 8).contains(v.settings.error)
+        for hit in hits { assert hit.code != 'y' && hit.code != 'u' }
+        panel_key(mut v, s, 'c')
+        assert v.editing == .Connect && !v.settings.open
+        let demo = View {}
+        s.demo = true
+        input(mut demo, s, [], ',')
+        render(mut g, s, mut demo, [], "", false, mut hits)
+        assert !demo.panelBusy && hits.len() == 6 && role_row(g, 5).contains("temporary")
+        for hit in hits { assert hit.code != 'M' && hit.code != 'c' && hit.code != 'u' && hit.code != 'y' }
+        panel_key(mut demo, s, terminal.KEY_ESCAPE)
+        assert !demo.settings.open
+    }
+}

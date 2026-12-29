@@ -112,7 +112,8 @@ def verify(directory):
         sizes = []
         for screen, card, compact in [("board", "", "0"), ("narrow", "", "1"),
                                       ("thread", "t3:studio:run-0-1", "0"),
-                                      ("live", "", "0"), ("themes", "", "1")]:
+                                      ("live", "", "0"), ("themes", "", "1"),
+                                      ("map-done", "", "0"), ("map", "", "1")]:
             capture = directory.parent / (screen + ".png")
             demo = dict(env, TUNEIFORM_DEMO_SCREENSHOT=str(capture), TUNEIFORM_DEMO_COMPACT=compact,
                         TUNEIFORM_DEMO_CARD=card, TUNEIFORM_DEMO_PAGE=screen)

@@ -4,12 +4,15 @@ priv enum Event {
     Theme { code: u32 },
     Navigate { action: NavAction }, Queue { action: QueueAction }, Review { action: ReviewAction },
     Blocker { id: str }, Dependency { id: str }, Triage { filter: str },
-    OpenCard { id: str }, Live,
+    OpenCard { id: str }, Live, Swarm { action: MapAction },
+    RenameThread { id: str }, EditThreadTitle { change: ui.FieldChange },
     FinishInbox { id: str, version: str },
     AnswerQuestion { key: str, action: AnswerAction },
+    Compose { event: ui.InputEvent, step: f32, limit: u64 },
     Key { code: u32 }, Pick { index: u64 }, Text { value: str }, ZoomIn, ZoomOut, ZoomReset,
     Project { name: str }, DismissProjects, SearchDestinations { query: str },
     HighlightDestination { name: str, offset: f32 }, ScrollDestinations { offset: f32 },
+    Models { action: ModelAction },
     JumpHistory { edge: HistoryEdge }, OpenTarget { target: str },
     SelectText { body: ui.Id, drag: ui.DragEvent, target: str }, CopySelection
 }
@@ -19,11 +22,16 @@ priv struct Desktop {
     view: View = View {},
     offline: bool = false,
     compact: bool = false,
+    showingPanel: bool = false,
+    revealAgent: bool = false,
     projectMenu: bool = false,
     destination: DestinationSearch = DestinationSearch {},
     history: HistoryAnchor = HistoryAnchor {},
     pendingTarget: str = "",
     selection: NativeSelection = NativeSelection {},
+    compose: ComposerState = ComposerState {},
+    composerIme: bool = false,
+    threadTitle: ui.TextField = ui.TextField {},
     zoom: u64 = 1000,
     viewport: Option<ui.Size> = .None,
     liveStages: Map<str, u64> = Map.new(), moving: Set<str> = Set.new(),
@@ -73,6 +81,27 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
         .OpenCard { id } => {
             if !state.projectMenu && card_by_id(state.data, id) is .Some(t) { open_card(mut state.view, t) }
         },
+        .RenameThread { id } => {
+            if state.view.editing != .None || !state.view.request.is_empty() || sending(state.view.reader) { return }
+            let .Some(target) = recipient(state.data, state.view.reader) else { return }
+            if target.id != id { return }
+            start_rename(mut state.view, state.data)
+            if state.view.editing == .Rename {
+                state.selection = NativeSelection {}
+                state.threadTitle = ui.TextField { value: state.view.draft.clone() }
+                state.threadTitle.select_all()
+                cmds.focus(ui.key("root").child("heading").child("thread-title"))
+            }
+        },
+        .EditThreadTitle { change } => {
+            if state.view.editing != .Rename || !state.view.request.is_empty() { return }
+            let _ = state.threadTitle.apply_change(change)
+            if state.view.draft != state.threadTitle.value {
+                state.view.draft = state.threadTitle.value.clone()
+                state.view.message = ""
+            }
+        },
+        .Swarm { action } => map_action(mut state, move action),
         .Live => {
             if !state.projectMenu && state.view.editing == .None {
                 switch_live(mut state.view)
@@ -81,6 +110,7 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
         },
         .FinishInbox { id, version } => finish_card(mut state, id, version),
         .AnswerQuestion { key, action } => answer_question(mut state, key, move action),
+        .Compose { event: ev, step, limit } => composer_event(mut state, move ev, step, limit),
         .ZoomIn => state.zoom = std.num.min(1500, state.zoom + 100),
         .ZoomOut => state.zoom = std.num.max(800, state.zoom - 100),
         .ZoomReset => state.zoom = 1000,
@@ -89,6 +119,7 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
         .SelectText { body, drag, target } => drag_text(mut state, body, drag, target),
         .CopySelection => state.selection.copy = true,
         .Project { name } => choose_project(mut state, name),
+        .Models { action } => model_event(mut state, move action, mut cmds),
         .DismissProjects => state.projectMenu = false,
         .SearchDestinations { query } => state.destination = DestinationSearch { query: move query },
         .HighlightDestination { name, offset } => {
@@ -111,6 +142,7 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
         },
         .Pick { index } => pick(mut state, index),
         .Text { value } => {
+            if state.view.editing == .Rename { return }
             state.selection = NativeSelection {}
             if state.view.request.is_empty() && !sending(state.view.reader) {
                 if state.view.editing == .None && !state.view.reader.id.is_empty() { start_reply(mut state.view, state.data) }
@@ -157,15 +189,23 @@ priv fn lines_of(mut v: ui.View<Event>, text: str, cols: u64, limit: u64, style:
     }
 }
 
-priv fn tile_style(mut v: ui.View<Event>, selected: bool) -> ui.StyleId {
+priv fn card_style(mut v: ui.View<Event>, is_main: bool, style: ui.Style, selected: bool = false) -> ui.StyleId {
+    if !is_main { return v.style(style) }
+    v.style(ui.Style {
+        bg: rgb(if selected { AGENT_HIGHLIGHT } else { AGENT_CARD }),
+        hover_bg: rgb(AGENT_HIGHLIGHT), ..style
+    })
+}
+
+priv fn tile_style(mut v: ui.View<Event>, selected: bool, is_main: bool = false) -> ui.StyleId {
     // Move the card as one unit. A separate exit fade for the old text would
     // draw over the new card during a handoff or a theme preview.
-    v.style(ui.Style {
+    card_style(mut v, is_main, ui.Style {
         bg: if selected { rgb(0x1c1d21) } else { rgb(0x161618) },
         hover_bg: rgb(0x212125), radius: 10.0, border_w: 1.0, animate: true,
         fade_enter: true, fade_exit: true, snap_children: true, enter_dy: 7.0,
         border: if selected { rgb(0x468ce7) } else { rgb(0x2c2c30) }, pad: ui.Insets.all(14.0)
-    })
+    }, selected)
 }
 
 priv fn list_page(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
@@ -176,7 +216,7 @@ priv fn list_page(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
     v.scroll("items", ui.Box { h: .Fill, gap: 9.0 }) { mut v =>
         for i in 0..rows.len() {
             let index = rows[i]
-            let style = tile_style(mut v, s.view.cursor == i)
+            let style = tile_style(mut v, s.view.cursor == i, s.view.page == .Inbox && main_agent(s.data.cards[index]))
             if s.view.page == .Inbox {
                 let c = s.data.cards[index]
                 let finish = can_finish(c)
@@ -185,7 +225,9 @@ priv fn list_page(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
                 v.row(c.id, ui.Box { align: .Center, gap: 12.0, style }) { mut v =>
                     v.col("open", ui.Box { gap: 7.0 }) { mut v =>
                         v.on_click(.Pick { index: i })
-                        v.text_box("heading", "${c.reason}     ·     ${c.group}     ·     ${c.host}     ·     ${age(c.age)}", .Fill, .Hug, heading)
+                        let role = if c.kind == "thread" { "   ·   ${role_label(c)}" } else { "" }
+                        let host = if c.host.is_empty() { "" } else { "   ·   ${c.host}" }
+                        v.text_box("heading", "${c.reason}$role   ·   ${c.group}$host   ·   ${age(c.age)}", .Fill, .Hug, heading)
                         v.text_box("title", c.title, .Fill, .Hug, body)
                         lines_of(mut v, c.detail, text_cols, 3, muted_text)
                     }
@@ -232,7 +274,13 @@ priv fn toolbar(mut v: ui.View<Event>, s: Desktop) {
         if width >= 720.0 {
             panel_button(mut v, "jump", if width < 900.0 { "Jump" } else { "Jump  ⌘K" }, .Navigate { action: .Jump })
         }
-        panel_button(mut v, "themes", if width < 900.0 { "◐" } else { "◐  Theme" }, .Theme { code: 'Y' })
+        if width >= 620.0 {
+            panel_button(mut v, "themes", if width < 900.0 { "◐" } else { "◐  Theme" }, .Theme { code: 'Y' })
+        }
+        if s.view.editing == .None {
+            panel_button(mut v, "settings", if width < 900.0 { "⚙" } else { "⚙  Settings" }, .Key { code: ',' })
+            v.describe(0u8, "Settings  ⌘,")
+        }
         let connection = connection_label(s.data, s.offline)
         if width >= 1110.0 && (s.offline || !loading_fleet(s.data)) {
             v.text("status", "●   $connection", status)
@@ -242,7 +290,7 @@ priv fn toolbar(mut v: ui.View<Event>, s: Desktop) {
             else { control(mut v, "connect", "Connect T3", 'c', true) }
         }
     }
-    v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+    v.row("actions", ui.Box { gap: 8.0, align: .Center, snap: page == .Board && s.view.mapOpen }) { mut v =>
         if page == .Board || page == .Inbox || page == .Workspace {
             project_button(mut v, s, width)
             if page == .Workspace {
@@ -257,8 +305,14 @@ priv fn toolbar(mut v: ui.View<Event>, s: Desktop) {
                 control(mut v, "search", search, '/', false)
                 if page == .Inbox { control(mut v, "filter", "${s.view.box}   ›", 'a', false) }
                 else {
-                    control(mut v, "scope", "${scope_name(s.view.scope)}  ›", 'g', s.view.scope != .All)
-                    panel_button(mut v, "live", if s.view.live { "Kanban" } else { "◉  Live" }, .Live, s.view.live)
+                    if !s.view.mapOpen {
+                        let scope = if tight && s.view.scope == .All { "All" } else { scope_name(s.view.scope) }
+                        control(mut v, "scope", "$scope  ›", 'g', s.view.scope != .All)
+                    }
+                    panel_button(mut v, "live", if s.view.live { "Kanban" } else if tight { "Live" } else { "◉  Live" }, .Live, s.view.live)
+                    let map = if s.view.mapOpen { "Kanban" } else if width < 800.0 { "Map" } else { "Swarm map" }
+                    panel_button(mut v, "map", map, .Swarm { action: .Toggle }, s.view.mapOpen)
+                    v.describe_label(if s.view.mapOpen { "Return to Kanban" } else { "Swarm map  ⌘G" })
                 }
             }
             v.spacer("gap", .Fill, .Hug)
@@ -267,10 +321,16 @@ priv fn toolbar(mut v: ui.View<Event>, s: Desktop) {
         } else if page == .Fleet { control(mut v, "history", "History    ${s.view.minutes} min   ›", 'h', false) }
         else {
             v.text("services", "T3 MCP servers", status)
-            if !s.data.demo && s.data.connection == "connected" {
+            if !s.data.demo {
                 v.spacer("gap", .Fill, .Hug)
-                if s.data.boardTools == REGISTERING { v.text("registering", REGISTERING, status) }
-                else { control(mut v, "register", "Set up board tools", 'r', false) }
+                if s.view.editing == .None {
+                    control(mut v, "board-mcp", "Board MCP", 'M', false)
+                    v.key(.Char { ch: 'm' }, ui.Mods { shift: true }, .Key { code: 'M' })
+                }
+                if s.data.connection == "connected" {
+                    if s.data.boardTools == REGISTERING { v.text("registering", REGISTERING, status) }
+                    else { control(mut v, "register", "Set up board tools", 'r', false) }
+                }
             }
         }
     }
@@ -298,7 +358,11 @@ priv fn inspector(mut v: ui.View<Event>, s: Desktop) {
                     control(mut v, "prerequisites", "Prerequisites   ${s.view.prerequisites.selected.len()}", 7, false)
                 }
                 v.row("input", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                    v.field("draft", "Type here", s.view.draft, ui.FieldSpec {}, { move text => Event.Text { value: move text } })
+                    if multiline_input(s.view.editing) {
+                        growing_input(mut v, s, "draft", "Type here…")
+                    } else {
+                        v.field("draft", "Type here", s.view.draft, ui.FieldSpec {}, { move text => Event.Text { value: move text } })
+                    }
                     control(mut v, "cancel", "Cancel", terminal.KEY_ESCAPE, false)
                     control(mut v, "save", if s.view.editing == .Title || s.view.editing == .Connect { "Next" } else { "Submit" }, terminal.KEY_ENTER, true)
                 }
@@ -319,11 +383,14 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
     v.key(.Char { ch: '-' }, ui.Mods { cmd: true }, .ZoomOut)
     v.key(.Char { ch: '0' }, ui.Mods { cmd: true }, .ZoomReset)
     if !panel_open(s.view) && s.view.editing == .None && !s.projectMenu && !s.view.theme.open {
-        v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Theme { code: 'Y' })
+        if s.view.reader.id.is_empty() {
+            v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Key { code: ',' })
+        }
         v.key(.Char { ch: 'y' }, ui.Mods { shift: true }, .Theme { code: 'Y' })
         v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Navigate { action: .Jump })
         if s.view.page == .Board && s.view.reader.id.is_empty() {
             v.key(.Char { ch: 'l' }, ui.Mods { cmd: true }, .Live)
+            v.key(.Char { ch: 'g' }, ui.Mods { cmd: true }, .Swarm { action: .Toggle })
         }
     }
     let width = v.width()
@@ -334,13 +401,17 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
         if s.view.theme.open {
             v.stack("appearance", ui.Box.fill()) { mut v =>
                 v.col("preview", ui.Box { h: .Fill, gap }) { mut v =>
-                    if !s.view.reader.id.is_empty() { thread_view(mut v, s, width) }
+                    if s.view.settings.open { native_settings(mut v, s) }
+                    else if !s.view.reader.id.is_empty() { thread_view(mut v, s, width) }
                     else { toolbar(mut v, s); content(mut v, s, width, height) }
                 }
                 native_themes(mut v, s)
             }
             return
         }
+        if s.view.mcp.open { native_board_mcp(mut v, s); return }
+        if s.view.settings.open { native_settings(mut v, s); return }
+        if s.view.models.open { native_models(mut v, s); return }
         if s.view.nav.open { native_navigator(mut v, s); return }
         if s.view.queue.open { native_queue(mut v, s); return }
         if s.view.review.open { native_review(mut v, s); return }
@@ -363,13 +434,14 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
 
 priv fn content(mut v: ui.View<Event>, s: Desktop, width: f32, height: f32) {
     let notice = type_style(mut v, 0xface91, 14.0)
-    let rows = visible(s.data, s.view)
+    let graph = s.view.page == .Board && s.view.mapOpen
+    let rows: Vec<u64> = if graph { [] } else { visible(s.data, s.view) }
     if !s.offline && loading_fleet(s.data) {
         let progress = strong(mut v, 0x77dfbc, 14.0)
         v.text("sync", "Syncing T3    ·    ${sync_count(s.data)}", progress)
     }
     let live = s.view.page == .Board && s.view.live
-    if !live && s.view.page == .Board && !s.data.hosts.is_empty() && s.view.editing == .None {
+    if !graph && !live && s.view.page == .Board && !s.data.hosts.is_empty() && s.view.editing == .None {
         overview_strip(mut v, s, width, height)
     }
     if s.view.page == .Fleet && !s.data.hosts.is_empty() { pool_summary(mut v, s.data, width) }
@@ -378,8 +450,9 @@ priv fn content(mut v: ui.View<Event>, s: Desktop, width: f32, height: f32) {
         let status = type_style(mut v, if s.data.boardTools == ENABLED { 0x77dfbc } else { 0xface91 }, 14.0)
         v.text_box("tools-status", "Board tools    ·    ${s.data.boardTools}", .Fill, .Hug, status)
     }
-    let groups: Vec<StageRow> = if s.view.page == .Board && !live { stages(s.data, s.view, rows) } else { [] }
-    if live { native_live(mut v, s, rows, width) }
+    let groups: Vec<StageRow> = if s.view.page == .Board && !live && !graph { stages(s.data, s.view, rows) } else { [] }
+    if graph { native_swarm(mut v, s, width) }
+    else if live { native_live(mut v, s, rows, width) }
     else if !groups.is_empty() { kanban(mut v, s, rows, groups, width) }
     else if rows.is_empty() {
         let help = if s.data.connection == "disconnected" && !s.data.demo { "Connect T3 using the MCP URL in Settings → Sharing & access." }
@@ -397,6 +470,7 @@ priv fn content(mut v: ui.View<Event>, s: Desktop, width: f32, height: f32) {
 }
 
 priv fn desktop_input(mut v: View, data: Snapshot, code: u32) needs { std.sys.Process } {
+    if v.theme.open { theme_key(mut v, code); return }
     if panel_open(v) { panel_key(mut v, data, code); return }
     if !v.reader.id.is_empty() {
         // Changing message order must leave a partially written reply alone.
@@ -409,18 +483,47 @@ priv fn desktop_input(mut v: View, data: Snapshot, code: u32) needs { std.sys.Pr
     input(mut v, data, rows, code)
 }
 
+// Blood draws fading cards over the new scene. Skip the exit fade on the
+// single frame that replaces the board with a full-window panel.
+priv fn leave_board(mut r: ui.app.Runner<u64, Event>) -> Option<ui.MotionPref> {
+    let .Some(index) = r.find_slot(1) else { return .None }
+    let .Some(slot) = r.take_slot(index) else { return .None }
+    defer r.restore_slot(index, move slot)
+    let preference = slot.session.scene.motion.pref
+    slot.session.scene.prefer(.Instant)
+    .Some(preference)
+}
+
 // A shared card's in-flight rectangle is in the old viewport's coordinates.
 // Reset active transitions when the scale or window size changes. Further
 // lane changes can animate normally without disturbing scroll or text focus.
 priv fn desktop_frame(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) -> bool needs { ui.WindowHost } {
+    reconcile_composer(mut s)
     let old_zoom = s.zoom
+    let panel = panel_open(s.view)
+    let previous: Option<ui.MotionPref> = if panel && !s.showingPanel { leave_board(mut r) } else { .None }
+    s.showingPanel = panel
     if !r.next(mut s, window, paint, apply_event) { return false }
     let .Some(index) = r.find_slot(1) else { return true }
     let .Some(slot) = r.take_slot(index) else { return true }
     defer r.restore_slot(index, move slot)
+    if previous is .Some(pref) { slot.session.scene.prefer(pref) }
     if s.zoom != old_zoom && !slot.sh.set_ui_scale(s.zoom) { s.zoom = old_zoom }
     let w = slot.session.scene.slab.v.vw
     let h = slot.session.scene.slab.v.vh
+    let input = composer_id(s.view)
+    let field = slot.session.scene.rect_of(input)
+    if s.compose.kind != .None && field is .Some(area) && area.w != s.compose.width {
+        s.compose.width = area.w
+        slot.session.invalidate()
+    }
+    if s.compose.focused && field is .Some(area) && slot.session.scene.focused() == input {
+        let cursor = composer_ime(slot.session.scene.slab.v.decl, input, area, s)
+        s.composerIme = slot.sh.set_ime_cursor(cursor)
+    } else if s.composerIme {
+        s.composerIme = false
+        if slot.session.scene.slab.v.fields.is_empty() { let _ = slot.sh.set_ime_cursor(ui.ImeCursor.inactive()) }
+    }
     if s.zoom != old_zoom || (s.viewport is .Some(old) && (old.w != w || old.h != h)) {
         slot.session.scene.reset_motion()
         slot.session.invalidate()
@@ -446,6 +549,12 @@ priv fn desktop(initial: Snapshot, link: Link, capture: str) -> u8 needs { ui.Wi
         let page = std.sys.Env.var("TUNEIFORM_DEMO_PAGE") ?? ""
         if page == "themes" { open_theme(mut s.view) }
         if page == "live" { s.view.live = true }
+        if page == "map" || page == "map-done" {
+            s.view.mapOpen = true
+            s.view.mapDone = page == "map-done"
+            let rows = visible(s.data, s.view)
+            relocate(mut s.view, s.data, rows, "t3:forge-01:run-1-3")
+        }
         if page == "inbox" { s.view.page = .Inbox }
         if page == "fleet" { s.view.page = .Fleet }
         if page == "new" {
@@ -485,6 +594,7 @@ priv fn desktop(initial: Snapshot, link: Link, capture: str) -> u8 needs { ui.Wi
         r.set_idle_wait_ms(if poll.pending || s.view.panelBusy || loading_fleet(s.data) || s.view.reader.query.is_some() { 40 } else { 200 })
         if !desktop_frame(mut r, mut s) { break }
         follow_nav_host(mut r, mut s)
+        follow_agent(mut r, mut s)
         if follow_history(mut r, s.view, mut s.history) && !capture.is_empty() { continue }
         if !titlebar && capture.is_empty() { titlebar = install_titlebar(r.window_handle(1)) }
         if s.mark.is_none() {
@@ -503,6 +613,7 @@ priv fn desktop(initial: Snapshot, link: Link, capture: str) -> u8 needs { ui.Wi
             return 2
         }
         sync_selection(mut r, mut s.selection)
+        if composer_clipboard(mut s, r.window_handle(1)) { r.invalidate_all() }
         if s.selection.copy {
             s.selection.copy = false
             if !s.selection.text.is_empty() && !ui.engine.host_clipboard_write(r.window_handle(1), s.selection.text) {
@@ -519,6 +630,13 @@ priv fn desktop(initial: Snapshot, link: Link, capture: str) -> u8 needs { ui.Wi
             r.invalidate_all()
         }
         s.actions.clear()
+        if !s.view.mcp.copy.is_empty() {
+            let value = std.mem.take(mut s.view.mcp.copy)
+            s.view.message = if !ui.engine.host_clipboard_write(r.window_handle(1), value) { "Clipboard unavailable" }
+                else if value == s.view.settings.url { "URL copied" }
+                else if value == s.view.mcp.command { "Command copied" } else { "JSON copied" }
+            r.invalidate_all()
+        }
         if s.view.theme.save {
             flush_theme(mut s.view, initial.demo)
             r.invalidate_all()

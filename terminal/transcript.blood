@@ -57,7 +57,8 @@ priv fn history_bar(mut g: terminal.Grid, mut hits: Vec<Hit>, v: View, start: u6
 
 priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: bool, mut hits: Vec<Hit>) {
     let w = g.cols
-    let footer = g.rows - 3
+    let draft = draft_layout(g, v)
+    let footer = g.rows - 2 - draft.height
     let x: u64 = 1
     shade(mut g, 0, 0, w, 1, panel())
     action(mut g, mut hits, mut x, 0, terminal.KEY_ESCAPE, "Esc Back", true)
@@ -68,12 +69,18 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
     let target = recipient(s, v.reader) ?? t.clone()
     let r = v.reader
     let name = if r.view == "activity" { "Activity" } else if r.view == "board" { "Task log" } else { "Thread" }
-    label(mut g, x + 1, 0, w - x - 19, "$name  /  ${t.group}", blue(), true)
+    let context = if target.id == t.id { t.group.clone() } else { "${target.group}  /  Task · ${t.title}" }
+    label(mut g, x + 1, 0, w - x - 19, "$name  /  $context", blue(), true)
     label(mut g, w - 16, 0, 16, "● ${connection_label(s, offline)}", mint())
-    label(mut g, 2, 1, w - 4, t.title, ink(), true)
+    let rename = target.kind == "thread" && target.canRename && v.editing == .None && v.request.is_empty()
+    label(mut g, 2, 1, w - if rename { 15 } else { 4 }, target.title, ink(), true)
+    if rename {
+        let right = w - 11
+        action(mut g, mut hits, mut right, 1, 'N', "N Rename")
+    }
     let family = if target.parentTitle.is_empty() { "" } else { "   ↳   ${target.parentTitle}" }
     let reason = if target.reason == target.lane { "" } else { target.reason.clone() }
-    label(mut g, 2, 2, w - 4, "${card_role(target)}    ${target.lane}   ${target.agent}   ${target.host}$family   ${target.branch}   $reason", tone(target.lane))
+    label(mut g, 2, 2, w - 4, "${role_label(target)}    ${target.lane}   ${target.agent}   ${target.host}$family   ${target.branch}   $reason", tone(target.lane))
     x = 1
     action(mut g, mut hits, mut x, 3, 'c', "c Catch up", r.summary)
     if target.children > 0 || subagent(target) { action(mut g, mut hits, mut x, 3, 'F', "F Family") }
@@ -151,14 +158,18 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
         shade(mut g, 0, top, w, room, canvas())
         image_blocks(mut g, img, top, room)
     }
-    shade(mut g, 0, footer, w, 3, panel())
+    shade(mut g, 0, footer, w, g.rows - footer, panel())
     if v.editing == .Answer && question_controls(mut g, s, mut v, mut hits, footer) {
         // The question card owns the footer while choosing an answer.
     } else if v.editing != .None {
         label(mut g, 1, footer, w - 2, prompt(s, v), mint(), true)
-        label(mut g, 1, footer + 1, w - 2, ui.tokens.fit("${v.draft}▏", w - 2, .Left), ink())
-        let help = if v.message.is_empty() { "Enter submit   Esc cancel" } else { v.message.clone() }
-        label(mut g, 1, footer + 2, w - 2, help, amber())
+        draw_draft(mut g, mut v, draft, footer + 1)
+        let help = if !v.message.is_empty() { v.message.clone() }
+            else if draft.lines.is_empty() { "Enter submit   Esc cancel" }
+            else if draft.lines.len() > draft.height && w < 56 { "Enter send   ↑↓ scroll   Esc cancel" }
+            else if draft.lines.len() > draft.height { "Enter send   Ctrl+N newline   ↑↓ scroll   Esc cancel" }
+            else { "Enter send   Ctrl+N newline   Esc back" }
+        label(mut g, 1, g.rows - 1, w - 2, help, amber())
     } else {
         let inbox = if t.inbox.is_empty() { "" } else { "   x handle   z snooze   R reopen" }
         let local = if t.kind == "local" { "   v change stage" } else { "" }

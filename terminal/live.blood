@@ -1,6 +1,7 @@
 namespace tuneiform
 
 priv fn switch_live(mut v: View) {
+    v.mapOpen = false
     v.live = !v.live
     v.list = false
     v.across = 0
@@ -55,7 +56,7 @@ priv fn live_stats(s: Snapshot, rows: Vec<u64>) -> LiveStats {
 
 priv fn live_actor(t: Card) -> str {
     if !t.agent.is_empty() { t.agent.clone() }
-    else if t.kind == "thread" { card_role(t) }
+    else if t.kind == "thread" { role_label(t) }
     else { "Unassigned" }
 }
 
@@ -72,10 +73,15 @@ priv fn live_activity(t: Card) -> str {
     if !t.waitReason.is_empty() { return t.waitReason.clone() }
     if !t.detail.is_empty() && t.detail != t.title { return excerpt(t.detail) }
     if !t.reason.is_empty() && t.reason != t.lane { return t.reason.clone() }
-    if !t.parentTitle.is_empty() && subagent(t) { return "↳ ${t.parentTitle}" }
+    if !t.parentTitle.is_empty() && subagent(t) { return parent_caption(t) }
     if !t.branch.is_empty() { return t.branch.clone() }
     if !t.status.is_empty() { return t.status.clone() }
-    card_role(t)
+    ""
+}
+
+priv fn roster_surface(mut g: terminal.Grid, t: Card, y: u64, width: u64, selected: bool) {
+    shade(mut g, 1, y, width, 1, card_surface(t, selected, panel()))
+    if selected { label(mut g, 1, y, 1, "▌", mint()) }
 }
 
 // Both side lists address the exact same row numbers as the center stream.
@@ -89,9 +95,12 @@ priv fn live_roster(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, 
     for i in 0..agents {
         let t = s.cards[rows[i]]
         let y = top + 1 + i
-        if i == v.cursor { shade(mut g, 1, y, width, 1, focus()) }
-        label(mut g, 2, y, 3, avatar_glyph(t.id), live_ink(t.id))
-        label(mut g, 6, y, width - 11, live_actor(t), ink())
+        roster_surface(mut g, t, y, width, i == v.cursor)
+        let mark = if main_agent(t) { avatar_glyph(t.id) }
+            else if subagent(t) && !t.agent.is_empty() { "↳" } else { "" }
+        let offset = if mark.is_empty() { 0 } else { std.text.str_width(mark) + 1 }
+        if offset > 0 { label(mut g, 2, y, offset, mark, if main_agent(t) { live_ink(t.id) } else { blue() }) }
+        label(mut g, 2 + offset, y, width - 7 - offset, live_actor(t), ink())
         label(mut g, width - 4, y, 5, age(t.age), muted())
         hits.push(Hit { x: 1, y, w: width, index: i })
     }
@@ -111,7 +120,7 @@ priv fn live_roster(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, 
         if y >= bottom { break }
         let i = start + n
         let t = s.cards[rows[i]]
-        if i == v.cursor { shade(mut g, 1, y, width, 1, focus()) }
+        roster_surface(mut g, t, y, width, i == v.cursor)
         label(mut g, 2, y, 1, if t.urgent { "▲" } else { "›" }, if t.urgent { amber() } else { muted() })
         label(mut g, 4, y, width - 4, t.title, ink())
         hits.push(Hit { x: 1, y, w: width, index: i })
@@ -156,42 +165,29 @@ priv fn live_usage(mut g: terminal.Grid, s: Snapshot, minutes: u64, width: u64, 
 priv fn live_card(mut g: terminal.Grid, t: Card, family: FamilyCounts, selected: bool,
         index: u64, x: u64, y: u64, width: u64, mut hits: Vec<Hit>) {
     let accent = tone(t.lane)
-    let art = avatar_rows(t.id)
-    let color = live_ink(t.id)
-    shade(mut g, x, y, width, 3, if selected { focus() } else { panel() })
+    shade(mut g, x, y, width, 3, card_surface(t, selected, panel()))
     for j in 0..3 {
         label(mut g, x, y + j, 1, if selected { "▌" } else { "│" }, if selected { mint() } else { border() })
-        label(mut g, x + 2, y + j, 8, art[j], if j == 1 { live_ink(t.id, true) } else { color }, selected)
     }
-    let left = x + 11
-    let room = width - 12
+    let mark: u64 = if main_agent(t) { 9 } else { 0 }
+    if mark > 0 {
+        let art = avatar_rows(t.id)
+        for j in 0..3 { label(mut g, x + 2, y + j, 8, art[j], live_ink(t.id, j == 1), selected) }
+    }
+    let left = x + 2 + mark
+    let room = width - 3 - mark
     let state = if needs_decision(t) { "Needs you" } else { t.lane.clone() }
     let right = if room < 38 { state.clone() } else { "$state  ${age(t.age)}" }
     let tag = std.text.str_width(right)
-    label(mut g, left, y, room - tag - 1, t.title, ink(), true)
+    label(mut g, left, y, room - tag - 1, board_title(t), ink(), true)
     label(mut g, left + room - tag, y, tag, right, accent, selected)
-    let agent = live_actor(t)
-    let host = if t.host.is_empty() && t.machine.is_empty() { "" } else { "  ·  ${live_host(t)}" }
-    let meta = "${t.group}  ·  $agent$host"
     let prompt = needs_decision(t) || !t.waitReason.is_empty()
     let detail = live_activity(t)
     let description = if prompt { "› $detail" } else { detail.clone() }
-    let info_width = room
-    let activity_width = room
-    if family.total > 0 {
-        let title = family_label(family, room < 64)
-        let w = std.num.min(std.text.str_width(title), room)
-        let narrow = room < w + 17 && prompt
-        let fy = if narrow { y + 1 } else { y + 2 }
-        if narrow { info_width = std.u64.saturating_sub(room, w + 2) }
-        else { activity_width = std.u64.saturating_sub(room, w + 2) }
-        let fx = left + room - w
-        label(mut g, fx, fy, w, title, if family.decisions > 0 { amber() } else { blue() }, true)
-        hits.push(Hit { x: fx, y: fy, w, index, code: 'F' })
-    }
-    label(mut g, left, y + 1, info_width, meta, color)
-    label(mut g, left, y + 2, activity_width, description, if prompt { amber() } else { muted() })
-    if !t.waitReason.is_empty() { hits.push(Hit { x: left, y: y + 2, w: activity_width, index, code: 'W' }) }
+    let w = tile_info(mut g, t, left, y + 1, room, family, false)
+    if w > 0 { hits.push(Hit { x: left + room - w, y: y + 1, w, index, code: 'F' }) }
+    label(mut g, left, y + 2, room, description, if prompt { amber() } else { muted() })
+    if !t.waitReason.is_empty() { hits.push(Hit { x: left, y: y + 2, w: room, index, code: 'W' }) }
     hits.push(Hit { x, y, w: width, h: 3, index })
 }
 

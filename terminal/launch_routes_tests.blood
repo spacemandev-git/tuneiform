@@ -1,0 +1,81 @@
+namespace tuneiform
+
+test "Scratch threads share one destination even when T3 supplies a managed project ID" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let managed = std.json.Value.parse(r#"{"title":"No project","workspaceRoot":"X:\\store\\scratch"}"#) ?? .Null
+        let real = std.json.Value.parse(r#"{"title":"No project","workspaceRoot":"/work/repository"}"#) ?? .Null
+        assert managed_scratch(managed) && !managed_scratch(real)
+        let host = demo_snapshot(10_000_000).hosts[0].clone()
+        let session = Session {}
+        let data = Snapshot { projects: [
+            Project { name: "scratch:studio", title: "No project · Studio", group: "No project", scratch: true },
+            Project { name: "t3:studio:p", title: "Other · Studio", group: "Other" }
+        ] }
+        for pid in ["null", "\"\"", "\"managed\"", "\"p\""] {
+            let raw = std.json.Value.parse("{\"threadId\":\"a\",\"projectId\":$pid,\"status\":\"running\"}") ?? .Null
+            let t = from_thread(mut session, data, host, raw, 1, "managed")
+            if pid == "\"p\"" { assert t.project == "t3:studio:p" && t.group == "Other" }
+            else { assert t.project == "scratch:studio" && t.group == "No project" }
+        }
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "a Scratch launch persists the exact environment, provider and model and omits project checkout fields" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-scratch") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let e = Engine { demo: false, port: 1, home: tmp.path().clone(), generation: 5 }
+        assert load_ledger(e.home).is_some()
+        e.data = Snapshot { connection: "connected", slots: 1, projects: [
+            Project { name: "scratch:remote", machine: "remote", target: true, scratch: true, title: "No project · Remote" }
+        ] }
+        e.t3 = Session { primary: "local", scratch: true, tools: ["t3_thread_launch", "orchestrator_capabilities"] }
+        e.data.hosts.push(Node { id: "remote", name: "Remote", status: "live", model: "", error: "",
+            cpu: 5, cores: 4, memory: 8, ram: 16, free: 34, history: [], slots: 1, at: 5000, canSelectModel: true })
+        let request = std.json.Value.parse(r#"{"type":"create","title":"Study","brief":"Compare","project":"scratch:remote","target":"scratch:remote","modelSelection":{"instanceId":"lab","model":"M"}}"#) ?? .Null
+        let offer = ModelOffer { machine: "local", generation: 5, catalog: ModelCatalog {
+            models: [LaunchModel { instanceId: "lab", provider: "Local", model: "M", label: "Model" }]
+        } }
+        e.modelOffers.push(move offer)
+        assert change(mut e, request).status == 409
+        e.modelOffers[0].machine = "remote"
+        e.modelOffers[0].generation = 4
+        assert change(mut e, request).status == 409 && e.ledger.tasks.is_empty()
+        e.modelOffers[0].generation = 5
+        assert change(mut e, request).status == 200
+        let .Some(stored) = load_ledger(e.home) else { assert false; return }
+        e.ledger = move stored
+        e.modelOffers.clear()
+        e.data.hosts[0].canSelectModel = false
+        assert candidate(e, 5001).is_none() && !snapshot(e, 5001).cards[0].dispatch
+        e.data.hosts[0].canSelectModel = true
+        assert candidate(e, 5001) == .Some(0)
+        let .Ok(job) = reserve_launch(mut e, 0) else { assert false; return }
+        let args = std.json.Value.parse(job.args) ?? .Null
+        let pick = field(args, "modelSelection")
+        assert str_field(pick, "instanceId") == "lab" && str_field(pick, "model") == "M"
+        assert bool_field(args, "scratch") && str_field(args, "environmentId") == "remote"
+        assert (try args.get("projectId")).is_err() && (try args.get("workspaceStrategy")).is_err()
+        assert job.tool == "t3_thread_launch" && !e.ledger.tasks[0].orchestrator
+        assert str_field(args, "clientRequestId") == e.ledger.tasks[0].id && e.data.slots == 0
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "a pending explicit model for the project orchestrator is not bypassed by an urgent task" {
+    let board = Ledger {}
+    let first = work_item("a", "Project", 10, "t3:west:p", "First")
+    first.target = first.project.clone()
+    first.orchestrated = true
+    first.modelSelection = .Some(ModelSelection { instanceId: "lab", model: "M" })
+    let next = first.clone()
+    next.id = "b"
+    next.urgent = true
+    next.modelSelection = .None
+    board.tasks = [first, next]
+    assert project_thread(board, board.tasks[0]).is_none()
+    assert project_thread(board, board.tasks[1]) is .Some(root) && root.id == "a" && root.threadId.is_empty()
+    board.tasks[0].status = "dropped"
+    assert project_thread(board, board.tasks[1]).is_none()
+}

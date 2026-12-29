@@ -1,0 +1,55 @@
+namespace tuneiform
+
+priv fn swarm_role(c: Card, node: SwarmNode) -> str {
+    if !subagent(c) { return role_label(c) }
+    if node.depth < 2 { return "Subagent" }
+    if node.depth == 2 { "Helper" } else { "Helper · ${node.depth}" }
+}
+
+priv fn switch_map(mut v: View) {
+    v.mapOpen = !v.mapOpen
+    v.live = false
+    v.list = false
+    v.across = 0
+    v.cursor = 0
+    v.detail = false
+}
+
+priv fn fold_branch(mut v: View, id: str) {
+    if !v.query.is_empty() { return }
+    if !v.mapFolded.remove(id) { let _ = v.mapFolded.insert(id.clone()) }
+}
+
+// Follow the visible hierarchy, never a lane or an unrelated sibling.
+priv fn swarm_key(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) -> bool {
+    if code == 'a' {
+        let id = if v.cursor < rows.len() { s.cards[rows[v.cursor]].id.clone() } else { "" }
+        v.mapDone = !v.mapDone
+        let updated = visible(s, v)
+        relocate(mut v, s, updated, id)
+        return true
+    }
+    if code == 'g' || (code >= '1' && code <= '6') { return true }
+    if code == terminal.KEY_ESCAPE {
+        if !v.query.is_empty() { v.query = "" }
+        else if !v.project.is_empty() { v.project = "" }
+        else { switch_map(mut v) }
+        v.cursor = 0
+        return true
+    }
+    let right = code == terminal.KEY_RIGHT || code == 'l'
+    if !right && code != terminal.KEY_LEFT && code != 'C' { return false }
+    let nodes = swarm_tree(s, v)
+    if v.cursor >= nodes.len() { return true }
+    let row = nodes[v.cursor]
+    let id = s.cards[row.index].id
+    let expanded = row.end > v.cursor + 1
+    if code == 'C' {
+        if row.children > 0 { fold_branch(mut v, id) }
+    } else if right {
+        if expanded { v.cursor += 1 }
+        else if row.children > 0 { fold_branch(mut v, id) }
+    } else if expanded && v.query.is_empty() { fold_branch(mut v, id) }
+    else if row.parent is .Some(parent) { v.cursor = parent }
+    true
+}

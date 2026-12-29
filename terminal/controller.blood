@@ -12,6 +12,7 @@ priv fn load_board(base: str) -> Option<Snapshot> needs { http.Client } {
 priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.sys.Process } {
     if v.theme.open { theme_key(mut v, code); return }
     if panel_open(v) { panel_key(mut v, s, code); return }
+    if code == ',' && v.editing == .None { open_settings(mut v, s); return }
     if code == 'Y' && v.editing == .None { open_theme(mut v); return }
     if sending(v.reader) { return }
     if v.request.is_empty() { v.message = "" }
@@ -49,6 +50,8 @@ priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.s
         return
     }
     if v.page == .Board && code == 'L' { switch_live(mut v); return }
+    if v.page == .Board && code == 'G' { switch_map(mut v); return }
+    if v.page == .Board && v.mapOpen && swarm_key(mut v, s, rows, code) { return }
     if v.page == .Inbox && v.request.is_empty() {
         if code == 'A' { prepare_batch(mut v, s, rows); return }
         if code == 'T' { cycle_triage(mut v); return }
@@ -61,11 +64,13 @@ priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.s
     // Navigation stays available, but never queue a second write.
     if navigate(mut v, s, rows, code) || !v.request.is_empty() { return }
     if code == 'c' && !s.demo { v.editing = .Connect }
+    else if code == 'M' && v.page == .Services { open_board_mcp(mut v, s) }
     else if code == 'r' && v.page == .Services && s.connection == "connected" && !s.demo {
         v.editing = .BoardTools
     }
     else if code == 'u' && !s.demo && s.connection != "disconnected" { v.editing = .Disconnect }
     else if code == 'n' {
+        clear_model(mut v)
         v.orchestrate = true
         v.prerequisites = DependencyPicker {}
         v.previousProject = v.project.clone()
@@ -123,11 +128,12 @@ priv fn navigate(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) -> bool {
     else if code == 'f' { turn(mut v, .Fleet) }
     else if code == 's' { turn(mut v, .Services) }
     else if code == 'm' {
+        if v.mapOpen && v.page == .Board { switch_map(mut v) }
         if v.live && v.page == .Board { switch_live(mut v) }
         v.list = !v.list
     }
     else if code == 'g' && v.page == .Board {
-        v.scope = match v.scope { .All => .Agents, .Agents => .Tasks, .Tasks => .All }
+        v.scope = match v.scope { .All => .Agents, .Agents => .Tasks, .Tasks => .Top, .Top => .All }
         v.cursor = 0
     }
     else if v.page == .Board && !v.live && (code == 'a' || (code >= '1' && code <= '6')) {

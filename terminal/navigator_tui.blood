@@ -35,7 +35,9 @@ priv fn draw_navigator(mut g: terminal.Grid, _s: Snapshot, mut v: View, mut hits
         let y = 4 + (i - start) * size
         let current = i == nav.cursor
         let accent = if !item.prompt.is_empty() { amber() } else if item.lane.is_empty() { mint() } else { tone(item.lane) }
-        if current { shade(mut g, 1, y, w - 2, size, focus()) }
+        if item.mainAgent { shade(mut g, 1, y, w - 2, size, agent_surface(current)) }
+        else if current { shade(mut g, 1, y, w - 2, size, focus()) }
+        if current { label(mut g, 1, y, 1, "▌", mint()) }
         label(mut g, 2, y, 1, "●", accent)
         label(mut g, 4, y, w - 20, item.title, ink(), current)
         label(mut g, w - 15, y, 14, item.category, accent)

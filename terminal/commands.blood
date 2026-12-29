@@ -9,10 +9,13 @@ priv struct Guide { type: str = "guide", text: str }
 @derive(std.Json)
 priv struct Create {
     type: str = "create", project: str, title: str, brief: str, urgent: bool = false,
-    @std.Json(omit_empty) target: Option<str> = .None, orchestrate: bool = false, dependsOn: Vec<str> = []
+    @std.Json(omit_empty) target: Option<str> = .None, orchestrate: bool = false, dependsOn: Vec<str> = [],
+    @std.Json(omit_empty) modelSelection: Option<ModelSelection> = .None
 }
 @derive(std.Json)
 priv struct Dispatch { type: str = "dispatch", id: str, version: str }
+@derive(std.Json)
+priv struct Rename { type: str = "rename", id: str, version: str, previousTitle: str, title: str }
 @derive(std.Json)
 priv struct Reply { type: str = "reply", id: str, version: str, text: str, decision: bool, notify: bool = false }
 @derive(std.Json)
@@ -71,17 +74,21 @@ priv fn editor_title(s: Snapshot, v: View) -> str {
         .Guide => "Agent instructions · Ctrl+U clears",
         .Decision => "Record decision for $scope",
         .Destination => if will_queue(s, v) {
-            let route = if v.orchestrate { "Project orchestrator" } else { "Direct thread" }
+            let route = if v.orchestrate && !scratch_destination(s, v) { "Project orchestrator" } else { "Direct thread" }
             "New task    /    $scope    /    $route"
         } else { "New task    /    $scope    /    Board only" },
-        .Title => if will_queue(s, v) && v.orchestrate { "New task · $scope · Project orchestrator · title" } else { "New task in $scope · title" },
+        .Title => if will_queue(s, v) && v.orchestrate && !scratch_destination(s, v) { "New task · $scope · Project orchestrator · title" } else { "New task in $scope · title" },
         .Brief => if will_queue(s, v) {
-            let how = if v.orchestrate { "Orchestrator" } else { "Direct thread" }
-            if s.swarm { "$how · queue paid T3 work in $scope · enter brief" } else { "$how · queue in $scope · paused · enter brief" }
+            let how = if v.orchestrate && !scratch_destination(s, v) { "Orchestrator" }
+                else if scratch_destination(s, v) { "New Scratch thread" } else { "Direct thread" }
+            let cue = if s.swarm { "Queue paid T3 work" } else { "Queue paused" }
+            if v.modelSelection.is_some() { how.push(" · ${model_label(v)}") }
+            "$cue · enter brief · $scope · $how"
         } else { "Brief for ${v.title}" },
         .Dispatch => "Start a paid T3 thread for this task? Type launch to confirm",
         .Update => "Stage: open / doing / waiting / review / done / dropped",
         .Reply => "Write a reply",
+        .Rename => "Rename thread · Ctrl+U clears",
         .Message => if s.demo { "Demo message · stays in memory" } else { "Message T3 · may start paid work" },
         .Attach => "Image or video · paste a local file path, then Enter to add",
         .Answer => "Answer and record decision",
@@ -113,7 +120,9 @@ priv fn prompt(s: Snapshot, v: View) -> str {
 }
 
 priv fn finish_edit(mut v: View) {
+    clear_model(mut v)
     v.draft = ""
+    v.draftScroll = 0
     v.attachment = ""
     v.title = ""
     v.editing = .None
@@ -123,10 +132,27 @@ priv fn finish_edit(mut v: View) {
     reset_choices(mut v)
 }
 
+priv fn multiline_input(editing: Editing) -> bool {
+    editing == .Message || editing == .Reply || editing == .Brief || editing == .Guide || editing == .Decision
+}
+
+priv fn paste_input(mut v: View, text: str) {
+    let multi = multiline_input(v.editing)
+    let cr = false
+    for ch in text.chars() {
+        if multi && ch == '\n' && cr { cr = false; continue }
+        cr = ch == '\r'
+        if multi && cr { append_input(mut v, '\n') }
+        else if multi && ch == '\t' { append_input(mut v, ' '); append_input(mut v, ' ') }
+        else { append_input(mut v, ch) }
+    }
+}
+
 priv fn append_input(mut v: View, code: u32) {
-    if !std.text.is_term_hazard(code) && (code < 0xE000 || code > 0xF8FF)
+    if ((!std.text.is_term_hazard(code) && (code < 0xE000 || code > 0xF8FF)) || (code == '\n' && multiline_input(v.editing)))
         && code <= 0x10FFFF && v.draft.len() < 7997 {
         std.text.push_scalar(mut v.draft, code)
+        v.draftScroll = 0
     }
 }
 
@@ -174,6 +200,22 @@ priv fn submit(mut v: View, s: Snapshot) {
         v.message = ""
         return
     }
+    if v.editing == .Rename {
+        if !v.request.is_empty() || v.panelBusy { return }
+        if !valid_thread_title(v.draft) { v.message = "Enter a title on one line."; return }
+        let .Some(t) = recipient(s, v.reader) else { v.message = "Thread unavailable."; return }
+        if t.kind != "thread" || !t.canRename || t.id != v.selected || t.threadId != v.revision || t.title != v.title {
+            v.message = "Thread changed. Cancel and reopen Rename."
+            return
+        }
+        if value == t.title { finish_edit(mut v); return }
+        let data = std.json.encode(Rename { id: t.id.clone(), version: t.version.clone(), previousTitle: t.title.clone(), title: value })
+        if data.len() > 64000 { v.message = "Title too long. Shorten it or use T3."; return }
+        v.request = move data
+        send_panel(mut v, "rename", t.id, v.request.clone())
+        v.message = "Renaming thread…"
+        return
+    }
     if value.is_empty() && v.attachment.is_empty() { return }
     if v.editing == .Message {
         let .Some(target) = recipient(s, v.reader) else { v.message = "Thread unavailable."; return }
@@ -210,8 +252,13 @@ priv fn submit(mut v: View, s: Snapshot) {
         let target: Option<str> = .None
         for p in s.projects { if p.name == v.project && p.target && v.revision == p.name { target = .Some(p.name.clone()) } }
         if !v.revision.is_empty() && target.is_none() { v.message = "Project access changed. Reopen New task."; return }
+        if v.modelSelection.is_some() && (target.is_none() || !model_available(s, v) || using_existing_agent(s, v)) {
+            v.message = "Model or destination changed. Reopen New task."
+            return
+        }
         data = std.json.encode(Create { project: scope ?? "Workspace", title: v.title.clone(), brief: value.clone(), target,
-            orchestrate: v.orchestrate && will_queue(s, v), dependsOn: v.prerequisites.selected.clone() })
+            orchestrate: v.orchestrate && will_queue(s, v) && !scratch_destination(s, v),
+            modelSelection: v.modelSelection.clone(), dependsOn: v.prerequisites.selected.clone() })
     } else {
         for c in s.cards {
             if c.id != v.selected || c.version != v.revision { continue }
@@ -253,6 +300,7 @@ priv fn submitted(mut v: View, message: str) {
 }
 
 priv fn edit(mut v: View, s: Snapshot, code: u32) {
+    if multiline_input(v.editing) && scroll_input(mut v.draftScroll, code) { return }
     if v.editing == .Answer { question_key(mut v, s, code); return }
     if v.editing == .BoardTools {
         if code == terminal.KEY_ESCAPE { finish_edit(mut v); return }
@@ -279,7 +327,11 @@ priv fn edit(mut v: View, s: Snapshot, code: u32) {
         return
     }
     if v.editing == .Destination {
-        if code == ' ' || code == 'm' { v.orchestrate = !v.orchestrate }
+        if code == 'M' { open_models(mut v, s) }
+        else if (code == ' ' || code == 'm') && !scratch_destination(s, v) {
+            v.orchestrate = !v.orchestrate
+            if using_existing_agent(s, v) { clear_model(mut v) }
+        }
         else if code == terminal.KEY_ENTER {
             if !valid_destination(s, v.project) { v.message = "Project unavailable. Choose another destination."; return }
             v.revision = if will_queue(s, v) { v.project.clone() } else { "" }
@@ -293,6 +345,7 @@ priv fn edit(mut v: View, s: Snapshot, code: u32) {
         if !v.draft.is_empty() {
             let end = v.draft.floor_char_boundary(v.draft.len() - 1)
             v.draft = v.draft[0..end].clone()
+            v.draftScroll = 0
         }
     } else { append_input(mut v, code) }
 }

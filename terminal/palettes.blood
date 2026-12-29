@@ -1,10 +1,19 @@
 namespace tuneiform
 
+// Both renderers use the Graphite fills as tokens until the theme pass.
+priv const AGENT_CARD: u32 = 0x332a47
+priv const AGENT_HIGHLIGHT: u32 = 0x403457
+
+priv fn agent_surface(selected: bool) -> terminal.Color {
+    terminal.hex_color(if selected { AGENT_HIGHLIGHT } else { AGENT_CARD })
+}
+
 // Shared sRGB values for the two renderers. Accents are foreground inks,
 // while primary is a solid control background designed for white lettering.
 @derive(Copy, Eq)
 priv struct AppPalette {
     base: u32, tile: u32, raised: u32, edge: u32, text: u32, subtle: u32,
+    agent: u32, agentFocus: u32,
     accent: u32, positive: u32, caution: u32, secondary: u32, primary: u32
 }
 
@@ -16,34 +25,42 @@ priv fn app_palette(name: str) -> AppPalette {
     match name {
         "Ink" => AppPalette {
             base: 0x000000, tile: 0x101012, raised: 0x242428, edge: 0x525258, text: 0xffffff, subtle: 0xbcbcc5,
+            agent: 0x182837, agentFocus: 0x25394d,
             accent: 0x7cc6ff, positive: 0x68e0bf, caution: 0xffc773, secondary: 0xc5b0ff, primary: 0x1c5ac8
         },
         "Dusk" => AppPalette {
             base: 0x1c1926, tile: 0x292536, raised: 0x383049, edge: 0x615672, text: 0xf4efff, subtle: 0xc6bad7,
+            agent: 0x432d4e, agentFocus: 0x52365f,
             accent: 0xc6b0ff, positive: 0x7edfcf, caution: 0xffca85, secondary: 0xffa9d0, primary: 0x7351bf
         },
         "Forest" => AppPalette {
             base: 0x101d1b, tile: 0x1a2b28, raised: 0x273d38, edge: 0x4a675f, text: 0xebf7ef, subtle: 0xb4cec2,
+            agent: 0x183b3a, agentFocus: 0x1e4747,
             accent: 0x83d9ee, positive: 0x8fe0aa, caution: 0xf7d38b, secondary: 0xd7b9ff, primary: 0x126b62
         },
         "Ember" => AppPalette {
             base: 0x211a18, tile: 0x2f2522, raised: 0x42322b, edge: 0x6d554b, text: 0xfcf1e7, subtle: 0xd3beb0,
+            agent: 0x4b2e22, agentFocus: 0x58382a,
             accent: 0xffac85, positive: 0x9ddcae, caution: 0xffdb84, secondary: 0xb2c9ff, primary: 0x9e4327
         },
         "Paper" => AppPalette {
             base: 0xf2f3f6, tile: 0xffffff, raised: 0xe1e6ee, edge: 0xa7b1c1, text: 0x191f2c, subtle: 0x495567,
+            agent: 0xe2ebff, agentFocus: 0xd1dfff,
             accent: 0x174ea6, positive: 0x00634e, caution: 0x854300, secondary: 0x6341a3, primary: 0x205cbe
         },
         "Sand" => AppPalette {
             base: 0xf2ebdf, tile: 0xfffcf5, raised: 0xe6dccb, edge: 0xbaaa96, text: 0x30251c, subtle: 0x5c5043,
+            agent: 0xf6e6cc, agentFocus: 0xefdbbc,
             accent: 0x884021, positive: 0x275d43, caution: 0x783707, secondary: 0x4b468e, primary: 0x95411e
         },
         "Mist" => AppPalette {
             base: 0xe8f1f2, tile: 0xf8fdfd, raised: 0xd4e5e8, edge: 0x95b1b5, text: 0x152831, subtle: 0x395761,
+            agent: 0xd7eef0, agentFocus: 0xc6e3e8,
             accent: 0x00576e, positive: 0x075b43, caution: 0x81401a, secondary: 0x584194, primary: 0x09637c
         },
         _ => AppPalette {
             base: 0x151419, tile: 0x201f25, raised: 0x302f38, edge: 0x504f59, text: 0xeeeef1, subtle: 0xaaaab4,
+            agent: AGENT_CARD, agentFocus: AGENT_HIGHLIGHT,
             accent: 0x61b2ff, positive: 0x64d7b9, caution: 0xfabf69, secondary: 0xbca3f9, primary: 0x215fcb
         }
     }
@@ -58,6 +75,8 @@ priv fn palette_cell(c: terminal.Color, p: AppPalette) -> terminal.Color {
     if c == canvas() { terminal.hex_color(p.base) }
     else if c == panel() { terminal.hex_color(p.tile) }
     else if c == focus() { terminal.hex_color(p.raised) }
+    else if c == agent_surface(false) { terminal.hex_color(p.agent) }
+    else if c == agent_surface(true) { terminal.hex_color(p.agentFocus) }
     else if c == border() { terminal.hex_color(p.edge) }
     else if c == ink() { terminal.hex_color(p.text) }
     else if c == muted() { terminal.hex_color(p.subtle) }

@@ -13,6 +13,16 @@ test "native navigator family opens from the count and filters from keyboard foc
         assert s.view.nav.open && s.view.nav.cursor == 1 && s.view.reader.query.is_none()
         let host = r.window_handle(1)
         assert r.next(mut s, window, paint, apply_event)
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        let results = ui.key("root").child("navigator").child("results")
+        let p = app_palette(theme_name(s.view.theme))
+        for item in s.view.nav.entries {
+            let key = results.child("${item.category}-${item.id}")
+            let .Some(node) = slot.session.scene.slab.v.decl.find(key) else { assert false; return }
+            let style = slot.session.scene.slab.v.decl.style_of(node.to_u64())
+            assert (style.bg == rgb(p.agent)) == (item.id == "t3:studio:run")
+        }
+        r.restore_slot(0, move slot)
         assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 63233, 0) == 1
         assert r.next(mut s, window, paint, apply_event)
         assert s.view.nav.cursor == 2

@@ -26,7 +26,7 @@ priv fn queue_send(mut v: View, cmd: QueueCommand) {
     let body = std.json.encode(cmd)
     if body.len() > 64000 { v.queue.notice = "Edit too large. Shorten the text or use T3."; return }
     v.queue.pending = cmd.action.clone()
-    send_panel(mut v, "queue", move body)
+    send_panel(mut v, "queue", cmd.id, move body)
 }
 
 priv fn refresh_queue(mut v: View) {

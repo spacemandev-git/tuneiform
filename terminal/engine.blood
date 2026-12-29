@@ -1,6 +1,6 @@
 namespace tuneiform
 
-priv const VERSION: str = "0.12"
+priv const VERSION: str = "0.13"
 
 priv fn bytes_of(text: str) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(text.len())
@@ -20,7 +20,7 @@ priv fn json_reply(code: u16, text: str) -> http.Response {
 
 priv struct Engine {
     demoQueue: Vec<QueuedItem> = [], queueBusy: bool = false, reviewBusy: bool = false,
-    panelJobs: Vec<PanelJob> = [],
+    panelJobs: Vec<PanelJob> = [], modelOffers: Vec<ModelOffer> = [],
     demo: bool, port: u16, data: Snapshot = Snapshot {}, next: u64 = 0, home: str = "",
     ledger: Ledger = Ledger {}, t3: Session = Session {}, settled: bool = false,
     interval: u64 = 5000, sent: Vec<str> = [], board_url: str = "", operator: str = "",
@@ -67,7 +67,9 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
         let .Ok(cmd) = try std.json.Value.parse_bytes(req.body_bytes()) else { return error_reply("Invalid JSON", 400) }
         if str_field(cmd, "type") == "settle" { return settle(store, cmd) }
         let kind = str_field(cmd, "type")
-        if kind == "queue" || kind == "review" {
+        if kind == "settings" { return store.with { mut e => settings_response(e) } }
+        if kind == "boardConfig" { return store.with { mut e => board_config(e) } }
+        if kind == "queue" || kind == "review" || kind == "rename" || kind == "models" {
             if kind == "queue" && store.with({ mut e => e.demo }) && (try cmd.get("ticket")).is_err() {
                 return queue_command(store, cmd)
             }
@@ -146,6 +148,8 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
         let reader = fork { conversations(store) }
         let queueWorker = fork { panel_worker(store, "queue") }
         let reviewWorker = fork { panel_worker(store, "review") }
+        let modelWorker = fork { panel_worker(store, "models") }
+        let renameWorker = fork { panel_worker(store, "rename") }
         let result: Option<()> = provide { Backend(store) } {
             try http.serve_on(listener, http.ServeOptions { config: http.Config { max_body: MAX_VIDEO + 64000 }, tick_ms: .Some(100) }, { _now =>
                 // Signal zero only checks existence. Explicit --server runs have no owner.
@@ -153,6 +157,8 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
                 http.TickAction.Continue
             })
         }
+        std.tasks.Task.cancel(move modelWorker)
+        std.tasks.Task.cancel(move renameWorker)
         std.tasks.Task.cancel(move reviewWorker)
         std.tasks.Task.cancel(move queueWorker)
         std.tasks.Task.cancel(move reader)
@@ -178,12 +184,19 @@ needs { http.Client, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock,
     std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let args = std.os.args()
     if args.contains("--version") { out("Tuneiform $VERSION"); return 0 }
-    if args.contains("--help") { out("tuneiform [--server] [--demo] | --mcp | --check | --version"); return 0 }
+    if args.contains("--help") { out("tuneiform [--server] [--demo] | --mcp | --mcp-config | --check | --version"); return 0 }
     let check = args.contains("--check")
     let demo = args.contains("--demo") || check
     let default_port = if demo { "7402" } else { "7400" }
     let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? default_port) ?? 0
     if port == 0 || port > 65535 { std.sys.Stdio.eprintln("Invalid PORT"); return 1 }
+    if args.contains("--mcp-config") {
+        if demo || args.len() != 1 { std.sys.Stdio.eprintln("Use --mcp-config on its own."); return 1 }
+        let path = std.sys.Process.self_path() ?? ""
+        if !valid_thread_title(path) { std.sys.Stdio.eprintln("Cannot resolve Tuneiform's path."); return 1 }
+        out(mcp_json(BoardMcp { command: path, port: "$port" }))
+        return 0
+    }
     let base = "http://127.0.0.1:$port"
     if args.contains("--mcp") { return agent(base) }
     if args.contains("--server") {

@@ -1,0 +1,66 @@
+namespace tuneiform
+
+// Run versions deliberately survive a rename for completed threads. Match
+// the original title as well so a stale editor can't undo another rename.
+priv fn rename_target(e: Engine, request: Rename) -> Option<Card> {
+    if !e.demo && (e.data.connection != "connected" || !e.t3.tools.contains("t3_thread_update")) { return .None }
+    let .Some(t) = card_by_id(e.data, request.id) else { return .None }
+    if t.kind != "thread" || !t.canRename || t.threadId.is_empty() || t.machine.is_empty() ||
+        request.version.is_empty() || t.version != request.version || t.title != request.previousTitle { return .None }
+    .Some(move t)
+}
+
+priv fn apply_rename(mut e: Engine, id: str, title: str) {
+    for t in mut e.data.cards {
+        if t.id == id { t.title = title.clone() }
+        if t.parent == id && subagent(t) { t.parentTitle = title.clone() }
+    }
+}
+
+priv fn prepare_rename(mut e: Engine, cmd: std.json.Value, now: u64) -> PanelWork {
+    let .Ok(request) = try std.json.decode<Rename>(cmd.encode()) else {
+        return .Reply { response: error_reply("Invalid rename request.", 400) }
+    }
+    if !valid_thread_title(request.title) { return .Reply { response: error_reply("Enter a single-line title.", 400) } }
+    request.title = request.title.trim()
+    if rename_target(e, request).is_none() {
+        return .Reply { response: error_reply("Thread changed or cannot be renamed. Reopen it to check.") }
+    }
+    if e.demo || request.previousTitle == request.title {
+        if e.demo { apply_rename(mut e, request.id, request.title) }
+        return .Reply { response: json_reply(200, "{\"ok\":true}") }
+    }
+    for job in e.panelJobs {
+        if job.kind == "rename" && job.generation == e.generation && job.expires > now && job.result.is_none() {
+            return .Reply { response: error_reply("A rename is already in progress.") }
+        }
+    }
+    .Rename { request, generation: e.generation }
+}
+
+priv fn execute_rename(store: std.sync.Mutex<Engine>, request: Rename, generation: u64) -> http.Response needs { http.Client } {
+    let ready: Option<(Session, Card)> = store.with { mut e =>
+        if e.generation != generation { return .None }
+        let .Some(card) = rename_target(e, request) else { return .None }
+        // One RPC, reserved on the same command lane as settlement.
+        let session = e.t3.clone()
+        e.t3.serial += 1
+        .Some((move session, move card))
+    }
+    let .Some((session, card)) = ready else { return error_reply("Thread changed. Reopen it to check.") }
+    let args = scoped(session, card.machine, "\"action\":\"rename\",\"threadId\":${quote(card.threadId)},\"title\":${quote(request.title)}")
+    let result = call_tool(mut session, "t3_thread_update", args)
+    store.with { mut e =>
+        if generation != e.generation { return error_reply("T3 connection changed. Check the source.") }
+        // Discard any scan that started before T3 accepted this change.
+        e.next = 0
+        if str_field(result, "action") != "rename" || str_field(result, "threadId") != card.threadId ||
+            str_field(result, "title") != request.title || field(result, "sequence").as_u64().is_none() {
+            return error_reply("Rename unconfirmed. Check the thread in T3 before retrying.")
+        }
+        if card_by_id(e.data, card.id) is .Some(current) && current.title == card.title {
+            apply_rename(mut e, card.id, request.title)
+        }
+        json_reply(200, "{\"ok\":true}")
+    }
+}

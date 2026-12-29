@@ -1,0 +1,42 @@
+namespace tuneiform
+
+test "draft rows retain spaces, blank lines and the final caret after a newline" {
+    assert draft_lines("", 0) == [DraftLine { start: 0, end: 0 }]
+    let text = "  a\tb \n\ncd\r\n"
+    let rows = draft_lines(text, 3)
+    assert rows == [
+        DraftLine { start: 0, end: 3 }, DraftLine { start: 3, end: 6 },
+        DraftLine { start: 7, end: 7 }, DraftLine { start: 8, end: 10 },
+        DraftLine { start: 12, end: 12 }
+    ]
+    assert draft_row(rows, 3) == 1 && draft_column(text, rows[1], 3) == 0
+    assert draft_row(rows, 6) == 1 && draft_column(text, rows[1], 6) == 3
+    assert draft_offset(text, rows[1], 1) == 4
+    assert draft_row(rows, 7) == 2 && draft_offset(text, rows[2], 10) == 7
+    assert draft_row(rows, 10) == 3 && draft_row(rows, 11) == 3
+    assert draft_row(rows, text.len()) == 4 && draft_offset(text, rows[4], 0) == text.len()
+    assert draft_lines("abc\n", 3).len() == 2 && draft_lines("abc", 3).len() == 1
+    assert draft_lines("keep  words", 9) == [DraftLine { start: 0, end: 6 }, DraftLine { start: 6, end: 11 }]
+}
+
+test "draft hit testing never splits a wide, combined or joined grapheme" {
+    let text = "a界e\u{301}👩‍💻x"
+    let rows = draft_lines(text, 3)
+    assert rows.len() == 3
+    assert text[rows[0].start..rows[0].end] == "a界"
+    assert text[rows[1].start..rows[1].end] == "e\u{301}👩‍💻"
+    assert draft_offset(text, rows[0], 1) == 1 && draft_offset(text, rows[0], 2) == 4
+    assert draft_column(text, rows[0], 2) == 1 && draft_column(text, rows[0], 4) == 3
+    assert draft_column(text, rows[1], 5) == 0 && draft_offset(text, rows[1], 1) == 7
+    assert draft_offset(text, rows[1], 100) == rows[1].end
+    for row in rows {
+        let pos = row.start
+        while pos <= row.end {
+            assert draft_offset(text, row, draft_column(text, row, pos)) == pos
+            if pos == row.end { break }
+            pos = text.next_grapheme(pos)
+        }
+    }
+    let narrow = draft_lines("界x", 0)
+    assert narrow.len() == 2 && narrow[0].end == 3 && draft_row(narrow, 3) == 1
+}

@@ -38,7 +38,7 @@ priv fn flush_theme(mut v: View, demo: bool) needs { std.sys.Env, std.sys.Fs } {
 }
 
 priv fn open_theme(mut v: View) {
-    if v.theme.open || panel_open(v) || v.editing != .None { return }
+    if v.theme.open || (panel_open(v) && !v.settings.open) || v.mcp.open || v.editing != .None { return }
     let names = palette_names()
     v.theme.cursor = for i in 0..names.len() { if names[i] == v.theme.applied { break i } } else { 0 }
     v.theme.open = true

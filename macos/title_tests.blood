@@ -1,0 +1,105 @@
+namespace tuneiform
+
+test "native thread Rename selects the linked title, respects Cancel and saves without answering" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: sample_board(), compact: true }
+        s.data.cards[0].kind = "local"
+        s.data.cards[0].linked = "B"
+        s.data.cards[1].canRename = true
+        s.data.cards[1].threadId = "source"
+        s.data.cards[1].questions = [Question { id: "q", title: "Deploy?", multiple: false, options: ["Yes", "No"] }]
+        open_card(mut s.view, s.data.cards[0])
+        let root = ui.key("root")
+        let heading = root.child("heading")
+        assert r.next(mut s, window, paint, apply_event)
+        let host = r.window_handle(1)
+        for cancel in [true, false] {
+            click_control(mut r, mut s, heading.child("rename"))
+            assert s.view.editing == .Rename && s.view.selected == "B" && s.view.draft == "Work B"
+            assert r.next(mut s, window, paint, apply_event)
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            let field = heading.child("thread-title")
+            assert slot.session.scene.focused() == field
+            assert slot.session.scene.rect_of(root.child("question")).is_none()
+            r.restore_slot(0, move slot)
+            assert ui.WindowHost.post_event(host, ui.engine.EV_TEXT.to_u64(), 0, 0, 'Δ') == 1
+            assert r.next(mut s, window, paint, apply_event)
+            assert s.view.draft == "Δ" && s.view.request.is_empty()
+            if cancel { click_control(mut r, mut s, heading.child("cancel")) }
+            else {
+                assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 13, 0) == 1
+                assert r.next(mut s, window, paint, apply_event)
+            }
+            assert s.actions.len() == 1
+            desktop_input(mut s.view, s.data, s.actions[0])
+            s.actions.clear()
+            r.invalidate_all()
+            assert r.next(mut s, window, paint, apply_event)
+            assert s.view.reader.id == "C" && s.view.answers.is_empty() && !sending(s.view.reader)
+            if cancel { assert s.view.request.is_empty() && s.view.editing == .None }
+        }
+        let .Ok(data) = try std.json.Value.parse(s.view.request) else { assert false; return }
+        assert str_field(data, "type") == "rename" && str_field(data, "id") == "B"
+        assert str_field(data, "title") == "Δ" && str_field(data, "previousTitle") == "Work B"
+        assert s.data.cards[0].title == "Work C" && s.view.panelBusy
+    }
+}
+
+test "native Rename keeps Save in reach at maximum zoom and rejects an outdated title" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: sample_board(), compact: true }
+        s.data.cards[0].canRename = true
+        s.data.cards[0].title = "Benchmark index writes under sustained load"
+        open_card(mut s.view, s.data.cards[0])
+        assert r.next(mut s, window, paint, apply_event)
+        for step in 1..6 { zoom_key(mut r, mut s, '=', true, 1000 + step * 100) }
+        assert r.next(mut s, window, paint, apply_event)
+        assert r.next(mut s, window, paint, apply_event)
+        let heading = ui.key("root").child("heading")
+        click_control(mut r, mut s, heading.child("rename"))
+        assert s.view.editing == .Rename
+        assert r.next(mut s, window, paint, apply_event)
+        let host = r.window_handle(1)
+        assert ui.WindowHost.post_event(host, ui.engine.EV_TEXT.to_u64(), 0, 0, 'X') == 1
+        assert r.next(mut s, window, paint, apply_event)
+        s.data.cards[0].title = "Updated in T3"
+        click_control(mut r, mut s, heading.child("save"))
+        assert s.actions.len() == 1 && s.actions[0] == terminal.KEY_ENTER
+        desktop_input(mut s.view, s.data, s.actions[0])
+        s.actions.clear()
+        assert s.view.draft == "X" && !s.view.message.is_empty() && s.view.request.is_empty()
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 27, 0) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert s.actions.len() == 1 && s.actions[0] == terminal.KEY_ESCAPE
+        desktop_input(mut s.view, s.data, s.actions[0])
+        assert s.view.draft.is_empty() && s.view.editing == .None && s.view.reader.id == "C"
+    }
+}
+
+test "native Rename is unavailable for read-only threads and cannot replace a reply draft" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: sample_board(), compact: true }
+        s.data.cards[0].reply = true
+        open_card(mut s.view, s.data.cards[0])
+        assert r.next(mut s, window, paint, apply_event)
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        assert slot.session.scene.rect_of(ui.key("root").child("heading").child("rename")).is_none()
+        r.restore_slot(0, move slot)
+        let cmds = ui.Cmds.new<Event>()
+        s.data.cards[0].canRename = true
+        apply_event(mut s, .RenameThread { id: "B" }, mut cmds)
+        assert s.view.editing == .None
+        apply_event(mut s, .Text { value: "Unsent" }, mut cmds)
+        apply_event(mut s, .RenameThread { id: "C" }, mut cmds)
+        assert s.view.editing == .Message && s.view.draft == "Unsent" && s.view.request.is_empty()
+    }
+}

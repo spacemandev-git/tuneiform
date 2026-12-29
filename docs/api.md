@@ -17,16 +17,21 @@ Start with `overview`. Use each host ID as a machine and each card ID as a work 
 
 For project browsing, filter `projects` by `active`. This flag includes queued, running, waiting and review threads on that environment, including subagents. For creating work, filter by `target` instead. A project can accept its first task before it has an active thread.
 
+An entry with `scratch: true` represents **No project** on its machine. Its `name` is a destination key and its `projectId` is empty. Use the same `target` filter. Check `hosts[].canSelectModel` for model discovery on a writable machine.
+
 | Card field | Meaning |
 | --- | --- |
 | `machine` | Host ID, or an empty string for unassigned work |
 | `project` | Project key matching `projects[].name`. Use `group` as a display label. |
+| `modelSelection` | Optional provider `instanceId` and `model` saved with a local launch request |
 | `kind` | `thread`, `local` or `external` |
+| `orchestrator` · `orchestrated` | The project orchestrator thread and its original launch task carry `orchestrator`. A task routed through that thread carries `orchestrated`. Kanban and Live show portraits on main agents, including project orchestrators. |
 | `parent` | Parent card ID for a child thread, including its environment |
 | `parentTitle` · `forked` | Label for the parent and whether this relationship is a fork. A thread with a parent that is not a fork is a subagent. |
 | `children` · `activeChildren` | Total visible subagents and those still working or waiting |
 | `covered` | The board shows the linked direct task as the work card. Keep the T3 row for thread actions and relationships. |
 | `linked` | T3 thread card ID for a dispatched local task |
+| `canRename` | Whether the thread supports a title change through T3 or the in-memory demo |
 | `dependsOn` · `attempt` | IDs of required local tasks and the reservation number of the latest dispatch. The task ID stays stable. |
 | `waitReason` · `waitTarget` | Current explanation and optional target. Resolve a card ID, `host:<machine>` or `workspace`. This field alone does not imply an inbox item. |
 | `canQueue` · `activeRunId` | Availability of T3 message queue operations and the current run, when known |
@@ -88,12 +93,15 @@ if (item) {
 ```
 
 - `connect` takes the T3 MCP `url` and optional `registerBoard` boolean. Only set this to true after the operator confirms access for agents in all projects on the same machine. To request setup on an existing connection use `{"type":"registerBoard"}`. Check `overview.boardTools` for the result. Setup runs asynchronously.
+- `{"type":"boardConfig"}` returns the local board's `name`, `transport` and `server` with its executable path, arguments and port. Request it on demand for manual setup. It works before sign-in, is disabled in demo mode and leaves T3 settings unchanged.
+- `{"type":"settings"}` returns `t3Url` for the local settings panel. The URL is empty before setup and in demo mode. Keep it out of public views and logs.
+- `{"type":"retention","days":30}` sets `overview.doneDays` to 7, 30, 90 or 0 (off). The default is 30. A filtered Done card has an empty `inbox` and stays on the board. This setting is reversible and applies to all clients.
 - `claim` takes the current local Backlog card's `id`, `version` and an `agent` display name. A successful claim moves it to Running. Concurrent or stale claims return 409.
 - `create` optionally accepts `dependsOn`. Use `{"type":"dependencies","id":"…","version":"…","dependsOn":["…"]}` to replace the list on an unstarted local task. Pass an empty list to clear it. The server rejects cycles, duplicates, unknown tasks and more than 64 direct edges. An unresolved prerequisite blocks dispatch, claim and work updates.
 - `acknowledge` takes `items`, an array of 1–100 unique `{id, version}` pairs from open **Done** notifications. A stale or ineligible selection rejects the entire batch. Success marks the selected runs Handled locally without sending a T3 settlement.
 - `guide` replaces the shared instructions. `decision` appends a workspace or project decision.
-- `create` accepts `project`, `title`, `brief`, `urgent` and optional `target`. Supplying the `name` of an `overview.projects` entry with `target: true` queues paid T3 work. Add `"orchestrate": true` to reuse the project's orchestrator, the default choice in both interfaces. Omitting the flag preserves direct dispatch for existing API clients. Omit `target` for a board-only task. A T3 thread card with `orchestrator: true` is a project orchestrator. Local tasks routed through it have `orchestrated: true`.
-- `{ "type": "swarm", "enabled": false }` persists a pause. Set `enabled` to true to resume. The overview exposes `swarm`, `queued`, total `slots` and `hosts[].slots`. The scheduler uses only writable T3 projects. A manual `dispatch` overrides automatic scheduling and can incur charges.
+- `create` accepts `project`, `title`, `brief`, `urgent` and optional `target`. For paid T3 work, set both `project` and `target` to the `name` of a destination with `target: true`. Add `"orchestrate": true` to create or reuse a project orchestrator. Omit the flag for a direct thread. Scratch requires direct dispatch. Omit `target` for a board-only task.
+- `{ "type": "swarm", "enabled": false }` persists a pause. Set `enabled` to true to resume. The overview exposes `swarm`, `queued`, total `slots` and `hosts[].slots`. The scheduler uses only writable T3 destinations. A manual `dispatch` overrides automatic scheduling and can incur charges.
 - `update` changes a local task and records the update. `reply` writes to the selected source. A local reply can explicitly notify its linked T3 thread.
 - `answer` responds to a pending T3 question set. Include the card ID, version and an `answers` object keyed by question ID. Show each option’s `labels[i]` and `descriptions[i]`, then send its underlying `options[i]` value. Use an array for multiple selections. Free text is a string when `custom` is allowed. Honor `required`, `minimum` and the editable `initial` text. Set `decision` to true to save the chosen answers on the board.
 - `report` requests recent assistant text. Reading a child result can mark it delivered in T3. Fetch a report only on user action.
@@ -103,12 +111,19 @@ if (item) {
 
 Refresh before handling a 409 conflict. For a timeout or server error, inspect the source before retrying a launch, answer or message. The operation may have completed. Use the terminal or Mac window for OAuth and never copy connection credentials into a frontend.
 
-### Thread queues and linked reviews
+### Provider and model selection
+
+When the operator opens the picker, send `{"type":"models","id":"<destination name>","search":""}`. For a pending ticket, poll with `{"type":"models","id":"<same destination name>","ticket":"<ticket>"}`. The result includes `models` with `provider`, `instanceId`, `label` and `model` per choice. Group providers by `instanceId` because different accounts can share a display name. If `omitted` is positive, repeat the original request with a search term for more matches. Pass `"refresh":true` only for an explicit refresh.
+
+To specify a model, include `"modelSelection":{"instanceId":"…","model":"…"}` in `create`. Use an exact pair offered on the selected machine. A stale or invalid selection can require reloading the picker. Omit the field for the T3 default or when reusing an orchestrator. Only a new direct thread or the first project orchestrator can accept an explicit choice.
+
+### Thread titles, queues and linked reviews
 
 Resolve a local task’s `linked` card before requesting thread operations. Keep queue messages and review details out of board polling. Load them only when someone opens the relevant panel.
 
-Both commands can return an immediate response or a pending `ticket`. Submit an action once. If given a ticket, poll the command endpoint with only `{"type":"queue","id":"<same thread card ID>","ticket":"<ticket>"}` or its `review` equivalent. Tickets are scoped to connection, command and thread. They expire after 90 seconds and a bounded cache can evict older results sooner. After a conflict or timeout, inspect current state before retrying.
+Each command can return an immediate response or a pending `ticket`. Submit an action once. If given a ticket, poll the command endpoint with only `{"type":"queue","id":"<same thread card ID>","ticket":"<ticket>"}`, using the original command type (`queue`, `rename` or `review`). Tickets are scoped to connection, command and thread. They expire after 90 seconds and a bounded cache can evict older results sooner. After a conflict or timeout, inspect current state before retrying.
 
+- `{"type":"rename","id":"…","version":"…","previousTitle":"Build","title":"Build for release"}` changes a thread with `canRename`. Echo the exact original thread title, including on a project orchestrator. The new title must fit on one line and contain visible text. T3 receives `t3_thread_update` on the thread’s own environment. Refresh the overview after `{"ok":true}` to get the new title and updated child labels. The linked task title stays unchanged.
 - `{"type":"queue","id":"…","action":"list"}` returns a `revision` and queued items. Use `read` with a `queuedRunId` before editing. Send `edit` with `queuedRunId`, `revision`, `editRevision` and the new `text`. Reordering uses `reorder` with the current revision, item ID and `beforeRunId` or null to move last. `cancel` and `promote_to_steer` require `confirm: true`. The latter also requires the active `targetRunId`. Refresh the list after a write.
 - `{"type":"review","id":"…","version":"…","url":"<linked PR URL>"}` requests the selected PR’s failures and unresolved comments. Inspect `error` and `partial` and offer the linked `source` when access is unavailable. Stage selected feedback in the owner’s reply composer and require an explicit send.
 

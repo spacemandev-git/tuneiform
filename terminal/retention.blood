@@ -1,0 +1,14 @@
+namespace tuneiform
+
+priv fn valid_done_days(days: u64) -> bool {
+    days == 0 || days == 7 || days == 30 || days == 90
+}
+
+// Apply the cutoff after resolving marks, on the snapshot alone. A live
+// snooze takes precedence and widening the window restores handled receipts.
+priv fn expired_completion(t: Card, now: u64, days: u64) -> bool {
+    days > 0 && t.kind == "thread" && t.lane == "Done" && t.status == "completed" &&
+        t.reason == "Done" && (t.inbox == "Open" || t.inbox == "Handled") &&
+        !t.snoozed && !needs_decision(t) && t.touched > 0 && t.touched < now &&
+        now - t.touched > days * 86_400_000
+}

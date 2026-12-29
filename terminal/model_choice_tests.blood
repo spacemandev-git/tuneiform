@@ -1,0 +1,113 @@
+namespace tuneiform
+
+priv fn launch_options_fixture() -> Snapshot {
+    let s = demo_snapshot(2_000_000_000)
+    s.demo = false
+    s.connection = "connected"
+    s.hosts[0].canSelectModel = true
+    s.projects = [
+        Project { name: "t3:studio:p", title: "Project", machine: "studio", target: true },
+        Project { name: "scratch:studio", title: "No project · Studio", target: true, scratch: true, machine: "studio" }
+    ]
+    s
+}
+
+test "select a connected provider for a Scratch thread and preserve the exact pair through the brief" {
+    let s = launch_options_fixture()
+    let choices = destination_options(s, "")
+    assert choices[0].name.is_empty() && choices[1].scratch && !choices[2].scratch
+    assert destination_options(s, "scratch studio")[0].scratch
+    let v = View { editing: .Destination, project: "scratch:studio", query: "old filter" }
+    edit(mut v, s, 'M')
+    assert v.models.open && v.panelBusy && v.models.options.len() == 1
+    model_search(mut v, "lab-2")
+    model_key(mut v, s, terminal.KEY_ENTER)
+    assert v.models.open && v.query == "old filter"
+    let raw = std.json.Value.parse(r#"{"providers":[{"providerInstanceId":"disabled","canRunChildTask":false,"models":[{"id":"no"}]},{"providerInstanceId":"lab-1","canRunChildTask":true,"displayName":"Lab","models":[{"id":"x"}]},{"providerInstanceId":"lab-2","displayName":"Lab","canRunChildTask":true,"models":[{"id":"x","label":"Example"},{"id":"x"}]}]}"#) ?? .Null
+    let .Some(catalog) = parse_models(raw) else { assert false; return }
+    assert catalog.models.len() == 2 && catalog.models[0].label == "x"
+    catalog.omitted = 12
+    catalog.omittedByProvider.insert("lab-1", 12)
+    v.panelBusy = false
+    models_response(mut v, s, std.json.Value.parse(std.json.encode(catalog)) ?? .Null)
+    assert v.models.cursor == 1 && v.models.options.len() == 3
+    assert v.models.options[1].model.is_empty() && v.models.options[2].model == "x"
+    model_key(mut v, s, terminal.KEY_ENTER)
+    assert v.models.providerId == "lab-2" && v.models.options.len() == 1 && v.models.cursor == 0
+    assert v.models.omitted == 0
+    assert v.modelSelection.is_none() && v.models.query.is_empty()
+    model_key(mut v, s, terminal.KEY_ESCAPE)
+    assert v.models.open && v.models.providerId.is_empty() && v.models.cursor == 2
+    assert v.models.omitted == 12
+    model_key(mut v, s, terminal.KEY_ENTER)
+    model_key(mut v, s, terminal.KEY_ENTER)
+    assert !v.models.open && model_label(v).contains("lab-2")
+    edit(mut v, s, terminal.KEY_ENTER)
+    v.draft = "A new thread"
+    submit(mut v, s)
+    assert v.editing == .Brief && prompt(s, v).contains("Scratch")
+    v.draft = "My prompt"
+    submit(mut v, s)
+    let cmd = std.json.Value.parse(v.request) ?? .Null
+    let pick = field(cmd, "modelSelection")
+    assert str_field(cmd, "target") == "scratch:studio" && !bool_field(cmd, "orchestrate")
+    assert str_field(pick, "instanceId") == "lab-2" && str_field(pick, "model") == "x"
+    submitted(mut v, "Saved")
+    assert v.modelSelection.is_none() && v.modelLabel.is_empty()
+}
+
+test "provider search keeps remote results in the chosen account and only refreshes on demand" {
+    let s = launch_options_fixture()
+    let v = View { editing: .Destination, project: "scratch:studio" }
+    open_models(mut v, s)
+    assert !v.panelBody.contains("refresh")
+    v.panelBusy = false
+    let raw = std.json.Value.parse(r#"{"models":[{"instanceId":"lab","provider":"Team","model":"x","label":"Example"},{"instanceId":"lab","provider":"Team","model":"y","label":"Other"}],"omitted":12}"#) ?? .Null
+    models_response(mut v, s, raw)
+    assert v.models.options.len() == 2
+    model_pick(mut v, s, 1)
+    assert v.models.options.len() == 2 && v.models.providerId == "lab"
+    model_search(mut v, "extra")
+    assert v.models.options.is_empty() && !model_accepts_enter(v)
+    request_models(mut v, "extra")
+    v.panelBusy = false
+    models_response(mut v, s, std.json.Value.parse(r#"{"models":[{"instanceId":"lab-2","provider":"Team","model":"extra","label":"Extra"},{"instanceId":"lab","provider":"Team","model":"extra","label":"Extra"}]}"#) ?? .Null)
+    assert v.models.options.len() == 1 && v.models.options[0].instanceId == "lab"
+    assert model_accepts_enter(v)
+    model_key(mut v, s, terminal.KEY_ENTER)
+    assert v.modelSelection is .Some(pick) && pick.model == "extra" && pick.instanceId == "lab"
+    open_models(mut v, s)
+    v.panelBusy = false
+    model_retry(mut v)
+    assert bool_field(std.json.Value.parse(v.panelBody) ?? .Null, "refresh")
+}
+
+test "stale search responses cannot change the selected account and changing destination restores defaults" {
+    let s = launch_options_fixture()
+    let v = View { editing: .Destination, project: "t3:studio:p" }
+    open_models(mut v, s)
+    v.panelBusy = false
+    models_response(mut v, s, std.json.Value.parse(r#"{"models":[],"omitted":6}"#) ?? .Null)
+    model_search(mut v, "other")
+    assert v.models.due > 0
+    request_models(mut v, "other")
+    model_search(mut v, "wanted")
+    let raw = std.json.Value.parse(r#"{"models":[{"instanceId":"instance","provider":"Studio","model":"id","label":"Remote"}]}"#) ?? .Null
+    v.panelBusy = false
+    models_response(mut v, s, raw)
+    assert v.models.options.len() == 1 && v.models.due > 0
+    request_models(mut v, "wanted")
+    assert v.panelBody.contains("wanted") && v.panelBody.contains("t3:studio:p")
+    v.panelBusy = false
+    models_response(mut v, s, raw)
+    assert v.models.cursor == 1
+    model_pick(mut v, s, 1)
+    assert v.modelSelection.is_some()
+    assert choose_destination(mut v, s, "scratch:studio") && v.modelSelection.is_none()
+    edit(mut v, s, terminal.KEY_ENTER)
+    v.draft = "Title"
+    submit(mut v, s)
+    v.draft = "Task"
+    submit(mut v, s)
+    assert !v.request.contains("modelSelection") && v.request.contains("scratch:studio")
+}

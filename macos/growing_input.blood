@@ -1,0 +1,265 @@
+namespace tuneiform
+
+// The View owns the text sent to T3. Only keep selection, undo and scroll
+// state for the current editing session, including a prefilled review draft.
+priv struct ComposerState {
+    edit: DraftEdit = DraftEdit {}, owner: str = "", kind: Editing = .None, last: str = "",
+    width: f32 = 0.0, focused: bool = false, dragging: bool = false, bar: bool = false, editing: bool = false,
+    top: u64 = 0, manual: bool = false, wheel: f32 = 0.0, column: Option<u64> = .None,
+    preedit: str = "", marked: u64 = 0
+}
+
+priv fn composer_id(v: View) -> ui.Id {
+    let root = ui.key("root")
+    if !v.reader.id.is_empty() && (v.editing == .None || v.editing == .Message || v.editing == .Reply) {
+        return root.child("composer").child("message")
+    }
+    let parent = if v.reader.id.is_empty() { root.child("body").child("content") } else { root }
+    parent.child("editor").child("input").child("draft")
+}
+
+priv fn reconcile_composer(mut s: Desktop) {
+    let reader = s.view.reader.id
+    let kind: Editing = if !reader.is_empty() && (s.view.editing == .None || s.view.editing == .Reply) { .Message }
+        else { s.view.editing }
+    if !multiline_input(kind) {
+        if s.compose.kind != .None { s.compose = ComposerState {} }
+        return
+    }
+    let same = kind == s.compose.kind && s.compose.owner == reader
+    let editing = s.view.editing != .None
+    if same && s.compose.last == s.view.draft && (!s.compose.editing || editing) {
+        s.compose.editing = editing
+        return
+    }
+    let end = s.view.draft.len()
+    s.compose = ComposerState { owner: reader.clone(), kind, last: s.view.draft.clone(), editing,
+        focused: same && s.compose.focused, width: if same { s.compose.width } else { 0.0 },
+        edit: DraftEdit { anchor: end, caret: end } }
+}
+
+priv struct ComposerPage { rows: Vec<DraftLine>, top: u64, count: u64, maxTop: u64, caret: u64 }
+
+priv fn composer_page(c: ComposerState, text: str, caret: u64, width: f32, step: f32, limit: u64) -> ComposerPage {
+    let cols = (std.num.max(1.0, (width - 32.0) / step)).to_u64()
+    let rows = draft_lines(text, cols)
+    let at = draft_row(rows, caret)
+    let count = std.num.min(rows.len(), limit)
+    let maxTop = rows.len() - count
+    let top = std.num.min(c.top, maxTop)
+    if !c.manual { top = std.num.clamp(top, std.u64.saturating_sub(at + 1, count), at) }
+    ComposerPage { rows: move rows, top, count, maxTop, caret: at }
+}
+
+priv fn composer_thumb(page: ComposerPage) -> f32 {
+    let length = page.count.to_f32() * 20.0
+    std.num.max(14.0, length * page.count.to_f32() / page.rows.len().to_f32())
+}
+
+priv fn composer_point(mut c: ComposerState, text: str, page: ComposerPage, ev: ui.InputEvent, step: f32) {
+    let y = ev.y - 7.0
+    let height = page.count.to_f32() * 20.0
+    if c.bar {
+        let thumb = composer_thumb(page)
+        let fraction = std.num.clamp((y - thumb * 0.5) / (height - thumb), 0.0, 1.0)
+        c.top = std.f32.round(fraction * page.maxTop.to_f32()).to_u64()
+        c.manual = true
+        return
+    }
+    let row = if y < 0.0 { std.u64.saturating_sub(page.top, 1) }
+        else { std.num.min(page.rows.len() - 1, page.top + (std.num.min(y, height) / 20.0).to_u64()) }
+    let x = std.f32.round(std.num.max(0.0, ev.x - 10.0) / step).to_u64()
+    let pos = draft_offset(text, page.rows[row], x)
+    c.edit.caret = pos
+    if ev.kind is .Down { clicks, .. } {
+        if !ev.mods.shift { c.edit.anchor = pos }
+        if clicks == 2 {
+            c.edit.anchor = draft_step(text, pos, false, .Word)
+            c.edit.caret = draft_step(text, c.edit.anchor, true, .Word)
+        } else if clicks >= 3 {
+            c.edit.anchor = draft_step(text, pos, false, .Line)
+            c.edit.caret = draft_step(text, pos, true, .Line)
+        }
+    }
+    c.edit.group = .Separate
+    c.manual = false
+    c.column = .None
+}
+
+priv fn composer_vertical(mut c: ComposerState, text: str, page: ComposerPage, key: ui.KeyIn, mods: ui.Mods) {
+    let up = key == .Up || key == .PageUp
+    let n = if key == .Up || key == .Down { 1u64 } else { page.count }
+    let row = if up { std.u64.saturating_sub(page.caret, n) } else { std.num.min(page.rows.len() - 1, page.caret + n) }
+    let x = c.column ?? draft_column(text, page.rows[page.caret], c.edit.caret)
+    c.column = .Some(x)
+    c.edit.caret = if mods.cmd || row == page.caret { if up { 0u64 } else { text.len() } }
+        else { draft_offset(text, page.rows[row], x) }
+    if !mods.shift { c.edit.anchor = c.edit.caret }
+    c.edit.group = .Separate
+    c.manual = false
+}
+
+priv fn composer_event(mut s: Desktop, move ev: ui.InputEvent, step: f32, limit: u64) {
+    reconcile_composer(mut s)
+    if s.compose.kind == .None { return }
+    if ev.kind is .Blur || ev.kind is .Cancel {
+        s.compose.focused = false
+        s.compose.dragging = false
+        s.compose.preedit = ""
+        return
+    }
+    if ev.kind is .Up { s.compose.dragging = false; return }
+    if ev.kind is .Focus || ev.kind is .Down || ev.kind is .Text || ev.kind is .Key {
+        s.selection = NativeSelection {}
+        s.compose.focused = true
+        if ev.kind is .Focus { return }
+    }
+    let page = composer_page(s.compose, s.view.draft, s.compose.edit.caret, ev.rect.w, step, limit)
+    s.compose.top = page.top
+    if ev.kind is .Wheel { dy, precise, .. } {
+        s.compose.wheel += if precise { dy } else { dy * 20.0 }
+        let n = (std.f32.abs(s.compose.wheel) / 20.0).to_u64()
+        if n > 0 {
+            s.compose.top = if s.compose.wheel < 0.0 { std.u64.saturating_sub(page.top, n) }
+                else { std.num.min(page.maxTop, page.top + n) }
+            s.compose.wheel %= 20.0
+            s.compose.manual = true
+        }
+        return
+    }
+    if ev.kind is .Down || ev.kind is .Move {
+        if ev.kind is .Down {
+            s.compose.dragging = true
+            s.compose.bar = page.maxTop > 0 && ev.x >= ev.rect.w - 14.0
+        }
+        if s.compose.dragging { composer_point(mut s.compose, s.view.draft, page, ev, step) }
+        return
+    }
+    if !s.view.request.is_empty() || sending(s.view.reader) { return }
+    if ev.kind is .Composing { text, caret } {
+        s.compose.preedit = text.clone()
+        s.compose.marked = caret
+        return
+    }
+    if ev.kind is .Key { key, .. } && (key == .Up || key == .Down || key == .PageUp || key == .PageDown) {
+        composer_vertical(mut s.compose, s.view.draft, page, key, ev.mods)
+        return
+    }
+    s.compose.preedit = ""
+    if draft_input(mut s.compose.edit, mut s.view.draft, move ev) {
+        s.compose.column = .None
+        s.compose.manual = false
+        s.compose.wheel = 0.0
+        if s.view.editing == .None && !s.view.draft.is_empty() { start_reply(mut s.view, s.data) }
+        s.compose.last = s.view.draft.clone()
+    }
+}
+
+priv fn composer_clipboard(mut s: Desktop, host: u64) -> bool needs { ui.WindowHost } {
+    if s.compose.edit.copy.is_empty() && !s.compose.edit.paste { return false }
+    reconcile_composer(mut s)
+    if !s.compose.edit.copy.is_empty() {
+        if !ui.engine.host_clipboard_write(host, s.compose.edit.copy) { s.view.message = "Clipboard unavailable" }
+        else if s.compose.edit.cut { draft_cut(mut s.compose.edit, mut s.view.draft) }
+        s.compose.edit.copy = ""
+        s.compose.edit.cut = false
+    }
+    if s.compose.edit.paste {
+        if ui.engine.host_clipboard_read(host) is .Some(value) {
+            draft_paste(mut s.compose.edit, mut s.view.draft, value)
+            if s.view.editing == .None && !s.view.draft.is_empty() { start_reply(mut s.view, s.data) }
+        } else { s.view.message = "Clipboard unavailable" }
+        s.compose.edit.paste = false
+    }
+    s.compose.last = s.view.draft.clone()
+    true
+}
+
+priv fn composer_reply(move ev: ui.InputEvent, step: f32, limit: u64, dragging: bool, overflow: bool) -> ui.Reply<Event> {
+    match ev.kind {
+        .Key { key, .. } => {
+            let vertical = key == .Up || key == .Down || key == .PageUp || key == .PageDown
+            let insert = !ev.mods.ctrl && !ev.mods.cmd && (key == .Space || (key == .Enter && ev.mods.shift))
+            if !vertical && !insert && ui.edit_key(key, ev.mods) == .Pass { return .Pass }
+        },
+        .Down { button, .. } => { if button != .Left { return .Pass } },
+        .Move => { if !dragging { return .Pass } },
+        .Wheel { .. } => { if !overflow { return .Pass } },
+        .Up { .. } | .Cancel | .Focus | .Blur | .Text { .. } | .Composing { .. } => {},
+        _ => return .Pass,
+    }
+    .Send(.Compose { event: move ev, step, limit })
+}
+
+priv fn composer_mark(mut v: ui.View<Event>, x: f32, y: f32, w: f32, h: f32, color: u32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: ui.Color.from_rgb(color, 1.0) })
+}
+
+// AppKit positions input-method candidates in window coordinates and uses
+// UTF-16 offsets into the committed text, excluding the live composition.
+priv fn composer_ime(d: ui.engine.Decl, id: ui.Id, area: ui.Rect, s: Desktop) -> ui.ImeCursor {
+    let .Some(node) = d.find(id) else { return ui.ImeCursor.inactive() }
+    let cursor = ui.Rect.new(area.x + 10.0, area.y + 7.0, 1.5, 18.0)
+    for paint in d.paints {
+        if paint.node == node && paint.mark.at.w == cursor.w {
+            cursor = paint.mark.at.offset(area.x, area.y)
+            break
+        }
+    }
+    let bytes = std.bytes.of_str(s.view.draft)
+    let a = ui.edit_utf16(bytes.view_of(), 0, bytes.len(), s.compose.edit.anchor)
+    let b = ui.edit_utf16(bytes.view_of(), 0, bytes.len(), s.compose.edit.caret)
+    ui.ImeCursor.at(cursor, a, b)
+}
+
+priv fn growing_input(mut v: ui.View<Event>, s: Desktop, key: str, placeholder: str) {
+    let c = s.compose
+    let font = ui.Font { face: ui.FACE_MONO, size_pt: 14.0, line_height: 20.0 }
+    let step = std.num.max(7.0, v.measure_text("MMMMMMMMMM", font) / 10.0)
+    let limit = std.num.clamp((v.height() / 140.0).to_u64(), 2, 6)
+    let width = if c.width > 0.0 { c.width } else { std.num.max(60.0, v.width() - 240.0) }
+    let lo = std.num.min(c.edit.anchor, c.edit.caret)
+    let hi = std.num.max(c.edit.anchor, c.edit.caret)
+    let text = s.view.draft.replace("\t", " ")
+    let caret = c.edit.caret
+    if !c.preedit.is_empty() && hi <= text.len() {
+        text = "${text[0..lo]}${c.preedit}${text[hi..text.len()]}"
+        caret = lo + c.marked
+    }
+    let page = composer_page(c, text, caret, width, step, limit)
+    let body = v.style(ui.Style { font, color: rgb(if text.is_empty() { 0xa7b0bc } else { 0xeaf1f7 }) })
+    let style = v.style(ui.Style { bg: rgb(0x242428), radius: 9.0, border_w: 1.0,
+        border: rgb(if c.focused { 0x529eee } else { 0x38383f }),
+        pad: ui.Insets { left: 10.0, top: 7.0, right: 16.0, bottom: 7.0 } })
+    let height = 20.0 * page.count.to_f32()
+    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: height + 14.0 }, style }) { mut v =>
+        if page.maxTop > 0 {
+            let thumb = composer_thumb(page)
+            let y = (height - thumb) * page.top.to_f32() / page.maxTop.to_f32()
+            composer_mark(mut v, width - 10.0, 7.0, 4.0, height, 0x404047)
+            composer_mark(mut v, width - 10.0, 7.0 + y, 4.0, thumb, 0x79baff)
+        }
+        for i in page.top..page.top + page.count {
+            let line = page.rows[i]
+            let y = 7.0 + (i - page.top).to_f32() * 20.0
+            let end = if c.preedit.is_empty() { hi } else { lo + c.preedit.len() }
+            if c.focused && lo < end && lo <= line.end && end > line.start {
+                let left = draft_column(text, line, lo).to_f32() * step
+                let right = draft_column(text, line, end).to_f32() * step
+                composer_mark(mut v, 10.0 + left, y, std.num.max(2.0, right - left), 20.0, 0x315785)
+            }
+            if c.focused && (lo == hi || !c.preedit.is_empty()) && i == page.caret {
+                let x = 10.0 + step * draft_column(text, line, caret).to_f32()
+                composer_mark(mut v, x, y + 1.0, 1.5, 18.0, 0x79baff)
+            }
+        }
+        // Blood only accepts marks on a container before its first child.
+        for i in page.top..page.top + page.count {
+            let line = page.rows[i]
+            let value = if text.is_empty() { placeholder } else { text[line.start..line.end] }
+            v.text_box("line-$i", value, .Fill, .Fixed { pt: 20.0 }, body)
+        }
+    }
+    v.on_input { move ev => composer_reply(move ev, step, limit, c.dragging, page.maxTop > 0) }
+    v.describe_label(placeholder)
+}

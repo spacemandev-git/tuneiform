@@ -21,11 +21,11 @@ priv fn nav_result(mut v: ui.View<Event>, item: NavItem, selected: bool, height:
     let badge = strong(mut v, accent, 12.0)
     let name = strong(mut v, 0xefeff2, 14.0)
     let info = type_style(mut v, 0xc3c4cb, 12.0)
-    let style = v.style(ui.Style {
+    let style = card_style(mut v, item.mainAgent, ui.Style {
         bg: rgb(if selected { 0x1a2b43 } else { 0x171719 }), hover_bg: rgb(0x222c3a),
         border: if selected { rgb(0x4b94eb) } else { .None }, border_w: 1.0,
         radius: 8.0, pad: ui.Insets.xy(12.0, 5.0)
-    })
+    }, selected)
     v.col("${item.category}-${item.id}", ui.Box { style, h: .Fixed { pt: height }, gap: 3.0, justify: .Center }) { mut v =>
         v.on_click(.Navigate { action: .Choose { kind: item.kind, id: item.id.clone() } })
         v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "${item.title}  ${item.info}  ${item.prompt}")

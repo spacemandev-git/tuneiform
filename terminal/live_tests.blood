@@ -55,11 +55,12 @@ test "live board cards remain selectable at minimum and wide widths" {
     }
 }
 
-test "live board draws every portrait without escaping, clipping or shifting the title" {
+test "live board draws every orchestrator portrait without clipping or shifting the title" {
     let g = terminal.new_grid(40, 12)
     let hits: Vec<Hit> = []
     for id in ["a", "b", "c", "d", "e", "f"] {
         let t = test_card(id, "Running", "test")
+        t.orchestrator = true
         live_card(mut g, t, FamilyCounts {}, true, 0, 1, 3, 38, mut hits)
         let art = avatar_rows(id)
         for y in 0..3 {
@@ -69,6 +70,69 @@ test "live board draws every portrait without escaping, clipping or shifting the
         }
         assert terminal.cell_text(g, 12, 3) == "W"
     }
+}
+
+priv fn role_row(g: terminal.Grid, y: u64) -> str {
+    let row = ""
+    for x in 0..g.cols { row.push(terminal.cell_text(g, x, y)) }
+    row
+}
+
+test "compact cards reserve portrait space for main agents and project orchestrators" {
+    let s = navigator_fixture()
+    let lead = test_card("lead", "Running", "Atlas")
+    lead.orchestrator = true
+    s.cards.push(lead.clone())
+    lead.kind = "local"
+    s.cards.push(lead.clone())
+    let roles = ["Main agent", "↳ Subagent", "↳ Subagent", "Fork", "Orchestrator", "Task"]
+    let g = terminal.new_grid(40, 12)
+    let family = FamilyCounts { total: 2, decisions: 1 }
+    for i in 0..s.cards.len() {
+        let t = s.cards[i]
+        t.waitReason = "Waiting for review"
+        let hits: Vec<Hit> = []
+        let family_w = task_tile(mut g, t, 1, 0, 30, false, family)
+        assert role_row(g, 1).contains(t.waitReason)
+        let footer = role_row(g, 2)
+        assert family_w > 0 && footer.contains(roles[i]) && footer.contains("1?")
+        assert footer.contains(avatar_glyph(t.id)) == (i == 0 || i == 4)
+        live_card(mut g, t, family, true, i, 1, 3, 38, mut hits)
+        let title = if i == 0 || i == 4 { 12u64 } else { 3 }
+        assert terminal.cell_text(g, title, 3) == t.title[0..1]
+        assert role_row(g, 4).contains(roles[i]) && role_row(g, 5).contains(live_activity(t))
+        assert hits[0].code == 'F' && hits[1].code == 'W' && hits[0].y != hits[1].y
+        lines(mut g, s, View { list: true }, [i], 6, 7, mut hits)
+        assert role_row(g, 6).contains(roles[i]) && terminal.cell_text(g, 28, 6) == t.title[0..1]
+    }
+}
+
+test "dense Kanban keeps the project before the running subtotal and drops partial model names" {
+    let g = terminal.new_grid(41, 12)
+    let t = test_card("leader", "Running", "Prism")
+    t.agent = "GPT-5.4"
+    let family = FamilyCounts { total: 1, running: 1 }
+    let _ = task_tile(mut g, t, 1, 0, 39, false, family)
+    let footer = role_row(g, 2)
+    assert footer.contains("Prism") && footer.contains("1 subagent")
+    t.orchestrator = true
+    t.title = "Project orchestrator · Prism"
+    let _ = task_tile(mut g, t, 1, 3, 39, false, family)
+    assert role_row(g, 3).contains("Prism") && !role_row(g, 5).contains("GPT")
+}
+
+test "a subagent shows its parent when a second line is free" {
+    let child = test_card("worker", "Running", "Atlas")
+    child.parent = "lead"
+    child.parentTitle = "Project orchestrator · Atlas"
+    child.detail = ""
+    let g = terminal.new_grid(40, 12)
+    let _ = task_tile(mut g, child, 1, 0, 30, false, FamilyCounts {})
+    assert role_row(g, 1).contains("Parent · Atlas orchestrator")
+    assert live_activity(child) == "Parent · Atlas orchestrator"
+    child.title = "An important title that needs more room"
+    let _ = task_tile(mut g, child, 1, 0, 30, false, FamilyCounts {})
+    assert role_row(g, 1).contains("more room")
 }
 
 test "live board theme, roster clicks and layout shortcuts preserve the visible destination" {

@@ -9,7 +9,7 @@ priv struct Login {
 priv struct Session {
     login: Login = Login {}, nonce: str = "", verifier: str = "", session: str = "", protocol: str = "",
     serial: u64 = 0, tools: Vec<str> = [], code: u16 = 0, challenge: str = "", primary: str = "",
-    lane: u64 = 0
+    lane: u64 = 0, scratch: bool = false
 }
 
 priv fn encoded(s: str) -> str {
@@ -158,6 +158,7 @@ priv fn handshake(mut s: Session) -> bool needs { http.Client } {
     s.session = ""
     s.protocol = ""
     s.tools.clear()
+    s.scratch = false
     let init = rpc(mut s, "initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Tuneiform\",\"version\":\"$VERSION\"}}")
     if init.is_null() { return false }
     s.protocol = str_field(init, "protocolVersion")
@@ -167,7 +168,14 @@ priv fn handshake(mut s: Session) -> bool needs { http.Client } {
     while true {
         let page = rpc(mut s, "tools/list", params)
         if page.is_null() { return false }
-        for t in list_field(page, "tools") { s.tools.push(str_field(t, "name")) }
+        for t in list_field(page, "tools") {
+            let name = str_field(t, "name")
+            if name == "t3_thread_launch" {
+                let inputs = field(field(t, "inputSchema"), "properties")
+                s.scratch = field(inputs, "scratch").is_object()
+            }
+            s.tools.push(name)
+        }
         let next = str_field(page, "nextCursor")
         if next.is_empty() { break }
         if seen.contains(next) { return false }

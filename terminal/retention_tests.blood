@@ -1,0 +1,73 @@
+namespace tuneiform
+
+test "Done retention hides only older open and handled completions and preserves snoozes" {
+    let e = Engine { demo: true, port: 1 }
+    let now: u64 = 100 * 86_400_000
+    let cutoff = now - 30 * 86_400_000
+    for id in ["old", "handled", "snoozed", "boundary", "newer", "undated", "future"] {
+        let t = test_card(id, "Done", "p")
+        t.status = "completed"
+        t.touched = match id {
+            "boundary" => cutoff, "newer" => cutoff + 1, "undated" => 0, "future" => now + 1,
+            _ => cutoff - 1
+        }
+        e.data.cards.push(move t)
+    }
+    for reason in ["Question", "Review", "Failed", "Blocked", "T3 request"] {
+        let t = test_card(reason, if reason == "Review" { "Review" } else { "Waiting" }, "p")
+        t.reason = reason.clone()
+        t.touched = cutoff - 1
+        e.data.cards.push(move t)
+    }
+    e.ledger.marks = [
+        InboxMark { id: "handled", version: "1", state: "Handled", until: 0 },
+        InboxMark { id: "snoozed", version: "1", state: "Snoozed", until: now + 1 }
+    ]
+    let s = snapshot(e, now)
+    assert s.doneDays == 30 && s.providerPicker && s.cards.len() == 12
+    assert visible(s, View { page: .Inbox }) == [3, 4, 5, 6, 7, 8, 9, 10, 11]
+    assert visible(s, View { page: .Inbox, box: "Handled" }).is_empty()
+    assert visible(s, View { page: .Inbox, box: "Snoozed" }) == [2]
+    assert s.cards[0].lane == "Done" && !s.cards[0].settled && s.cards[0].reason == "Done"
+    assert visible(s, View { collapsed: [] }).len() == 12
+    let later = snapshot(e, now + 1)
+    assert later.cards[2].inbox.is_empty() && later.cards[3].inbox.is_empty() && later.cards[4].inbox == "Open"
+    e.ledger.doneDays = 90
+    let wider = snapshot(e, now)
+    assert wider.cards[0].inbox == "Open" && wider.cards[1].inbox == "Handled" && e.ledger.marks.len() == 2
+    e.ledger.doneDays = 0
+    let all = snapshot(e, now + 100 * 86_400_000)
+    assert all.cards[0].inbox == "Open" && all.cards[1].inbox == "Handled" && all.cards[2].inbox == "Open"
+}
+
+test "retention validates commands, persists in the board and stays in memory in demo mode" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-retention") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let e = Engine { demo: true, port: 1, home: tmp.path().clone() }
+        let cmd = std.json.Value.parse(r#"{"type":"retention","days":7}"#) ?? .Null
+        assert change(mut e, cmd).status == 200 && snapshot(e, 1000).doneDays == 7
+        assert !(std.sys.Fs.exists(std.path.join(e.home, "board.sqlite")) ?? true)
+        let .Ok(old) = try std.json.decode<Ledger>(r#"{"enabled":false,"guidance":"Legacy"}"#) else { assert false; return }
+        assert old.doneDays == 30 && !old.enabled
+        e.demo = false
+        e.ledger = move old
+        assert load_ledger(e.home).is_some()
+        let choices: Vec<u64> = [7, 90, 30, 0]
+        for days in choices {
+            let change_days = std.json.Value.parse("{\"type\":\"retention\",\"days\":$days}") ?? .Null
+            assert change(mut e, change_days).status == 200
+            let .Some(saved) = load_ledger(e.home) else { assert false; return }
+            assert saved.doneDays == days && !saved.enabled && saved.guidance == "Legacy"
+            assert snapshot(Engine { demo: false, port: 1, ledger: saved }, 1000).doneDays == days
+        }
+        assert change(mut e, cmd).status == 200
+        for suffix in ["", ",\"days\":null", ",\"days\":\"0\"", ",\"days\":true", ",\"days\":[]",
+            ",\"days\":-1", ",\"days\":0.5", ",\"days\":1", ",\"days\":365"] {
+            let invalid = std.json.Value.parse("{\"type\":\"retention\"$suffix}") ?? .Null
+            assert change(mut e, invalid).status == 400 && e.ledger.doneDays == 7
+        }
+        assert load_ledger(e.home) is .Some(final) && final.doneDays == 7
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}

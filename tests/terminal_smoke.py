@@ -186,6 +186,20 @@ def smoke(demo, interrupt=False, stall=False, zone=None):
                 assert b"Waiting" in frame and b"Running" in frame
                 first = next(t["id"] for t in model["cards"] if t["inbox"] == "Open")
 
+                # Find a nested helper by role and follow its two parent links.
+                send("G")
+                expect(b"Swarm map")
+                send("/helper\r")
+                expect(b"helper")
+                send("ll\r")
+                expect(b"Esc Back")
+                send("\x1b")
+                expect(b"3 / 3")
+                send("\x1b")
+                expect(b"Set retention limits")
+                send("G")
+                expect(b"Enter thread")
+
                 # Enter Live, preview the theme picker, open a running thread,
                 # then return through the compact list to the original board.
                 send("L")
@@ -217,6 +231,16 @@ def smoke(demo, interrupt=False, stall=False, zone=None):
                 expect(b"x Cancel")
                 send("Q")
                 expect(b"Q Queue")
+                # Rename the demo project thread without sending a turn.
+                send("N")
+                expect(b"Rename thread")
+                send("\x15Atlas strategy\r")
+                expect(b"Thread renamed in demo")
+                cards = snapshot()["cards"]
+                lead = next(c for c in cards if c.get("orchestrator") and c["kind"] == "thread")
+                assert lead["title"] == "Atlas strategy", lead
+                children = [c for c in cards if c["parent"] == lead["id"]]
+                assert children and all(c["parentTitle"] == lead["title"] for c in children)
                 send("Jverify the new session\r")
                 expect(b"V PR review")
                 send("V")
@@ -324,6 +348,41 @@ def smoke(demo, interrupt=False, stall=False, zone=None):
                 assert model["connection"] == "disconnected"
                 assert not any(model[k] for k in ["hosts", "cards", "projects", "services"])
                 assert b"Connect T3" in frame
+                send(",")
+                expect(b"No URL configured")
+                assert snapshot()["doneDays"] == 30
+                send("1")
+                expect(b"7 days")
+                assert snapshot()["doneDays"] == 7
+                send("0")
+                expect(b"Show all Done")
+                assert snapshot()["doneDays"] == 0
+                send("Y")
+                expect(b"Appearance")
+                # Close the theme overlay and open the board bridge from Settings.
+                send("YM")
+                expect(b"j Copy JSON")
+                send("\x1b")
+                expect(b"Show all Done")
+                send("\x1b")
+                expect(b"q quit")
+                # Operators can inspect and copy their own local bridge
+                # before sign-in. Keep both OSC 52 writes in the test PTY.
+                executable = Path("terminal/tuneiform").resolve()
+                config = subprocess.check_output([executable, "--mcp-config"], env=env, timeout=5).strip()
+                send("s")
+                expect(b"M Board MCP")
+                send("M")
+                expect(b"j Copy JSON")
+                send("y")
+                expect(b"\x1b]52;c;" + base64.b64encode(os.fsencode(executable)) + b"\x07")
+                send("j")
+                expect(b"\x1b]52;c;" + base64.b64encode(config) + b"\x07")
+                send("\x1b")
+                expect(b"M Board MCP")
+                send("b")
+                # The renderer can retain the common "Enter " prefix.
+                expect(b"thread   L Live")
                 send("chttps://local.example/mcp\r")
                 expect(b"y enable")
                 send("\x1b")
@@ -335,9 +394,14 @@ def smoke(demo, interrupt=False, stall=False, zone=None):
                 assert not (Path(data) / "connection.json").exists()
                 send("bnPrepare export\r")
                 expect(b"Brief for")
-                send("\x1b[200~Check the output\x1b[201~\r")
+                send("\x1b[200~Check the output\r\nSecond line\x1b[201~")
+                expect(b"Second line")
+                send("\x0eLast line")
+                expect(b"Last line")
+                send("\r")
                 expect(b"Check the output")
                 assert snapshot()["cards"][0]["title"] == "Prepare export"
+                assert snapshot()["cards"][0]["brief"] == "Check the output\nSecond line\nLast line"
                 assert snapshot()["cards"][0]["lane"] == "Backlog"
                 # The Backlog header remains clickable with no expanded cards.
                 send("\x1b[<0;4;4M\x1b[<0;4;4m")

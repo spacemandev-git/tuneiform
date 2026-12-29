@@ -12,6 +12,12 @@ The `t3` object accepts `refreshSeconds` from 5 to 600 and `includeSettled` as a
 
 By default the board also checks the newest 100 settled threads per environment for subagent results from the last 24 hours. Enable `includeSettled` to include the full unarchived history. A pending subagent with a T3 child thread ID can appear before the full thread arrives. Its card keeps the same identity when the task starts, blocks or completes.
 
+## Settings
+
+Open **Settings** with **⌘,** on Mac or **,** in the terminal. Copy the T3 MCP URL with **y** or choose **Connect T3** to edit it. Open **Board MCP** with **M** for the local stdio configuration. The T3 URL and board server have separate roles. See [agent access](#agent-access) for setup.
+
+**Hide Done after** filters Open and Handled completion notifications using the thread’s last update time from T3. The cutoff is 30 days by default. Press **1**, **2** or **3** for 7, 30 or 90 days. Press **0** to turn the filter off. Widening the window restores eligible notifications with their original handling state. The filter skips active snoozes and items without a usable timestamp. It never settles a T3 thread or removes a task. All clients using the same board share this setting.
+
 ## Scheduling
 
 A local task can depend on up to 64 other local tasks. Each prerequisite must have status `done` before the dependent task can start. Review, failure, a dropped task or a missing prerequisite keeps it blocked. Use **Prerequisites** on the unstarted dependent card to change the list. The scheduler checks again before reserving work.
@@ -26,7 +32,11 @@ Only unblocked, open, local tasks with an explicit T3 target can run. A task sta
 
 Tuneiform reserves each task in SQLite before dispatch. The first orchestrated task for each T3 project and environment uses `t3_thread_launch` with an isolated worktree. The launch receipt stays on the first board task. Subsequent tasks use `t3_thread_send` in automatic mode with their own task IDs as client request IDs. T3 can start, steer or queue the turn. Tuneiform includes instructions to delegate through T3 and report each task separately. Configure the board tools below so agents can update tasks independently, including when several share a thread. Automatic review reconciliation requires a matching run ID on shared threads.
 
-Direct tasks each request a new worktree. Use Git projects that support T3 worktrees. An unconfirmed launch sends the task to Waiting for operator inspection. Further work for a project waits if its first orchestrator launch is unresolved. After checking T3, use **v** to change an unlinked task back to `open` if appropriate. Tasks are never relaunched merely because their thread finished.
+Direct tasks in a project each request a new Git worktree. **No project** uses T3 Scratch on the selected machine. Each launch gets a fresh folder and a direct thread, with no Git requirement. This choice appears when the server supports Scratch. **Workspace** stores a task locally.
+
+Open **Provider & model** in New task to load the selected machine’s runnable accounts. Select an account to see just its models. Search by account, provider or model. If T3 returns a partial list, Tuneiform asks for more matches as you type. Choose **Refresh** or press **Ctrl+R** in the terminal to ask T3 to check providers again. An explicit choice stays with the queued task across restarts. Changing the destination clears the choice. **T3 default** lets T3 choose at launch. After the first orchestrator task is queued, selecting a model switches the new task to direct delivery.
+
+An unconfirmed launch sends the task to Waiting for operator inspection. Further work for a project waits if its first orchestrator launch is unresolved. After checking T3, use **v** to change an unlinked task back to `open` if appropriate. Tasks are never relaunched merely because their thread finished.
 
 ## Agent access
 
@@ -36,7 +46,15 @@ Tuneiform asks the primary T3 server to register `tuneiform` using `t3_mcp_serve
 
 Keep the app, terminal interface or a standalone `tuneiform --server` running while agents work. Start a new T3 session to pick up newly registered tools. If you move the executable, update the path in T3 or remove the old entry and repeat setup.
 
-If the connection lacks permission to manage servers, ask a full-access T3 session on the same machine to register the executable. For clients accepting an `mcpServers` object, substitute the absolute path to your own executable.
+### Manual setup
+
+Open **Services → Board MCP** in the live app, even before connecting to T3. In the terminal press **s**, then **M**. The panel shows the executable and port of the running board. Viewing or copying settings leaves registration unchanged.
+
+![Board MCP showing the local server fields and copy controls on macOS](mac-board-mcp.png)
+
+In T3, add a local **stdio** server named `tuneiform`. Use **Copy command** (**y**) for the executable path, enter `--mcp` as a separate argument, and set `PORT` to the value shown. **Copy JSON** (**j**) gives the complete entry for clients that accept an `mcpServers` object. Terminal copying requires OSC 52 clipboard support.
+
+You can also run `./tuneiform --mcp-config` or `.\tuneiform.exe --mcp-config` from your install folder. This prints settings for that executable and the current `PORT` environment variable, which defaults to 7400. The output has this shape.
 
 ```json
 {

@@ -1,0 +1,69 @@
+namespace tuneiform
+
+// Only the local Tuneiform bridge is exportable. A T3 inventory entry
+// might point at a different command or contain private environment values.
+priv struct BoardMcp {
+    open: bool = false, command: str = "", port: str = "", error: str = "",
+    copy: str = "", scroll: u64 = 0
+}
+
+priv fn board_server(path: str, port: str, enable: bool = false) -> str {
+    let flag = if enable { ",\"enabled\":true" } else { "" }
+    "{\"command\":${quote(path)},\"args\":[\"--mcp\"],\"env\":{\"PORT\":${quote(port)}}$flag}"
+}
+
+priv fn board_config(e: Engine) -> http.Response {
+    if e.demo || !valid_thread_title(e.executable) { return error_reply("The local board command is unavailable.") }
+    let server = board_server(e.executable, "${e.port}")
+    json_reply(200, "{\"name\":\"tuneiform\",\"transport\":\"stdio\",\"server\":$server}")
+}
+
+priv fn mcp_json(m: BoardMcp) -> str {
+    if m.command.is_empty() || m.port.is_empty() { return "" }
+    let text = "{\n  \"mcpServers\": {\n    \"tuneiform\": {\n"
+    text.push("      \"command\": ${quote(m.command)},\n      \"args\": [\"--mcp\"],\n")
+    text.push("      \"env\": { \"PORT\": ${quote(m.port)} }\n    }\n  }\n}")
+    text
+}
+
+priv fn open_board_mcp(mut v: View, s: Snapshot) {
+    if s.demo || v.panelBusy || v.editing != .None || !v.request.is_empty() ||
+        !v.reader.id.is_empty() || (v.page != .Services && !v.settings.open) { return }
+    v.message = ""
+    v.mcp = BoardMcp { open: true }
+    send_panel(mut v, "boardConfig", "", r#"{"type":"boardConfig"}"#)
+}
+
+priv fn board_config_response(mut v: View, raw: std.json.Value) {
+    let server = field(raw, "server")
+    let path = str_field(server, "command")
+    let port = str_field(field(server, "env"), "PORT")
+    let n = std.num.parse_u64(port) ?? 0
+    if !valid_thread_title(path) || n == 0 || n > 65535 || port != "$n" {
+        v.mcp.error = str_field(raw, "error")
+        if v.mcp.error.is_empty() { v.mcp.error = "Cannot read the local board settings. Restart Tuneiform and retry." }
+        return
+    }
+    v.mcp.command = path
+    v.mcp.port = port
+}
+
+priv fn mcp_key(mut v: View, s: Snapshot, code: u32) {
+    if !v.mcp.open { return }
+    if code == terminal.KEY_ESCAPE {
+        cancel_panel(mut v)
+        v.mcp = BoardMcp {}
+        v.message = ""
+        if v.settings.open && v.settings.url.is_empty() && s.connection != "disconnected" {
+            send_panel(mut v, "settings", "", r#"{"type":"settings"}"#)
+        }
+    } else if code == 'r' { open_board_mcp(mut v, s) }
+    else if code == terminal.KEY_UP && v.mcp.scroll > 0 { v.mcp.scroll -= 1 }
+    else if code == terminal.KEY_DOWN { v.mcp.scroll += 1 }
+    else if code == terminal.KEY_HOME { v.mcp.scroll = 0 }
+    else if code == terminal.KEY_END { v.mcp.scroll = 1_000_000 }
+    else if !v.mcp.command.is_empty() && !v.panelBusy {
+        if code == 'y' { v.mcp.copy = v.mcp.command.clone() }
+        else if code == 'j' { v.mcp.copy = mcp_json(v.mcp) }
+    }
+}

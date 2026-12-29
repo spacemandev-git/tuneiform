@@ -1,0 +1,148 @@
+namespace tuneiform
+
+priv fn swarm_fixture() -> Snapshot {
+    let s = Snapshot { cards: [
+        test_card("t3:west:main", "Running", "west"),
+        test_card("t3:east:child", "Running", "east"),
+        test_card("t3:east:helper", "Running", "east"),
+        test_card("t3:west:second", "Waiting", "west"),
+        test_card("t3:west:solo", "Running", "west")
+    ] }
+    s.cards[0].covered = true
+    s.cards[0].orchestrator = true
+    s.cards[1].parent = "t3:west:main"
+    s.cards[2].parent = "t3:east:child"
+    s.cards[3].parent = "t3:west:main"
+    s.cards[4].touched = 500
+    s
+}
+
+test "swarm preorder follows covered agents and nested helpers without duplicating local tasks" {
+    let s = swarm_fixture()
+    let task = work_item("local", "Board", 1000, "west", "Launched the main agent")
+    task.linked = "t3:west:main"
+    s.cards.push(move task)
+    let nodes = swarm_tree(s, View { scope: .Tasks })
+    assert swarm_rows(nodes) == [0, 1, 2, 3, 4]
+    assert nodes[0].depth == 0 && nodes[0].parent.is_none() && nodes[0].children == 2
+    assert !nodes[0].last && nodes[0].end == 4 && !nodes[0].orphan
+    assert nodes[1].parent == .Some(0) && nodes[1].depth == 1 && !nodes[1].last
+    assert nodes[1].children == 1 && nodes[1].end == 3
+    assert nodes[2].parent == .Some(1) && nodes[2].depth == 2 && nodes[2].last && nodes[2].end == 3
+    assert nodes[3].parent == .Some(0) && nodes[3].depth == 1 && nodes[3].last && nodes[3].end == 4
+    assert nodes[4].parent.is_none() && nodes[4].last && nodes[4].end == 5
+}
+
+test "swarm project and search preserve context and temporarily expand folded paths" {
+    let s = swarm_fixture()
+    let v = View { mapOpen: true, project: "west" }
+    assert swarm_rows(swarm_tree(s, v)) == [0, 1, 2, 3, 4]
+    v.project = "east"
+    let east = swarm_tree(s, v)
+    assert swarm_rows(east) == [0, 1, 2] && east[0].children == 1 && east[1].last
+    v.project = "west"
+    let _ = v.mapFolded.insert(s.cards[1].id.clone())
+    let child_fold = swarm_tree(s, v)
+    assert swarm_rows(child_fold) == [0, 1, 3, 4]
+    assert child_fold[1].children == 1 && child_fold[1].end == 2 && child_fold[0].end == 3
+    let _ = v.mapFolded.insert(s.cards[0].id.clone())
+    let folded = swarm_tree(s, v)
+    assert swarm_rows(folded) == [0, 4] && folded[0].children == 2 && folded[0].end == 1
+    s.cards[2].title = "Backfill embeddings"
+    v.query = "HELPER"
+    let search = swarm_tree(s, v)
+    assert swarm_rows(search) == [0, 1, 2] && search[0].end == 3 && search[0].children == 1
+    v.query = "absent"
+    assert swarm_tree(s, v).is_empty()
+    v.query = ""
+    assert v.mapFolded.len() == 2 && swarm_rows(swarm_tree(s, v)) == [0, 4]
+}
+
+test "swarm keeps completed ancestors and questions while hiding finished branches" {
+    let s = swarm_fixture()
+    for card in mut s.cards { card.lane = "Done" }
+    s.cards[4].reason = "Question"
+    s.cards[2].lane = "Running"
+    let rows = swarm_tree(s, View {})
+    assert swarm_rows(rows) == [0, 1, 2, 4] && rows[0].children == 1 && rows[0].end == 3
+    s.cards[2].lane = "Done"
+    assert swarm_rows(swarm_tree(s, View {})) == [4]
+    assert swarm_rows(swarm_tree(s, View { mapDone: true })) == [0, 1, 2, 3, 4]
+    assert swarm_tree(s, View { query: "helper" }).is_empty()
+    assert swarm_rows(swarm_tree(s, View { mapDone: true, query: "helper" })) == [0, 1, 2]
+}
+
+test "swarm uses scoped IDs and leaves forks and missing parents at the root" {
+    let s = Snapshot { cards: [
+        test_card("t3:east:main", "Running", "east"),
+        test_card("t3:west:main", "Running", "west"),
+        test_card("t3:east:child", "Running", "east"),
+        test_card("t3:west:fork", "Running", "west"),
+        test_card("t3:east:lost", "Running", "east")
+    ] }
+    s.cards[0].threadId = "main"
+    s.cards[1].threadId = "main"
+    s.cards[2].parent = "t3:west:main"
+    s.cards[3].parent = "t3:west:main"
+    s.cards[3].forked = true
+    s.cards[4].parent = "t3:gone:main"
+    let nodes = swarm_tree(s, View {})
+    assert swarm_rows(nodes) == [1, 2, 4, 0, 3]
+    assert nodes[1].parent == .Some(0) && nodes[0].children == 1
+    assert nodes[2].orphan && nodes[2].parent.is_none()
+    assert !nodes[4].orphan && nodes[4].parent.is_none()
+    assert swarm_rows(swarm_tree(s, View { project: "west" })) == [1, 2, 3]
+}
+
+test "swarm cuts one parent edge per cycle and ignores duplicate and empty IDs" {
+    let s = Snapshot {}
+    for id in ["leaf", "b", "a", "self", "b", ""] { s.cards.push(test_card(id, "Running", "one")) }
+    s.cards[0].parent = "b"
+    s.cards[1].parent = "a"
+    s.cards[2].parent = "b"
+    s.cards[3].parent = "self"
+    let rows = swarm_tree(s, View {})
+    assert swarm_rows(rows) == [2, 1, 0, 3]
+    assert rows[0].orphan && rows[0].end == 3 && rows[1].parent == .Some(0)
+    assert rows[2].parent == .Some(1) && rows[3].orphan && rows[3].parent.is_none()
+    assert swarm_rows(swarm_tree(s, View { query: "leaf" })) == [2, 1, 0]
+    assert swarm_tree(Snapshot {}, View {}).is_empty()
+}
+
+test "swarm orders families before solos and ranks active branches by descendant activity" {
+    let s = Snapshot {}
+    for id in ["older", "newer", "old-child", "new-child", "solo"] {
+        s.cards.push(test_card(id, "Running", "one"))
+    }
+    s.cards[2].parent = "older"
+    s.cards[3].parent = "newer"
+    s.cards[2].touched = 100
+    s.cards[3].touched = 200
+    s.cards[4].touched = 300
+    assert swarm_rows(swarm_tree(s, View {})) == [1, 3, 0, 2, 4]
+    s.cards[2].reason = "T3 request"
+    assert swarm_rows(swarm_tree(s, View {})) == [0, 2, 1, 3, 4]
+}
+
+test "swarm traversal handles deep reverse-ordered chains and wide groups" {
+    let s = Snapshot {}
+    let count: u64 = 1024
+    for i in 0..count {
+        let c = test_card("$i", "Running", "one")
+        if i + 1 < count { c.parent = "${i + 1}" }
+        s.cards.push(move c)
+    }
+    let chain = swarm_tree(s, View {})
+    assert chain.len() == count && chain[count - 1].depth == count - 1
+    for i in 0..count {
+        assert chain[i].index == count - 1 - i && chain[i].end == count && chain[i].last
+    }
+    s.cards[0].parent = ""
+    for i in 1..count { s.cards[i].parent = "0" }
+    let wide = swarm_tree(s, View {})
+    assert wide.len() == count && wide[0].children == count - 1 && wide[0].end == count
+    for i in 1..count {
+        assert wide[i].depth == 1 && wide[i].parent == .Some(0)
+        assert wide[i].last == (i == count - 1) && wide[i].end == i + 1
+    }
+}

@@ -7,7 +7,12 @@ priv struct Launch { id: str, args: str, index: u64, tool: str = "t3_thread_laun
 priv fn project_thread(board: Ledger, t: Card) -> Option<Card> {
     if t.orchestrated {
         for item in board.tasks {
-            if item.orchestrator && item.target == t.target && item.id != t.id { return .Some(item.clone()) }
+            if item.target != t.target || item.id == t.id { continue }
+            // A later urgent task must not start the first thread on the
+            // default model ahead of an explicitly configured launch.
+            if item.orchestrator || (item.orchestrated && item.modelSelection.is_some() && dispatchable(item)) {
+                return .Some(item.clone())
+            }
         }
     }
     .None
@@ -22,7 +27,7 @@ priv fn reserve_launch(mut e: Engine, i: u64) -> Result<Launch, http.Response> n
         return .Err(error_reply("Select an open local task and a writable T3 project."))
     }
     let item = e.ledger.tasks[i]
-    let .Some(p) = target_of(e.data, item.target) else { return .Err(error_reply("Project unavailable.")) }
+    let .Some(p) = launch_target(e.data, item) else { return .Err(error_reply("Destination unavailable.")) }
     if prerequisite(e.ledger, item).is_some() { return .Err(error_reply("Resolve pending prerequisites first.")) }
     let assignment = item.clone()
     assignment.attempt += 1
@@ -30,24 +35,30 @@ priv fn reserve_launch(mut e: Engine, i: u64) -> Result<Launch, http.Response> n
     let title = item.title.clone()
     let destination = ""
     if item.orchestrated {
+        if p.scratch { return .Err(error_reply("No project starts a direct thread.")) }
         if !e.t3.tools.contains("t3_thread_send") { return .Err(error_reply("T3 messaging is required for the orchestrator.")) }
         title = "Project orchestrator · ${p.group}"
         message = orchestrator_prompt(message)
         if project_thread(e.ledger, item) is .Some(root) {
+            if item.modelSelection.is_some() { return .Err(error_reply("An existing thread already has a model.")) }
             if root.threadId.is_empty() || root.machine != p.machine { return .Err(error_reply("Check the first orchestrator launch in T3.")) }
             destination = root.threadId.clone()
         }
     }
     let fields = "\"message\":${quote(message)},\"clientRequestId\":${quote(item.id)}"
     let request = if destination.is_empty() {
-        "\"projectId\":${quote(p.projectId)},\"title\":${quote(title)},$fields,\"workspaceStrategy\":{\"type\":\"worktree\"}"
+        let scope = if p.scratch { "\"scratch\":true" }
+            else { "\"projectId\":${quote(p.projectId)},\"workspaceStrategy\":{\"type\":\"worktree\"}" }
+        if item.modelSelection is .Some(model) { fields.push(",\"modelSelection\":${std.json.encode(model)}") }
+        "$scope,\"title\":${quote(title)},$fields"
     } else { "\"threadId\":${quote(destination)},\"mode\":\"auto\",$fields" }
     let args = scoped(e.t3, p.machine, request)
     let b = e.ledger.clone()
     b.tasks[i].reserved = true
     b.tasks[i].attempt = assignment.attempt
     b.tasks[i].orchestrator = item.orchestrated && destination.is_empty()
-    b.tasks[i].agent = if item.orchestrated { "Project orchestrator" } else { "T3" }
+    b.tasks[i].agent = if item.orchestrated { "Project orchestrator" }
+        else if item.modelSelection is .Some(model) { model.model.clone() } else { "T3" }
     b.tasks[i].machine = p.machine.clone()
     for h in e.data.hosts { if h.id == p.machine { b.tasks[i].host = h.name.clone() } }
     let update = if item.orchestrated { "Sending work to the project orchestrator." } else { "Requesting a T3 thread." }
@@ -147,8 +158,8 @@ priv fn candidate(e: Engine, now: u64) -> Option<u64> {
         let t = e.ledger.tasks[i]
         if !dispatchable(t) || prerequisite(e.ledger, t).is_some() { continue }
         if t.orchestrated && (!e.t3.tools.contains("t3_thread_send") ||
-            (project_thread(e.ledger, t) is .Some(root) && root.threadId.is_empty())) { continue }
-        let .Some(p) = target_of(e.data, t.target) else { continue }
+            (project_thread(e.ledger, t) is .Some(root) && (root.threadId.is_empty() || t.modelSelection.is_some()))) { continue }
+        let .Some(p) = launch_target(e.data, t) else { continue }
         for h in e.data.hosts {
             if h.id != p.machine || h.slots == 0 || h.readonly || h.status != "live" || h.pressure == "severe" ||
                 now < h.at || now - h.at > 30000 { continue }

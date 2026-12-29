@@ -1,5 +1,82 @@
 namespace tuneiform
 
+test "Kanban and Live give main agents and orchestrators matching portraits and tints" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: navigator_fixture() }
+        s.data.cards[0].orchestrator = true
+        let extra = test_card("main", "Running", "One")
+        s.data.cards.push(move extra)
+        let content = ui.key("root").child("body").child("content")
+        for live in [false, true] {
+            s.view.live = live
+            r.invalidate_all()
+            assert desktop_frame(mut r, mut s)
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let scene = slot.session.scene
+            let rails = content.child("live").child("rails")
+            let p = app_palette(theme_name(s.view.theme))
+            for i in [0u64, 1, 2, 4] {
+                let c = s.data.cards[i]
+                let tile = if live { rails.child("feed") } else { content.child("board").child("${c.lane}-0") }
+                let .Some(node) = scene.slab.v.decl.find(tile.child(c.id)) else { assert false; return }
+                let style = scene.slab.v.decl.style_of(node.to_u64())
+                let main = i == 0 || i == 4
+                assert (style.bg == rgb(p.agent) || style.bg == rgb(p.agentFocus)) == main
+                assert (style.hover_bg == rgb(p.agentFocus)) == main
+                let open = tile.child(c.id).child("open")
+                let info = open.child("info")
+                let meta = if live { info.child("meta") } else { info }
+                let avatar = if live { open.child("avatar") } else { info.child("avatar") }
+                assert scene.rect_of(avatar).is_some() == main
+                let .Some(role) = scene.rect_of(meta.child("role")) else { assert false; return }
+                assert role.w > 45.0
+                if !live && i == 1 {
+                    let .Some(prompt) = scene.rect_of(meta.child("decision")) else { assert false; return }
+                    assert role.x + role.w < prompt.x
+                }
+                if live && c.lane == "Running" {
+                    let worker = rails.child("agents").child("worker-${c.id}")
+                    assert scene.rect_of(worker.child("avatar")).is_some() == main
+                    let .Some(row) = scene.slab.v.decl.find(worker) else { assert false; return }
+                    assert (scene.slab.v.decl.style_of(row.to_u64()).bg == rgb(p.agent)) == main
+                }
+            }
+            if live {
+                let summary = rails.child("summary")
+                assert scene.rect_of(summary.child("score").child("count")).is_some()
+                let fork = summary.child(s.data.cards[3].id).child("open")
+                assert scene.rect_of(fork.child("item").child("meta").child("role")).is_some()
+                assert scene.rect_of(fork.child("avatar")).is_none()
+            }
+        }
+    }
+}
+
+test "Top level keeps a queued parent's question count actionable in the Live sidebar" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: navigator_fixture() }
+        s.data.cards[0].lane = "Queued"
+        s.data.cards[0].orchestrator = true
+        s.view.live = true
+        s.view.scope = .Top
+        assert desktop_frame(mut r, mut s)
+        let rail = ui.key("root").child("body").child("content").child("live").child("rails").child("agents")
+        let queued = rail.child(s.data.cards[0].id)
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        assert slot.session.scene.rect_of(queued.child("open").child("avatar")).is_some()
+        r.restore_slot(0, move slot)
+        click_control(mut r, mut s, queued.child("family"))
+        assert s.view.nav.open && s.view.nav.entries[1].prompt == "Which migration?"
+    }
+}
+
 test "Live hands one queued card to the active feed and completion rail on successive snapshots" {
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
@@ -23,13 +100,14 @@ test "Live hands one queued card to the active feed and completion rail on succe
             assert scene.rect_of(key).is_some()
             assert scene.slab.v.decl.shares.len() == 1
             assert scene.slab.v.decl.shares[0].tag == ui.key("work-job")
+            let node = scene.slab.v.decl.shares[0].node.to_u64()
+            let style = scene.slab.v.decl.style_of(node)
+            assert style.bg == rgb(app_palette("Graphite").agent)
             if i > 0 {
                 assert scene.rect_of(live.child(places[i - 1]).child("job")).is_none()
                 assert !scene.motion.handoffs.is_empty()
                 // The moving card paints in front of its neighbors and its
                 // clip spans the rails, including the column it started in.
-                let node = scene.slab.v.decl.shares[0].node.to_u64()
-                let style = scene.slab.v.decl.style_of(node)
                 assert style.overlay && !style.blocks_input
                 let clip = scene.slab.shown.clip[node]
                 assert clip.w == 0.0 || (clip.x < 50.0 && clip.w > 1200.0)
@@ -41,6 +119,33 @@ test "Live hands one queued card to the active feed and completion rail on succe
         let .Some(slot) = r.take_slot(0) else { assert false; return }
         defer r.restore_slot(0, move slot)
         assert slot.session.scene.motion.handoffs.is_empty()
+    }
+}
+
+test "a new completion hands off only the finishing task when the completion rail is full" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: Snapshot { demo: true, cards: [
+            test_card("fresh", "Running", "One"), test_card("a", "Done", "One"),
+            test_card("b", "Done", "One"), test_card("c", "Done", "One")
+        ] } }
+        s.view.live = true
+        track_live(mut s)
+        assert desktop_frame(mut r, mut s)
+        s.data.cards[0].lane = "Done"
+        s.data.cards[0].touched = 1
+        track_live(mut s)
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        defer r.restore_slot(0, move slot)
+        let scene = slot.session.scene
+        let rails = ui.key("root").child("body").child("content").child("live").child("rails")
+        assert scene.rect_of(rails.child("feed").child("c")).is_some()
+        assert scene.rect_of(rails.child("summary").child("fresh")).is_some()
+        assert scene.motion.handoffs.len() == 1
     }
 }
 

@@ -1,7 +1,7 @@
 """Black-box native runtime test. Only synthetic loopback data, no T3 account."""
 import base64
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -21,10 +21,12 @@ BINARY = Path("terminal", "tuneiform.exe" if os.name == "nt" else "tuneiform").r
 TOOLS = ["t3_environment_read", "t3_environment_links", "t3_project_list", "t3_thread_list",
          "t3_pending_request", "t3_thread_launch", "t3_thread_read", "t3_thread_send",
          "t3_mcp_servers_read", "t3_mcp_server_update", "task_say", "t3_attachment_prepare_upload", "t3_attachment_discard",
-         "t3_thread_send_attachments", "t3_thread_organize", "t3_queue", "pull_request_read"]
+         "t3_thread_send_attachments", "t3_thread_organize", "t3_thread_update", "t3_queue", "pull_request_read"]
 calls = []
 uploads = []
 runs = {}
+launch_options = threading.Event()
+titles = {}
 primary_servers = {}
 challenge = ""
 answered = False
@@ -138,7 +140,12 @@ class T3(BaseHTTPRequestHandler):
             return self.send({}, 202)
         if method == "tools/list":
             tools = TOOLS[3:] if params.get("cursor") else TOOLS[:3]
-            return result(dict(tools=[dict(name=n) for n in tools], nextCursor=None if params else "next"))
+            entries = [dict(name=n) for n in tools]
+            if launch_options.is_set() and params.get("cursor"):
+                entries.append(dict(name="orchestrator_capabilities"))
+                launch = next(t for t in entries if t["name"] == "t3_thread_launch")
+                launch["inputSchema"] = {"properties": {"scratch": {"type": "boolean"}}}
+            return result(dict(tools=entries, nextCursor=None if params else "next"))
         name, args = params["name"], params["arguments"]
         calls.append((name, args))
         if name == blocked_call and all(args.get(k) == v for k, v in blocked_args.items()):
@@ -170,7 +177,21 @@ class T3(BaseHTTPRequestHandler):
                     primary_servers[args["name"]] = args["server"]
                 servers.update(primary_servers)
             return value(dict(servers=servers))
+        if name == "orchestrator_capabilities":
+            providers = [dict(providerInstanceId="unavailable", canRunChildTask=False, models=[dict(id="other")])]
+            if not east:
+                providers.append(dict(providerInstanceId="home", driverKind="example", canRunChildTask=True,
+                                      models=[dict(id="base")]))
+            elif args.get("search") == "alternate":
+                providers.append(dict(providerInstanceId="remote-2", displayName="Account", canRunChildTask=True,
+                                      models=[dict(id="alternate", label="Alternate")]))
+            else:
+                providers.extend(dict(providerInstanceId="remote-" + str(i), displayName="Account", canRunChildTask=True,
+                                      models=[dict(id="base", label="Base")], omittedModels=i - 1) for i in (1, 2))
+            return value(dict(providers=providers))
         if name == "t3_project_list":
+            if east and launch_options.is_set():
+                return value(dict(projects=[dict(id="managed", title="No project", workspaceRoot="/test/scratch")]))
             if args["cursor"]:
                 return value(dict(projects=[dict(id="empty", title="Empty")]))
             return value(dict(projects=[dict(id="p", title="Atlas")], nextCursor=1))
@@ -181,6 +202,8 @@ class T3(BaseHTTPRequestHandler):
                     for rid, r in runs.items() if r["east"] == east and
                     (args.get("settled") is not False or r["status"] != "completed")
                     and (not args.get("clientRequestId") or args["clientRequestId"] == rid)]
+            for row in rows:
+                row["title"] = titles.get((east, row["threadId"]), row["title"])
             if args.get("clientRequestId"):
                 return value(dict(threads=rows))
             assert args["allProjects"] and args["includeSubagents"]
@@ -222,6 +245,7 @@ class T3(BaseHTTPRequestHandler):
                 thread.update(pullRequests=reviews, openPullRequestCount=len(reviews), pullRequestCount=len(reviews))
                 if not answered:
                     thread.update(status="waiting", waitingForInput=True)
+            thread["title"] = titles.get((east, "a"), thread["title"])
             return value(dict(threads=[thread, *rows], nextCursor=1))
         if name == "t3_queue":
             assert args["threadId"] == "a"
@@ -274,6 +298,12 @@ class T3(BaseHTTPRequestHandler):
             assert args["answers"] == {"format": "CSV"}
             answered = True
             return value(dict(sequence=1))
+        if name == "t3_thread_update":
+            assert args["action"] == "rename" and args["threadId"]
+            if args["title"] == "Rejected":
+                return result(dict(isError=True, content=[]))
+            titles[east, args["threadId"]] = args["title"]
+            return value(dict(action="rename", threadId=args["threadId"], title=args["title"], sequence=22))
         if name == "t3_thread_organize":
             assert args == {"threadId": "done", "action": "settle"}
             if fail_settle.is_set():
@@ -286,7 +316,10 @@ class T3(BaseHTTPRequestHandler):
             if args["title"] == "Unconfirmed":
                 return result(dict(isError=True, content=[]))
             run_id = "run-" + str(len(runs))
-            runs[args["clientRequestId"]] = dict(id=run_id, project=args["projectId"], status="running", east=east)
+            project = ("managed" if east else None) if args.get("scratch") else args["projectId"]
+            runs[args["clientRequestId"]] = dict(id=run_id, project=project, status="running", east=east)
+            if args["title"].startswith("Project orchestrator"):
+                titles[east, run_id] = args["title"]
             return value(dict(threadId=run_id, runId=run_id + "-first", link=f"[Open](https://t3.example/{run_id})"))
         if name == "t3_attachment_prepare_upload":
             return value(dict(attachmentId="pending", relativeUrl="/api/attachments/upload/demo"))
@@ -699,6 +732,8 @@ def test_completion_inbox():
     global completion_rows
     start = len(calls)
     completed = dict(status="completed", settled=False, updatedAt=datetime.now(timezone.utc).isoformat())
+    def days_ago(days):
+        return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
 
     def lookup(s):
         return {c["threadId"]: c for c in s["cards"] if c["machine"] == "west" and c["kind"] == "thread"}
@@ -714,6 +749,9 @@ def test_completion_inbox():
         # can't make the test pass before the new snapshot has been published.
         completion_rows = (
             dict(completed, threadId="done", latestRunId=run),
+            dict(completed, threadId="week", updatedAt=days_ago(8)),
+            dict(completed, threadId="month", updatedAt=days_ago(31)),
+            dict(completed, threadId="quarter", updatedAt=days_ago(91)),
             dict(completed, threadId="snoozed", snoozedUntil="2099-01-01T00:00:00Z"),
             dict(completed, threadId="muted", snoozed=True),
             dict(completed, threadId="awake", snoozedUntil="2020-01-01T00:00:00Z",
@@ -723,7 +761,7 @@ def test_completion_inbox():
                  parentThreadId="a", relationshipToParent="subagent"),
             dict(completed, threadId="background", latestRunId="busy",
                  pendingBackgroundTasks=[dict(kind="command", taskId="command")]),
-            dict(completed, threadId="review", latestRunId=phase, openPullRequestCount=1),
+            dict(completed, threadId="review", latestRunId=phase, openPullRequestCount=1, updatedAt=days_ago(95)),
             dict(completed, threadId="question", latestRunId="ask", waitingForInput=True),
         )
         refresh()
@@ -741,6 +779,19 @@ def test_completion_inbox():
         assert rows["background"]["lane"] == "Running" and not rows["background"]["inbox"]
         assert rows["review"]["lane"] == rows["review"]["reason"] == "Review"
         assert rows["question"]["reason"] == "Question" and rows["question"]["questions"]
+        assert api()["doneDays"] == 30 and rows["week"]["inbox"] == "Open" and not rows["month"]["inbox"]
+        command(type="retention", days=1, status=400)
+        command(type="mark", action="handle", **ref(rows["week"]))
+        for days, expected in [(7, ["", "", ""]), (90, ["Handled", "Open", ""]),
+                               (0, ["Handled", "Open", "Open"]), (30, ["Handled", "", ""])]:
+            command(type="retention", days=days)
+            snapshot = api()
+            visible = lookup(snapshot)
+            assert snapshot["doneDays"] == days
+            assert [visible[k]["inbox"] for k in ("week", "month", "quarter")] == expected
+            assert visible["review"]["inbox"] == visible["question"]["inbox"] == "Open"
+            assert visible["quarter"]["lane"] == "Done" and not visible["quarter"]["settled"]
+        assert not any(n == "t3_thread_organize" for n, _ in calls[start:])
         command(type="mark", action="view", **ref(rows["question"]))
         command(type="mark", action="snooze", **ref(first))
         command(type="mark", action="view", **ref(first))
@@ -832,6 +883,142 @@ def test_orchestrators():
     print("Passed project orchestrator reuse and separation by T3 environment")
 
 
+def test_renames():
+    def request(t, title):
+        return dict(type="rename", **ref(t), previousTitle=t["title"], title=title)
+
+    start = len(calls)
+    cards = {c["id"]: c for c in api()["cards"]}
+    east = cards["t3:east:a"]
+    west = next(t for t in cards.values() if t["kind"] == "thread" and t["orchestrator"] and t["machine"] == "west")
+    assert east["canRename"] and west["canRename"] and west["title"] == "Project orchestrator · Atlas"
+    for denied in (cards["abc"], cards["t3:east:b"], next(c for c in cards.values() if c["kind"] == "local")):
+        assert not denied["canRename"]
+        command(**request(denied, "Forbidden"), status=409)
+    for invalid in ("", "  ", "Two\nlines", "Escape\x1b"):
+        command(**request(east, invalid), status=400)
+    command(**dict(request(east, "Stale"), version="invalid"), status=409)
+    command(**request(east, east["title"]))
+    assert not any(n == "t3_thread_update" for n, _ in calls[start:])
+
+    new = 'Build "east" · 試験'
+    edit = request(east, new)
+    hold("t3_thread_update")
+    ticket = command(**edit)["ticket"]
+
+    def during_rename():
+        assert next(c for c in api()["cards"] if c["id"] == east["id"])["title"] == east["title"]
+        command(**edit, status=409)
+        command(type="rename", id=west["id"], ticket=ticket, status=409)
+
+    while_blocked(during_rename)
+    assert panel_result("rename", east["id"], ticket)["ok"]
+    assert panel_result("rename", east["id"], ticket)["ok"]
+    command(**edit, status=409)
+    cards = {c["id"]: c for c in api()["cards"]}
+    assert cards[east["id"]]["title"] == cards["t3:east:b"]["parentTitle"] == new
+    assert cards["t3:west:a"]["title"] == cards["t3:west:b"]["parentTitle"] == "Synthetic"
+    ticket = command(**request(west, "Rejected"))["ticket"]
+    assert panel_result("rename", west["id"], ticket, status=409)["error"]
+    assert next(c for c in api()["cards"] if c["id"] == west["id"])["title"] == west["title"]
+    ticket = command(**request(west, "  Atlas coordinator  "))["ticket"]
+    assert panel_result("rename", west["id"], ticket)["ok"]
+    assert [a for n, a in calls[start:] if n == "t3_thread_update"] == [
+        dict(action="rename", threadId="a", title=new, environmentId="east"),
+        dict(action="rename", threadId=west["threadId"], title="Rejected"),
+        dict(action="rename", threadId=west["threadId"], title="Atlas coordinator"),
+    ]
+    assert not any(n in ("t3_thread_launch", "t3_thread_send") for n, _ in calls[start:])
+    print("Passed scoped, nonblocking thread rename, stale edits, failures and parent labels")
+
+
+def test_thread_options():
+    # A separate workspace starts on an environment with no regular projects.
+    with tempfile.TemporaryDirectory() as home:
+        settings = dict(env, TUNEIFORM_HOME=home)
+        runs.clear()
+        titles.clear()
+        launch_options.set()
+        start = len(calls)
+        chosen = dict(instanceId="remote-2", model="alternate")
+        with runtime(settings):
+            wait_for(lambda s: s)
+            command(type="swarm", enabled=False)
+            command(type="connect", url=remote + "/direct")
+            current = wait_for(lambda s: s if len(s["hosts"]) == 3 else None)
+            assert command(type="settings") == {"t3Url": remote + "/direct"}
+            assert current["providerPicker"] and (remote + "/direct") not in json.dumps(current)
+            command(type="retention", days=90)
+            scratch = {p["machine"]: p for p in current["projects"] if p["scratch"]}
+            assert set(scratch) == {"west", "east"} and all(p["target"] for p in scratch.values())
+            assert not any(p["projectId"] == "managed" for p in current["projects"])
+            assert not any(n == "orchestrator_capabilities" for n, _ in calls[start:])
+            assert {h["id"] for h in current["hosts"] if h["canSelectModel"]} == {"west", "east"}
+            east = scratch["east"]["name"]
+            west = scratch["west"]["name"]
+
+            def create(dest, title, **kwargs):
+                return command(type="create", target=dest, project=dest, title=title, brief="Check status", **kwargs)
+
+            def models(dest, search=""):
+                result = command(type="models", id=dest, search=search)
+                return panel_result("models", dest, result["ticket"])
+
+            command(type="models", id="scratch:sleeping", status=409)
+            create(east, "No orchestrator", orchestrate=True, status=409)
+            create(east, "Unknown", modelSelection=chosen, status=409)
+            create(east, "Missing provider", modelSelection={"model":"alternate"}, status=400)
+            hold("orchestrator_capabilities", environmentId="east")
+            ticket = command(type="models", id=east)["ticket"]
+            while_blocked(lambda: api())
+            command(type="models", id=west, ticket=ticket, status=409)
+            catalog = panel_result("models", east, ticket)
+            assert [m["instanceId"] for m in catalog["models"]] == ["remote-1", "remote-2"]
+            assert catalog["omitted"] == 1 and "unavailable" not in json.dumps(catalog)
+            assert catalog["omittedByProvider"] == {"remote-1": 0, "remote-2": 1}
+            assert all("refresh" not in args for name, args in calls[start:] if name == "orchestrator_capabilities")
+            refreshed = command(type="models", id=east, refresh=True)
+            assert panel_result("models", east, refreshed["ticket"]) == catalog
+            assert ("orchestrator_capabilities", {"environmentId": "east", "refresh": True}) in calls[start:]
+            assert models(east, "alternate")["models"][0]["model"] == "alternate"
+            assert models(west)["models"][0]["instanceId"] == "home"
+            create(west, "Wrong machine", modelSelection=chosen, status=409)
+            create(east, "Wrong account", modelSelection=dict(chosen, instanceId="remote-1"), status=409)
+            a = create(east, "No project with model", modelSelection=chosen)["id"]
+            b = create(west, "No project with defaults")["id"]
+            preferred = dict(instanceId="home", model="base")
+            c = create("t3:west:p", "Direct launch", modelSelection=preferred)["id"]
+            d = create("t3:west:empty", "First task", orchestrate=True, modelSelection=preferred)["id"]
+            create("t3:west:empty", "Model conflict", orchestrate=True, modelSelection=preferred, status=409)
+            assert not runs
+        with runtime(settings):
+            wait_for(lambda s: s["connection"] == "connected" and len(s["hosts"]) == 3)
+            assert api()["doneDays"] == 90
+            command(type="swarm", enabled=True)
+            def launched(snapshot):
+                items = {t["id"]: t for t in snapshot["cards"]}
+                if all(ident in items and items[ident]["linked"] in items for ident in [a, b, c, d]):
+                    return items
+            cards = wait_for(launched)
+            assert cards[a]["modelSelection"] == chosen
+            assert cards[cards[a]["linked"]]["project"] == east
+            assert cards[cards[b]["linked"]]["project"] == west
+            launches = {args["clientRequestId"]: args for name, args in calls[start:] if name == "t3_thread_launch"}
+            assert set(launches) == {a, b, c, d}
+            for i in [a, b]:
+                assert launches[i]["scratch"] and "projectId" not in launches[i] and "workspaceStrategy" not in launches[i]
+            assert launches[a]["environmentId"] == "east" and launches[a]["modelSelection"] == chosen
+            assert "environmentId" not in launches[b] and "modelSelection" not in launches[b]
+            for i in [c, d]:
+                assert launches[i]["workspaceStrategy"] == {"type": "worktree"} and "scratch" not in launches[i]
+                assert launches[i]["modelSelection"] == preferred
+            assert launches[c]["projectId"] == "p" and launches[d]["projectId"] == "empty"
+            assert launches[d]["title"].startswith("Project orchestrator")
+            command(type="swarm", enabled=False)
+        launch_options.clear()
+    print("Passed projectless threads, scoped provider search, defaults and queued model choices across restart")
+
+
 def test_registration():
     read, update = "t3_mcp_servers_read", "t3_mcp_server_update"
     server = dict(command=str(BINARY), args=["--mcp"], env={"PORT": str(port)}, enabled=True)
@@ -853,6 +1040,13 @@ def test_registration():
         initial = len(calls)
         with runtime(settings):
             wait_for(lambda s: s["connection"] == "disconnected")
+            assert command(type="settings") == {"t3Url": ""}
+            manual = {k: v for k, v in server.items() if k != "enabled"}
+            config = json.loads(subprocess.check_output([BINARY, "--mcp-config"], env=settings, timeout=5))
+            assert config == {"mcpServers": {"tuneiform": manual}}
+            assert command(type="boardConfig") == {"name": "tuneiform", "transport": "stdio", "server": manual}
+            assert str(BINARY) not in json.dumps(api("state"))
+            assert not any(name == update for name, _ in calls[initial:])
             login = command(type="connect", url=remote + "/mcp", registerBoard=True)
             assert login["status"] == "authorizing"
             assert not any(name == update for name, _ in calls[initial:])
@@ -860,6 +1054,7 @@ def test_registration():
             with urlopen(login["authorize"], timeout=8) as back:
                 assert b"Return to Tuneiform" in back.read()
             check_result(start, "Enabled", install=True)
+            assert command(type="settings") == {"t3Url": remote + "/mcp"}
             wait_for(lambda s: s["connection"] == "connected" and len(s["hosts"]) == 3)
             assert "do-not-forward" not in json.dumps(api("state"))
             assert [args for name, args in calls[initial:] if name == update] == [entry]
@@ -874,6 +1069,8 @@ def test_registration():
             ]:
                 primary_servers["tuneiform"] = existing
                 start = len(calls)
+                # A conflicting T3 command, URL or token must never be copied.
+                assert command(type="boardConfig")["server"] == manual
                 command(type="registerBoard")
                 check_result(start, status)
                 assert primary_servers == {"tuneiform": existing}
@@ -952,6 +1149,7 @@ def test_board():
     command(type="answer", **ref(q), decision=True, answers={"format": "CSV"}, status=409)
     stale = wait_for(lambda data: data if data["connection"] == "error" else None)
     assert stale["projects"] == s["projects"] and stale["slots"] == 0
+    assert not any(c["canRename"] for c in stale["cards"])
     assert all(not h["slots"] for h in stale["hosts"])
     wait_for(lambda data: data["connection"] == "connected" and data["slots"] == 6)
     print("Passed retaining the last board through an MCP error and automatic recovery")
@@ -1024,6 +1222,7 @@ def test_board():
     assert not any(n == "t3_thread_organize" for n, a in calls[start:])
     test_agent(local_id)
     test_orchestrators()
+    test_renames()
     print("Passed T3 OAuth, discovery, answers, scoped decisions, automatic refill and board MCP")
 
 
@@ -1184,6 +1383,9 @@ with tempfile.TemporaryDirectory() as temp:
                     assert any(t["inbox"] == "Snoozed" for t in s["cards"])
                     test_senders(s, restarted=True)
                     prior = next(c["linked"] for c in s["cards"] if c["title"] == "Prepare tests")
+                    assert any(c["id"] == prior and c["orchestrator"] and c["title"] == "Atlas coordinator"
+                               for c in s["cards"])
+                    assert any(c["id"] == "t3:east:b" and c["parentTitle"] == 'Build "east" · 試験' for c in s["cards"])
                     again = orchestrate("After restart", "west")
                     command(type="swarm", enabled=True)
                     wait_for(lambda s: any(c["id"] == again and c["linked"] == prior for c in s["cards"]))
@@ -1213,6 +1415,7 @@ with tempfile.TemporaryDirectory() as temp:
             assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         print("Passed restart, SQLite integrity and disconnect")
         test_registration()
+        test_thread_options()
     finally:
         server.shutdown()
         server.server_close()

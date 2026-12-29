@@ -1,0 +1,55 @@
+namespace tuneiform
+
+test "demo renames only a thread and its parent labels, leaving tasks and history intact" {
+    provide { std.sys.Host } {
+        let now: u64 = 2_000_000_000
+        let e = Engine { demo: true, port: 1, data: demo_snapshot(now) }
+        let id = "t3:forge-01:run-1-0"
+        let .Some(root) = card_by_id(e.data, id) else { assert false; return }
+        let task = work_item("job", root.group, now, root.project, "Work request")
+        task.linked = id.clone()
+        task.orchestrator = true
+        task.orchestrated = true
+        e.ledger.tasks.push(move task)
+        let forked = test_card("fork", "Running", root.project)
+        forked.parent = id.clone()
+        forked.forked = true
+        e.data.cards.push(move forked)
+        let request = Rename { id: id.clone(), version: root.version.clone(), previousTitle: root.title.clone(), title: "Atlas lead" }
+        let cmd = std.json.Value.parse(std.json.encode(request)) ?? .Null
+        assert panel_command(mut e, "rename", cmd, now).status == 200
+        assert e.panelJobs.is_empty() && e.t3.serial == 0
+        assert panel_command(mut e, "rename", cmd, now).status == 409
+        let board = snapshot(e, now)
+        let .Some(after) = card_by_id(board, id) else { assert false; return }
+        assert after.orchestrator && after.title == request.title && after.version == root.version
+        assert after.brief == root.brief && after.log.len() == root.log.len()
+        assert card_by_id(board, "job") is .Some(original) && original.title == "Work request"
+        assert card_by_id(board, "t3:forge-01:run-1-1") is .Some(child) && child.parentTitle == after.title
+        assert card_by_id(board, "fork") is .Some(copy) && copy.parentTitle.is_empty()
+    }
+}
+
+test "rename permissions are separate from replies and an old login cannot submit a pending rename" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let data = demo_snapshot(2_000_000_000)
+        let host = data.hosts[0].clone()
+        let raw = std.json.Value.parse(r#"{"threadId":"a","title":"Build","status":"running"}"#) ?? .Null
+        let session = Session { tools: ["t3_thread_send"] }
+        let original = from_thread(mut session, data, host, raw, 1)
+        assert original.reply && !original.canRename
+        session.tools = ["t3_thread_update"]
+        let thread = from_thread(mut session, data, host, raw, 1)
+        assert thread.canRename && !thread.reply
+        host.readonly = true
+        assert !from_thread(mut session, data, host, raw, 1).canRename
+        let request = Rename { id: thread.id.clone(), version: thread.version.clone(), previousTitle: thread.title.clone(), title: "New name" }
+        let e = Engine { demo: false, port: 1, generation: 2, t3: session, data: Snapshot { connection: "connected", cards: [thread] } }
+        let store = std.sync.Mutex.new<Engine>(move e)
+        defer { let _ = store.into_inner() }
+        assert execute_rename(store, request, 1).status == 409
+        store.with { mut board => board.data.cards[0].title = "Edited in T3" }
+        assert execute_rename(store, request, 2).status == 409
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}

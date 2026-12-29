@@ -1,0 +1,122 @@
+namespace tuneiform
+
+priv fn settings_chord(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, mods: u64, key: i64)
+needs { ui.WindowHost, std.sys.Process } {
+    assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_KEY.to_u64(), mods, key, 0) == 1
+    assert desktop_frame(mut r, mut s)
+    assert s.actions.len() == 1
+    desktop_input(mut s.view, s.data, s.actions[0])
+    s.actions.clear()
+    r.invalidate_all()
+    assert desktop_frame(mut r, mut s)
+}
+
+test "native settings opens with Command comma and returns from board MCP and theme panels" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { compact: true, data: demo_snapshot(2_000_000_000) }
+        s.data.demo = false
+        s.data.connection = "connected"
+        assert desktop_frame(mut r, mut s)
+        let .Some(board) = r.take_slot(0) else { assert false; return }
+        let preference = board.session.scene.motion.pref
+        r.restore_slot(0, move board)
+        settings_chord(mut r, mut s, 1, 44)
+        assert s.view.settings.open && s.view.panelBusy && s.view.panelKind == "settings"
+        let .Some(settings) = r.take_slot(0) else { assert false; return }
+        // Fading board tile backgrounds must not obscure the first Settings frame.
+        let shown = settings.session.scene.slab.shown
+        assert shown.exiting_from.to_u64() == shown.id.len()
+        assert settings.session.scene.motion.pref == preference
+        r.restore_slot(0, move settings)
+        let root = ui.key("root")
+        let details = root.child("settings").child("panel").child("details")
+        let connection = details.child("connection")
+        s.view.panelBusy = false
+        read_settings(mut s.view, std.json.Value.parse(r#"{"t3Url":"http://127.0.0.1:3773/mcp"}"#) ?? .Null)
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        desktop_click(mut r, mut s, connection.child("heading").child("copy"))
+        assert s.view.mcp.copy == "http://127.0.0.1:3773/mcp" && !s.view.mcp.open
+        s.view.mcp.copy = ""
+        desktop_click(mut r, mut s, details.child("board").child("mcp"))
+        assert s.view.mcp.open && s.view.settings.open && s.view.panelKind == "boardConfig"
+        settings_chord(mut r, mut s, 0, 27)
+        assert !s.view.mcp.open && s.view.settings.open && !s.view.panelBusy
+        desktop_click(mut r, mut s, details.child("appearance").child("theme"))
+        assert s.view.theme.open && s.view.settings.open
+        let host = r.window_handle(1)
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 50, 0) == 1
+        assert desktop_frame(mut r, mut s)
+        assert theme_name(s.view.theme) == "Ink" && s.actions.is_empty() && s.view.request.is_empty()
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 27, 0) == 1
+        assert desktop_frame(mut r, mut s)
+        assert !s.view.theme.open && s.view.settings.open && s.actions.is_empty()
+        assert desktop_frame(mut r, mut s)
+        desktop_click(mut r, mut s, connection.child("actions").child("disconnect"))
+        assert !s.view.settings.open && s.view.editing == .Disconnect && s.view.request.is_empty()
+    }
+}
+
+test "native settings demo hides live connections and keeps retention controls reachable at maximum zoom" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { compact: true, data: demo_snapshot(2_000_000_000) }
+        assert desktop_frame(mut r, mut s)
+        for step in 1..6 { zoom_key(mut r, mut s, '=', true, 1000 + step * 100) }
+        assert desktop_frame(mut r, mut s)
+        assert desktop_frame(mut r, mut s)
+        let root = ui.key("root")
+        let panel = root.child("settings").child("panel")
+        let details = panel.child("details")
+        desktop_click(mut r, mut s, root.child("navigation").child("settings"))
+        assert s.view.settings.open && !s.view.panelBusy
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        assert slot.session.scene.rect_of(details.child("connection")).is_none()
+        assert slot.session.scene.rect_of(details.child("board")).is_none()
+        let controls = details.child("inbox").child("retention")
+        for d in [7u64, 30, 90, 0] {
+            let .Some(rect) = slot.session.scene.rect_of(controls.child("days-$d")) else { assert false; return }
+            assert rect.x > 30.0 && rect.x + rect.w < 450.0 && rect.y + rect.h < 320.0
+        }
+        r.restore_slot(0, move slot)
+        desktop_click(mut r, mut s, controls.child("days-30"))
+        assert s.view.request.is_empty()
+        desktop_click(mut r, mut s, controls.child("days-7"))
+        assert s.view.request == r#"{"type":"retention","days":7}"#
+        s.view.request = ""
+        s.data.doneDays = 7
+        settings_chord(mut r, mut s, 0, 48)
+        assert s.view.request == r#"{"type":"retention","days":0}"#
+        desktop_click(mut r, mut s, panel.child("heading").child("close"))
+        assert !s.view.settings.open
+    }
+}
+
+test "native settings connects from a disconnected board without exposing unavailable URLs" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { compact: true, data: Snapshot { connection: "disconnected" } }
+        assert desktop_frame(mut r, mut s)
+        let root = ui.key("root")
+        desktop_click(mut r, mut s, root.child("navigation").child("settings"))
+        s.view.panelBusy = false
+        s.view.settings.error = "Cannot show this MCP URL."
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        let connection = root.child("settings").child("panel").child("details").child("connection")
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        assert slot.session.scene.rect_of(connection.child("error")).is_some()
+        assert slot.session.scene.rect_of(connection.child("heading").child("copy")).is_none()
+        assert slot.session.scene.rect_of(connection.child("actions").child("disconnect")).is_none()
+        r.restore_slot(0, move slot)
+        desktop_click(mut r, mut s, connection.child("actions").child("connect"))
+        assert !s.view.settings.open && s.view.editing == .Connect && s.view.draft.is_empty()
+    }
+}

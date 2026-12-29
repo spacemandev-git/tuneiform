@@ -30,7 +30,7 @@ priv fn review_load(mut v: View, s: Snapshot, index: u64) {
     let .Some(t) = review_owner(s, v) else { v.review.error = "PR link changed. Reopen review."; return }
     if !t.canReview { v.review.error = "Review details unavailable. Open the PR at its source."; return }
     v.review.error = ""
-    send_panel(mut v, "review", "{\"type\":\"review\",\"id\":${quote(t.id)},\"version\":${quote(t.version)},\"url\":${quote(source)}}")
+    send_panel(mut v, "review", t.id, "{\"type\":\"review\",\"id\":${quote(t.id)},\"version\":${quote(t.version)},\"url\":${quote(source)}}")
 }
 
 priv fn open_review(mut v: View, s: Snapshot) {

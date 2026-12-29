@@ -1,0 +1,97 @@
+namespace tuneiform
+
+// Get only the catalog for the chosen environment, on demand. Never put
+// provider configuration, credentials or the full list in board snapshots.
+@derive(std.Json)
+priv struct ModelCatalog {
+    models: Vec<LaunchModel> = [], omitted: u64 = 0, omittedByProvider: Map<str, u64> = Map.new()
+}
+
+priv struct ModelOffer { generation: u64, machine: str, catalog: ModelCatalog }
+
+priv fn offered_model(e: Engine, machine: str, pick: ModelSelection) -> bool {
+    for entry in e.modelOffers {
+        if entry.generation != e.generation || entry.machine != machine { continue }
+        for choice in entry.catalog.models {
+            if choice.instanceId == pick.instanceId && choice.model == pick.model { return true }
+        }
+    }
+    false
+}
+
+priv fn parse_models(raw: std.json.Value) -> Option<ModelCatalog> {
+    if !field(raw, "providers").is_array() { return .None }
+    let catalog = ModelCatalog {}
+    let seen: Set<str> = Set.new()
+    for p in list_field(raw, "providers") {
+        let id = str_field(p, "providerInstanceId")
+        if !bool_field(p, "canRunChildTask") || !valid_thread_title(id) { continue }
+        let provider = str_field(p, "displayName")
+        if !valid_thread_title(provider) { provider = str_field(p, "driverKind") }
+        if !valid_thread_title(provider) { provider = id.clone() }
+        let omitted = std.num.min(uint_field(p, "omittedModels"), 1_000_000)
+        catalog.omitted += omitted
+        catalog.omittedByProvider.insert(id.clone(), omitted)
+        for m in list_field(p, "models") {
+            let model = str_field(m, "id")
+            if !valid_thread_title(model) || !seen.insert("${id.len()}:$id$model") { continue }
+            let label = str_field(m, "label")
+            if !valid_thread_title(label) { label = model.clone() }
+            catalog.models.push(LaunchModel { instanceId: id.clone(), provider: provider.clone(), model, label })
+        }
+    }
+    .Some(move catalog)
+}
+
+priv fn prepare_models(e: Engine, cmd: std.json.Value, now: u64) -> PanelWork {
+    let id = str_field(cmd, "id")
+    let query = str_field(cmd, "search").trim()
+    if query.len() > 512 || (!query.is_empty() && !valid_thread_title(query)) {
+        return .Reply { response: error_reply("Enter a short model or provider name.", 400) }
+    }
+    let .Some(p) = target_of(e.data, id) else { return .Reply { response: error_reply("Destination unavailable.") } }
+    if e.data.connection != "connected" || !e.t3.tools.contains("orchestrator_capabilities") ||
+        !supports_models(e.data, p.machine) {
+        return .Reply { response: error_reply("This machine cannot list models.") }
+    }
+    // Keep the receipt queue bounded if a client submits searches while
+    // the MCP service is blocked. The picker coalesces typing into one call.
+    for job in e.panelJobs {
+        if job.kind == "models" && job.generation == e.generation && job.expires > now && job.result.is_none() {
+            return .Reply { response: error_reply("A model list is loading. Please retry shortly.") }
+        }
+    }
+    .Models { machine: p.machine.clone(), query, refresh: bool_field(cmd, "refresh"), generation: e.generation }
+}
+
+priv fn execute_models(store: std.sync.Mutex<Engine>, machine: str, query: str, refresh: bool, generation: u64) -> http.Response needs { http.Client } {
+    let ready: Option<Session> = store.with { mut e =>
+        if e.generation != generation || !supports_models(e.data, machine) { return .None }
+        let session = e.t3.clone()
+        e.t3.serial += 1
+        .Some(move session)
+    }
+    let .Some(session) = ready else { return error_reply("T3 connection changed.") }
+    let fields = if query.is_empty() { "" } else { "\"search\":${quote(query)}" }
+    if refresh {
+        if !fields.is_empty() { fields.push(",") }
+        fields.push("\"refresh\":true")
+    }
+    let args = scoped(session, machine, fields)
+    let raw = call_tool(mut session, "orchestrator_capabilities", args)
+    let .Some(catalog) = parse_models(raw) else { return error_reply("Could not load models from T3.") }
+    let response = json_reply(200, std.json.encode(catalog))
+    store.with { mut e =>
+        if e.generation != generation || !supports_models(e.data, machine) { return error_reply("T3 connection changed.") }
+        // Re-probing providers also invalidates prior offers for accounts
+        // that have since disconnected. Search pages only extend the list.
+        let full = query.is_empty() && (refresh || catalog.omitted == 0)
+        let prior = std.mem.take(mut e.modelOffers)
+        e.modelOffers.push(ModelOffer { generation, machine: machine.clone(), catalog: catalog.clone() })
+        for old in move prior {
+            if e.modelOffers.len() >= 32 { break }
+            if old.generation == generation && (!full || old.machine != machine) { e.modelOffers.push(move old) }
+        }
+        response.clone()
+    }
+}

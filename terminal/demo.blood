@@ -100,10 +100,10 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
         version: "1", link: "", linked: "", touched: now - 540000
     })
     s.cards.push(Card {
-        id: "ATL-187", title: "Backfill historical embeddings", group: "Atlas", project: "Atlas",
+        id: "t3:forge-01:run-1-3", title: "Backfill historical embeddings", group: "Atlas", project: "Atlas",
         lane: "Running", inbox: "", reason: "", agent: "builder-3",
-        host: "forge-01", branch: "work/atl-187", machine: "forge-01", kind: "external",
-        urgent: false, parent: "", detail: "Backfill is at 62%. No errors so far.", age: 10,
+        host: "forge-01", branch: "work/atl-187", machine: "forge-01", kind: "thread",
+        urgent: false, parent: "t3:forge-01:run-1-1", detail: "Backfilling the benchmark dataset. 62% complete with no errors.", age: 10,
         version: "1", link: "", linked: "", touched: now - 600000
     })
     s.cards.push(Card {
@@ -179,7 +179,7 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
     for t in mut s.cards {
         t.reply = true
         t.brief = t.title.clone()
-        if t.kind == "thread" { t.threadId = t.id.clone(); t.attachments = true }
+        if t.kind == "thread" { t.threadId = t.id.clone(); t.attachments = true; t.canRename = true }
         if !t.questions.is_empty() { t.reply = false; t.attachments = false }
         if t.id == "t3:forge-01:run-1-1" {
             t.log.push(Note { id: "baseline", project: t.project.clone(), label: "Agent", text: "I measured the baseline and verified all 50,000 records after the first run." })
