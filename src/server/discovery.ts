@@ -72,7 +72,7 @@ async function pages<T extends { id: string } | { threadId: string }>(
 	return [...rows.values()];
 }
 
-function threadLink(value?: string | null) {
+export function threadLink(value?: string | null) {
 	const url = value?.match(/\]\(([^)]+)\)$/)?.[1] ?? value;
 	return url && /^(https:\/\/|t3-thread:\/\/)/i.test(url) ? url : undefined;
 }

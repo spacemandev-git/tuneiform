@@ -1,9 +1,8 @@
 import type { Board, StreamEvent } from '../lib/types.ts';
 import { Actions } from './actions.ts';
-import { version } from '../lib/swarm.ts';
 import { plan, slots } from './scheduler.ts';
 import { Conflict, Workspace } from './workspace.ts';
-import { inbox, projectKey, swarmBoard } from '../lib/swarm.ts';
+import { inbox, projectKey, swarmBoard, version } from '../lib/swarm.ts';
 import type { Config } from './config.ts';
 import { Taskboard } from './taskboard.ts';
 import { T3 } from './t3.ts';
@@ -112,6 +111,13 @@ export class Live implements Source {
 		}
 	}
 	start() {
+		if (this.#tick) return;
+		// An exit between the reservation and T3's response leaves an ambiguous
+		// launch. Surface it to the operator, without retrying or losing a slot.
+		for (const t of this.board.tasks) {
+			if (t.local && t.t3Project && t.who === 'T3' && !t.linkedThread && t.state === 'doing')
+				this.workspace.update(t, 'Launch interrupted. Check T3 before requeuing.', 'T3', 'waiting');
+		}
 		this.#tick = setInterval(() => this.#refresh(), 30000);
 		void this.#board.start();
 		this.t3.start();

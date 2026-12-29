@@ -15,7 +15,11 @@ priv fn window(_state: Desktop, mut shell: ui.app.Shell<u64, Event>) {
 
 priv fn apply_event(mut state: Desktop, move event: Event, mut _cmds: ui.Cmds<Event>) {
     match move event {
-        .Key { code } => state.actions.push(code),
+        .Key { code } => {
+            if state.view.editing == .None || code == terminal.KEY_ENTER || code == terminal.KEY_ESCAPE {
+                state.actions.push(code)
+            }
+        },
         .Pick { index } => {
             if state.view.editing == .None { state.view.cursor = index }
         },

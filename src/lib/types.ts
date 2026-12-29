@@ -69,6 +69,7 @@ export interface Task {
 	local?: boolean;
 	t3Project?: string;
 	linkedThread?: string;
+	linkedUrl?: string;
 	log?: { at: number; who: string; text: string }[];
 	machineId?: string | null;
 	brief?: string;

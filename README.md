@@ -10,7 +10,7 @@ Download a [release](https://github.com/spacemandev-git/tuneiform/releases/lates
 
 | Platform | Download | Try the isolated demo from the extracted folder |
 | --- | --- | --- |
-| macOS on Apple Silicon | [macOS arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/tuneiform-v0.1.0-macos-arm64.tar.gz) | `./tuneiform --demo` or `./tuneiform --mac --demo` |
+| macOS 15+ on Apple Silicon | [macOS arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/tuneiform-v0.1.0-macos-arm64.tar.gz) | `./tuneiform --demo` or `./tuneiform --mac --demo` |
 | Linux on Intel or AMD | [Linux x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/tuneiform-v0.1.0-linux-x64.tar.gz) | `./tuneiform --demo` |
 | Linux on Arm | [Linux arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/tuneiform-v0.1.0-linux-arm64.tar.gz) | `./tuneiform --demo` |
 | Windows on Intel or AMD | [Windows x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.1.0/tuneiform-v0.1.0-windows-x64.zip) | `.\tuneiform.cmd --demo` in PowerShell |

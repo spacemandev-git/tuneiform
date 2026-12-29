@@ -13,7 +13,17 @@ export function isQuiet(t: Task, now: number): boolean {
 
 export function taskUrl(board: Board, t: Task): string {
 	if (t.thread) return t.thread.url ?? '';
-	if (t.local || !board.url) return '';
+	if (t.local) {
+		if (!t.linkedThread || !t.machineId) return '';
+		return (
+			t.linkedUrl ??
+			board.tasks.find(
+				(other) => other.thread?.machineId === t.machineId && other.thread?.id === t.linkedThread
+			)?.thread?.url ??
+			''
+		);
+	}
+	if (!board.url) return '';
 	return `${board.url}/#${encodeURIComponent(t.id)}`;
 }
 

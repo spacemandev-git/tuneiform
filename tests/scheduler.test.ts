@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { simulatedT3 } from './mcp-fixture.ts';
+import { taskUrl } from '../src/lib/tasks.ts';
 import { slots } from '../src/server/scheduler.ts';
 
 const temp = mkdtempSync(join(tmpdir(), 'tuneiform-swarm-'));
@@ -74,9 +75,30 @@ test('T3 load, reservations, priority, linked projects and automatic refill afte
 	await live.t3.connect(remote.url);
 	await until(() => !!find('Task 7').linkedThread);
 	assert.equal(find('Task 0').state, 'review');
+	assert.equal(
+		taskUrl(live.board, find('Task 0')),
+		'https://t3.example/threads/' + find('Task 0').linkedThread
+	);
 	assert.equal(find('Task 1').state, 'waiting');
 	assert.equal(find('Task 8').state, 'open');
 	assert.equal(launches().length, 11);
 	assert.equal(new Set(launches().map((c) => c.args.clientRequestId)).size, 11);
 	assert.equal(live.board.workspace?.slots.west, 0);
+	// Simulate a process exit after persisting a reservation but before receiving the link.
+	const reserved = find('Task 8');
+	live.workspace.update(reserved, 'Requesting a T3 thread.', 'operator', 'doing', false, {
+		who: 'T3',
+		machineId: 'west'
+	});
+	live.t3.disconnect();
+	live.stop();
+	const restored = new Live(parseConfig({}), 17433);
+	try {
+		restored.start();
+		assert.equal(restored.board.tasks.find((t) => t.id === reserved.id)?.state, 'waiting');
+		assert.equal(restored.board.inbox?.find((item) => item.id === reserved.id)?.state, 'Open');
+		assert.equal(launches().length, 11);
+	} finally {
+		restored.stop();
+	}
 });

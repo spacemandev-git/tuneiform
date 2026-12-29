@@ -4,7 +4,7 @@ import { z } from 'zod';
 import type { Board, Task } from '../lib/types.ts';
 import { Conflict } from './workspace.ts';
 import { Login, endpoint } from './oauth.ts';
-import { discover, type Host } from './discovery.ts';
+import { discover, threadLink, type Host } from './discovery.ts';
 import type { Config } from './config.ts';
 
 export class T3 {
@@ -174,7 +174,8 @@ export class T3 {
 			message,
 			clientRequestId
 		});
-		return z.object({ threadId: z.string() }).parse(result).threadId;
+		const launch = z.object({ threadId: z.string().min(1), link: z.string().nullish() }).parse(result);
+		return { id: launch.threadId, link: threadLink(launch.link) };
 	}
 	async answer(
 		machineId: string,

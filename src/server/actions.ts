@@ -120,14 +120,17 @@ export class Actions {
 				});
 				const reserved = this.#board().tasks.find((t) => t.id === task.id)!;
 				try {
-					const id = await this.t3.launch(
+					const { id, link } = await this.t3.launch(
 						target.machineId,
 						target.projectId,
 						task.title,
 						briefing(b, task),
 						task.id
 					);
-					w.update(reserved, 'T3 thread started.', 'operator', 'doing', false, { linkedThread: id });
+					w.update(reserved, 'T3 thread started.', 'operator', 'doing', false, {
+						linkedThread: id,
+						linkedUrl: link
+					});
 					return { threadId: id };
 				} catch {
 					w.update(reserved, 'Launch unconfirmed. Check T3 before requeuing.', 'operator', 'waiting');

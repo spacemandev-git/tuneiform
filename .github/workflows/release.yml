@@ -40,7 +40,7 @@ jobs:
           - target: windows-x64
             runner: windows-2025
           - target: macos-arm64
-            runner: macos-15
+            runner: macos-26
           - target: linux-x64
             runner: ubuntu-24.04
           - target: linux-arm64

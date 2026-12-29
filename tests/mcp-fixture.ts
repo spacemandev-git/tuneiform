@@ -209,7 +209,7 @@ export async function simulatedT3(oauth = true) {
 				if (args.title === 'Unconfirmed') return result({ isError: true, content: [] });
 				const id = runs.size ? 'spawned-' + runs.size : 'spawned';
 				runs.set(args.clientRequestId, { id, remote, status: 'running' });
-				return value({ threadId: id });
+				return value({ threadId: id, link: '[Open](https://t3.example/threads/' + id + ')' });
 			}
 			case 't3_thread_send':
 				return value({ delivery: 'queued' });
