@@ -19,7 +19,8 @@ priv struct Node {
     cpu: i64, memory: i64, ram: u64, cores: u64, free: i64,
     diskTotal: i64 = -1, history: Vec<Vec<i64>> = [], slots: u64 = 0, pressure: str = "", at: u64 = 0, readonly: bool = false,
     telemetry: Option<Telemetry> = .None, canSelectModel: bool = false, access: str = "", boardAccess: str = "",
-    canAddProject: bool = false, windows: bool = false
+    canAddProject: bool = false, windows: bool = false,
+    @std.Json(omit_empty) gpu: Option<GpuHost> = .None
 }
 
 @derive(std.Json)

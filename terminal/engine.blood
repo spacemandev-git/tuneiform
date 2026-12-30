@@ -22,7 +22,7 @@ priv struct Engine {
     demoQueue: Vec<QueuedItem> = [], queueBusy: bool = false, reviewBusy: bool = false,
     localT3: str = "", localHome: str = "", folderPaths: Vec<ProjectPath> = [],
     localServices: LocalServices = LocalServices {}, serviceRoutes: Vec<ServiceRoute> = [],
-    storage: StorageInfo = StorageInfo {},
+    storage: StorageInfo = StorageInfo {}, gpu: GpuState = GpuState {},
     panelJobs: Vec<PanelJob> = [], modelOffers: Vec<ModelOffer> = [],
     demo: bool, port: u16, data: Snapshot = Snapshot {}, next: u64 = 0, home: str = "",
     ledger: Ledger = Ledger {}, t3: Session = Session {}, settled: bool = false,
@@ -180,6 +180,7 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
             if !e.board_url.is_empty() && (try http.parse_url(e.board_url)).is_err() { return 1 }
             e.operator = str_field(board_config, "operator")
             e.storage.totals = disk_totals(field(opts, "diskTotalGbByEnvironment"))
+            e.gpu.config = gpu_config(field(config, "probes"))
             e.settled = bool_field(opts, "includeSettled")
             e.interval = std.num.min(600, std.num.max(5, uint_field(opts, "refreshSeconds"))) * 1000
         }
@@ -201,6 +202,7 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
         let mcpListener = fork { fleet_listener(store, stopping) }
         let remoteApi = fork { remote_listener(store, stopping) }
         let mcpSetup = fork { fleet_worker(store, stopping, cli) }
+        let gpuPoller = fork { gpu_worker(store, stopping, cli) }
         let reader = fork { conversations(store) }
         let queueWorker = fork { panel_worker(store, "queue") }
         let reviewWorker = fork { panel_worker(store, "review") }
@@ -219,6 +221,7 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
         std.tasks.Task.cancel(move reviewWorker)
         std.tasks.Task.cancel(move queueWorker)
         std.tasks.Task.cancel(move reader)
+        std.tasks.Task.cancel(move gpuPoller)
         std.tasks.Task.cancel(move mcpSetup)
         std.tasks.Task.cancel(move remoteApi)
         std.tasks.Task.cancel(move mcpListener)

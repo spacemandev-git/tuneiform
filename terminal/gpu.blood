@@ -1,0 +1,553 @@
+namespace tuneiform
+
+priv const GPU_PROBE_DEFAULT_PORT: u16 = 17403
+priv const GPU_PROBE_DEFAULT_INTERVAL: u64 = 10
+priv const GPU_PROBE_MAX_BYTES: u64 = 65536
+priv const GPU_PROBE_TIMEOUT_MS: u64 = 2000
+priv const GPU_MAX_PROCESSES: u64 = 8
+priv const GPU_MAX_DEVICES: u64 = 64
+
+@derive(std.Json)
+priv struct GpuProcess {
+    pid: i64 = -1,
+    name: str = "",
+    memMb: i64 = -1
+}
+
+@derive(std.Json)
+priv struct GpuDevice {
+    index: u64 = 0,
+    vendor: str = "unknown",
+    name: str = "",
+    utilPercent: f64 = -1.0,
+    memUsedMb: i64 = -1,
+    memTotalMb: i64 = -1,
+    unifiedMemory: bool = false,
+    tempC: f64 = -1.0,
+    powerW: f64 = -1.0,
+    processes: Vec<GpuProcess> = []
+}
+
+@derive(std.Json)
+priv struct GpuHost {
+    sampledAt: str = "",
+    ageSeconds: u64 = 0,
+    stale: bool = false,
+    source: str = "none",
+    error: str = "",
+    gpus: Vec<GpuDevice> = []
+}
+
+priv struct GpuSample {
+    host: str = "",
+    os: str = "",
+    sampledAt: str = "",
+    intervalSeconds: u64 = 0,
+    source: str = "none",
+    error: str = "",
+    gpus: Vec<GpuDevice> = []
+}
+
+priv struct GpuRecord {
+    sample: GpuSample = GpuSample {},
+    receivedAt: u64 = 0
+}
+
+priv struct GpuConfig {
+    port: u16 = GPU_PROBE_DEFAULT_PORT,
+    intervalSeconds: u64 = GPU_PROBE_DEFAULT_INTERVAL,
+    urlByEnvironment: Map<str, str> = Map.new(),
+    disabled: bool = false
+}
+
+priv struct GpuState {
+    config: GpuConfig = GpuConfig {},
+    linkHosts: Map<str, str> = Map.new(),
+    tailscalePeers: Map<str, str> = Map.new(),
+    peersCheckedAt: u64 = 0,
+    samples: Map<str, GpuRecord> = Map.new(),
+    lastAttempt: Map<str, u64> = Map.new(),
+    inFlight: Set<str> = Set.new()
+}
+
+priv struct GpuTarget {
+    hostId: str,
+    url: str,
+    generation: u64
+}
+
+priv fn gpu_normalize_base_url(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.contains("@") || trimmed.contains("?") ||
+        trimmed.contains("#") || trimmed.contains("\\") || trimmed.contains("%") ||
+        !valid_thread_title(trimmed) { return .None }
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") { return .None }
+    let .Ok(u) = try http.parse_url(trimmed) else { return .None }
+    if u.host.is_empty() || u.port == 0 || u.target.contains("..") { return .None }
+    let clean = trimmed.clone()
+    while clean.ends_with("/") { clean = clean[0..clean.len() - 1].clone() }
+    if clean.ends_with("/v1/gpu") { clean = clean[0..clean.len() - 7].clone() }
+    while clean.ends_with("/") { clean = clean[0..clean.len() - 1].clone() }
+    if clean.len() <= 8 { return .None }
+    .Some(move clean)
+}
+
+priv fn gpu_config(config: std.json.Value) -> GpuConfig {
+    let out = GpuConfig {}
+    if !config.is_object() { return out }
+    out.disabled = bool_field(config, "disabled")
+    let port = uint_field(config, "port")
+    if port >= 1 && port <= 65535 { out.port = port.to_u16() }
+    let interval = uint_field(config, "intervalSeconds")
+    if interval > 0 { out.intervalSeconds = std.num.clamp(interval, 1, 600) }
+    let urls = field(config, "urlByEnvironment")
+    if urls is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i].is_empty() { continue }
+            let raw = values[i].as_str() ?? ""
+            if gpu_normalize_base_url(raw) is .Some(clean) {
+                out.urlByEnvironment.insert(keys[i].clone(), clean)
+            }
+        }
+    }
+    out
+}
+
+priv fn gpu_format_host(host: str) -> str {
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    if bare.contains(":") { "[$bare]" } else { bare }
+}
+
+priv fn gpu_extract_tailnet_host(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 512 || !valid_thread_title(trimmed) { return .None }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let .Ok(u) = try http.parse_url(trimmed) else { return .None }
+        if !tailnet_host(u.host) { return .None }
+        return .Some(gpu_format_host(u.host))
+    }
+    let clean = if trimmed.ends_with(".") { trimmed[0..trimmed.len() - 1].clone() } else { trimmed.clone() }
+    if !tailnet_host(clean) { return .None }
+    .Some(gpu_format_host(clean))
+}
+
+priv fn gpu_record_link_host(mut hosts: Map<str, str>, id: str, item: std.json.Value) {
+    if id.is_empty() || !item.is_object() { return }
+    for key in ["url", "endpoint", "baseUrl", "serverUrl", "tailscaleUrl", "address", "host"] {
+        let raw = str_field(item, key)
+        if gpu_extract_tailnet_host(raw) is .Some(host) {
+            hosts.insert(id.clone(), host)
+            return
+        }
+    }
+}
+
+priv fn gpu_first_label(name: str) -> str {
+    let clean = std.text.lower(name.trim())
+    if clean.ends_with(".") { clean = clean[0..clean.len() - 1].clone() }
+    clean.split(".")[0].clone()
+}
+
+priv fn gpu_tailscale_ipv4(ips: Vec<std.json.Value>) -> Option<str> {
+    for item in ips {
+        let raw = item.as_str() ?? ""
+        let .Some(ip) = http.parse_ip(raw) else { continue }
+        match ip {
+            .V4 { addr } => if (addr >> 22) == (0x64400000u32 >> 22) { return .Some(raw.clone()) },
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn gpu_tailscale_peers(status: std.json.Value) -> Map<str, str> {
+    let peers: Map<str, str> = Map.new()
+    let table = field(status, "Peer")
+    let .Object { keys, values } = table else { return peers }
+    for i in 0..keys.len() {
+        let peer = values[i]
+        let dns = str_field(peer, "DNSName").trim()
+        if dns.ends_with(".") { dns = dns[0..dns.len() - 1].clone() }
+        let raw_addr = gpu_tailscale_ipv4(list_field(peer, "TailscaleIPs")) ?? (if tailnet_host(dns) { dns.clone() } else { "" })
+        if raw_addr.is_empty() { continue }
+        let addr = gpu_format_host(raw_addr)
+        let hostname = std.text.lower(str_field(peer, "HostName").trim())
+        if !hostname.is_empty() && !peers.contains(hostname) { peers.insert(hostname, addr.clone()) }
+        if !dns.is_empty() {
+            let full = std.text.lower(dns)
+            if !peers.contains(full) { peers.insert(full, addr.clone()) }
+            let short = gpu_first_label(dns)
+            if !short.is_empty() && !peers.contains(short) { peers.insert(short, addr.clone()) }
+        }
+    }
+    peers
+}
+
+priv fn gpu_service_host(e: Engine, h: Node) -> Option<str> {
+    let fleet_host = gpu_extract_tailnet_host(e.fleet.url) ?? ""
+    let want = gpu_first_label(h.name)
+    let fallback: Option<str> = .None
+    for svc in e.data.services {
+        if svc.machine != h.id || svc.name == "tuneiform" { continue }
+        let clean = service_url(svc)
+        if clean.is_empty() { continue }
+        let .Some(host) = gpu_extract_tailnet_host(clean) else { continue }
+        if !fleet_host.is_empty() && std.text.lower(host) == std.text.lower(fleet_host) { continue }
+        if !want.is_empty() && gpu_first_label(host) == want { return .Some(host) }
+        if fallback.is_none() { fallback = .Some(host) }
+    }
+    fallback
+}
+
+priv fn gpu_host_url(e: Engine, h: Node) -> Option<str> {
+    if h.status != "live" || h.id.is_empty() { return .None }
+    if e.gpu.config.urlByEnvironment.get_view(h.id) is .Some(base) {
+        return .Some("$base/v1/gpu")
+    }
+    let port = e.gpu.config.port
+    let is_local = !e.localT3.is_empty() && h.id == e.localT3
+    if !is_local && !e.t3.primary.is_empty() && h.id == e.t3.primary {
+        if e.t3.login.endpoint.is_empty() {
+            is_local = true
+        } else if (try http.parse_url(e.t3.login.endpoint)) is .Ok(u) {
+            if service_loopback(u.host) { is_local = true }
+            else if tailnet_host(u.host) { return .Some("http://${gpu_format_host(u.host)}:$port/v1/gpu") }
+        }
+    }
+    if is_local { return .Some("http://127.0.0.1:$port/v1/gpu") }
+    if e.gpu.linkHosts.get_view(h.id) is .Some(host) {
+        return .Some("http://$host:$port/v1/gpu")
+    }
+    if gpu_extract_tailnet_host(h.name) is .Some(host) {
+        return .Some("http://$host:$port/v1/gpu")
+    }
+    let key = std.text.lower(h.name.trim())
+    if !key.is_empty() {
+        if e.gpu.tailscalePeers.get_view(key) is .Some(addr) {
+            return .Some("http://$addr:$port/v1/gpu")
+        }
+        let short = gpu_first_label(key)
+        if !short.is_empty() && e.gpu.tailscalePeers.get_view(short) is .Some(addr) {
+            return .Some("http://$addr:$port/v1/gpu")
+        }
+    }
+    if gpu_service_host(e, h) is .Some(host) {
+        return .Some("http://$host:$port/v1/gpu")
+    }
+    .None
+}
+
+priv fn gpu_needs_peers(e: Engine) -> bool {
+    for h in e.data.hosts {
+        if h.status != "live" || h.id.is_empty() { continue }
+        if e.gpu.config.urlByEnvironment.contains(h.id) { continue }
+        if (!e.localT3.is_empty() && h.id == e.localT3) || (!e.t3.primary.is_empty() && h.id == e.t3.primary) { continue }
+        if e.gpu.linkHosts.contains(h.id) { continue }
+        if gpu_extract_tailnet_host(h.name).is_some() { continue }
+        return true
+    }
+    false
+}
+
+priv fn gpu_num(obj: std.json.Value, key: str, min_val: f64 = 0.0) -> f64 {
+    let .Some(v) = field(obj, key).as_f64() else { return -1.0 }
+    if std.f64.is_nan(v) || std.f64.is_infinite(v) || v < min_val { return -1.0 }
+    v
+}
+
+priv fn gpu_int(obj: std.json.Value, key: str) -> i64 {
+    let .Some(v) = field(obj, key).as_i64() else { return -1 }
+    if v < 0 { -1 } else { v }
+}
+
+priv fn gpu_vendor(raw: str) -> str {
+    let v = std.text.lower(raw.trim())
+    match v {
+        "nvidia" | "amd" | "intel" | "apple" | "unknown" => v,
+        _ => "unknown"
+    }
+}
+
+priv fn gpu_base_name(raw: str) -> str {
+    let clean = raw.trim().replace("\\", "/")
+    let parts = clean.split("/")
+    let last = if parts.is_empty() { "" } else { parts[parts.len() - 1].trim() }
+    terminal.sanitize_visible(last)
+}
+
+priv fn gpu_decode_probe(raw: [u8]) -> Option<GpuSample> {
+    if raw.len == 0 || raw.len > GPU_PROBE_MAX_BYTES { return .None }
+    let .Ok(doc) = try std.json.Value.parse_bytes(raw) else { return .None }
+    if !doc.is_object() { return .None }
+    let ver = field(doc, "version")
+    if ver.as_i64() != .Some(1) { return .None }
+    if doc.get_view("gpus").is_some() && !field(doc, "gpus").is_array() { return .None }
+    let source = str_field(doc, "source").trim()
+    let sample = GpuSample {
+        host: terminal.sanitize_visible(str_field(doc, "host").trim()),
+        os: terminal.sanitize_visible(str_field(doc, "os").trim()),
+        sampledAt: terminal.sanitize_visible(str_field(doc, "sampledAt").trim()),
+        intervalSeconds: uint_field(doc, "intervalSeconds"),
+        source: if source.is_empty() { "none" } else { terminal.sanitize_visible(source) },
+        error: terminal.sanitize_visible(str_field(doc, "error").trim())
+    }
+    let items = list_field(doc, "gpus")
+    let limit = std.num.min(items.len(), GPU_MAX_DEVICES)
+    for i in 0..limit {
+        let item = items[i]
+        if !item.is_object() { return .None }
+        if item.get_view("processes").is_some() && !field(item, "processes").is_array() { return .None }
+        let procs: Vec<GpuProcess> = []
+        let raw_procs = list_field(item, "processes")
+        let proc_limit = std.num.min(raw_procs.len(), GPU_MAX_PROCESSES)
+        for j in 0..proc_limit {
+            let p = raw_procs[j]
+            if !p.is_object() { return .None }
+            let pid = field(p, "pid").as_i64() ?? -1
+            let name = gpu_base_name(str_field(p, "name"))
+            let mem = gpu_int(p, "memMb")
+            if !name.is_empty() || pid >= 0 {
+                procs.push(GpuProcess { pid, name, memMb: mem })
+            }
+        }
+        let util = gpu_num(item, "utilPercent")
+        let temp = gpu_num(item, "tempC")
+        let power = gpu_num(item, "powerW")
+        sample.gpus.push(GpuDevice {
+            index: field(item, "index").as_u64() ?? i,
+            vendor: gpu_vendor(str_field(item, "vendor")),
+            name: terminal.sanitize_visible(str_field(item, "name").trim()),
+            utilPercent: util,
+            memUsedMb: gpu_int(item, "memUsedMb"),
+            memTotalMb: gpu_int(item, "memTotalMb"),
+            unifiedMemory: bool_field(item, "unifiedMemory"),
+            tempC: temp,
+            powerW: power,
+            processes: move procs
+        })
+    }
+    .Some(move sample)
+}
+
+priv fn gpu_host_view(record: GpuRecord, poll_interval: u64, now: u64) -> GpuHost {
+    let age_ms = if now >= record.receivedAt { now - record.receivedAt } else { 0 }
+    let interval_s = std.num.max(1, std.num.max(poll_interval, record.sample.intervalSeconds))
+    GpuHost {
+        sampledAt: record.sample.sampledAt.clone(),
+        ageSeconds: age_ms / 1000,
+        stale: age_ms > interval_s * 3000,
+        source: record.sample.source.clone(),
+        error: record.sample.error.clone(),
+        gpus: record.sample.gpus.clone()
+    }
+}
+
+priv fn gpu_snapshot(e: Engine, mut s: Snapshot, now: u64) {
+    if e.demo {
+        for h in mut s.hosts {
+            if h.status != "live" { h.gpu = .None }
+        }
+        return
+    }
+    if e.gpu.config.disabled {
+        for h in mut s.hosts { h.gpu = .None }
+        return
+    }
+    for h in mut s.hosts {
+        if h.status != "live" || h.id.is_empty() {
+            h.gpu = .None
+            continue
+        }
+        if e.gpu.samples.get_cloned(h.id) is .Some(record) {
+            h.gpu = .Some(gpu_host_view(record, e.gpu.config.intervalSeconds, now))
+        } else {
+            h.gpu = .None
+        }
+    }
+}
+
+priv fn gpu_fetch_one(url: str) -> Option<GpuSample> needs { http.Client } {
+    let .Ok(res) = try http.Client.get(url, http.RequestOptions {
+        timeout: .Some(http.ClientTimeout { total_ms: GPU_PROBE_TIMEOUT_MS }),
+        max_response_bytes: .Some(GPU_PROBE_MAX_BYTES + 1)
+    }) else { return .None }
+    if res.status != 200 { return .None }
+    gpu_decode_probe(res.body)
+}
+
+priv fn gpu_record_result(mut e: Engine, host_id: str, generation: u64, result: Option<GpuSample>, now: u64) {
+    let _ = e.gpu.inFlight.remove(host_id)
+    if e.generation != generation { return }
+    if result is .Some(sample) {
+        e.gpu.samples.insert(host_id.clone(), GpuRecord { sample: sample.clone(), receivedAt: now })
+    }
+}
+
+priv fn gpu_due_targets(mut e: Engine, now: u64) -> Vec<GpuTarget> {
+    let due: Vec<GpuTarget> = []
+    if e.demo || e.gpu.config.disabled || e.data.connection != "connected" { return due }
+    let interval_ms = std.num.max(1, e.gpu.config.intervalSeconds) * 1000
+    for h in e.data.hosts {
+        if h.status != "live" || h.id.is_empty() || e.gpu.inFlight.contains(h.id) { continue }
+        let last = e.gpu.lastAttempt.get_cloned(h.id) ?? 0
+        if last > 0 && now < last + interval_ms { continue }
+        let .Some(url) = gpu_host_url(e, h) else { continue }
+        let _ = e.gpu.inFlight.insert(h.id.clone())
+        e.gpu.lastAttempt.insert(h.id.clone(), now)
+        due.push(GpuTarget { hostId: h.id.clone(), url, generation: e.generation })
+    }
+    due
+}
+
+priv fn gpu_refresh_peers(store: std.sync.Mutex<Engine>, cli: str, now: u64) needs { std.sys.Process, std.sys.Clock } {
+    if cli.is_empty() { return }
+    let needed = store.with { mut e =>
+        if e.demo || e.gpu.config.disabled || e.data.connection != "connected" { return false }
+        if e.gpu.peersCheckedAt > 0 && now < e.gpu.peersCheckedAt + 60000 { return false }
+        if !gpu_needs_peers(e) { return false }
+        e.gpu.peersCheckedAt = now
+        true
+    }
+    if !needed { return }
+    let raw = tailscale_run(cli, ["status", "--json"]) ?? ""
+    let .Ok(status) = try std.json.Value.parse(raw) else { return }
+    let peers = gpu_tailscale_peers(status)
+    store.with { mut e =>
+        e.gpu.tailscalePeers = move peers
+        e.gpu.peersCheckedAt = clock_ms()
+    }
+}
+
+priv fn gpu_poll_once(store: std.sync.Mutex<Engine>, cli: str, now: u64)
+needs { std.tasks.Tasks, http.Client, std.sys.Clock, std.sys.Process } {
+    gpu_refresh_peers(store, cli, now)
+    let targets = store.with { mut e => gpu_due_targets(mut e, now) }
+    if targets.is_empty() { return }
+    scope(max_concurrency = 16) {
+        let jobs = Vec.new_linear()
+        for i in 0..targets.len() {
+            jobs.push_linear(fork {
+                let sample = gpu_fetch_one(targets[i].url)
+                store.with { mut e => gpu_record_result(mut e, targets[i].hostId, targets[i].generation, sample, clock_ms()) }
+            })
+        }
+        jobs.drain_with { move job => std.tasks.Task.join_ok(move job) }
+    }
+}
+
+priv fn gpu_worker(store: std.sync.Mutex<Engine>, stopping: std.sync.Atomic<bool>, cli: str)
+needs { std.tasks.Tasks, http.Client, std.sys.Clock, std.sys.Process } {
+    if store.with({ mut e => e.demo || e.gpu.config.disabled }) { return }
+    while !stopping.load(.Acquire) && !std.tasks.scope_cancelled() {
+        gpu_poll_once(store, cli, clock_ms())
+        if (try std.tasks.sleep(std.time.Duration { ns: 500_000_000 })).is_err() { break }
+    }
+}
+
+priv fn gpu_device_busy(d: GpuDevice) -> bool {
+    d.utilPercent >= 50.0 || !d.processes.is_empty()
+}
+
+priv fn gpu_host_busy(g: GpuHost) -> bool {
+    for d in g.gpus {
+        if gpu_device_busy(d) { return true }
+    }
+    false
+}
+
+priv fn gpu_top_process(d: GpuDevice) -> Option<GpuProcess> {
+    if d.processes.is_empty() { return .None }
+    let best: u64 = 0
+    for i in 1..d.processes.len() {
+        if d.processes[i].memMb > d.processes[best].memMb { best = i }
+    }
+    .Some(d.processes[best].clone())
+}
+
+priv fn gpu_gb_amount(mb: i64) -> str {
+    if mb < 0 { return "—" }
+    fleet_amount(mb.to_f64() / 1024.0)
+}
+
+priv fn gpu_proc_mem(mb: i64, compact: bool) -> str {
+    if mb < 0 { return "" }
+    if mb > 0 && mb < 1024 { return if compact { "${mb}M" } else { "$mb MB" } }
+    if compact { "${gpu_gb_amount(mb)}G" } else { "${gpu_gb_amount(mb)} GB" }
+}
+
+priv fn gpu_vram_text(d: GpuDevice, compact: bool) -> str {
+    if d.unifiedMemory {
+        if d.memUsedMb >= 0 {
+            if compact { "unified ${gpu_gb_amount(d.memUsedMb)}G" }
+            else { "unified, ${gpu_gb_amount(d.memUsedMb)} GB in use" }
+        } else { "unified" }
+    } else if d.memUsedMb >= 0 && d.memTotalMb > 0 {
+        if compact { "${gpu_gb_amount(d.memUsedMb)}/${gpu_gb_amount(d.memTotalMb)}G" }
+        else { "${gpu_gb_amount(d.memUsedMb)}/${gpu_gb_amount(d.memTotalMb)} GB" }
+    } else if d.memUsedMb >= 0 {
+        if compact { "${gpu_gb_amount(d.memUsedMb)}G" }
+        else { "${gpu_gb_amount(d.memUsedMb)} GB used" }
+    } else if d.memTotalMb > 0 {
+        if compact { "—/${gpu_gb_amount(d.memTotalMb)}G" }
+        else { "—/${gpu_gb_amount(d.memTotalMb)} GB" }
+    } else { "VRAM —" }
+}
+
+priv fn gpu_age_text(age_s: u64) -> str {
+    if age_s < 60 { "${age_s}s" }
+    else if age_s < 3600 { "${age_s / 60}m" }
+    else { "${age_s / 3600}h" }
+}
+
+priv fn gpu_device_line(d: GpuDevice, width: u64, show_name: bool) -> str {
+    let compact = width < 56
+    let parts: Vec<str> = []
+    if show_name && !d.name.is_empty() { parts.push(d.name.clone()) }
+    if d.utilPercent >= 0.0 { parts.push("${std.f64.round(d.utilPercent).to_u64()}%") }
+    else { parts.push("—%") }
+    parts.push(gpu_vram_text(d, compact))
+    if d.tempC >= 0.0 { parts.push("${std.f64.round(d.tempC).to_u64()}°C") }
+    if gpu_top_process(d) is .Some(p) {
+        let mem = gpu_proc_mem(p.memMb, compact)
+        if !p.name.is_empty() && !mem.is_empty() { parts.push("${p.name} $mem") }
+        else if !p.name.is_empty() { parts.push(p.name.clone()) }
+        else if !mem.is_empty() { parts.push(mem) }
+    }
+    std.text.join(parts, " · ")
+}
+
+priv struct GpuRowSummary {
+    text: str,
+    alert: bool = false,
+    muted: bool = false
+}
+
+priv fn gpu_row_summary(h: Node, width: u64) -> GpuRowSummary {
+    let .Some(g) = h.gpu else { return GpuRowSummary { text: "no probe", muted: true } }
+    if g.gpus.is_empty() {
+        let base = if !g.error.is_empty() { g.error.clone() } else { "no GPU" }
+        if g.stale {
+            return GpuRowSummary { text: "STALE · $base", alert: true }
+        }
+        return GpuRowSummary { text: base, alert: !g.error.is_empty(), muted: g.error.is_empty() }
+    }
+    let pick: u64 = 0
+    for i in 0..g.gpus.len() {
+        if gpu_device_busy(g.gpus[i]) { pick = i; break }
+    }
+    let compact = width < 56
+    let line = gpu_device_line(g.gpus[pick], width, !compact && width >= 72)
+    if g.gpus.len() > 1 { line.push(" · +${g.gpus.len() - 1} GPU") }
+    if g.stale {
+        let tag = if compact { "STALE" } else { "STALE ${gpu_age_text(g.ageSeconds)}" }
+        line = "$tag · $line"
+    }
+    GpuRowSummary { text: move line, alert: g.stale || !g.error.is_empty() || gpu_host_busy(g) }
+}
+
+priv fn gpu_fleet_summary(pool: FleetTotals) -> str {
+    if pool.gpuOnline == 0 && pool.gpuStale == 0 { return "GPU 0 online" }
+    let text = "GPU ${pool.gpuOnline} online, ${pool.gpuBusy} busy"
+    if pool.gpuStale > 0 { text.push(" · ${pool.gpuStale} stale") }
+    text
+}

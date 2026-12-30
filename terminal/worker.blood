@@ -3,7 +3,8 @@ namespace tuneiform
 // One worker polls and dispatches. It releases the board mutex before remote I/O.
 // Copy just the inputs to a scan, leaving the live board editable.
 priv struct DiscoveryCatalog {
-    paths: Vec<ProjectPath> = [], local: LocalServices = LocalServices {}
+    paths: Vec<ProjectPath> = [], local: LocalServices = LocalServices {},
+    linkHosts: Map<str, str> = Map.new()
 }
 
 priv struct Scan {
@@ -70,6 +71,7 @@ priv fn publish_scan(mut e: Engine, job: Scan, result: Option<Snapshot>, now: u6
         e.data = data.clone()
         e.folderPaths = job.catalog.paths.clone()
         e.localServices = job.catalog.local.clone()
+        e.gpu.linkHosts = job.catalog.linkHosts.clone()
         for host in mut e.data.hosts {
             if !host.boardAccess.is_empty() && e.t3.login.fleetGrant == job.session.login.fleetGrant {
                 for check in mut e.fleet.checks {

@@ -122,6 +122,7 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
     }
     s.boardTools = e.boardTools.clone()
     disk_capacities(e, mut s)
+    gpu_snapshot(e, mut s, now)
     fleet_snapshot(e, mut s)
     remote_snapshot(e, mut s)
     local_service_urls(e, mut s)
@@ -283,6 +284,9 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
         e.folderPaths.clear()
         e.localServices = LocalServices {}
         e.serviceRoutes.clear()
+        e.gpu.samples.clear()
+        e.gpu.lastAttempt.clear()
+        e.gpu.linkHosts.clear()
         e.next = 0
         e.data = Snapshot { connection: "disconnected" }
         return json_reply(200, "{}")

@@ -118,17 +118,74 @@ priv fn capacity_rows(mut g: terminal.Grid, c: Capacity, top: u64, stacked: bool
     }
 }
 
-priv fn fleet_header(mut g: terminal.Grid, s: Snapshot, top: u64, stacked: bool) {
+priv fn fleet_header(mut g: terminal.Grid, s: Snapshot, top: u64, stacked: bool, gpu_row: bool) {
     let pool = fleet_totals(s)
     let slots = if g.cols < 52 { "${pool.slots} slots" } else { "${pool.slots} open slots" }
     let online = "${pool.online}/${pool.hosts} online"
     let title = "Fleet capacity  $online  $slots"
     let more = "   ${pool.running} running"
     if title.len() + more.len() <= g.cols - 2 { title.push(more) }
+    let gpu_line = gpu_fleet_summary(pool)
+    if !gpu_row && title.len() + 3 + gpu_line.len() <= g.cols - 2 { title.push("   $gpu_line") }
     if g.cols >= 106 { title.push("     Free / total") }
-    shade(mut g, 0, top, g.cols, if stacked { 4 } else { 2 }, panel())
+    let rows_h: u64 = (if stacked { 4 } else { 2 }) + (if gpu_row { 1 } else { 0 })
+    shade(mut g, 0, top, g.cols, rows_h, panel())
     label(mut g, 1, top, g.cols - 2, title, mint(), true)
     capacity_rows(mut g, pool.capacity, top + 1, stacked)
+    if gpu_row {
+        let gy = top + if stacked { 4 } else { 2 }
+        let gpu_color = if pool.gpuStale > 0 || pool.gpuBusy > 0 { amber() }
+            else if pool.gpuOnline > 0 { mint() } else { muted() }
+        label(mut g, 2, gy, g.cols - 4, gpu_line, gpu_color, pool.gpuOnline > 0)
+    }
+}
+
+priv fn fleet_gpu_detail(mut g: terminal.Grid, host: Node, mut y: u64, bottom: u64) {
+    if y >= bottom || host.status != "live" { return }
+    let w = std.u64.saturating_sub(g.cols, 4)
+    let .Some(gpu) = host.gpu else {
+        label(mut g, 2, y, 4, "GPU", muted())
+        label(mut g, 7, y, std.u64.saturating_sub(g.cols, 8), "no probe", muted())
+        y += 1
+        return
+    }
+    let header = "GPU · ${gpu.source} · ${gpu_age_text(gpu.ageSeconds)} ago"
+    if gpu.stale { header.push(" · STALE") }
+    if !gpu.error.is_empty() { header.push(" · ${gpu.error}") }
+    label(mut g, 2, y, w, header, if gpu.stale || !gpu.error.is_empty() { amber() } else { mint() }, true)
+    y += 1
+    if gpu.gpus.is_empty() {
+        if y < bottom {
+            label(mut g, 4, y, std.u64.saturating_sub(g.cols, 6), "No GPUs reported", muted())
+            y += 1
+        }
+        return
+    }
+    for d in gpu.gpus {
+        if y >= bottom { break }
+        let parts: Vec<str> = []
+        let heading = if d.name.is_empty() { "#${d.index} (${d.vendor})" } else { "#${d.index} ${d.name}" }
+        parts.push(heading)
+        if d.utilPercent >= 0.0 { parts.push("${std.f64.round(d.utilPercent).to_u64()}%") } else { parts.push("—%") }
+        parts.push(gpu_vram_text(d, g.cols < 60))
+        if d.tempC >= 0.0 { parts.push("${std.f64.round(d.tempC).to_u64()}°C") }
+        if d.powerW >= 0.0 { parts.push("${fleet_amount(d.powerW)} W") }
+        let color = if gpu.stale || gpu_device_busy(d) { amber() } else { blue() }
+        label(mut g, 4, y, std.u64.saturating_sub(g.cols, 6), std.text.join(parts, " · "), color)
+        y += 1
+        if !d.processes.is_empty() && y < bottom {
+            let procs: Vec<str> = []
+            for p in d.processes {
+                let mem = gpu_proc_mem(p.memMb, false)
+                if !p.name.is_empty() && !mem.is_empty() { procs.push("${p.name} $mem") }
+                else if !p.name.is_empty() { procs.push(p.name.clone()) }
+            }
+            if !procs.is_empty() {
+                label(mut g, 6, y, std.u64.saturating_sub(g.cols, 8), "Compute: ${std.text.join(procs, ", ")}", ink())
+                y += 1
+            }
+        }
+    }
 }
 
 priv fn fleet_machines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>,
@@ -152,12 +209,13 @@ priv fn fleet_machines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64
             label(mut g, 2, y, g.cols - 4, "Resource pressure · ${host.pressure}", amber())
             y += 1
         }
+        fleet_gpu_detail(mut g, host, mut y, bottom)
         wrap(mut g, y, bottom, host.error)
         hits.push(Hit { x: 0, y: top, w: g.cols, h: room, index: v.cursor })
         return
     }
     let stacked = g.cols < 102
-    let height: u64 = if stacked { 4 } else { 2 }
+    let height: u64 = if stacked { 5 } else { 3 }
     let gap: u64 = if room >= 2 * height + 1 { 1 } else { 0 }
     let slots = (room + gap) / (height + gap)
     let start = offset(v.cursor, rows.len(), slots)
@@ -173,8 +231,15 @@ priv fn fleet_machines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64
         let name = "${host.name}    ${host.model}"
         label(mut g, 4, y, end - 5, name, ink(), true)
         label(mut g, end, y, status, info, if live { mint() } else { amber() }, true)
-        if live { capacity_rows(mut g, host_capacity(host), y + 1, stacked) }
-        else { label(mut g, 4, y + 1, g.cols - 6, host.error, amber()) }
+        if live {
+            capacity_rows(mut g, host_capacity(host), y + 1, stacked)
+            let gy = y + if stacked { 4 } else { 2 }
+            let gpu_w = std.u64.saturating_sub(g.cols, 8)
+            let summary = gpu_row_summary(host, gpu_w)
+            let color = if summary.muted { muted() } else if summary.alert { amber() } else { blue() }
+            label(mut g, 2, gy, 4, "GPU", muted())
+            label(mut g, 7, gy, gpu_w, summary.text, color)
+        } else { label(mut g, 4, y + 1, g.cols - 6, host.error, amber()) }
         hits.push(Hit { x: 0, y, w: g.cols, h: height, index: i })
     }
 }
@@ -403,8 +468,10 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
     if v.page == .Fleet {
         if !rows.is_empty() && v.editing == .None {
             let stacked = w < 102
-            if !v.detail { fleet_header(mut g, s, top - 1, stacked) }
-            let first = if v.detail { top } else if stacked { top + 3 } else { top + 1 }
+            let gpu_row = !stacked || footer >= top + 10
+            if !v.detail { fleet_header(mut g, s, top - 1, stacked, gpu_row) }
+            let extra: u64 = (if stacked { 3 } else { 1 }) + (if gpu_row { 1 } else { 0 })
+            let first = if v.detail { top } else { top + extra }
             fleet_machines(mut g, s, v, rows, first, footer, mut hits)
         }
         board = !rows.is_empty()

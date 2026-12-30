@@ -6,10 +6,48 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
     for name in ["Atlas", "Orbit", "Prism", "Relay"] {
         s.projects.push(Project { name: name.clone(), title: name.clone() })
     }
-    s.hosts.push(Node { id: "studio", name: "studio", model: "Apple M4 Pro", status: "live", cpu: 38, memory: 33, cores: 12, ram: 32, free: 670, diskTotal: 1000, slots: 7, error: "", history: [] })
-    s.hosts.push(Node { id: "forge-01", name: "forge-01", model: "AMD Ryzen 9", status: "live", cpu: 45, memory: 39, cores: 32, ram: 128, free: 570, diskTotal: 2000, slots: 17, error: "", history: [] })
-    s.hosts.push(Node { id: "nova", name: "nova", model: "Apple M3 Max", status: "live", cpu: 8, memory: 49, cores: 16, ram: 64, free: 470, diskTotal: 1000, slots: 14, error: "", history: [] })
-    s.hosts.push(Node { id: "edge-02", name: "edge-02", model: "Intel Core i7", status: "live", cpu: 14, memory: 60, cores: 8, ram: 16, free: 370, diskTotal: 500, slots: 6, error: "", history: [] })
+    s.hosts.push(Node {
+        id: "studio", name: "studio", model: "Apple M4 Pro", status: "live", cpu: 38, memory: 33, cores: 12, ram: 32, free: 670, diskTotal: 1000, slots: 7, error: "", history: [],
+        gpu: .Some(GpuHost {
+            sampledAt: "2026-12-30T20:00:00Z", ageSeconds: 4, stale: false, source: "macos-ioreg", error: "",
+            gpus: [GpuDevice {
+                index: 0, vendor: "apple", name: "Apple M4 Pro", utilPercent: 24.0,
+                memUsedMb: 12288, memTotalMb: 32768, unifiedMemory: true, tempC: 54.0, powerW: 18.5, processes: []
+            }]
+        })
+    })
+    s.hosts.push(Node {
+        id: "forge-01", name: "forge-01", model: "AMD Ryzen 9", status: "live", cpu: 45, memory: 39, cores: 32, ram: 128, free: 570, diskTotal: 2000, slots: 17, error: "", history: [],
+        gpu: .Some(GpuHost {
+            sampledAt: "2026-12-30T20:00:00Z", ageSeconds: 3, stale: false, source: "nvidia-smi", error: "",
+            gpus: [GpuDevice {
+                index: 0, vendor: "nvidia", name: "NVIDIA GeForce RTX 4090", utilPercent: 78.0,
+                memUsedMb: 18432, memTotalMb: 24576, unifiedMemory: false, tempC: 68.0, powerW: 342.5,
+                processes: [GpuProcess { pid: 4242, name: "python3", memMb: 17920 }]
+            }]
+        })
+    })
+    s.hosts.push(Node {
+        id: "nova", name: "nova", model: "Apple M3 Max", status: "live", cpu: 8, memory: 49, cores: 16, ram: 64, free: 470, diskTotal: 1000, slots: 14, error: "", history: [],
+        gpu: .Some(GpuHost {
+            sampledAt: "2026-12-30T20:00:00Z", ageSeconds: 6, stale: false, source: "macos-ioreg", error: "",
+            gpus: [GpuDevice {
+                index: 0, vendor: "apple", name: "Apple M3 Max", utilPercent: 58.0,
+                memUsedMb: 24576, memTotalMb: 65536, unifiedMemory: true, tempC: 62.0, powerW: 34.0,
+                processes: [GpuProcess { pid: 1820, name: "mlx-worker", memMb: 22528 }]
+            }]
+        })
+    })
+    s.hosts.push(Node {
+        id: "edge-02", name: "edge-02", model: "Intel Core i7", status: "live", cpu: 14, memory: 60, cores: 8, ram: 16, free: 370, diskTotal: 500, slots: 6, error: "", history: [],
+        gpu: .Some(GpuHost {
+            sampledAt: "2026-12-30T20:00:00Z", ageSeconds: 5, stale: false, source: "amd-sysfs", error: "",
+            gpus: [GpuDevice {
+                index: 0, vendor: "amd", name: "AMD Radeon 780M", utilPercent: 8.0,
+                memUsedMb: 512, memTotalMb: 16384, unifiedMemory: true, tempC: 44.0, powerW: -1.0, processes: []
+            }]
+        })
+    })
     for h in mut s.hosts {
         let bridge = h.id == "studio"
         let name = if bridge || h.id == "forge-01" { "tuneiform" } else { "docs" }

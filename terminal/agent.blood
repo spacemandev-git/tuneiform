@@ -1,7 +1,7 @@
 namespace tuneiform
 
 // Both transports advertise the same workflow and expose only these board tools.
-priv const BOARD_INSTRUCTIONS: str = "Use board_overview to find project keys and tasks_list for local work. Submit new work with task_create and a stable requestId. It adds an unassigned Backlog card and never launches paid T3 work. Read task_show for guidance, decisions and history before starting. Claim unassigned work with task_claim only if you are already running. Keep progress, blockers and questions for the operator on the board via task_update. Check task_show for decisions before continuing. Include your assignment attempt when dispatched and report verification before marking done."
+priv const BOARD_INSTRUCTIONS: str = "Use board_overview to find project keys, fleet_status to check machine and GPU availability, and tasks_list for local work. Submit new work with task_create and a stable requestId. It adds an unassigned Backlog card and never launches paid T3 work. Read task_show for guidance, decisions and history before starting. Claim unassigned work with task_claim only if you are already running. Keep progress, blockers and questions for the operator on the board via task_update. Check task_show for decisions before continuing. Include your assignment attempt when dispatched and report verification before marking done."
 
 priv fn tool_result(text: str, error: bool = false) -> str {
     "{\"content\":[{\"type\":\"text\",\"text\":${quote(text)}}],\"isError\":$error}"
@@ -10,6 +10,7 @@ priv fn tool_result(text: str, error: bool = false) -> str {
 priv fn tool_catalog() -> str {
     let catalog: Vec<str> = [
         r#"{"name":"board_overview","description":"List visible local, T3 and external cards without transcripts. Filter by project key and lane. Pass nextOffset as offset for the next page.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"project":{"type":"string"},"lane":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":100,"default":50}}}}"#,
+        r#"{"name":"fleet_status","description":"List fleet machines with CPU, memory, disk, open slots and GPU probe status so agents can pick an available machine.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{}}}"#,
         r#"{"name":"tasks_list","description":"List local Tuneiform tasks, lanes, versions and assigned agents.","inputSchema":{"type":"object","properties":{"project":{"type":"string"}}}}"#,
         r#"{"name":"task_create","description":"Submit an unassigned task to this connected board's Backlog for pickup. Never launches T3 work. Use a stable requestId to retry the same submission.","inputSchema":{"type":"object","additionalProperties":false,"required":["title","brief"],"properties":{"title":{"type":"string","minLength":1,"description":"Single line, up to 160 bytes."},"brief":{"type":"string","minLength":1,"description":"Work to be done, up to 8000 bytes."},"project":{"type":"string","minLength":1,"description":"Exact board project key from board_overview. Defaults to Workspace."},"requestId":{"type":"string","minLength":1,"description":"Unique single-line submission ID, up to 256 bytes."}}}}"#,
         r#"{"name":"task_show","description":"Read a task, history, instructions and decisions before work or handoff.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}"#,
@@ -68,6 +69,73 @@ priv fn task_command(base: str, body: str) -> str needs { http.Client } {
     tool_result(result.text() ?? "", !result.is_ok())
 }
 
+@derive(std.Json)
+priv struct FleetMachine {
+    id: str,
+    name: str,
+    online: bool,
+    access: str,
+    cpuUsedPercent: f64,
+    memoryAvailableGb: f64,
+    memoryTotalGb: f64,
+    diskFreeGb: f64,
+    openSlots: u64,
+    @std.Json(omit_empty) gpu: Option<GpuHost> = .None
+}
+
+@derive(std.Json)
+priv struct FleetStatusReply {
+    machines: Vec<FleetMachine> = []
+}
+
+priv fn fleet_round1(v: f64) -> f64 {
+    if v < 0.0 || std.f64.is_nan(v) || std.f64.is_infinite(v) { return -1.0 }
+    std.f64.round(v * 10.0) / 10.0
+}
+
+priv fn fleet_machine(h: Node) -> FleetMachine {
+    let online = h.status == "live"
+    let access = if !h.access.is_empty() { h.access.clone() }
+        else if h.readonly { "read-only" } else { "local" }
+    if !online {
+        return FleetMachine {
+            id: h.id.clone(), name: h.name.clone(), online: false, access,
+            cpuUsedPercent: -1.0, memoryAvailableGb: -1.0, memoryTotalGb: -1.0,
+            diskFreeGb: -1.0, openSlots: 0, gpu: .None
+        }
+    }
+    let cpu = -1.0
+    let mem_total = -1.0
+    let mem_avail = -1.0
+    let disk_free = -1.0
+    if h.telemetry is .Some(t) {
+        if t.cpuUsedPercent >= 0.0 && t.cpuUsedPercent <= 100.0 { cpu = fleet_round1(t.cpuUsedPercent) }
+        if t.memoryTotalGb > 0.0 && t.memoryTotalGb <= 1.0e9 { mem_total = fleet_round1(t.memoryTotalGb) }
+        if t.memoryAvailableGb >= 0.0 && t.memoryAvailableGb <= 1.0e9 { mem_avail = fleet_round1(t.memoryAvailableGb) }
+        if t.diskFreeGb >= 0.0 && t.diskFreeGb < 1.0e12 { disk_free = fleet_round1(t.diskFreeGb) }
+    } else {
+        if h.cpu >= 0 && h.cpu <= 100 { cpu = h.cpu.to_f64() }
+        if h.ram > 0 {
+            mem_total = h.ram.to_f64()
+            if h.memory >= 0 && h.memory <= 100 {
+                mem_avail = fleet_round1(free_amount(mem_total, h.memory.to_f64()))
+            }
+        }
+        if h.free >= 0 { disk_free = h.free.to_f64() }
+    }
+    FleetMachine {
+        id: h.id.clone(), name: h.name.clone(), online: true, access,
+        cpuUsedPercent: cpu, memoryAvailableGb: mem_avail, memoryTotalGb: mem_total,
+        diskFreeGb: disk_free, openSlots: h.slots, gpu: h.gpu.clone()
+    }
+}
+
+priv fn fleet_status(data: Snapshot) -> str {
+    let reply = FleetStatusReply {}
+    for h in data.hosts { reply.machines.push(fleet_machine(h)) }
+    tool_result(std.json.encode(reply))
+}
+
 priv fn board_tool(base: str, params: std.json.Value) -> str needs { http.Client } {
     let name = str_field(params, "name")
     let args = field(params, "arguments")
@@ -81,6 +149,7 @@ priv fn board_tool(base: str, params: std.json.Value) -> str needs { http.Client
     }
     let .Some(data) = load_board(base) else { return tool_result("Start Tuneiform on this port.", true) }
     if name == "board_overview" { return board_overview(data, args) }
+    if name == "fleet_status" { return fleet_status(data) }
     if name == "tasks_list" {
         let project = str_field(args, "project")
         let items: Vec<AgentCard> = []
@@ -161,8 +230,8 @@ priv fn board_rpc(base: str, raw: [u8]) -> BoardReply needs { http.Client } {
     } else if method == "tools/list" { result = tool_catalog() }
     else if method == "tools/call" {
         let name = str_field(params, "name")
-        if name != "board_overview" && name != "tasks_list" && name != "task_show" && name != "task_claim" &&
-            name != "task_create" && name != "task_update" { return board_rpc_error(200, id, -32602, "Unknown tool") }
+        if name != "board_overview" && name != "fleet_status" && name != "tasks_list" && name != "task_show" &&
+            name != "task_claim" && name != "task_create" && name != "task_update" { return board_rpc_error(200, id, -32602, "Unknown tool") }
         if params.get_view("arguments").is_some() && !field(params, "arguments").is_object() {
             return board_rpc_error(200, id, -32602, "Expected an arguments object")
         }

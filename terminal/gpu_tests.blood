@@ -1,0 +1,310 @@
+namespace tuneiform
+
+priv const SAMPLE_GPU_JSON: str = r#"{"version":1,"host":"gpu-host","os":"linux","sampledAt":"2026-12-30T20:31:00Z","intervalSeconds":10,"source":"nvidia-smi","error":"","extraTop":true,"gpus":[{"index":0,"vendor":"nvidia","name":"NVIDIA GeForce RTX 4090","utilPercent":37.5,"memUsedMb":10240,"memTotalMb":16303,"unifiedMemory":false,"tempC":61.5,"powerW":212.5,"extraGpu":"ignored","processes":[{"pid":4242,"name":"/usr/bin/python3","memMb":9800,"extraProc":1},{"pid":4243,"name":"worker","memMb":512}]}]}"#
+
+test "GPU probe decoder parses contract fields, handles unknown -1 values and ignores unknown fields" {
+    let .Some(sample) = gpu_decode_probe(bytes_of(SAMPLE_GPU_JSON)) else { assert false; return }
+    assert sample.host == "gpu-host" && sample.os == "linux"
+    assert sample.sampledAt == "2026-12-30T20:31:00Z" && sample.intervalSeconds == 10
+    assert sample.source == "nvidia-smi" && sample.error.is_empty()
+    assert sample.gpus.len() == 1
+    let g = sample.gpus[0]
+    assert g.index == 0 && g.vendor == "nvidia" && g.name == "NVIDIA GeForce RTX 4090"
+    assert g.utilPercent == 37.5 && g.memUsedMb == 10240 && g.memTotalMb == 16303
+    assert !g.unifiedMemory && g.tempC == 61.5 && g.powerW == 212.5
+    assert g.processes.len() == 2 && g.processes[0].pid == 4242 && g.processes[0].name == "python3" && g.processes[0].memMb == 9800
+
+    let unknown = r#"{"version":1,"host":"apple-box","os":"darwin","sampledAt":"2026-12-30T20:31:00Z","intervalSeconds":10,"source":"macos-ioreg","error":"","gpus":[{"index":0,"vendor":"apple","name":"Apple M4","utilPercent":-1,"memUsedMb":8192,"memTotalMb":-1,"unifiedMemory":true,"tempC":-1,"powerW":-1,"processes":[]}]}"#
+    let .Some(u) = gpu_decode_probe(bytes_of(unknown)) else { assert false; return }
+    assert u.gpus.len() == 1 && u.gpus[0].unifiedMemory
+    assert u.gpus[0].utilPercent == -1.0 && u.gpus[0].memUsedMb == 8192 && u.gpus[0].memTotalMb == -1
+    assert u.gpus[0].tempC == -1.0 && u.gpus[0].powerW == -1.0 && u.gpus[0].processes.is_empty()
+    assert !gpu_device_busy(u.gpus[0])
+
+    // Cap process list at 8 entries even if a probe sends more.
+    let many_procs: Vec<str> = []
+    for i in 0..12 { many_procs.push("{\"pid\":$i,\"name\":\"proc-$i\",\"memMb\":100}") }
+    let capped_json = "{\"version\":1,\"source\":\"nvidia-smi\",\"gpus\":[{\"index\":0,\"vendor\":\"nvidia\",\"name\":\"GPU\",\"utilPercent\":10,\"memUsedMb\":1200,\"memTotalMb\":8192,\"unifiedMemory\":false,\"tempC\":50,\"powerW\":80,\"processes\":[${std.text.join(many_procs, ",")}]}]}"
+    let .Some(capped) = gpu_decode_probe(bytes_of(capped_json)) else { assert false; return }
+    assert capped.gpus[0].processes.len() == 8
+}
+
+test "GPU probe decoder rejects wrong version, oversized bodies and malformed JSON" {
+    for bad in [
+        "",
+        "{",
+        "[]",
+        "\"hello\"",
+        r#"{"version":2,"gpus":[]}"#,
+        r#"{"version":0,"gpus":[]}"#,
+        r#"{"version":1.5,"gpus":[]}"#,
+        r#"{"version":"1","gpus":[]}"#,
+        r#"{"gpus":[]}"#,
+        r#"{"version":1,"gpus":"bad"}"#,
+        r#"{"version":1,"gpus":["bad"]}"#,
+        r#"{"version":1,"gpus":[{"index":0,"processes":"bad"}]}"#
+    ] {
+        assert gpu_decode_probe(bytes_of(bad)).is_none()
+    }
+    let big = "{\"version\":1,\"host\":\"${std.text.repeat("a", 65600)}\",\"gpus\":[]}"
+    assert big.len() > GPU_PROBE_MAX_BYTES
+    assert gpu_decode_probe(bytes_of(big)).is_none()
+}
+
+priv fn gpu_test_node(id: str, name: str, status: str) -> Node {
+    Node { id: id.clone(), name: name.clone(), status: status.clone(), model: "", error: "", cpu: 10, memory: 20, ram: 32, cores: 8, free: 100 }
+}
+
+test "GPU probe config and URL resolution follow explicit overrides, loopback, T3 links, Tailscale peers and services" {
+    let raw = std.json.Value.parse(r#"{"port":17409,"intervalSeconds":15,"disabled":false,"urlByEnvironment":{"env-explicit":"http://100.64.0.10:17403/","env-bad":"ftp://invalid.example","env-query":"http://100.64.0.10:17403/?a=1"}}"#)?
+    let cfg = gpu_config(raw)
+    assert cfg.port == 17409 && cfg.intervalSeconds == 15 && !cfg.disabled
+    assert cfg.urlByEnvironment.get_cloned("env-explicit") == .Some("http://100.64.0.10:17403")
+    assert !cfg.urlByEnvironment.contains("env-bad") && !cfg.urlByEnvironment.contains("env-query")
+
+    let e = Engine { demo: false, port: 7400, localT3: "env-local" }
+    e.gpu.config = cfg
+    e.t3.primary = "env-local"
+    e.fleet.url = "https://board.example.ts.net:17401/mcp"
+    e.gpu.linkHosts.insert("env-link", "gpu-host.example.ts.net")
+    let ts_status = std.json.Value.parse(r#"{"Peer":{"k1":{"HostName":"worker-a","DNSName":"worker-a.example.ts.net.","TailscaleIPs":["100.64.0.21","fd7a:115c:a1e0::1"]},"k2":{"HostName":"worker-b","DNSName":"worker-b.example.ts.net.","TailscaleIPs":["fd7a:115c:a1e0::2"]}}}"#)?
+    e.gpu.tailscalePeers = gpu_tailscale_peers(ts_status)
+    e.data.services = [
+        Endpoint { id: "env-svc/tuneiform", host: "svc-box", machine: "env-svc", name: "tuneiform", transport: "HTTP", enabled: true, tailscaleUrl: "https://board.example.ts.net:17401/mcp" },
+        Endpoint { id: "env-svc/docs", host: "svc-box", machine: "env-svc", name: "docs", transport: "HTTP", enabled: true, tailscaleUrl: "https://svc-box.example.ts.net/docs/mcp" }
+    ]
+
+    assert gpu_host_url(e, gpu_test_node("env-explicit", "box", "live")) == .Some("http://100.64.0.10:17403/v1/gpu")
+    assert gpu_host_url(e, gpu_test_node("env-local", "local", "live")) == .Some("http://127.0.0.1:17409/v1/gpu")
+    assert gpu_host_url(e, gpu_test_node("env-link", "linked", "live")) == .Some("http://gpu-host.example.ts.net:17409/v1/gpu")
+    assert gpu_host_url(e, gpu_test_node("env-peer-a", "worker-a", "live")) == .Some("http://100.64.0.21:17409/v1/gpu")
+    assert gpu_host_url(e, gpu_test_node("env-peer-b", "worker-b", "live")) == .Some("http://worker-b.example.ts.net:17409/v1/gpu")
+    assert gpu_host_url(e, gpu_test_node("env-svc", "svc-box", "live")) == .Some("http://svc-box.example.ts.net:17409/v1/gpu")
+    assert gpu_host_url(e, gpu_test_node("env-explicit", "box", "down")).is_none()
+}
+
+test "GPU polling retains last good sample across bad responses, marks stale after 3 intervals and omits offline or disabled" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}), std.sys.Host } {
+        let e = Engine { demo: false, port: 7400, localT3: "env-1" }
+        e.t3.primary = "env-1"
+        e.data.connection = "connected"
+        e.data.hosts = [
+            Node { id: "env-1", name: "studio", status: "live", model: "linux · x64", error: "", cpu: 20, memory: 40, ram: 64, cores: 16, free: 200, slots: 8 },
+            Node { id: "env-2", name: "offline-box", status: "down", model: "", error: "Unreachable", cpu: -1, memory: -1, ram: 0, cores: 0, free: -1, slots: 0 }
+        ]
+        e.gpu.config = GpuConfig { port: 17403, intervalSeconds: 10, disabled: false }
+        let url = "http://127.0.0.1:17403/v1/gpu"
+        http.ClientStubCtrl.on(.Get, .Url { url: url.clone() }, 200, SAMPLE_GPU_JSON)
+        let store = std.sync.Mutex.new(move e)
+        defer { let _ = store.into_inner() }
+
+        gpu_poll_once(store, "", 100_000)
+        let (first_age, first_stale, received_at) = store.with { mut e =>
+            let .Some(rec) = e.gpu.samples.get_cloned("env-1") else { assert false; return (0u64, false, 0u64) }
+            let s = snapshot(e, rec.receivedAt + 15_000)
+            let .Some(g) = s.hosts[0].gpu else { assert false; return (0u64, false, 0u64) }
+            assert s.hosts[1].gpu.is_none()
+            (g.ageSeconds, g.stale, rec.receivedAt)
+        }
+        assert first_age == 15 && !first_stale
+
+        // Next poll returns malformed JSON; last good sample must remain intact and become stale after 3 intervals.
+        http.ClientStubCtrl.on(.Get, .Url { url: url.clone() }, 200, "{broken")
+        gpu_poll_once(store, "", 115_000)
+        store.with { mut e =>
+            let at_boundary = snapshot(e, received_at + 30_000)
+            let .Some(fresh) = at_boundary.hosts[0].gpu else { assert false; return }
+            assert fresh.ageSeconds == 30 && !fresh.stale && fresh.gpus[0].name == "NVIDIA GeForce RTX 4090"
+
+            let past_three = snapshot(e, received_at + 31_000)
+            let .Some(old) = past_three.hosts[0].gpu else { assert false; return }
+            assert old.ageSeconds == 31 && old.stale
+
+            // Offline host shows no GPU even if a sample was cached.
+            e.data.hosts[0].status = "down"
+            assert snapshot(e, received_at + 5_000).hosts[0].gpu.is_none()
+            e.data.hosts[0].status = "live"
+
+            // Disabled probes emit no GPU and make no further requests.
+            e.gpu.config.disabled = true
+            assert snapshot(e, received_at + 5_000).hosts[0].gpu.is_none()
+        }
+        let before = http.ClientStubCtrl.requests().len()
+        gpu_poll_once(store, "", 200_000)
+        assert http.ClientStubCtrl.requests().len() == before
+    }
+}
+
+test "overview and state API JSON include hosts[].gpu when present and omit it when absent" {
+    let e = Engine { demo: false, port: 7400 }
+    e.data.connection = "connected"
+    e.data.hosts = [
+        Node { id: "h1", name: "gpu-host", status: "live", model: "linux · x64", error: "", cpu: 30, memory: 40, ram: 64, cores: 16, free: 400, slots: 8 },
+        Node { id: "h2", name: "cpu-only", status: "live", model: "linux · x64", error: "", cpu: 10, memory: 20, ram: 32, cores: 8, free: 200, slots: 4 }
+    ]
+    let .Some(sample) = gpu_decode_probe(bytes_of(SAMPLE_GPU_JSON)) else { assert false; return }
+    e.gpu.samples.insert("h1", GpuRecord { sample, receivedAt: 1_000_000 })
+
+    let state_resp = read_board(e, 2, 1_005_000)
+    assert state_resp.status == 200
+    let body = std.text.from_utf8_slice(state_resp.body.as_bytes()) ?? ""
+    let doc = std.json.Value.parse(body)?
+    let hosts = list_field(field(doc, "overview"), "hosts")
+    assert hosts.len() == 2
+    assert hosts[0].get_view("gpu").is_some()
+    assert hosts[1].get_view("gpu").is_none()
+    let gpu = field(hosts[0], "gpu")
+    assert str_field(gpu, "sampledAt") == "2026-12-30T20:31:00Z"
+    assert uint_field(gpu, "ageSeconds") == 5
+    assert !bool_field(gpu, "stale")
+    assert str_field(gpu, "source") == "nvidia-smi"
+    assert str_field(gpu, "error") == ""
+    let gpus = list_field(gpu, "gpus")
+    assert gpus.len() == 1 && str_field(gpus[0], "name") == "NVIDIA GeForce RTX 4090"
+    assert list_field(gpus[0], "processes").len() == 2
+}
+
+test "Fleet TUI renders GPU summary, unified memory, top process, no-processes, stale and no-probe across widths" {
+    provide { std.sys.Host } {
+        let s = demo_snapshot(2_000_000_000)
+        // Verify demo fleet summary: 4 online, 2 busy (forge-01 >= 50% + proc, nova >= 50% + proc).
+        let totals = fleet_totals(s)
+        assert totals.gpuOnline == 4 && totals.gpuBusy == 2 && totals.gpuStale == 0
+        assert gpu_fleet_summary(totals) == "GPU 4 online, 2 busy"
+
+        // Customize hosts to test: discrete busy+proc, unified idle+no-processes, stale, no probe, offline.
+        s.hosts[0].gpu = .Some(GpuHost {
+            sampledAt: "2026-12-30T20:31:00Z", ageSeconds: 4, stale: false, source: "macos-ioreg", error: "",
+            gpus: [GpuDevice { index: 0, vendor: "apple", name: "Apple M4", utilPercent: 24.0, memUsedMb: 12288, memTotalMb: -1, unifiedMemory: true, tempC: 54.0, powerW: -1.0, processes: [] }]
+        })
+        s.hosts[1].gpu = .Some(GpuHost {
+            sampledAt: "2026-12-30T20:31:00Z", ageSeconds: 3, stale: false, source: "nvidia-smi", error: "",
+            gpus: [GpuDevice { index: 0, vendor: "nvidia", name: "NVIDIA GeForce RTX 4090", utilPercent: 37.0, memUsedMb: 10240, memTotalMb: 16303, unifiedMemory: false, tempC: 61.0, powerW: 212.5, processes: [GpuProcess { pid: 4242, name: "python3", memMb: 9800 }] }]
+        })
+        s.hosts[2].gpu = .Some(GpuHost {
+            sampledAt: "2026-12-30T20:30:00Z", ageSeconds: 45, stale: true, source: "amd-sysfs", error: "",
+            gpus: [GpuDevice { index: 0, vendor: "amd", name: "AMD Radeon 780M", utilPercent: 60.0, memUsedMb: 4096, memTotalMb: 8192, unifiedMemory: false, tempC: 70.0, powerW: 45.0, processes: [] }]
+        })
+        s.hosts[3].gpu = .None
+
+        // forge-01 is busy because it has a compute process even at 37% util; nova is stale (not online).
+        let custom = fleet_totals(s)
+        assert custom.gpuOnline == 2 && custom.gpuBusy == 1 && custom.gpuStale == 1
+        assert gpu_fleet_summary(custom) == "GPU 2 online, 1 busy · 1 stale"
+
+        for w in [40u64, 64, 101, 102, 140] {
+            for h in [12u64, 17, 32] {
+                let v = View { page: .Fleet }
+                let rows = visible(s, v)
+                let g = terminal.new_grid(w, h)
+                let hits: Vec<Hit> = []
+                render(mut g, s, mut v, rows, "", false, mut hits)
+                let body = ""
+                for y in 2..h - 1 { body.push(role_row(g, y)) }
+                assert body.contains("GPU")
+                if ! (w < 102 && h < 14) {
+                    assert body.contains("GPU 2 online, 1 busy")
+                }
+                if w >= 102 && h >= 32 {
+                    assert body.contains("unified, 12 GB in use") && body.contains("54°C")
+                    assert body.contains("python3 9.6 GB") && body.contains("10/15.9 GB")
+                    assert body.contains("STALE 45s")
+                    assert body.contains("no probe")
+                }
+                for hit in hits { assert hit.x + hit.w <= w && hit.y + hit.h <= g.rows }
+            }
+        }
+
+        // Detail view on forge-01 shows GPU source, power, and compute process.
+        let detail = View { page: .Fleet, cursor: 1, detail: true }
+        let g = terminal.new_grid(120, 24)
+        let hits: Vec<Hit> = []
+        render(mut g, s, mut detail, visible(s, detail), "", false, mut hits)
+        let out = ""
+        for y in 2..23 { out.push(role_row(g, y)) }
+        assert out.contains("nvidia-smi") && out.contains("212.5 W") && out.contains("python3 9.6 GB")
+    }
+}
+
+test "board MCP fleet_status is listed as read-only and returns compact machine and GPU status" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let base = "http://127.0.0.1:7499"
+        let listed = board_rpc(base, bytes_of(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#))
+        assert listed.status == 200
+        assert listed.body.contains("\"name\":\"fleet_status\"") && listed.body.contains("\"readOnlyHint\":true")
+
+        let s = demo_snapshot(2_000_000_000)
+        s.hosts[0].access = ""
+        s.hosts[1].access = "full-access"
+        s.hosts[2].gpu = .None
+        s.hosts[3].status = "down"
+        s.hosts[3].gpu = .None
+        s.hosts[1].telemetry = .Some(Telemetry {
+            cpuUsedPercent: 45.2, memoryTotalGb: 128.0, memoryAvailableGb: 78.4, diskFreeGb: 570.6, diskTotalGb: 2000.0
+        })
+        http.ClientStubCtrl.on(.Get, .Url { url: "$base/api/v1/overview" }, 200, std.json.encode(s))
+
+        let reply = board_rpc(base, bytes_of(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fleet_status","arguments":{}}}"#))
+        assert reply.status == 200
+        let rpc = std.json.Value.parse(reply.body)?
+        let text = str_field(list_field(field(rpc, "result"), "content")[0], "text")
+        let payload = std.json.Value.parse(text)?
+        let machines = list_field(payload, "machines")
+        assert machines.len() == 4
+        assert str_field(machines[0], "id") == "studio" && bool_field(machines[0], "online") && str_field(machines[0], "access") == "local"
+        assert machines[0].get_view("gpu").is_some()
+        assert str_field(machines[1], "id") == "forge-01" && str_field(machines[1], "access") == "full-access"
+        assert field(machines[1], "cpuUsedPercent").as_f64() == .Some(45.2)
+        assert field(machines[1], "memoryAvailableGb").as_f64() == .Some(78.4)
+        assert field(machines[1], "memoryTotalGb").as_f64() == .Some(128.0)
+        assert field(machines[1], "diskFreeGb").as_f64() == .Some(570.6)
+        assert uint_field(machines[1], "openSlots") == 17
+        let gpu1 = field(machines[1], "gpu")
+        assert uint_field(gpu1, "ageSeconds") == 3 && !bool_field(gpu1, "stale")
+        assert list_field(gpu1, "gpus").len() == 1
+        assert machines[2].get_view("gpu").is_none()
+        assert !bool_field(machines[3], "online") && machines[3].get_view("gpu").is_none() && uint_field(machines[3], "openSlots") == 0
+    }
+}
+
+test "GPU busy threshold treats 50 percent util or any compute process as busy" {
+    let idle = GpuDevice { index: 0, vendor: "nvidia", name: "NVIDIA GeForce RTX 4090", utilPercent: 49.9, memUsedMb: 1024, memTotalMb: 24576, unifiedMemory: false, tempC: 45.0, powerW: 50.0, processes: [] }
+    assert !gpu_device_busy(idle)
+    let at_50 = GpuDevice { index: 0, vendor: "nvidia", name: "NVIDIA GeForce RTX 4090", utilPercent: 50.0, memUsedMb: 1024, memTotalMb: 24576, unifiedMemory: false, tempC: 55.0, powerW: 120.0, processes: [] }
+    assert gpu_device_busy(at_50)
+    let low_with_proc = GpuDevice { index: 0, vendor: "nvidia", name: "NVIDIA GeForce RTX 4090", utilPercent: 5.0, memUsedMb: 2048, memTotalMb: 24576, unifiedMemory: false, tempC: 46.0, powerW: 60.0, processes: [GpuProcess { pid: 100, name: "python3", memMb: 1500 }] }
+    assert gpu_device_busy(low_with_proc)
+}
+
+test "fleet HTTP MCP listener serves fleet_status to authorized peers" {
+    let tok = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
+    let auth_val = "Bearer $tok"
+    let e = Engine { demo: false, port: 7499 }
+    e.data.connection = "connected"
+    e.t3.primary = "primary-host"
+    e.t3.login.endpoint = "https://t3.example/mcp"
+    e.t3.login.fleetGrant = "grant-1"
+    e.fleet.ready = true
+    e.fleet.url = "https://board.example.ts.net:17401/mcp"
+    e.fleet.file = FleetFile {
+        endpoint: "https://t3.example/mcp", primary: "primary-host", grant: "grant-1",
+        peers: [FleetPeer { machine: "peer-1", url: "https://board.example.ts.net:17401/mcp", digest: fleet_digest(auth_val), grant: "grant-1" }]
+    }
+    e.fleet.checks = [FleetCheck { id: "peer-1", state: "Enabled", retry: 0 }]
+    e.data.hosts = [
+        Node { id: "primary-host", name: "board", status: "live", model: "linux · x64", error: "", cpu: 15, memory: 25, ram: 64, cores: 16, free: 500, slots: 10 },
+        Node { id: "peer-1", name: "gpu-worker", status: "live", model: "linux · x64", error: "", cpu: 20, memory: 30, ram: 128, cores: 32, free: 900, slots: 20, access: "full-access" }
+    ]
+    let store = std.sync.Mutex.new(move e)
+    defer { let _ = store.into_inner() }
+    provide { http.Client.Stub(http.ClientStubConfig {}), SharedBoard(store) } {
+        let snap = demo_snapshot(2_000_000_000)
+        http.ClientStubCtrl.on(.Get, .Url { url: "http://127.0.0.1:7499/api/v1/overview" }, 200, std.json.encode(snap))
+        let hdrs = "Authorization: $auth_val\r\nContent-Type: application/json\r\n"
+        let body = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fleet_status","arguments":{}}}"#
+        let res = http.call(.Post, "/mcp", hdrs, body)
+        assert res.status == 200
+        let text = std.text.from_utf8_slice(res.body.as_bytes()) ?? ""
+        assert text.contains("forge-01") && text.contains("NVIDIA GeForce RTX 4090")
+    }
+}

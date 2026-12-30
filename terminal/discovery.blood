@@ -435,6 +435,7 @@ priv fn discover(mut s: Session, mut catalog: DiscoveryCatalog, settled: bool, r
         let id = str_field(item, "environmentId")
         if visited.contains(id) || id.is_empty() { continue }
         visited.push(id.clone())
+        gpu_record_link_host(mut catalog.linkHosts, id, item)
         let args = scoped(s, id)
         let raw = if str_field(item, "status") == "reachable" { call_tool(mut s, "t3_environment_read", args) } else { std.json.Value.Null }
         inspect_host(mut s, mut data, mut catalog, mut pending, raw, id, str_field(item, "label"), str_field(item, "access") == "read-only", settled, running, now, progress)
