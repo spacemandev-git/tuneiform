@@ -8,7 +8,7 @@ A terminal and native macOS control board for [T3 Code](https://github.com/pingd
 
 [Watch the five-second Live demo](docs/swarm-demo.mp4) to see tasks move from the queue to active work and completion. The video and screenshots use simulated projects. Run `./tuneiform --demo` to explore them without a T3 account.
 
-**New in v0.15** · Connect both the native macOS app and terminal interface to a remote Tuneiform instance: new **Settings → Remote** tab (**Shift+R**) with saved Local/Remote switching, single-paste `URL token` connection form, `--remote` / `TUNEIFORM_REMOTE_URL` / `--local` CLI overrides, and an authenticated remote operator listener (default port `17402`) with automatic Tailscale Serve HTTPS, reverse-proxy URL or direct private-bind support and bearer-token rotation.
+**New in v0.16** · See each machine's hardware in **Fleet**. Run `tuneiform --probe` on a computer for a small read-only service that reports its CPU model, every GPU (NVIDIA, AMD, Intel and Apple Silicon: utilization, memory, temperature, power and compute processes) and every mounted disk with its total and free space. The board shows a `CPU · GPU` line on each card, a fourth **GPU** column and full-disk warnings, and serves the same data in `/api/v1/state` and the `fleet_status` board tool. The probe listens on loopback and the Tailscale address only and answers only the addresses you allow. See [Machine probe](docs/configuration.md#machine-probe).
 
 ## Install
 
@@ -16,14 +16,14 @@ Download a [release](https://github.com/spacemandev-git/tuneiform/releases/lates
 
 | Platform | Download | Try the isolated demo from the extracted folder |
 | --- | --- | --- |
-| macOS 15+ on Apple Silicon | [macOS arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.15/tuneiform-v0.15-macos-arm64.tar.gz) | `./tuneiform --demo` or `open Tuneiform.app --args --demo` |
-| Linux on Intel or AMD | [Linux x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.15/tuneiform-v0.15-linux-x64.tar.gz) | `./tuneiform --demo` |
-| Linux on Arm | [Linux arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.15/tuneiform-v0.15-linux-arm64.tar.gz) | `./tuneiform --demo` |
-| Windows on Intel or AMD | [Windows x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.15/tuneiform-v0.15-windows-x64.zip) | `.\tuneiform.exe --demo` in PowerShell |
+| macOS 15+ on Apple Silicon | [macOS arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.16/tuneiform-v0.16-macos-arm64.tar.gz) | `./tuneiform --demo` or `open Tuneiform.app --args --demo` |
+| Linux on Intel or AMD | [Linux x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.16/tuneiform-v0.16-linux-x64.tar.gz) | `./tuneiform --demo` |
+| Linux on Arm | [Linux arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.16/tuneiform-v0.16-linux-arm64.tar.gz) | `./tuneiform --demo` |
+| Windows on Intel or AMD | [Windows x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.16/tuneiform-v0.16-windows-x64.zip) | `.\tuneiform.exe --demo` in PowerShell |
 
 Linux downloads require glibc 2.34 or newer, available on Debian 12 and Ubuntu 22.04 or later. Windows support is experimental.
 
-These builds are unsigned and the macOS app is unnotarized. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.15/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
+These builds are unsigned and the macOS app is unnotarized. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.16/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
 
 ## Connect T3 Code
 
@@ -36,7 +36,7 @@ These builds are unsigned and the macOS app is unnotarized. Compare the archive'
 
 A fresh workspace has no machines, projects or credentials. Tuneiform discovers them through your T3 server, subject to its access rules. The demo uses synthetic data in memory and never connects to your T3 account.
 
-**Upgrading to v0.15?** Close both interfaces and stop any separate `tuneiform --server` before starting the new version. Restart a standalone server first if you use one. Keep the same data directory and port to reuse your sign-in and board.
+**Upgrading to v0.16?** Close both interfaces and stop any separate `tuneiform --server` before starting the new version. Restart a standalone server first if you use one. Keep the same data directory and port to reuse your sign-in and board.
 
 **Automatic updates** are available in packaged builds that include the updater. The original v0.13 downloads need one manual upgrade. For a new install, extract the archive. The `.ota` files are for the updater.
 
@@ -341,6 +341,6 @@ python3 scripts/build.py --package
 
 On macOS, `python3 scripts/build.py --mac` builds only the window. Start it with `./terminal/tuneiform-mac --demo`. Set `BLOOD` to a custom compiler path and `BLOOD_ROOT` to the extracted toolchain directory if necessary.
 
-The [release workflow](.github/workflows/release.yml) builds and verifies extracted archives on all four targets. Version tags publish the full set together after the tests pass.
+Releases are built on the maintainers' own machines, one per target, and published together. See [Releasing](docs/releasing.md).
 
 The board and fleet views grew out of t3-util. The operator inbox draws inspiration from [Cairn Harness](https://rune.fast/harness).
