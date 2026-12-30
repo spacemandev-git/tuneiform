@@ -4,7 +4,10 @@ priv const SERVICE_PICK_BASE: u32 = 0x200000
 
 priv struct SettingsPanel {
     open: bool = false, tab: str = "general", url: str = "", error: str = "", scroll: u64 = 0,
-    serviceCursor: u64 = 0
+    serviceCursor: u64 = 0,
+    remoteUrl: str = "", remoteToken: str = "", remoteBind: str = "", remotePort: u64 = 0,
+    remoteUrlDraft: str = "", remoteTokenDraft: str = "", remoteFormOpen: bool = false,
+    remoteFormError: str = ""
 }
 
 // The operator can inspect the configured MCP endpoint. Keep login tokens,
@@ -15,10 +18,15 @@ priv fn display_endpoint(url: str) -> bool {
 }
 
 priv fn settings_response(e: Engine) -> http.Response {
+    if e.demo { return json_reply(200, r#"{"t3Url":""}"#) }
     let url = e.t3.login.endpoint
-    if e.demo || url.is_empty() { return json_reply(200, r#"{"t3Url":""}"#) }
-    if !display_endpoint(url) { return error_reply("Cannot show this MCP URL.") }
-    json_reply(200, "{\"t3Url\":${quote(url)}}")
+    if !url.is_empty() && !display_endpoint(url) { return error_reply("Cannot show this MCP URL.") }
+    if !remote_enabled(e) { return json_reply(200, "{\"t3Url\":${quote(url)}}") }
+    let rurl = e.remote.url.clone()
+    let rtok = remote_token(e)
+    let rbind = e.remote.bind.clone()
+    let rport = e.remote.port
+    json_reply(200, "{\"t3Url\":${quote(url)},\"remoteUrl\":${quote(rurl)},\"remoteToken\":${quote(rtok)},\"remoteBind\":${quote(rbind)},\"remotePort\":$rport}")
 }
 
 priv fn read_settings(mut v: View, raw: std.json.Value) {
@@ -26,17 +34,30 @@ priv fn read_settings(mut v: View, raw: std.json.Value) {
     v.settings.url = ""
     v.settings.scroll = 0
     v.settings.error = str_field(raw, "error")
+    v.settings.remoteUrl = str_field(raw, "remoteUrl")
+    v.settings.remoteToken = str_field(raw, "remoteToken")
+    v.settings.remoteBind = str_field(raw, "remoteBind")
+    v.settings.remotePort = uint_field(raw, "remotePort")
     if !v.settings.error.is_empty() || url.is_empty() { return }
     if display_endpoint(url) { v.settings.url = url.clone() }
     else { v.settings.error = "Cannot show this MCP URL." }
+}
+
+priv fn remote_share_url(s: Snapshot, v: View) -> str {
+    let url = if !s.remoteUrl.is_empty() { s.remoteUrl.clone() } else { v.settings.remoteUrl.clone() }
+    if parse_remote_url(url) is .Ok(clean) { clean } else { "" }
 }
 
 priv fn open_settings_tab(mut v: View, s: Snapshot, tab: str) {
     if panel_open(v) || v.theme.open || v.editing != .None || !v.reader.id.is_empty() ||
         !v.request.is_empty() || v.panelBusy { return }
     v.message = ""
-    let target = if tab == "services" { "services" } else { "general" }
-    v.settings = SettingsPanel { open: true, tab: target }
+    let target = if tab == "services" { "services" }
+        else if tab == "remote" && !s.demo { "remote" }
+        else { "general" }
+    let draft_url = if v.target.remote { v.target.base.clone() } else { v.savedRemote.url.clone() }
+    let draft_tok = if v.target.remote { v.target.token.clone() } else { v.savedRemote.token.clone() }
+    v.settings = SettingsPanel { open: true, tab: target, remoteUrlDraft: draft_url, remoteTokenDraft: draft_tok }
     if !s.demo { send_panel(mut v, "settings", "", r#"{"type":"settings"}"#) }
 }
 
@@ -54,13 +75,19 @@ priv fn settings_key(mut v: View, s: Snapshot, code: u32) {
     if !v.settings.open { return }
     if code == terminal.KEY_ESCAPE || code == ',' { close_settings(mut v); return }
     if code == terminal.KEY_TAB {
-        v.settings.tab = if v.settings.tab == "services" { "general" } else { "services" }
+        v.settings.tab = if v.settings.tab == "general" { "services" }
+            else if v.settings.tab == "services" && !s.demo { "remote" }
+            else { "general" }
+        v.settings.remoteFormOpen = false
+        v.settings.remoteFormError = ""
         v.message = ""
         return
     }
-    if code == 'g' { v.settings.tab = "general"; v.message = ""; return }
-    if code == 's' { v.settings.tab = "services"; v.message = ""; return }
+    if code == 'g' { v.settings.tab = "general"; v.settings.remoteFormOpen = false; v.message = ""; return }
+    if code == 's' { v.settings.tab = "services"; v.settings.remoteFormOpen = false; v.message = ""; return }
+    if code == 'R' && !s.demo { v.settings.tab = "remote"; v.message = ""; return }
     let services = v.settings.tab == "services"
+    let remote_tab = v.settings.tab == "remote" && !s.demo
     if services {
         if code >= SERVICE_PICK_BASE {
             let idx = (code - SERVICE_PICK_BASE).to_u64()
@@ -83,6 +110,46 @@ priv fn settings_key(mut v: View, s: Snapshot, code: u32) {
     }
     if !v.request.is_empty() { return }
     if code == 'Y' { open_theme(mut v); return }
+    if remote_tab {
+        if code == 'c' {
+            let prefill = if v.target.remote { v.target.base.clone() } else { v.savedRemote.url.clone() }
+            close_settings(mut v)
+            v.draft = prefill
+            v.editing = .RemoteUrl
+            return
+        }
+        if code == 'l' && v.target.remote && !v.localTarget.base.is_empty() {
+            request_target_switch(mut v, v.localTarget.clone(), true)
+            return
+        }
+        if code == 'u' && !v.target.remote && !v.savedRemote.url.is_empty() {
+            request_target_switch(mut v, Target { base: v.savedRemote.url.clone(), token: v.savedRemote.token.clone(), remote: true }, true)
+            return
+        }
+        let share_url = remote_share_url(s, v)
+        if code == 'y' && !share_url.is_empty() { v.mcp.copy = share_url; return }
+        if code == 'k' && !v.settings.remoteToken.is_empty() { v.mcp.copy = v.settings.remoteToken.clone(); return }
+        if code == 'p' && !share_url.is_empty() && !v.settings.remoteToken.is_empty() {
+            v.mcp.copy = "$share_url ${v.settings.remoteToken}"
+            return
+        }
+        if code == 'e' && !s.remoteAccess {
+            v.request = r#"{"type":"remoteAccess","enabled":true}"#
+            v.message = "Enabling remote access…"
+            return
+        }
+        if code == 'd' && s.remoteAccess {
+            v.request = r#"{"type":"remoteAccess","enabled":false}"#
+            v.message = "Disabling remote access…"
+            return
+        }
+        if code == 'w' && s.remoteAccess {
+            v.request = r#"{"type":"remoteRotate"}"#
+            v.message = "Rotating remote access token…"
+            return
+        }
+        return
+    }
     if services {
         if code == 'y' && !s.services.is_empty() {
             let idx = std.num.min(v.settings.serviceCursor, s.services.len() - 1)

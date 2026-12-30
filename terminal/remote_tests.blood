@@ -1,0 +1,220 @@
+namespace tuneiform
+
+test "remote URL, token, bind address and input splitting enforce private-network transport rules" {
+    assert parse_remote_url("https://studio.example.ts.net:17402/") == .Ok("https://studio.example.ts.net:17402")
+    assert parse_remote_url("https://board.example.com/tuneiform/") == .Ok("https://board.example.com/tuneiform")
+    assert parse_remote_url("http://127.0.0.1:7400") == .Ok("http://127.0.0.1:7400")
+    assert parse_remote_url("http://localhost:17402/") == .Ok("http://localhost:17402")
+    assert parse_remote_url("http://100.64.1.2:17402") == .Ok("http://100.64.1.2:17402")
+    assert parse_remote_url("http://192.168.1.50:17402") == .Ok("http://192.168.1.50:17402")
+    assert parse_remote_url("http://10.0.0.5:17402") == .Ok("http://10.0.0.5:17402")
+    assert parse_remote_url("http://172.16.4.2:17402") == .Ok("http://172.16.4.2:17402")
+    assert parse_remote_url("http://studio.local:17402") == .Ok("http://studio.local:17402")
+    for bad in ["", "http://board.example.com:17402", "http://8.8.8.8:17402",
+        "https://user:pass@studio.ts.net:17402", "https://studio.ts.net:17402?token=abc",
+        "https://studio.ts.net:17402#frag", "ftp://studio.ts.net:17402"] {
+        assert parse_remote_url(bad).is_err()
+    }
+    assert valid_remote_token("abcDEF0123_-~")
+    assert !valid_remote_token("") && !valid_remote_token("has space") && !valid_remote_token("line\nbreak")
+    let pair = split_remote_input("https://studio.example.ts.net:17402 secretToken42")
+    assert pair.0 == "https://studio.example.ts.net:17402" && pair.1 == "secretToken42"
+    let single = split_remote_input("https://studio.example.ts.net:17402")
+    assert single.0 == "https://studio.example.ts.net:17402" && single.1.is_empty()
+    assert remote_host_label("https://studio.example.ts.net:17402") == "studio.example.ts.net:17402"
+    assert remote_host_label("https://board.example.com") == "board.example.com"
+    assert mask_token("abcdefghijklmnop") == "••••••••…mnop"
+    assert parse_bind_ipv4("127.0.0.1") == .Some(http.LOOPBACK)
+    assert parse_bind_ipv4("0.0.0.0") == .Some(0u32)
+    assert parse_bind_ipv4("100.64.1.2").is_some()
+    assert parse_bind_ipv4("not-an-ip").is_none()
+}
+
+test "client remote configuration persists and filters invalid entries" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-remote-client-") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let saved = RemoteClientFile {
+            mode: "remote", url: "https://studio.example.ts.net:17402", token: "tok_1234567890"
+        }
+        assert write_client_config(tmp.path(), saved)
+        let loaded = read_client_config(tmp.path())
+        assert loaded.mode == "remote" && loaded.url == saved.url && loaded.token == saved.token
+        assert write_client_config(tmp.path(), RemoteClientFile { mode: "remote", url: "http://example.com:17402", token: "bad token" })
+        let invalid = read_client_config(tmp.path())
+        assert invalid.mode == "local" && invalid.url.is_empty() && invalid.token.is_empty()
+    }
+}
+
+test "Tailscale Serve root path matches remote operator listener and generates exact commands" {
+    let raw = r#"{"TCP":{"17402":{"HTTPS":true}},"Web":{"studio.example.ts.net:17402":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:17402"}}}}}"#
+    let .Ok(doc) = try std.json.Value.parse(raw) else { assert false; return }
+    assert serve_route(doc, "studio.example.ts.net", 17402, "/") is .Matching
+    assert serve_route(doc, "studio.example.ts.net", 17402, "/mcp") is .Conflict
+    assert serve_route(doc, "other.example.ts.net", 17402, "/") is .Conflict
+    let .Ok(add) = serve_change(.Free, 17402, true, false, "/") else { assert false; return }
+    assert std.text.join(add, " ") == "serve --yes --https=17402 --set-path=/ --bg http://127.0.0.1:17402"
+    let .Ok(remove) = serve_change(.Matching, 17402, false, true, "/") else { assert false; return }
+    assert std.text.join(remove, " ") == "serve --yes --https=17402 --set-path=/ off"
+}
+
+test "RemoteBoard enforces bearer auth, origin checks, token rotation and never exposes OAuth callback" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-remote-server-") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let e = Engine { demo: false, port: 7400, home: tmp.path().clone() }
+        let .Some(board) = load_ledger(tmp.path()) else { assert false; return }
+        e.ledger = board
+        let tok = "test_remote_token_0123456789abcdef"
+        e.remote.file = RemoteAccessFile { enabled: true, token: tok.clone(), digest: fleet_digest("Bearer $tok") }
+        e.remote.ready = true
+        e.remote.url = "https://studio.example.ts.net:17402"
+        let store = std.sync.Mutex.new(move e)
+        defer { let _ = store.into_inner() }
+        provide { http.Client.Stub(http.ClientStubConfig {}), RemoteBoard(store) } {
+            let origin = "Origin: https://studio.example.ts.net:17402\r\n"
+            let good_auth = "Authorization: Bearer $tok\r\n"
+            let bad_auth = "Authorization: Bearer wrong_token\r\n"
+            let post_hdrs = "${good_auth}${origin}Content-Type: application/json\r\nX-Tuneiform: 1\r\n"
+            // Missing or wrong bearer token receives 401 with Bearer challenge.
+            assert http.call(.Get, "/api/v1/overview", origin).status == 401
+            assert http.call(.Get, "/api/v1/overview", "${bad_auth}${origin}").status == 401
+            // OAuth callback is never mounted on the remote listener.
+            assert http.call(.Get, "/oauth/callback?code=a&state=b", "${good_auth}${origin}").status == 404
+            // Cross-site and mismatched origins are rejected even with valid bearer token.
+            assert http.call(.Get, "/api/v1/overview", "${good_auth}Sec-Fetch-Site: cross-site\r\n").status == 403
+            assert http.call(.Get, "/api/v1/overview", "${good_auth}Origin: https://evil.example\r\n").status == 403
+            // Valid overview succeeds and never leaks the bearer token.
+            let overview = http.call(.Get, "/api/v1/overview", "${good_auth}${origin}")
+            assert overview.status == 200
+            let body = std.text.from_utf8_slice(overview.body.as_bytes()) ?? ""
+            assert body.contains("\"remoteAccess\":true") && !body.contains(tok)
+            // Settings command returns remote URL and token for authenticated operators.
+            let settings = http.call(.Post, "/api/v1/command", post_hdrs, r#"{"type":"settings"}"#)
+            assert settings.status == 200
+            let settings_body = std.text.from_utf8_slice(settings.body.as_bytes()) ?? ""
+            assert settings_body.contains(tok) && settings_body.contains("studio.example.ts.net:17402")
+            // Creating a task works over RemoteBoard.
+            let created = http.call(.Post, "/api/v1/command", post_hdrs,
+                r#"{"type":"create","project":"Workspace","title":"Remote task","brief":"Run from another machine"}"#)
+            assert created.status == 200 && (std.text.from_utf8_slice(created.body.as_bytes()) ?? "").contains("local-")
+            // Rotating the token immediately invalidates the old credential and accepts the new one.
+            let rotated = http.call(.Post, "/api/v1/command", post_hdrs, r#"{"type":"remoteRotate"}"#)
+            assert rotated.status == 200
+            let new_tok = str_field(std.json.Value.parse_bytes(rotated.body.as_bytes()) ?? .Null, "token")
+            assert !new_tok.is_empty() && new_tok != tok
+            assert http.call(.Get, "/api/v1/overview", "${good_auth}${origin}").status == 401
+            let new_auth = "Authorization: Bearer $new_tok\r\n"
+            assert http.call(.Get, "/api/v1/overview", "${new_auth}${origin}").status == 200
+            // Disabling remote access immediately stops accepting requests.
+            let new_post = "${new_auth}${origin}Content-Type: application/json\r\nX-Tuneiform: 1\r\n"
+            assert http.call(.Post, "/api/v1/command", new_post, r#"{"type":"remoteAccess","enabled":false}"#).status == 200
+            assert http.call(.Get, "/api/v1/overview", "${new_auth}${origin}").status == 401
+        }
+    }
+}
+
+test "client target loader sends bearer token, reports 401 and ignores stale target replies" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let target = Target { base: "https://studio.example.ts.net:17402", token: "tok_secret_99", remote: true }
+        let url = "${target.base}/api/v1/overview"
+        http.ClientStubCtrl.on(.Get, .Url { url: url.clone() }, 401, "{}")
+        let denied = load_board_target(target)
+        assert denied.snapshot.is_none() && denied.unauthorized
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1
+        assert requests[0].headers.get("Authorization") == .Some("Bearer tok_secret_99")
+        assert requests[0].headers.get("Origin") == .Some("https://studio.example.ts.net:17402")
+    }
+    let requests = std.sync.Channel.new<Fetch>(1)
+    defer std.sync.Channel.release(move requests)
+    let replies = std.sync.Channel.new<Received>(1)
+    defer std.sync.Channel.release(move replies)
+    let panelRequests = std.sync.Channel.new<PanelRequest>(1)
+    defer std.sync.Channel.release(move panelRequests)
+    let panelReplies = std.sync.Channel.new<PanelReply>(1)
+    defer std.sync.Channel.release(move panelReplies)
+    let link = Link { requests, replies, panelRequests, panelReplies }
+    let v = View { target: Target { base: "https://studio.example.ts.net:17402", token: "tok", remote: true }, targetRev: 2 }
+    let data = Snapshot { connection: "connecting" }
+    let poll = Poll { next: 100, pending: true, overview: 100 }
+    // Reply from old targetRev 1 must be ignored.
+    assert replies.try_send(Received { targetRev: 1, board: .Some(Snapshot { connection: "connected", error: "old" }) }).is_ok()
+    assert poll_board(link, mut poll, mut data, mut v, 200)
+    assert data.connection == "connecting" && data.error.is_empty()
+    // 401 reply for current targetRev 2 marks authError and offline.
+    poll.pending = true
+    assert replies.try_send(Received { targetRev: 2, unauthorized: true }).is_ok()
+    assert poll_board(link, mut poll, mut data, mut v, 300)
+    assert v.authError && poll.misses >= 2
+    assert connection_label(data, true, true, v.authError) == "Remote auth"
+}
+
+test "TUI Settings Remote tab connects, switches local/remote, toggles sharing and copies credentials" {
+    provide { std.sys.Host } {
+        let s = Snapshot {
+            connection: "connected", remoteAccess: true,
+            remoteStatus: "Ready via Tailscale Serve (bearer token required).",
+            remoteUrl: "https://studio.example.ts.net:17402"
+        }
+        let v = View {
+            target: local_target(7400),
+            localTarget: local_target(7400),
+            savedRemote: RemoteClientFile { mode: "local", url: "https://other.ts.net:17402", token: "saved_tok" }
+        }
+        for w in [40u64, 56, 80, 120] {
+            let g = terminal.new_grid(w, 18)
+            let hits: Vec<Hit> = []
+            open_settings_tab(mut v, s, "remote")
+            v.panelBusy = false
+            v.settings.remoteUrl = s.remoteUrl.clone()
+            v.settings.remoteToken = "server_token_abcdefgh"
+            render(mut g, s, mut v, [], v.target.base, false, mut hits)
+            for hit in hits { assert hit.x + hit.w <= w && hit.y < g.rows }
+            assert role_row(g, 1).contains("R Remote")
+            assert role_row(g, 3).contains("Connect to Tuneiform")
+            panel_key(mut v, s, 'y')
+            assert v.mcp.copy == "https://studio.example.ts.net:17402"
+            v.mcp.copy = ""
+            panel_key(mut v, s, 'k')
+            assert v.mcp.copy == "server_token_abcdefgh"
+            v.mcp.copy = ""
+            panel_key(mut v, s, 'p')
+            assert v.mcp.copy == "https://studio.example.ts.net:17402 server_token_abcdefgh"
+            v.mcp.copy = ""
+            close_settings(mut v)
+        }
+        // Reconnect saved remote with 'u'.
+        open_settings_tab(mut v, s, "remote")
+        v.panelBusy = false
+        panel_key(mut v, s, 'u')
+        assert v.switchTarget is .Some(next) && next.remote && next.base == "https://other.ts.net:17402" && next.token == "saved_tok"
+        v.switchTarget = .None
+        // Edit remote via 'c' -> paste URL + token pair in one step.
+        panel_key(mut v, s, 'c')
+        assert !v.settings.open && v.editing == .RemoteUrl
+        v.draft = "https://newbox.ts.net:17402 freshToken99"
+        submit(mut v, s)
+        assert v.editing == .None && v.switchTarget is .Some(next2) && next2.base == "https://newbox.ts.net:17402" && next2.token == "freshToken99"
+        // Two-step URL then Token flow.
+        v.switchTarget = .None
+        v.editing = .RemoteUrl
+        v.draft = "https://step2.ts.net:17402/"
+        submit(mut v, s)
+        assert v.editing == .RemoteToken && v.title == "https://step2.ts.net:17402"
+        v.draft = "step2Token"
+        submit(mut v, s)
+        assert v.editing == .None && v.switchTarget is .Some(next3) && next3.base == "https://step2.ts.net:17402" && next3.token == "step2Token"
+        // Remote header shows REMOTE badge and 'l' switches back to Local.
+        v.target = Target { base: "https://step2.ts.net:17402", token: "step2Token", remote: true }
+        v.switchTarget = .None
+        let wide = terminal.new_grid(100, 20)
+        let hits: Vec<Hit> = []
+        render(mut wide, s, mut v, [], v.target.base, false, mut hits)
+        assert role_row(wide, 0).contains("REMOTE")
+        open_settings_tab(mut v, s, "remote")
+        v.panelBusy = false
+        panel_key(mut v, s, 'l')
+        assert v.switchTarget is .Some(back) && !back.remote && back.base == "http://127.0.0.1:7400"
+    }
+}

@@ -1,0 +1,368 @@
+namespace tuneiform
+
+// Authenticated remote operator API on its own listener (default 17402).
+// Keeps the unauthenticated local loopback server (PORT) and OAuth callback
+// isolated from remote access.
+@derive(std.Json)
+priv struct RemoteAccessFile {
+    enabled: bool = false,
+    token: str = "",
+    digest: str = "",
+    managed: u16 = 0
+}
+
+priv struct RemoteOptions {
+    enabled: bool = false,
+    port: u16 = 0,
+    bind: str = "",
+    url: str = ""
+}
+
+priv struct RemoteAccess {
+    port: u16 = 17402,
+    bind: str = "127.0.0.1",
+    bindAddr: u32 = http.LOOPBACK,
+    custom: str = "",
+    envToken: str = "",
+    cliEnabled: bool = false,
+    invalid: str = "",
+    file: RemoteAccessFile = RemoteAccessFile {},
+    ready: bool = false,
+    url: str = "",
+    problem: str = "",
+    retry: u64 = 0
+}
+
+priv fn remote_token(e: Engine) -> str {
+    if !e.remote.envToken.is_empty() { return e.remote.envToken.clone() }
+    e.remote.file.token.clone()
+}
+
+priv fn remote_digest(e: Engine) -> str {
+    let tok = remote_token(e)
+    if tok.is_empty() { return "" }
+    fleet_digest("Bearer $tok")
+}
+
+priv fn remote_enabled(e: Engine) -> bool {
+    !e.demo && (e.remote.file.enabled || e.remote.cliEnabled) && e.remote.invalid.is_empty()
+}
+
+priv fn remote_live(e: Engine) -> bool {
+    remote_enabled(e) && !remote_token(e).is_empty() &&
+        e.remote.port != e.port && e.remote.port != e.fleet.port
+}
+
+priv fn remote_wanted(e: Engine, addr: u32, port: u16) -> bool {
+    remote_live(e) && e.remote.bindAddr == addr && e.remote.port == port
+}
+
+priv fn save_remote_access(mut e: Engine, move file: RemoteAccessFile) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(e.home, "remote_access.json")
+    if (try std.sys.Fs.write_atomic(path, bytes_of(std.json.encode(file)))).is_err() {
+        e.remote.problem = "Cannot save remote_access.json. Check the board folder."
+        return false
+    }
+    e.remote.file = move file
+    true
+}
+
+priv fn load_remote_access(mut e: Engine, config: std.json.Value, opts: RemoteOptions)
+needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let path = std.path.join(e.home, "remote_access.json")
+    if std.sys.Fs.exists(path) ?? false {
+        let raw = std.sys.Fs.read_text(path) ?? ""
+        let .Ok(file) = try std.json.decode<RemoteAccessFile>(raw) else {
+            e.remote.invalid = "Cannot read remote_access.json. Remote access is suspended."
+            return
+        }
+        e.remote.file = file
+    }
+    let env_tok = (std.sys.Env.var("TUNEIFORM_REMOTE_ACCESS_TOKEN") ?? "").trim()
+    if !env_tok.is_empty() {
+        if !valid_remote_token(env_tok) {
+            e.remote.invalid = "Invalid TUNEIFORM_REMOTE_ACCESS_TOKEN."
+            return
+        }
+        e.remote.envToken = env_tok
+    }
+    if !config.is_null() {
+        if !config.is_object() { e.remote.invalid = "Check the remote configuration."; return }
+        if config.get_view("enabled").is_some() && bool_field(config, "enabled") {
+            e.remote.cliEnabled = true
+        }
+        if config.get_view("port").is_some() {
+            let port = uint_field(config, "port")
+            if port < 1024 || port > 65535 {
+                e.remote.invalid = "Choose a remote port from 1024 to 65535."
+                return
+            }
+            e.remote.port = port.to_u16()
+        }
+        if config.get_view("bind").is_some() {
+            let bind = str_field(config, "bind").trim()
+            let .Some(addr) = parse_bind_ipv4(bind) else {
+                e.remote.invalid = "Choose an IPv4 bind address for remote access."
+                return
+            }
+            e.remote.bind = if bind.is_empty() { "127.0.0.1" } else { bind }
+            e.remote.bindAddr = addr
+        }
+        if config.get_view("url").is_some() {
+            match parse_remote_url(str_field(config, "url")) {
+                .Ok(url) => e.remote.custom = url,
+                .Err(msg) => { e.remote.invalid = msg; return }
+            }
+        }
+    }
+    if opts.enabled { e.remote.cliEnabled = true }
+    if opts.port != 0 {
+        if opts.port < 1024 { e.remote.invalid = "Choose a remote port from 1024 to 65535."; return }
+        e.remote.port = opts.port
+    }
+    if !opts.bind.is_empty() {
+        let .Some(addr) = parse_bind_ipv4(opts.bind) else {
+            e.remote.invalid = "Choose an IPv4 bind address for remote access."
+            return
+        }
+        e.remote.bind = opts.bind.trim()
+        e.remote.bindAddr = addr
+    }
+    if !opts.url.is_empty() {
+        match parse_remote_url(opts.url) {
+            .Ok(url) => e.remote.custom = url,
+            .Err(msg) => { e.remote.invalid = msg; return }
+        }
+    }
+    if remote_enabled(e) && remote_token(e).is_empty() {
+        let tok = random_key()
+        if tok.is_empty() { e.remote.invalid = "Could not generate a remote access token."; return }
+        let file = e.remote.file.clone()
+        file.token = tok.clone()
+        file.digest = fleet_digest("Bearer $tok")
+        let _ = save_remote_access(mut e, move file)
+    }
+}
+
+priv fn toggle_remote_access(mut e: Engine, enabled: bool) -> http.Response needs { std.sys.Fs, std.sys.Random } {
+    if e.demo { return error_reply("Demo mode.") }
+    if enabled && !e.remote.invalid.is_empty() { return error_reply(e.remote.invalid) }
+    if enabled && (e.remote.port == e.port || e.remote.port == e.fleet.port) {
+        return error_reply("Use distinct ports for the local board, fleet MCP and remote access.")
+    }
+    let file = e.remote.file.clone()
+    file.enabled = enabled
+    if enabled && e.remote.envToken.is_empty() && file.token.is_empty() {
+        let tok = random_key()
+        if tok.is_empty() { return error_reply("Could not generate a remote access token.") }
+        file.token = tok.clone()
+        file.digest = fleet_digest("Bearer $tok")
+    }
+    if !enabled {
+        e.remote.cliEnabled = false
+        e.remote.url = ""
+    }
+    if !save_remote_access(mut e, move file) {
+        return error_reply("Cannot save remote access settings.")
+    }
+    e.remote.problem = ""
+    e.remote.retry = 0
+    json_reply(200, "{}")
+}
+
+priv fn rotate_remote_token(mut e: Engine) -> http.Response needs { std.sys.Fs, std.sys.Random } {
+    if e.demo { return error_reply("Demo mode.") }
+    if !e.remote.envToken.is_empty() {
+        return error_reply("Remote token is set by TUNEIFORM_REMOTE_ACCESS_TOKEN.")
+    }
+    let tok = random_key()
+    if tok.is_empty() { return error_reply("Could not generate a remote access token.") }
+    let file = e.remote.file.clone()
+    file.token = tok.clone()
+    file.digest = fleet_digest("Bearer $tok")
+    if !save_remote_access(mut e, move file) {
+        return error_reply("Cannot save new remote token.")
+    }
+    json_reply(200, "{\"token\":${quote(tok)}}")
+}
+
+priv fn remote_listener_state(mut e: Engine, ready: bool) {
+    e.remote.ready = ready
+    if !ready && remote_live(e) {
+        e.remote.problem = "Check remote access listener on ${e.remote.bind}:${e.remote.port}. Retrying…"
+    }
+    if ready {
+        if !e.remote.custom.is_empty() { e.remote.url = e.remote.custom.clone() }
+        else if e.remote.bindAddr != http.LOOPBACK && e.remote.bind != "0.0.0.0" {
+            e.remote.url = "http://${e.remote.bind}:${e.remote.port}"
+        }
+        if e.remote.retry == 0 { e.remote.problem = "" }
+    }
+}
+
+priv fn remote_origin_allowed(e: Engine, origin: str, host: str) -> bool {
+    if origin.is_empty() { return true }
+    let root = url_root(origin)
+    if root.is_empty() || root != origin { return false }
+    if !e.remote.url.is_empty() && url_root(e.remote.url) == origin { return true }
+    if !e.remote.custom.is_empty() && url_root(e.remote.custom) == origin { return true }
+    if !host.is_empty() && (origin == "https://$host" || origin == "http://$host") { return true }
+    false
+}
+
+priv fn remote_token_matches(e: Engine, authorization: str) -> bool {
+    if !remote_live(e) || !e.remote.ready || !authorization.starts_with("Bearer ") { return false }
+    let expected = remote_digest(e)
+    !expected.is_empty() && fleet_digest(authorization) == expected
+}
+
+priv fn bind_addr(addr: u32, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..10 {
+        if (try http.listen_on(addr, port)) is .Ok(fd) { return move fd }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+    }
+    http.listen_on(addr, port)?
+}
+
+priv layer RemoteBoard(store: view std.sync.Mutex<Engine>): http.App
+needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/v1/overview", 1)?
+        b.add(.Get, "/api/v1/state", 2)?
+        b.add(.Get, "/api/v1/board", 3)?
+        b.add(.Get, "/api/v1/events", 4)?
+        b.add(.Post, "/api/v1/command", 5)?
+        b.add(.Post, "/api/v1/attachment", 7)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        route_remote(store, req)
+    }
+}
+
+priv fn route_remote(store: std.sync.Mutex<Engine>, req: http.Request) -> http.Response
+needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if req.match_status == 404 { return http.Response.status(404) }
+    let .Some(origin) = mcp_header(req, "origin") else { return json_reply(403, "{}") }
+    if (req.header("sec-fetch-site") ?? "") == "cross-site" { return json_reply(403, "{}") }
+    let auth = mcp_header(req, "authorization") ?? ""
+    let host = req.header("host") ?? ""
+    let status: u16 = store.with { mut e =>
+        if !remote_token_matches(e, auth) { return 401u16 }
+        if !remote_origin_allowed(e, origin, host) { return 403u16 }
+        200u16
+    }
+    if status == 401 {
+        return http.Response.status(401).with_header("WWW-Authenticate", "Bearer realm=\"Tuneiform\"")
+    }
+    if status == 403 { return json_reply(403, "{}") }
+    if http.unmatched_response(req) is .Some(reply) { return reply }
+    dispatch_api(store, req, req.route_id(), true)
+}
+
+priv fn serve_remote_api(store: std.sync.Mutex<Engine>, addr: u32, port: u16, stopping: std.sync.Atomic<bool>)
+needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    defer { store.with { mut e => remote_listener_state(mut e, false) } }
+    let .Ok(listener) = try bind_addr(addr, port) else { return }
+    defer { let _ = try std.sys.Net.close(move listener) }
+    store.with { mut e => remote_listener_state(mut e, true) }
+    provide { RemoteBoard(store) } {
+        let _result: Option<()> = try http.serve_on(listener, http.ServeOptions {
+            config: http.Config { max_body: MAX_VIDEO + 64000 }, tick_ms: .Some(100)
+        }, { _now =>
+            if stopping.load(.Acquire) || !store.with({ mut e => remote_wanted(e, addr, port) }) {
+                return http.TickAction.Stop
+            }
+            http.TickAction.Continue
+        })
+    }
+}
+
+priv fn remote_listener(store: std.sync.Mutex<Engine>, stopping: std.sync.Atomic<bool>)
+needs { std.tasks.Tasks, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    if store.with({ mut e => e.demo }) { return }
+    while !stopping.load(.Acquire) && !std.tasks.scope_cancelled() {
+        let next = store.with { mut e =>
+            if remote_live(e) { (e.remote.bindAddr, e.remote.port) } else { (0u32, 0u16) }
+        }
+        if next.1 != 0 { serve_remote_api(store, next.0, next.1, stopping) }
+        let delay: i64 = if next.1 == 0 { 250_000_000 } else { 2_000_000_000 }
+        if (try std.tasks.sleep(std.time.Duration { ns: delay })).is_err() { break }
+    }
+}
+
+priv fn next_remote_route(mut e: Engine, now: u64) -> Option<FleetRoute> {
+    if !e.remote.invalid.is_empty() || now < e.remote.retry { return .None }
+    let managed = e.remote.file.managed
+    let needs_serve = remote_live(e) && e.remote.custom.is_empty() && e.remote.bindAddr == http.LOOPBACK
+    if managed != 0 && (!needs_serve || managed != e.remote.port) {
+        return .Some(FleetRoute { port: managed, remove: true, managed: true })
+    }
+    if !remote_live(e) || !e.remote.ready { return .None }
+    if !e.remote.custom.is_empty() {
+        e.remote.url = e.remote.custom.clone()
+        e.remote.problem = ""
+        return .None
+    }
+    if e.remote.bindAddr != http.LOOPBACK {
+        if e.remote.bind != "0.0.0.0" {
+            e.remote.url = "http://${e.remote.bind}:${e.remote.port}"
+        } else {
+            e.remote.url = ""
+        }
+        e.remote.problem = ""
+        return .None
+    }
+    .Some(FleetRoute { port: e.remote.port, remove: false, managed: managed == e.remote.port })
+}
+
+priv fn sync_remote_route(store: std.sync.Mutex<Engine>, job: FleetRoute, cli: str)
+needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let result: Result<str, str> = if job.remove {
+        match remove_serve(cli, job.port, "/") { .Ok(_) => .Ok(""), .Err(msg) => .Err(msg.clone()) }
+    } else { prepare_serve(cli, job.port, job.managed, "/") }
+    store.with { mut e =>
+        e.remote.retry = clock_ms() + 30000
+        if result is .Err(msg) {
+            e.remote.problem = msg.clone()
+            e.remote.url = ""
+            return
+        }
+        let port = if job.remove { 0 } else { job.port }
+        if e.remote.file.managed != port {
+            let file = e.remote.file.clone()
+            file.managed = port
+            if !save_remote_access(mut e, move file) { return }
+        }
+        e.remote.problem = ""
+        if job.remove || !remote_live(e) {
+            e.remote.url = ""
+            e.remote.retry = 0
+            return
+        }
+        if result is .Ok(url) { e.remote.url = url.clone() }
+        e.remote.retry = clock_ms() + 300000
+    }
+}
+
+priv fn remote_snapshot(e: Engine, mut data: Snapshot) {
+    if e.demo { return }
+    let on = remote_enabled(e)
+    data.remoteAccess = on
+    if !on {
+        data.remoteStatus = if !e.remote.invalid.is_empty() { e.remote.invalid.clone() }
+            else if !e.remote.problem.is_empty() { e.remote.problem.clone() }
+            else { "Remote access is off." }
+        return
+    }
+    data.remoteUrl = e.remote.url.clone()
+    data.remoteStatus = if !e.remote.invalid.is_empty() { e.remote.invalid.clone() }
+        else if e.remote.port == e.port || e.remote.port == e.fleet.port {
+            "Use distinct ports for the local board, fleet MCP and remote access."
+        } else if !e.remote.problem.is_empty() { e.remote.problem.clone() }
+        else if !e.remote.ready { "Starting remote access listener…" }
+        else if !e.remote.custom.is_empty() { "Ready via configured remote URL." }
+        else if e.remote.bindAddr != http.LOOPBACK {
+            "Listening on ${e.remote.bind}:${e.remote.port} (bearer token required)."
+        } else if e.remote.url.is_empty() { "Preparing Tailscale HTTPS access…" }
+        else { "Ready via Tailscale Serve (bearer token required)." }
+}

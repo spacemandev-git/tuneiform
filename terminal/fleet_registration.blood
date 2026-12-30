@@ -183,6 +183,8 @@ needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process
     while !stopping.load(.Acquire) && !std.tasks.scope_cancelled() {
         let route = store.with { mut e => next_route(mut e, clock_ms()) }
         if route is .Some(job) { sync_route(store, job, cli) }
+        let remote_route = store.with { mut e => next_remote_route(mut e, clock_ms()) }
+        if remote_route is .Some(job) { sync_remote_route(store, job, cli) }
         let pending = store.with { mut e => next_peer(e, clock_ms()) }
         if pending is .Some(job) {
             let result = register_peer(store, mut job)

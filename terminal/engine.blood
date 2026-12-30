@@ -1,6 +1,6 @@
 namespace tuneiform
 
-priv const VERSION: str = "0.14"
+priv const VERSION: str = "0.15"
 
 priv fn bytes_of(text: str) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(text.len())
@@ -29,7 +29,7 @@ priv struct Engine {
     interval: u64 = 5000, sent: Vec<str> = [], board_url: str = "", operator: str = "",
     external: Vec<Card> = [], board_next: u64 = 0, generation: u64 = 0,
     conversations: Vec<ConversationJob> = [], executable: str = "", boardTools: str = "",
-    outgoing: Set<str> = Set.new(), fleet: FleetShare = FleetShare {}
+    outgoing: Set<str> = Set.new(), fleet: FleetShare = FleetShare {}, remote: RemoteAccess = RemoteAccess {}
 }
 
 priv layer Backend(store: view std.sync.Mutex<Engine>): http.App
@@ -59,13 +59,19 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
         return json_reply(403, "{}")
     }
     if id == 6 { return store.with { mut e => authorize(mut e, std.text.from_utf8_slice(req.query()) ?? "") } }
+    dispatch_api(store, req, id, false)
+}
+
+priv fn dispatch_api(store: std.sync.Mutex<Engine>, req: http.Request, id: u32, remote: bool) -> http.Response
+needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let origin = req.header("origin") ?? ""
     if id == 7 {
-        if origin.is_empty() || (req.header("content-type") ?? "") != "application/octet-stream" ||
+        if (!remote && origin.is_empty()) || (req.header("content-type") ?? "") != "application/octet-stream" ||
             (req.header("x-tuneiform") ?? "") != "1" { return json_reply(403, "{}") }
         return store.with { mut e => queue_upload(mut e, req.body_bytes(), clock_ms()) }
     }
     if id == 5 {
-        if origin.is_empty() || (req.header("content-type") ?? "") != "application/json" ||
+        if (!remote && origin.is_empty()) || (req.header("content-type") ?? "") != "application/json" ||
             (req.header("x-tuneiform") ?? "") != "1" || req.body_bytes().len() > 64000 { return json_reply(403, "{}") }
         let .Ok(cmd) = try std.json.Value.parse_bytes(req.body_bytes()) else { return error_reply("Invalid JSON", 400) }
         if str_field(cmd, "type") == "settle" { return settle(store, cmd) }
@@ -118,15 +124,15 @@ needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     if (try std.tasks.sleep(std.time.Duration { ns: 1_000_000_000 })).is_ok() { std.sys.Process.exit(0) }
 }
 
-priv fn serve(port: u16, demo: bool, owned: bool) -> u8
+priv fn serve(port: u16, demo: bool, owned: bool, remote_opts: RemoteOptions = RemoteOptions {}) -> u8
 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     let stopping = std.sync.Atomic.new(false)
     defer { let _ = stopping.into_inner() }
-    if !owned { return serve_board(port, demo, stopping) }
+    if !owned { return serve_board(port, demo, stopping, remote_opts) }
     scope {
         // Keep the watchdog active through startup and worker shutdown.
         let watcher = fork { watch_owner(stopping) }
-        let result = serve_board(port, demo, stopping)
+        let result = serve_board(port, demo, stopping, remote_opts)
         std.tasks.Task.cancel(move watcher)
         // A failed startup can leave the watcher waiting for its first read.
         if !stopping.load(.Acquire) { std.sys.Process.exit(result) }
@@ -134,7 +140,7 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
     }
 }
 
-priv fn serve_board(port: u16, demo: bool, stopping: std.sync.Atomic<bool>) -> u8
+priv fn serve_board(port: u16, demo: bool, stopping: std.sync.Atomic<bool>, remote_opts: RemoteOptions = RemoteOptions {}) -> u8
 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     let .Ok(listener) = try bind_local(port) else {
         std.sys.Stdio.eprintln("Could not listen on 127.0.0.1:$port. Check PORT.")
@@ -161,11 +167,13 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
         e.data.connection = "disconnected"
         let config_file = std.sys.Env.var("TUNEIFORM_CONFIG") ?? std.path.join(e.home, "config.json")
         let share = std.json.Value.Null
+        let remote_cfg = std.json.Value.Null
         if std.sys.Fs.exists(config_file) ?? false {
             let raw = std.sys.Fs.read_text(config_file) ?? ""
             let .Ok(config) = try std.json.Value.parse(raw) else { std.sys.Stdio.eprintln("Invalid configuration"); return 1 }
             let opts = field(config, "t3")
             share = field(config, "fleet")
+            remote_cfg = field(config, "remote")
             let board_config = field(config, "taskboard")
             e.board_url = str_field(board_config, "url")
             if e.board_url.ends_with("/") { e.board_url = e.board_url[0..e.board_url.len() - 1].clone() }
@@ -176,6 +184,7 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
             e.interval = std.num.min(600, std.num.max(5, uint_field(opts, "refreshSeconds"))) * 1000
         }
         load_fleet(mut e, share)
+        load_remote_access(mut e, remote_cfg, remote_opts)
         reconcile(mut e, clock_ms())
         let raw = std.sys.Fs.read_text(std.path.join(e.home, "connection.json")) ?? ""
         if !raw.is_empty() {
@@ -190,6 +199,7 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
     scope {
         let worker = fork { background(store, stopping) }
         let mcpListener = fork { fleet_listener(store, stopping) }
+        let remoteApi = fork { remote_listener(store, stopping) }
         let mcpSetup = fork { fleet_worker(store, stopping, cli) }
         let reader = fork { conversations(store) }
         let queueWorker = fork { panel_worker(store, "queue") }
@@ -210,6 +220,7 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
         std.tasks.Task.cancel(move queueWorker)
         std.tasks.Task.cancel(move reader)
         std.tasks.Task.cancel(move mcpSetup)
+        std.tasks.Task.cancel(move remoteApi)
         std.tasks.Task.cancel(move mcpListener)
         std.tasks.Task.cancel(move worker)
         if result.is_none() {
@@ -231,61 +242,222 @@ priv fn close_owned(move owned: Option<std.sys.IoChild>) needs { std.sys.Process
     }
 }
 
+priv struct LaunchState {
+    target: Target,
+    localTarget: Target,
+    savedRemote: RemoteClientFile,
+    overrideActive: bool,
+    initial: Snapshot,
+    initialOffline: bool = false,
+    initialAuthError: bool = false
+}
+
+priv fn ensure_local_server(local: Target, demo: bool, mut owned: Option<std.sys.IoChild>) -> Option<Snapshot>
+needs { http.Client, std.sys.Process, std.sys.Stdio } {
+    let initial = load_board_target(local).snapshot
+    if initial.is_some() { return initial }
+    let .Ok(path) = try std.sys.Process.self_path() else { return .None }
+    let cmd = std.sys.command(path)
+    cmd.args.push("--server")
+    cmd.args.push("--owner-pipe")
+    if demo { cmd.args.push("--demo") }
+    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true
+    }) else { return .None }
+    for _ in 0..150 {
+        let exited = (child.wait_within(40_000_000) ?? .None).is_some()
+        initial = load_board_target(local).snapshot
+        // Another UI may have won the bind race. Check the port once
+        // before reporting a child startup failure.
+        if initial.is_some() || exited { break }
+    }
+    let old = std.mem.replace(mut owned, .Some(move child))
+    close_owned(move old)
+    initial
+}
+
+priv fn flag_value(args: Vec<str>, mut i: u64, name: str) -> Result<Option<str>, str> {
+    let arg = args[i]
+    if arg == name {
+        if i + 1 >= args.len() { return .Err("Missing value for $name.") }
+        i += 1
+        return .Ok(.Some(args[i].clone()))
+    }
+    let prefix = "$name="
+    if arg.starts_with(prefix) {
+        return .Ok(.Some(arg[prefix.len()..arg.len()].clone()))
+    }
+    .Ok(.None)
+}
+
 @inline
-priv fn launch(open: |str, Snapshot, bool| -> u8) -> u8
+priv fn launch(open: |LaunchState, bool, move Option<std.sys.IoChild>| -> u8) -> u8
 needs { http.Client, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs,
     std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let args = std.os.args()
     if args.contains("--version") { out("Tuneiform $VERSION"); return 0 }
-    if args.contains("--help") { out("tuneiform [--server] [--demo] | --mcp | --mcp-config | --check | --version | --check-updates | --update"); return 0 }
+    if args.contains("--help") {
+        out("tuneiform [--remote URL [--token TOKEN] | --local] [--demo]")
+        out("tuneiform --server [--demo] [--remote-access] [--remote-port PORT] [--remote-bind IP] [--remote-url URL]")
+        out("tuneiform --mcp | --mcp-config | --check | --version | --check-updates | --update")
+        return 0
+    }
     if args.len() == 1 && (args[0] == "--check-updates" || args[0] == "--update") { return update_command(args[0] == "--update") }
-    let check = args.contains("--check")
-    let demo = args.contains("--demo") || check
+    let check = false
+    let demo = false
+    let server = false
+    let owner_pipe = false
+    let mcp = false
+    let mcp_config = false
+    let force_local = false
+    let cli_remote = ""
+    let cli_token = ""
+    let remote_opts = RemoteOptions {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--check" { check = true }
+        else if arg == "--demo" { demo = true }
+        else if arg == "--server" { server = true }
+        else if arg == "--owner-pipe" { owner_pipe = true }
+        else if arg == "--mcp" { mcp = true }
+        else if arg == "--mcp-config" { mcp_config = true }
+        else if arg == "--local" { force_local = true }
+        else if arg == "--remote-access" { remote_opts.enabled = true }
+        else if arg.starts_with("-psn_") { }
+        else {
+            let matched = false
+            match flag_value(args, mut i, "--remote") {
+                .Ok(.Some(v)) => { cli_remote = v; matched = true },
+                .Ok(.None) => {},
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            if !matched {
+                match flag_value(args, mut i, "--token") {
+                    .Ok(.Some(v)) => { cli_token = v; matched = true },
+                    .Ok(.None) => {},
+                    .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+                }
+            }
+            if !matched {
+                match flag_value(args, mut i, "--remote-port") {
+                    .Ok(.Some(v)) => {
+                        let p = std.num.parse_u64(v) ?? 0
+                        if p < 1024 || p > 65535 { std.sys.Stdio.eprintln("Invalid --remote-port (use 1024-65535)."); return 1 }
+                        remote_opts.port = p.to_u16()
+                        matched = true
+                    },
+                    .Ok(.None) => {},
+                    .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+                }
+            }
+            if !matched {
+                match flag_value(args, mut i, "--remote-bind") {
+                    .Ok(.Some(v)) => { remote_opts.bind = v; matched = true },
+                    .Ok(.None) => {},
+                    .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+                }
+            }
+            if !matched {
+                match flag_value(args, mut i, "--remote-url") {
+                    .Ok(.Some(v)) => { remote_opts.url = v; matched = true },
+                    .Ok(.None) => {},
+                    .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+                }
+            }
+            if !matched {
+                std.sys.Stdio.eprintln("Unknown argument: $arg. See --help.")
+                return 1
+            }
+        }
+        i += 1
+    }
+    if check { demo = true }
     let default_port = if demo { "7402" } else { "7400" }
     let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? default_port) ?? 0
     if port == 0 || port > 65535 { std.sys.Stdio.eprintln("Invalid PORT"); return 1 }
-    if args.contains("--mcp-config") {
+    if mcp_config {
         if demo || args.len() != 1 { std.sys.Stdio.eprintln("Use --mcp-config on its own."); return 1 }
         let path = std.sys.Process.self_path() ?? ""
         if !valid_thread_title(path) { std.sys.Stdio.eprintln("Cannot resolve Tuneiform's path."); return 1 }
         out(mcp_json(BoardMcp { command: path, port: "$port" }))
         return 0
     }
-    let base = "http://127.0.0.1:$port"
-    if args.contains("--mcp") { return agent(base) }
-    if args.contains("--server") {
-        return serve(port.to_u16(), demo, args.contains("--owner-pipe"))
+    let local = local_target(port)
+    if mcp { return agent(local.base) }
+    if server {
+        return serve(port.to_u16(), demo, owner_pipe, remote_opts)
     }
-    for arg in args {
-        if arg != "--demo" && arg != "--check" && !arg.starts_with("-psn_") {
-            std.sys.Stdio.eprintln("Unknown argument. See --help.")
-            return 1
-        }
-    }
-    let initial = load_board(base)
-    let owned: Option<std.sys.IoChild> = if initial.is_none() {
-        let .Ok(path) = try std.sys.Process.self_path() else { return 1 }
-        let cmd = std.sys.command(path)
-        cmd.args.push("--server")
-        cmd.args.push("--owner-pipe")
-        if demo { cmd.args.push("--demo") }
-        let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-            stdin: .Pipe, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true
-        }) else { std.sys.Stdio.eprintln("Cannot start Tuneiform server."); return 1 }
-        for _ in 0..150 {
-            let exited = (child.wait_within(40_000_000) ?? .None).is_some()
-            initial = load_board(base)
-            // Another UI may have won the bind race. Check the port once
-            // before reporting a child startup failure.
-            if initial.is_some() || exited { break }
-        }
-        .Some(move child)
-    } else { .None }
-    defer close_owned(move owned)
-    let .Some(data) = initial else {
-        std.sys.Stdio.eprintln("Could not reach Tuneiform on $base")
+    if force_local && !cli_remote.is_empty() {
+        std.sys.Stdio.eprintln("Cannot combine --local and --remote.")
         return 1
     }
-    if data.demo != demo { std.sys.Stdio.eprintln("PORT is in use by another mode."); return 1 }
-    open(base, data, check)
+    let saved = if demo { RemoteClientFile {} } else { read_client_config(config_home()) }
+    let env_remote = if demo { "" } else { (std.sys.Env.var("TUNEIFORM_REMOTE_URL") ?? "").trim() }
+    let env_token = if demo { "" } else { (std.sys.Env.var("TUNEIFORM_REMOTE_TOKEN") ?? "").trim() }
+    let target = local.clone()
+    let override_active = false
+    if !demo {
+        if force_local {
+            override_active = true
+        } else if !cli_remote.is_empty() || !env_remote.is_empty() {
+            let raw_url = if !cli_remote.is_empty() { cli_remote.clone() } else { env_remote.clone() }
+            let url = match parse_remote_url(raw_url) {
+                .Ok(u) => u,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            let raw_tok = if !cli_token.is_empty() { cli_token.trim() }
+                else if !env_token.is_empty() { env_token.clone() }
+                else if saved.url == url { saved.token.clone() }
+                else { "" }
+            if !raw_tok.is_empty() && !valid_remote_token(raw_tok) {
+                std.sys.Stdio.eprintln("Invalid remote access token.")
+                return 1
+            }
+            target = Target { base: url, token: raw_tok, remote: true }
+            override_active = true
+        } else if saved.mode == "remote" && !saved.url.is_empty() {
+            target = Target { base: saved.url.clone(), token: saved.token.clone(), remote: true }
+        }
+    }
+    let owned: Option<std.sys.IoChild> = .None
+    let state = LaunchState {
+        target: target.clone(), localTarget: local.clone(), savedRemote: saved,
+        overrideActive: override_active, initial: Snapshot {}
+    }
+    if target.remote {
+        let fetched = load_board_target(target)
+        if fetched.snapshot is .Some(data) {
+            state.initial = data
+        } else {
+            if check {
+                close_owned(move owned)
+                std.sys.Stdio.eprintln("Could not reach remote Tuneiform on ${target.base}")
+                return 1
+            }
+            state.initialOffline = true
+            state.initialAuthError = fetched.unauthorized
+            state.initial = Snapshot {
+                connection: "disconnected",
+                error: if fetched.unauthorized {
+                    "Remote access token rejected. Open Settings → Remote to update."
+                } else {
+                    "Cannot reach remote Tuneiform at ${target.base}. Retrying…"
+                }
+            }
+        }
+    } else {
+        let .Some(data) = ensure_local_server(local, demo, mut owned) else {
+            close_owned(move owned)
+            std.sys.Stdio.eprintln("Could not reach Tuneiform on ${local.base}")
+            return 1
+        }
+        if data.demo != demo {
+            close_owned(move owned)
+            std.sys.Stdio.eprintln("PORT is in use by another mode.")
+            return 1
+        }
+        state.initial = data
+    }
+    open(state, check, move owned)
 }

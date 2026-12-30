@@ -1,0 +1,149 @@
+namespace tuneiform
+
+priv struct Target {
+    base: str = "",
+    token: str = "",
+    remote: bool = false
+}
+
+@derive(std.Json)
+priv struct RemoteClientFile {
+    mode: str = "local",
+    url: str = "",
+    token: str = ""
+}
+
+priv fn local_target(port: u64) -> Target {
+    Target { base: "http://127.0.0.1:$port", token: "", remote: false }
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    let lower = std.text.lower(host)
+    lower == "127.0.0.1" || lower == "localhost" || lower == "::1" || lower == "[::1]"
+}
+
+// Allow plaintext HTTP only on loopback, Tailscale or private LAN addresses so
+// operator bearer tokens never traverse the public internet unencrypted.
+priv fn private_http_host(host: str) -> bool {
+    if is_loopback_host(host) || tailnet_host(host) { return true }
+    let lower = std.text.lower(host)
+    if lower.ends_with(".local") && valid_dns_name(lower) { return true }
+    let bare = if lower.starts_with("[") && lower.ends_with("]") { lower[1..lower.len() - 1].clone() } else { lower }
+    let .Some(ip) = http.parse_ip(bare) else { return false }
+    match ip {
+        .V4 { addr } => {
+            (addr >> 24) == 10u32 ||
+            (addr >> 20) == (0xac100000u32 >> 20) ||
+            (addr >> 16) == (0xc0a80000u32 >> 16) ||
+            (addr >> 24) == 127u32
+        },
+        .V6 { hi, lo } => {
+            (hi == 0 && lo == 1) || ((hi >> 57) == (0xfcu64 >> 1))
+        }
+    }
+}
+
+priv fn parse_remote_url(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    while trimmed.ends_with("/") && trimmed.len() > 8 {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    if trimmed.is_empty() { return .Err("Enter the remote Tuneiform URL.") }
+    if trimmed.len() > 512 || !valid_thread_title(trimmed) || trimmed.contains("@") ||
+        trimmed.contains("?") || trimmed.contains("#") || trimmed.contains("\\") || trimmed.contains(" ") {
+        return .Err("Use an HTTPS or private-network Tuneiform URL without credentials or query parameters.")
+    }
+    let .Ok(u) = try http.parse_url(trimmed) else {
+        return .Err("Enter a valid Tuneiform URL such as https://host.ts.net:17402.")
+    }
+    let ok = u.scheme is .Https || (u.scheme is .Http && private_http_host(u.host))
+    if !ok {
+        return .Err("Use HTTPS for remote hosts, or HTTP only on Tailscale, LAN or loopback.")
+    }
+    let root = url_root(trimmed)
+    if root.is_empty() { return .Err("Enter a valid Tuneiform URL.") }
+    let path = u.target.clone()
+    while path.ends_with("/") && path.len() > 1 { path = path[0..path.len() - 1].clone() }
+    if path.is_empty() || path == "/" { .Ok(root) } else { .Ok("$root$path") }
+}
+
+priv fn valid_remote_token(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 256 { return false }
+    for ch in s.chars() {
+        if ch < 0x21 || ch > 0x7e { return false }
+    }
+    true
+}
+
+priv fn split_remote_input(raw: str) -> (str, str) {
+    let s = raw.trim()
+    let sep = s.find(" ") ?? s.len()
+    if sep < s.len() {
+        let first = s[0..sep].trim()
+        let rest = s[sep + 1..s.len()].trim()
+        if !first.is_empty() && !rest.is_empty() && !rest.contains(" ") {
+            return (first, rest)
+        }
+    }
+    (s, "")
+}
+
+priv fn remote_host_label(url: str) -> str {
+    let .Ok(u) = try http.parse_url(url) else { return "" }
+    let default_port = (u.scheme is .Https && u.port == 443) || (u.scheme is .Http && u.port == 80)
+    if default_port { u.host.clone() } else { "${u.host}:${u.port}" }
+}
+
+priv fn mask_token(token: str) -> str {
+    if token.is_empty() { return "" }
+    if token.len() < 8 { return "••••" }
+    let tail = token[token.floor_char_boundary(token.len() - 4)..token.len()].clone()
+    "••••••••…$tail"
+}
+
+priv fn target_origin(target: Target) -> str {
+    let root = url_root(target.base)
+    if root.is_empty() { target.base.clone() } else { root }
+}
+
+priv fn target_options(target: Target, timeout_ms: u64, max_bytes: Option<u64> = .None, extra: Vec<(str, str)> = []) -> http.RequestOptions {
+    let headers: Vec<(str, str)> = [("Origin", target_origin(target)), ("X-Tuneiform", "1")]
+    for pair in extra { headers.push(pair.clone()) }
+    http.RequestOptions {
+        headers,
+        bearer: if target.token.is_empty() { .None } else { .Some(target.token.clone()) },
+        timeout: .Some(http.ClientTimeout { total_ms: timeout_ms }),
+        max_response_bytes: max_bytes
+    }
+}
+
+priv fn read_client_config(home: str) -> RemoteClientFile needs { std.sys.Fs } {
+    let file = std.path.join(home, "client.json")
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(file, 4096) else { return RemoteClientFile {} }
+    let .Ok(config) = try std.json.decode<RemoteClientFile>(std.text.from_utf8_lossy(bytes.view_of())) else {
+        return RemoteClientFile {}
+    }
+    let out = RemoteClientFile {}
+    if parse_remote_url(config.url) is .Ok(url) { out.url = url }
+    if valid_remote_token(config.token) { out.token = config.token.trim() }
+    if config.mode == "remote" && !out.url.is_empty() { out.mode = "remote" }
+    out
+}
+
+priv fn write_client_config(home: str, config: RemoteClientFile) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(home) ?? false) && (try std.sys.Fs.create_dir_mode(home, 448)).is_err() { return false }
+    let text = std.json.encode(config)
+    (try std.sys.Fs.write_atomic(std.path.join(home, "client.json"), bytes_of(text))).is_ok()
+}
+
+priv fn parse_bind_ipv4(text: str) -> Option<u32> {
+    let s = text.trim()
+    if s.is_empty() || s == "127.0.0.1" || s == "localhost" { return .Some(http.LOOPBACK) }
+    if s == "0.0.0.0" { return .Some(0u32) }
+    let .Some(ip) = http.parse_ip(s) else { return .None }
+    match ip {
+        .V4 { addr } => .Some(addr),
+        .V6 { .. } => .None
+    }
+}

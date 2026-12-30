@@ -8,7 +8,7 @@ A terminal and native macOS control board for [T3 Code](https://github.com/pingd
 
 [Watch the five-second Live demo](docs/swarm-demo.mp4) to see tasks move from the queue to active work and completion. The video and screenshots use simulated projects. Run `./tuneiform --demo` to explore them without a T3 account.
 
-**New in v0.14** · A cleaner, calmer board in both the terminal and Mac app: foldable Kanban compute bar (**H**), urgent-first stages (**Waiting → Running → Review**), deduplicated **Live** view, unified **Kanban / Live / Swarm** switch, streamlined single-row Thread Reader, consolidated **Settings → Services & MCP** (with Tailscale URLs), single-step searchable model picker, **?** keymap help overlay, macOS keyboard navigation and dimmed modal overlays, direct semantic palette themes, project folder registration, and fleet sharing.
+**New in v0.15** · Connect both the native macOS app and terminal interface to a remote Tuneiform instance: new **Settings → Remote** tab (**Shift+R**) with saved Local/Remote switching, single-paste `URL token` connection form, `--remote` / `TUNEIFORM_REMOTE_URL` / `--local` CLI overrides, and an authenticated remote operator listener (default port `17402`) with automatic Tailscale Serve HTTPS, reverse-proxy URL or direct private-bind support and bearer-token rotation.
 
 ## Install
 
@@ -16,14 +16,14 @@ Download a [release](https://github.com/spacemandev-git/tuneiform/releases/lates
 
 | Platform | Download | Try the isolated demo from the extracted folder |
 | --- | --- | --- |
-| macOS 15+ on Apple Silicon | [macOS arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.14/tuneiform-v0.14-macos-arm64.tar.gz) | `./tuneiform --demo` or `open Tuneiform.app --args --demo` |
-| Linux on Intel or AMD | [Linux x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.14/tuneiform-v0.14-linux-x64.tar.gz) | `./tuneiform --demo` |
-| Linux on Arm | [Linux arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.14/tuneiform-v0.14-linux-arm64.tar.gz) | `./tuneiform --demo` |
-| Windows on Intel or AMD | [Windows x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.14/tuneiform-v0.14-windows-x64.zip) | `.\tuneiform.exe --demo` in PowerShell |
+| macOS 15+ on Apple Silicon | [macOS arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.15/tuneiform-v0.15-macos-arm64.tar.gz) | `./tuneiform --demo` or `open Tuneiform.app --args --demo` |
+| Linux on Intel or AMD | [Linux x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.15/tuneiform-v0.15-linux-x64.tar.gz) | `./tuneiform --demo` |
+| Linux on Arm | [Linux arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.15/tuneiform-v0.15-linux-arm64.tar.gz) | `./tuneiform --demo` |
+| Windows on Intel or AMD | [Windows x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.15/tuneiform-v0.15-windows-x64.zip) | `.\tuneiform.exe --demo` in PowerShell |
 
 Linux downloads require glibc 2.34 or newer, available on Debian 12 and Ubuntu 22.04 or later. Windows support is experimental.
 
-These builds are unsigned and the macOS app is unnotarized. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.14/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
+These builds are unsigned and the macOS app is unnotarized. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.15/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
 
 ## Connect T3 Code
 
@@ -36,7 +36,7 @@ These builds are unsigned and the macOS app is unnotarized. Compare the archive'
 
 A fresh workspace has no machines, projects or credentials. Tuneiform discovers them through your T3 server, subject to its access rules. The demo uses synthetic data in memory and never connects to your T3 account.
 
-**Upgrading to v0.14?** Close both interfaces and stop any separate `tuneiform --server` before starting the new version. Restart a standalone server first if you use one. Keep the same data directory and port to reuse your sign-in and board.
+**Upgrading to v0.15?** Close both interfaces and stop any separate `tuneiform --server` before starting the new version. Restart a standalone server first if you use one. Keep the same data directory and port to reuse your sign-in and board.
 
 **Automatic updates** are available in packaged builds that include the updater. The original v0.13 downloads need one manual upgrade. For a new install, extract the archive. The `.ota` files are for the updater.
 
@@ -235,6 +235,7 @@ Open **Settings** with **⌘,** on Mac or **,** in the terminal.
 
 - **Hide Done after** keeps 30 days of completed runs in the inbox by default. Choose 7, 30 or 90 days, or **Off** to see all of them again. This applies to Open and Handled notifications. Questions, reviews, active snoozes, board cards and T3 threads stay intact.
 - **T3 MCP URL** shows the connection Tuneiform uses to read T3. Copy the URL, connect to a different server or disconnect. **Board MCP** shows the local command that gives T3 agents access to Tuneiform.
+- **Remote** (**Shift+R** in Settings) connects the Mac app or terminal to a remote Tuneiform instance (saved across launches, with `--remote` / `TUNEIFORM_REMOTE_URL` and `--local` CLI overrides) and lets a host share its board over Tailscale Serve, a reverse proxy or a private bind with bearer-token authentication. See [remote instances](docs/configuration.md#remote-tuneiform-instances).
 - **Theme** opens the appearance picker. You can also press **Y**. Use the arrows to preview Graphite, Ink, Dusk, Forest, Ember, Paper, Sand or Mist. **Enter** applies the choice and **Esc** cancels. Graphite is the default. Both clients read the saved theme on startup. Demo sessions keep changes in memory.
 
 ![Settings showing Done inbox cleanup, theme, T3 connection and board MCP configuration](docs/mac-settings.png)

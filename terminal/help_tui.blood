@@ -98,7 +98,7 @@ priv fn help_inbox_thread() -> Vec<HelpRow> {
 
 priv fn help_general() -> Vec<HelpRow> {
     [
-        HelpRow { key: ",", desc: "Settings" },
+        HelpRow { key: ",", desc: "Settings (General/MCP/Remote)" },
         HelpRow { key: "Y", desc: "Appearance / theme" },
         HelpRow { key: "g / d / y", desc: "Guide/decision/swarm" },
         HelpRow { key: "c / u", desc: "Connect / disconnect" },

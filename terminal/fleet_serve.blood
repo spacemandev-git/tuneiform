@@ -65,7 +65,7 @@ priv enum ServeRoute { Free, Matching, Conflict }
 
 // Only the exact single-purpose background route we create is reusable.
 // Foreground sessions, stale hostnames and Funnel flags also reserve a port.
-priv fn serve_route(config: std.json.Value, host: str, port: u16) -> ServeRoute {
+priv fn serve_route(config: std.json.Value, host: str, port: u16, path: str = "/mcp") -> ServeRoute {
     if config.is_null() { return .Free }
     if !config.is_object() { return .Conflict }
     for section in ["TCP", "Web", "AllowFunnel", "Foreground"] {
@@ -74,7 +74,7 @@ priv fn serve_route(config: std.json.Value, host: str, port: u16) -> ServeRoute 
         let .Object { keys, values } = entries else { return .Conflict }
         for i in 0..keys.len() {
             if section == "Foreground" {
-                if !(serve_route(values[i], host, port) is .Free) { return .Conflict }
+                if !(serve_route(values[i], host, port, path) is .Free) { return .Conflict }
             } else if keys[i].ends_with(":$port") {
                 if section != "Web" || keys[i] != "$host:$port" { return .Conflict }
             }
@@ -84,36 +84,39 @@ priv fn serve_route(config: std.json.Value, host: str, port: u16) -> ServeRoute 
     let web = field(field(config, "Web"), "$host:$port")
     if tcp.is_null() && web.is_null() { return .Free }
     let handlers = field(web, "Handlers")
-    let mcp = field(handlers, "/mcp")
+    let entry = field(handlers, path)
+    let proxy = str_field(entry, "Proxy")
+    let expected = if path == "/" { "http://127.0.0.1:$port" } else { "http://127.0.0.1:$port$path" }
+    let matched = proxy == expected || (path == "/" && proxy == "http://127.0.0.1:$port/")
     if tcp.len() == 1 && bool_field(tcp, "HTTPS") && web.len() == 1 && handlers.len() == 1 &&
-        mcp.len() == 1 && str_field(mcp, "Proxy") == "http://127.0.0.1:$port/mcp" { return .Matching }
+        entry.len() == 1 && matched { return .Matching }
     .Conflict
 }
 
-priv fn inspect_serve(cli: str, host: str, port: u16) -> Result<ServeRoute, str> needs { std.sys.Process } {
+priv fn inspect_serve(cli: str, host: str, port: u16, path: str = "/mcp") -> Result<ServeRoute, str> needs { std.sys.Process } {
     let raw = tailscale_run(cli, ["serve", "status", "--json"]) ?? ""
     let .Ok(config) = try std.json.Value.parse(raw) else {
         return .Err("Could not read Tailscale Serve routes. Check tailscale serve status.")
     }
-    .Ok(serve_route(config, host, port))
+    .Ok(serve_route(config, host, port, path))
 }
 
-priv fn serve_change(before: ServeRoute, port: u16, setup: bool, managed: bool) -> Result<Vec<str>, str> {
+priv fn serve_change(before: ServeRoute, port: u16, setup: bool, managed: bool, path: str = "/mcp") -> Result<Vec<str>, str> {
     if before is .Conflict || (before is .Matching && !managed) {
         return .Err("Port $port has an existing Tailscale route. Check tailscale serve status.")
     }
     if (setup && before is .Matching) || (!setup && before is .Free) { return .Ok([]) }
     // Always specify the path, including on removal. A bare 'off' can
     // remove other routes if the config changes after the status check.
-    let args: Vec<str> = ["serve", "--yes", "--https=$port", "--set-path=/mcp"]
+    let args: Vec<str> = ["serve", "--yes", "--https=$port", "--set-path=$path"]
     if setup {
         args.push("--bg")
-        args.push("http://127.0.0.1:$port/mcp")
+        args.push(if path == "/" { "http://127.0.0.1:$port" } else { "http://127.0.0.1:$port$path" })
     } else { args.push("off") }
     .Ok(move args)
 }
 
-priv fn configure_serve(cli: str, port: u16, setup: bool, managed: bool) -> Result<str, str>
+priv fn configure_serve(cli: str, port: u16, setup: bool, managed: bool, path: str = "/mcp") -> Result<str, str>
 needs { std.sys.Process } {
     if port == 0 { return .Err("Choose a nonzero port for the shared board.") }
     let raw = tailscale_run(cli, ["status", "--json", "--peers=false"]) ?? ""
@@ -121,25 +124,25 @@ needs { std.sys.Process } {
         return .Err("Check the Tailscale CLI or set TUNEIFORM_TAILSCALE to its executable.")
     }
     let host = serve_host(status, setup)?
-    let url = "https://$host:$port/mcp"
-    let args = serve_change(inspect_serve(cli, host, port)?, port, setup, managed)?
+    let url = if path == "/" { "https://$host:$port" } else { "https://$host:$port$path" }
+    let args = serve_change(inspect_serve(cli, host, port, path)?, port, setup, managed, path)?
     if args.is_empty() { return .Ok(url) }
     if tailscale_run(cli, move args).is_none() {
         return .Err("Could not change Tailscale Serve on port $port. Check Serve permissions and status.")
     }
-    let after = inspect_serve(cli, host, port)?
+    let after = inspect_serve(cli, host, port, path)?
     if (setup && after is .Matching) || (!setup && after is .Free) { return .Ok(url) }
     .Err("Could not verify the Tailscale Serve change on port $port. Check Serve permissions and status.")
 }
 
 // Persist the port only on success. Pass managed=true only for that same
 // recorded port, never for an unrelated route that happens to look identical.
-priv fn prepare_serve(cli: str, port: u16, managed: bool = false) -> Result<str, str>
+priv fn prepare_serve(cli: str, port: u16, managed: bool = false, path: str = "/mcp") -> Result<str, str>
 needs { std.sys.Process } {
-    configure_serve(cli, port, true, managed)
+    configure_serve(cli, port, true, managed, path)
 }
 
-priv fn remove_serve(cli: str, port: u16) -> Result<(), str> needs { std.sys.Process } {
-    let _ = configure_serve(cli, port, false, true)?
+priv fn remove_serve(cli: str, port: u16, path: str = "/mcp") -> Result<(), str> needs { std.sys.Process } {
+    let _ = configure_serve(cli, port, false, true, path)?
     .Ok(())
 }

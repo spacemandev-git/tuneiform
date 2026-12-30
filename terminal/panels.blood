@@ -3,8 +3,8 @@ namespace tuneiform
 // Queue, rename and PR requests can wait on slower remote services. Keep their
 // HTTP calls off the overview/reader worker. A revision belongs to exactly
 // one request and is retired even if a closed panel opens on the same card.
-priv struct PanelRequest { revision: u64, body: str }
-priv struct PanelReply { revision: u64, raw: std.json.Value }
+priv struct PanelRequest { target: Target = Target {}, targetRev: u64 = 0, revision: u64, body: str }
+priv struct PanelReply { targetRev: u64 = 0, revision: u64, raw: std.json.Value }
 
 priv fn send_panel(mut v: View, kind: str, id: str, move body: str) {
     if v.panelBusy { return }
@@ -24,28 +24,31 @@ priv fn cancel_panel(mut v: View) {
     v.panelId = ""
 }
 
-priv fn panel_exchange(base: str, requests: std.sync.Channel<PanelRequest>, replies: std.sync.Channel<PanelReply>)
+priv fn panel_exchange(requests: std.sync.Channel<PanelRequest>, replies: std.sync.Channel<PanelReply>)
 needs { http.Client, std.tasks.Tasks } {
     while !std.tasks.scope_cancelled() {
         let .Ok(req) = try requests.recv() else { break }
-        let result = try http.Client.post("$base/api/v1/command", .Json { data: move req.body }, http.RequestOptions {
-            headers: [("Origin", base.clone()), ("X-Tuneiform", "1")],
-            timeout: .Some(http.ClientTimeout { total_ms: 8000 }), max_response_bytes: .Some(16777216)
-        })
+        let result = try http.Client.post("${req.target.base}/api/v1/command", .Json { data: move req.body }, target_options(req.target, 8000, .Some(16777216)))
         let raw = std.json.Value.Null
-        if result is .Ok(reply) { raw = std.json.Value.parse_bytes(reply.body) ?? .Null }
+        if result is .Ok(reply) {
+            if reply.status == 401 {
+                raw = std.json.Value.parse(r#"{"error":"Remote access token rejected. Update it in Settings."}"#) ?? .Null
+            } else {
+                raw = std.json.Value.parse_bytes(reply.body) ?? .Null
+            }
+        }
         if !raw.is_object() {
             raw = std.json.Value.parse(r#"{"error":"No confirmation. Refresh and check T3 before retrying."}"#) ?? .Null
         }
         if !str_field(raw, "ticket").is_empty() &&
             (try std.tasks.sleep(std.time.Duration { ns: 80_000_000 })).is_err() { break }
-        if replies.send(PanelReply { revision: req.revision, raw: move raw }).is_err() { break }
+        if replies.send(PanelReply { targetRev: req.targetRev, revision: req.revision, raw: move raw }).is_err() { break }
     }
 }
 
 priv fn poll_panel(link: Link, mut data: Snapshot, mut v: View) -> bool {
     let changed = false
-    if link.panelReplies.try_recv() is .Ok(result) && v.panelBusy && v.panelRev == result.revision {
+    if link.panelReplies.try_recv() is .Ok(result) && result.targetRev == v.targetRev && v.panelBusy && v.panelRev == result.revision {
         let ticket = str_field(result.raw, "ticket")
         if !ticket.is_empty() {
             // Only poll the receipt. Closing the panel retires its revision
@@ -80,7 +83,7 @@ priv fn poll_panel(link: Link, mut data: Snapshot, mut v: View) -> bool {
         }
     }
     if v.panelBusy && !v.panelBody.is_empty() &&
-        link.panelRequests.try_send(PanelRequest { revision: v.panelRev, body: v.panelBody.clone() }).is_ok() {
+        link.panelRequests.try_send(PanelRequest { target: v.target.clone(), targetRev: v.targetRev, revision: v.panelRev, body: v.panelBody.clone() }).is_ok() {
         v.panelBody = ""
     }
     changed

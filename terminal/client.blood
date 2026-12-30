@@ -1,9 +1,13 @@
 namespace tuneiform
 
-// Only the worker uses the local HTTP client. A history ticket is polled one
+// Only the worker uses the HTTP client. A history ticket is polled one
 // step at a time so it never prevents navigation or a fresh board request.
-priv struct Fetch { body: str = "", serial: u64 = 0, file: str = "", pictureRev: u64 = 0, receipt: bool = false }
+priv struct Fetch {
+    target: Target = Target {}, targetRev: u64 = 0,
+    body: str = "", serial: u64 = 0, file: str = "", pictureRev: u64 = 0, receipt: bool = false
+}
 priv struct Received {
+    targetRev: u64 = 0, unauthorized: bool = false,
     board: Option<Snapshot> = .None, message: Option<str> = .None,
     task: Option<TaskReceipt> = .None,
     serial: u64 = 0, page: Option<Transcript> = .None,
@@ -18,11 +22,10 @@ priv struct Link {
     replies: view std.sync.Channel<Received>
 }
 
-priv fn fetch_page(base: str, body: str, file: str) -> Transcript needs { http.Client, std.sys.Fs } {
-    let opts = http.RequestOptions { headers: [("Origin", base.clone()), ("X-Tuneiform", "1")],
-        timeout: .Some(http.ClientTimeout { total_ms: 8000 }), max_response_bytes: .Some(16777216) }
+priv fn fetch_page(target: Target, body: str, file: str) -> Transcript needs { http.Client, std.sys.Fs } {
+    let opts = target_options(target, 10000, .Some(16777216))
     let result = if file.is_empty() {
-        try http.Client.post("$base/api/v1/command", .Json { data: body.clone() }, opts)
+        try http.Client.post("${target.base}/api/v1/command", .Json { data: body.clone() }, opts)
     } else {
         let limit = if media_type(file).starts_with("image/") { MAX_IMAGE } else { MAX_VIDEO }
         let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(file, limit) else {
@@ -32,41 +35,124 @@ priv fn fetch_page(base: str, body: str, file: str) -> Transcript needs { http.C
         payload.push_str("$body\n")
         payload.push_bytes(bytes.view_of())
         opts.headers.push(("Content-Type", "application/octet-stream"))
-        try http.Client.post("$base/api/v1/attachment", .Bytes { data: payload.into_vec() }, opts)
+        try http.Client.post("${target.base}/api/v1/attachment", .Bytes { data: payload.into_vec() }, opts)
     }
     let .Ok(reply) = result else { return Transcript { error: "No response. Check the source before retrying." } }
+    if reply.status == 401 { return Transcript { error: "Remote access token rejected. Update it in Settings." } }
     let page = (try reply.json<Transcript>()).ok() ?? Transcript { error: "Could not read the thread response." }
     if reply.status != 200 && page.error.is_empty() { return Transcript { error: "Request failed." } }
     page
 }
 
-priv fn exchange(base: str, requests: std.sync.Channel<Fetch>, replies: std.sync.Channel<Received>) needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+priv fn exchange(requests: std.sync.Channel<Fetch>, replies: std.sync.Channel<Received>) needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     while !std.tasks.scope_cancelled() {
         let .Ok(req) = try requests.recv() else { break }
-        let reply = Received { serial: req.serial }
+        let reply = Received { targetRev: req.targetRev, serial: req.serial }
         if req.pictureRev != 0 {
             reply.pictureRev = req.pictureRev
             reply.preview = picture(req.file)
         } else if req.serial != 0 {
-            let page = fetch_page(base, req.body, req.file)
+            let page = fetch_page(req.target, req.body, req.file)
             // Convert once on the display machine, using the zone offset at
             // each message's instant. Preserve the source time for refreshes.
             for m in mut page.items { m.localTime = message_time(m.time) }
-            if !page.delivery.is_empty() { reply.board = load_board(base) }
+            if !page.delivery.is_empty() {
+                let fetched = load_board_target(req.target)
+                reply.board = fetched.snapshot
+                reply.unauthorized = fetched.unauthorized
+            }
             reply.page = .Some(move page)
         } else {
             // A receipt is a background write. It must never submit an edit
             // or dismiss a draft started while the history was loading.
             if !req.body.is_empty() {
-                let result = post(base, req.body.clone())
+                let result = post_target(req.target, req.body.clone())
+                result.targetRev = req.targetRev
                 if !req.receipt { reply = move result }
             }
             // Let the UI acknowledge a save before waiting for a potentially
             // large fleet snapshot. The next poll requests only the overview.
-            if reply.task.is_none() { reply.board = load_board(base) }
+            if reply.task.is_none() {
+                let fetched = load_board_target(req.target)
+                reply.board = fetched.snapshot
+                if fetched.unauthorized { reply.unauthorized = true }
+            }
         }
         if replies.send(move reply).is_err() { break }
     }
+}
+
+priv fn request_target_switch(mut v: View, next: Target, save: bool) {
+    v.switchTarget = .Some(next.clone())
+    v.switchSave = save
+}
+
+priv fn apply_target_switch(mut v: View, mut poll: Poll, mut data: Snapshot, mut owned: Option<std.sys.IoChild>, demo: bool, now: u64) -> bool
+needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if demo { v.switchTarget = .None; return false }
+    let .Some(next) = std.mem.take(mut v.switchTarget) else { return false }
+    let save = v.switchSave
+    v.switchSave = false
+    let reopening_settings = v.settings.open
+    let settings_tab = v.settings.tab.clone()
+    v.target = next.clone()
+    v.targetRev += 1
+    v.targetOverride = false
+    v.authError = false
+    v.request = ""
+    v.created = ""
+    v.project = ""
+    v.query = ""
+    v.cursor = 0
+    v.serial += 1
+    v.reader = Reader {}
+    v.queue = QueueState {}
+    v.review = ReviewState {}
+    v.nav = Navigator {}
+    v.models = ModelPicker {}
+    v.folders = FolderPicker {}
+    v.prerequisites = DependencyPicker {}
+    v.batch.clear()
+    v.mcp = BoardMcp {}
+    clear_picture(mut v)
+    finish_edit(mut v)
+    cancel_panel(mut v)
+    if next.remote {
+        v.savedRemote = RemoteClientFile { mode: "remote", url: next.base.clone(), token: next.token.clone() }
+    } else {
+        v.savedRemote.mode = "local"
+    }
+    if save {
+        let _ = write_client_config(config_home(), v.savedRemote)
+    }
+    poll.pending = false
+    poll.misses = 0
+    poll.overview = now
+    poll.next = now
+    if !next.remote {
+        if ensure_local_server(next, false, mut owned) is .Some(snap) {
+            data = snap
+            v.message = "Switched to local Tuneiform"
+        } else {
+            data = Snapshot { connection: "disconnected", error: "Could not start local Tuneiform on ${next.base}." }
+            poll.misses = 2
+            v.message = "Could not start local Tuneiform"
+        }
+    } else {
+        data = Snapshot { connection: "connecting" }
+        let label = remote_host_label(next.base)
+        v.message = if label.is_empty() { "Connecting to remote Tuneiform…" } else { "Connecting to $label…" }
+    }
+    if reopening_settings {
+        v.settings = SettingsPanel { open: true, tab: settings_tab,
+            remoteUrlDraft: v.savedRemote.url.clone(), remoteTokenDraft: v.savedRemote.token.clone() }
+        if !next.remote && poll.misses == 0 {
+            send_panel(mut v, "settings", "", r#"{"type":"settings"}"#)
+        }
+    } else {
+        v.settings = SettingsPanel {}
+    }
+    true
 }
 
 @derive(Copy)
@@ -113,6 +199,10 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
     if poll.overview == 0 { poll.overview = poll.next }
     if poll.pending && link.replies.try_recv() is .Ok(reply) {
         poll.pending = false
+        if reply.targetRev != v.targetRev {
+            poll.overview = now
+            return true
+        }
         if reply.pictureRev != 0 {
             if reply.pictureRev == v.pictureRev {
                 v.picture = ""
@@ -129,8 +219,13 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
             accept_task(mut v, receipt)
             poll.overview = now
         } else if (reply.pictureRev == 0 && reply.serial == 0) || reply.board.is_some() {
+            let was_offline = poll.misses >= 2
+            let was_remote_access = data.remoteAccess
+            let was_remote_url = data.remoteUrl.clone()
+            let refresh_settings = reply.message.is_some() && v.settings.open && v.settings.tab == "remote"
             if reply.message is .Some(message) { submitted(mut v, message) }
             if reply.board is .Some(snapshot) {
+                v.authError = false
                 if data.boardTools != snapshot.boardTools && !snapshot.boardTools.is_empty() &&
                     snapshot.boardTools != REGISTERING && v.editing == .None {
                     v.message = "Board tools · ${snapshot.boardTools}"
@@ -147,6 +242,10 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
                 let rows = visible(data, v)
                 relocate(mut v, data, rows, id)
                 poll.misses = 0
+                if v.settings.open && !v.panelBusy && !data.demo &&
+                    (was_offline || refresh_settings || was_remote_access != data.remoteAccess || was_remote_url != data.remoteUrl) {
+                    send_panel(mut v, "settings", "", r#"{"type":"settings"}"#)
+                }
                 if !v.reader.id.is_empty() && data.connection == "disconnected" && v.reader.view != "board" {
                     cancel_panel(mut v)
                     v.queue = QueueState {}
@@ -166,8 +265,14 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
                         v.serial += 1
                     }
                 }
-            } else { poll.misses += 1 }
-            poll.overview = now + if poll.misses > 0 { 500_000_000 } else { overview_interval(data) }
+            } else {
+                poll.misses += 1
+                if reply.unauthorized {
+                    v.authError = true
+                    poll.misses = std.num.max(poll.misses, 2)
+                }
+            }
+            poll.overview = now + if poll.misses > 0 { 1_000_000_000 } else { overview_interval(data) }
         }
         changed = true
     }
@@ -187,18 +292,29 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
     poll.next = poll.overview
     if !poll.pending {
         if v.request.is_empty() && !v.reader.receipt.is_empty() {
-            poll.pending = link.requests.try_send(Fetch { body: v.reader.receipt.clone(), receipt: true }).is_ok()
+            poll.pending = link.requests.try_send(Fetch {
+                target: v.target.clone(), targetRev: v.targetRev,
+                body: v.reader.receipt.clone(), receipt: true
+            }).is_ok()
             if poll.pending { v.reader.receipt = "" }
         } else if (!renaming && !v.request.is_empty()) || now >= poll.overview {
             let body = if renaming { "" } else { v.request.clone() }
-            poll.pending = link.requests.try_send(Fetch { body }).is_ok()
+            poll.pending = link.requests.try_send(Fetch {
+                target: v.target.clone(), targetRev: v.targetRev, body
+            }).is_ok()
         } else if !v.picture.is_empty() {
-            poll.pending = link.requests.try_send(Fetch { file: v.picture.clone(), pictureRev: v.pictureRev }).is_ok()
+            poll.pending = link.requests.try_send(Fetch {
+                target: v.target.clone(), targetRev: v.targetRev,
+                file: v.picture.clone(), pictureRev: v.pictureRev
+            }).is_ok()
         } else if v.reader.query is .Some(q) {
             poll.next = std.num.min(poll.next, v.reader.due)
             if now >= v.reader.due {
                 let file = if q.type == "message" && q.ticket.is_empty() { v.attachment.clone() } else { "" }
-                poll.pending = link.requests.try_send(Fetch { serial: v.serial, body: std.json.encode(q), file }).is_ok()
+                poll.pending = link.requests.try_send(Fetch {
+                    target: v.target.clone(), targetRev: v.targetRev,
+                    serial: v.serial, body: std.json.encode(q), file
+                }).is_ok()
             }
         }
     }

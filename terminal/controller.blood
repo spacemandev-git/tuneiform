@@ -1,12 +1,26 @@
 namespace tuneiform
 
-priv fn load_board(base: str) -> Option<Snapshot> needs { http.Client } {
-    let .Ok(reply) = try http.Client.get("$base/api/v1/overview", http.RequestOptions {
-        timeout: .Some(http.ClientTimeout { total_ms: 1500 }),
+priv struct BoardFetch {
+    snapshot: Option<Snapshot> = .None,
+    unauthorized: bool = false
+}
+
+priv fn load_board_target(target: Target) -> BoardFetch needs { http.Client } {
+    let timeout: u64 = if target.remote { 4000 } else { 1500 }
+    let opts = http.RequestOptions {
+        headers: if target.remote { [("Origin", target_origin(target)), ("X-Tuneiform", "1")] } else { [] },
+        bearer: if target.token.is_empty() { .None } else { .Some(target.token.clone()) },
+        timeout: .Some(http.ClientTimeout { total_ms: timeout }),
         max_response_bytes: .Some(16_777_216)
-    }) else { return .None }
-    if reply.status != 200 { return .None }
-    (try reply.json<Snapshot>()).ok()
+    }
+    let .Ok(reply) = try http.Client.get("${target.base}/api/v1/overview", opts) else { return BoardFetch {} }
+    if reply.status == 401 { return BoardFetch { unauthorized: true } }
+    if reply.status != 200 { return BoardFetch {} }
+    BoardFetch { snapshot: (try reply.json<Snapshot>()).ok() }
+}
+
+priv fn load_board(base: str) -> Option<Snapshot> needs { http.Client } {
+    load_board_target(Target { base: base.clone() }).snapshot
 }
 
 priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.sys.Process } {

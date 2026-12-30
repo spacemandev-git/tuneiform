@@ -13,6 +13,7 @@ priv enum Event {
     Project { name: str }, DismissProjects, SearchDestinations { query: str },
     HighlightDestination { name: str, offset: f32 }, ScrollDestinations { offset: f32 },
     Models { action: ModelAction }, Folders { action: NativeFolderAction },
+    Remote { action: RemoteAction },
     JumpHistory { edge: HistoryEdge }, OpenTarget { target: str }, CopyServiceUrl { id: str, url: str },
     SelectText { body: ui.Id, drag: ui.DragEvent, target: str }, CopySelection
 }
@@ -47,7 +48,11 @@ priv struct Desktop {
 priv fn window(state: Desktop, mut shell: ui.app.Shell<u64, Event>) {
     let min = ui.Size { w: 720.0, h: 500.0 }
     let initial_size = if state.compact { min } else { ui.Size { w: 1340.0, h: 900.0 } }
-    shell.window_with(1, "Tuneiform", ui.app.WindowSpec {
+    let title = if state.view.target.remote {
+        let host = remote_host_label(state.view.target.base)
+        if host.is_empty() { "Tuneiform — Remote" } else { "Tuneiform — $host" }
+    } else { "Tuneiform" }
+    shell.window_with(1, title, ui.app.WindowSpec {
         kind: .Standard { initial_size, min: .Some(min) }, capacity: 1024
     })
 }
@@ -128,6 +133,7 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
         .Project { name } => choose_project(mut state, name),
         .Models { action } => model_event(mut state, move action, mut cmds),
         .Folders { action } => native_folder_event(mut state, move action, mut cmds),
+        .Remote { action } => remote_event(mut state, move action, mut cmds),
         .DismissProjects => state.projectMenu = false,
         .SearchDestinations { query } => state.destination = DestinationSearch { query: move query },
         .HighlightDestination { name, offset } => {
@@ -137,7 +143,8 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
         .ScrollDestinations { offset } => state.destination.offset = .Some(offset),
         .Key { code } => {
             if state.projectMenu { state.projectMenu = false; return }
-            if code == 'p' && state.view.reader.id.is_empty() && state.view.request.is_empty() &&
+            if code == 'p' && !panel_open(state.view) && !state.view.theme.open &&
+                state.view.reader.id.is_empty() && state.view.request.is_empty() &&
                 (state.view.editing == .None || state.view.editing == .Brief) {
                 open_project_menu(mut state, mut cmds)
                 return
@@ -321,7 +328,18 @@ priv fn toolbar(mut v: ui.View<Event>, s: Desktop) {
             panel_button(mut v, p, "settings", if width < 900.0 { "⚙" } else { "⚙  Settings" }, .Key { code: ',' })
             v.describe(0u8, "Settings  ⌘,")
         }
-        let connection = connection_label(s.data, s.offline)
+        let connection = connection_label(s.data, s.offline, s.view.target.remote, s.view.authError)
+        if s.view.target.remote && width >= 620.0 {
+            let host = remote_host_label(s.view.target.base)
+            let remote_caption = if width >= 960.0 && !host.is_empty() { "Remote · ${shortened(host, 20)}" } else { "Remote" }
+            let remote_pill = v.style(ui.Style {
+                bg: rgb(p.raised), hover_bg: .Some(control_hover(p)), color: rgb(p.accent),
+                radius: CONTROL_RADIUS, pad: ui.Insets.xy(if width < 750.0 { 6.0 } else { 10.0 }, 7.0),
+                font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }, animate: true
+            })
+            v.button_styled("remote-badge", remote_caption, remote_pill, .Remote { action: .OpenTab })
+            v.describe(0u8, "Connected to remote Tuneiform: ${s.view.target.base} · Open Remote settings")
+        }
         if width >= 620.0 {
             let tone = if s.offline || s.data.connection == "error" { p.caution }
                 else if !s.data.demo && s.data.connection == "connected" { p.positive }
@@ -425,7 +443,7 @@ priv fn inspector(mut v: ui.View<Event>, s: Desktop) {
                     v.field("draft", "Type here", s.view.draft, ui.FieldSpec {}, { move text => Event.Text { value: move text } })
                 }
                 control(mut v, p, "cancel", "Cancel", terminal.KEY_ESCAPE, false)
-                control(mut v, p, "save", if s.view.editing == .Connect { "Next" } else { "Submit" }, terminal.KEY_ENTER, true)
+                control(mut v, p, "save", if s.view.editing == .Connect || s.view.editing == .RemoteUrl { "Next" } else { "Submit" }, terminal.KEY_ENTER, true)
             }
         }
     }
@@ -726,15 +744,27 @@ priv fn desktop_frame(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) -> bool 
     true
 }
 
-priv fn desktop(initial: Snapshot, updates: std.sync.Channel<str>, link: Link, capture: str) -> u8 needs { ui.WindowHost, AppKit, std.sys.Process, std.sys.Env, std.sys.Fs } {
+priv fn desktop(launch_state: LaunchState, updates: std.sync.Channel<str>, link: Link, capture: str, move owned: Option<std.sys.IoChild>) -> u8
+needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    defer close_owned(move owned)
     let r = if capture.is_empty() { ui.app.Runner.open<u64, Event>() } else { ui.app.Runner.open_headless<u64, Event>() }
     defer r.close()
-    let s = Desktop { data: initial.clone() }
-    load_theme(mut s.view, initial.demo)
+    let s = Desktop {
+        data: launch_state.initial.clone(),
+        offline: launch_state.initialOffline,
+        view: View {
+            target: launch_state.target.clone(),
+            localTarget: launch_state.localTarget.clone(),
+            savedRemote: launch_state.savedRemote.clone(),
+            targetOverride: launch_state.overrideActive,
+            authError: launch_state.initialAuthError
+        }
+    }
+    load_theme(mut s.view, launch_state.initial.demo)
     let rendered: u64 = 0
     let titlebar = false
     let .Some(mark) = brand_image() else { return 1 }
-    if !capture.is_empty() && initial.demo {
+    if !capture.is_empty() && launch_state.initial.demo {
         s.compact = (std.sys.Env.var("TUNEIFORM_DEMO_COMPACT") ?? "") == "1"
         let page = std.sys.Env.var("TUNEIFORM_DEMO_PAGE") ?? ""
         if page == "themes" { open_theme(mut s.view) }
@@ -765,9 +795,17 @@ priv fn desktop(initial: Snapshot, updates: std.sync.Channel<str>, link: Link, c
         }
     }
     track_live(mut s)
-    let poll = Poll { next: std.perf.now_ns() + overview_interval(s.data) }
+    let poll = Poll {
+        next: std.perf.now_ns() + if launch_state.initialOffline { 1_000_000_000 } else { overview_interval(s.data) },
+        misses: if launch_state.initialOffline { 2 } else { 0 }
+    }
     while true {
         if updates.try_recv() is .Ok(message) { s.view.updateStatus = move message; r.invalidate_all() }
+        if apply_target_switch(mut s.view, mut poll, mut s.data, mut owned, launch_state.initial.demo, std.perf.now_ns()) {
+            s.offline = poll.misses >= 2
+            track_live(mut s)
+            r.invalidate_all()
+        }
         if poll_board(link, mut poll, mut s.data, mut s.view, std.perf.now_ns()) {
             track_live(mut s)
             s.offline = poll.misses >= 2
@@ -829,27 +867,29 @@ priv fn desktop(initial: Snapshot, updates: std.sync.Channel<str>, link: Link, c
         if !s.view.mcp.copy.is_empty() {
             let value = std.mem.take(mut s.view.mcp.copy)
             s.view.message = if !ui.engine.host_clipboard_write(r.window_handle(1), value) { "Clipboard unavailable" }
+                else if !s.view.settings.remoteToken.is_empty() && value == s.view.settings.remoteToken { "Token copied" }
+                else if value.contains(" ") && (value.starts_with("https://") || value.starts_with("http://")) { "URL & token copied" }
                 else if value.starts_with("https://") || value.starts_with("http://") { "URL copied" }
                 else if value == s.view.mcp.command { "Command copied" } else { "JSON copied" }
             r.invalidate_all()
         }
         if s.view.theme.save {
-            flush_theme(mut s.view, initial.demo)
+            flush_theme(mut s.view, launch_state.initial.demo)
             r.invalidate_all()
         }
     }
     if r.open_error_count() > 0 { 2 } else { 0 }
 }
 
-priv fn window_ui(base: str, data: Snapshot) -> u8
-needs { ui.WindowHost, AppKit, std.sys.Env, std.sys.Process, http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn window_ui(launch_state: LaunchState, move owned: Option<std.sys.IoChild>) -> u8
+needs { ui.WindowHost, AppKit, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let requests = std.sync.Channel.new<Fetch>(1)
     defer std.sync.Channel.release(move requests)
     let replies = std.sync.Channel.new<Received>(1)
     defer std.sync.Channel.release(move replies)
-    let updatePath = automatic_updates(data.demo)
+    let updatePath = automatic_updates(launch_state.initial.demo)
     let updates = std.sync.Channel.new<str>(1)
-    if updatePath.is_empty() && !data.demo { let _ = updates.try_send("Tuneiform v$VERSION · Automatic updates off") }
+    if updatePath.is_empty() && !launch_state.initial.demo { let _ = updates.try_send("Tuneiform v$VERSION · Automatic updates off") }
     defer std.sync.Channel.release(move updates)
     let panelRequests = std.sync.Channel.new<PanelRequest>(1)
     defer std.sync.Channel.release(move panelRequests)
@@ -858,9 +898,9 @@ needs { ui.WindowHost, AppKit, std.sys.Env, std.sys.Process, http.Client, std.sy
     let status: u8 = 0
     scope {
         let update = fork { update_monitor(updatePath, updates) }
-        let panel = fork { panel_exchange(base, panelRequests, panelReplies) }
-        let worker = fork { exchange(base, requests, replies) }
-        status = desktop(data, updates, Link { requests, replies, panelRequests, panelReplies }, std.sys.Env.var("TUNEIFORM_DEMO_SCREENSHOT") ?? "")
+        let panel = fork { panel_exchange(panelRequests, panelReplies) }
+        let worker = fork { exchange(requests, replies) }
+        status = desktop(launch_state, updates, Link { requests, replies, panelRequests, panelReplies }, std.sys.Env.var("TUNEIFORM_DEMO_SCREENSHOT") ?? "", move owned)
         std.tasks.Task.cancel(move update)
         std.tasks.Task.cancel(move panel)
         std.tasks.Task.cancel(move worker)
@@ -871,8 +911,8 @@ needs { ui.WindowHost, AppKit, std.sys.Env, std.sys.Process, http.Client, std.sy
 pub fn main() -> u8 {
     provide { ui.WindowHost, AppKit, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        launch { base, data, _check =>
-            window_ui(base, data)
+        launch { state, _check, move owned =>
+            window_ui(state, move owned)
         }
     }
 }

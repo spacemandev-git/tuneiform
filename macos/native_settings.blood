@@ -1,22 +1,109 @@
 namespace tuneiform
 
+priv enum RemoteAction {
+    OpenTab, OpenForm, CancelForm, EditUrl { value: str }, EditToken { value: str }, SubmitForm
+}
+
+priv fn remote_event(mut s: Desktop, move action: RemoteAction, mut cmds: ui.Cmds<Event>) {
+    match move action {
+        .OpenTab => {
+            if s.data.demo { return }
+            if s.view.settings.open {
+                s.view.settings.tab = "remote"
+                s.view.settings.remoteFormOpen = false
+                s.view.settings.remoteFormError = ""
+                s.view.message = ""
+            } else {
+                open_settings_tab(mut s.view, s.data, "remote")
+            }
+        },
+        .OpenForm => {
+            if !s.view.settings.open || s.data.demo { return }
+            s.view.settings.tab = "remote"
+            s.view.settings.remoteFormOpen = true
+            s.view.settings.remoteFormError = ""
+            if s.view.settings.remoteUrlDraft.is_empty() {
+                s.view.settings.remoteUrlDraft = if s.view.target.remote { s.view.target.base.clone() } else { s.view.savedRemote.url.clone() }
+            }
+            if s.view.settings.remoteTokenDraft.is_empty() {
+                s.view.settings.remoteTokenDraft = if s.view.target.remote { s.view.target.token.clone() } else { s.view.savedRemote.token.clone() }
+            }
+            cmds.focus(ui.key("root").child("settings").child("panel").child("details").child("remote-client").child("url"))
+        },
+        .CancelForm => {
+            s.view.settings.remoteFormOpen = false
+            s.view.settings.remoteFormError = ""
+        },
+        .EditUrl { value } => {
+            let pair = split_remote_input(value)
+            if !pair.1.is_empty() {
+                s.view.settings.remoteUrlDraft = pair.0
+                s.view.settings.remoteTokenDraft = pair.1
+            } else {
+                s.view.settings.remoteUrlDraft = move value
+            }
+            s.view.settings.remoteFormError = ""
+        },
+        .EditToken { value } => {
+            s.view.settings.remoteTokenDraft = move value
+            s.view.settings.remoteFormError = ""
+        },
+        .SubmitForm => {
+            let pair = split_remote_input(s.view.settings.remoteUrlDraft)
+            let url = match parse_remote_url(pair.0) {
+                .Ok(u) => u,
+                .Err(msg) => { s.view.settings.remoteFormError = msg; return }
+            }
+            let raw_tok = if !pair.1.is_empty() { pair.1 } else { s.view.settings.remoteTokenDraft.trim() }
+            if !raw_tok.is_empty() && !valid_remote_token(raw_tok) {
+                s.view.settings.remoteFormError = "Invalid remote access token."
+                return
+            }
+            s.view.settings.remoteFormOpen = false
+            s.view.settings.remoteFormError = ""
+            s.view.settings.remoteUrlDraft = url.clone()
+            s.view.settings.remoteTokenDraft = raw_tok.clone()
+            request_target_switch(mut s.view, Target { base: url, token: raw_tok, remote: true }, true)
+        },
+    }
+}
+
 priv fn settings_shortcuts(mut v: ui.View<Event>, s: Desktop) {
     // The theme preview and Board MCP render Settings underneath. Their own shortcuts take priority.
     if s.view.theme.open || s.view.mcp.open { return }
+    if s.view.settings.remoteFormOpen {
+        v.key(.Escape, ui.Mods {}, .Remote { action: .CancelForm })
+        v.key(.Enter, ui.Mods {}, .Remote { action: .SubmitForm })
+        return
+    }
     v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
     v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Key { code: ',' })
     v.key(.Tab, ui.Mods {}, .Key { code: terminal.KEY_TAB })
     v.key(.Char { ch: 'g' }, ui.Mods {}, .Key { code: 'g' })
     v.key(.Char { ch: 's' }, ui.Mods {}, .Key { code: 's' })
+    if !s.data.demo { v.key(.Char { ch: 'r' }, ui.Mods { shift: true }, .Key { code: 'R' }) }
     v.key(.Char { ch: 'y' }, ui.Mods { shift: true }, .Key { code: 'Y' })
     let services = s.view.settings.tab == "services"
-    if !services {
+    let remote_tab = s.view.settings.tab == "remote" && !s.data.demo
+    if !services && !remote_tab {
         for i in 0..4 {
             let ch = '0' + i.to_u32()
             v.key(.Char { ch }, ui.Mods {}, .Key { code: ch })
         }
     }
     if s.data.demo { return }
+    if remote_tab {
+        v.key(.Char { ch: 'c' }, ui.Mods {}, .Remote { action: .OpenForm })
+        v.key(.Char { ch: 'l' }, ui.Mods {}, .Key { code: 'l' })
+        v.key(.Char { ch: 'u' }, ui.Mods {}, .Key { code: 'u' })
+        v.key(.Char { ch: 'e' }, ui.Mods {}, .Key { code: 'e' })
+        v.key(.Char { ch: 'd' }, ui.Mods {}, .Key { code: 'd' })
+        v.key(.Char { ch: 'w' }, ui.Mods {}, .Key { code: 'w' })
+        v.key(.Char { ch: 'y' }, ui.Mods {}, .Key { code: 'y' })
+        v.key(.Char { ch: 'k' }, ui.Mods {}, .Key { code: 'k' })
+        v.key(.Char { ch: 'p' }, ui.Mods {}, .Key { code: 'p' })
+        return
+    }
     v.key(.Char { ch: 'm' }, ui.Mods { shift: true }, .Key { code: 'M' })
     v.key(.Char { ch: 'f' }, ui.Mods {}, .Key { code: 'f' })
     if services {
@@ -28,8 +115,10 @@ priv fn settings_shortcuts(mut v: ui.View<Event>, s: Desktop) {
     }
 }
 
-priv fn settings_tabs(mut v: ui.View<Event>, p: AppPalette, current: str, count: u64) {
+priv fn settings_tabs(mut v: ui.View<Event>, p: AppPalette, current: str, count: u64, demo: bool) {
     let services = current == "services"
+    let remote = current == "remote" && !demo
+    let general = !services && !remote
     let track = v.style(ui.Style {
         bg: rgb(p.base), border: .Some(border_subtle(p)), border_w: 1.0,
         radius: CONTROL_RADIUS, pad: ui.Insets.all(3.0)
@@ -37,9 +126,9 @@ priv fn settings_tabs(mut v: ui.View<Event>, p: AppPalette, current: str, count:
     let font = ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
     let pad = ui.Insets.xy(12.0, 6.0)
     let general_style = v.style(ui.Style {
-        bg: rgb(if !services { p.primary } else { p.base }),
-        hover_bg: if !services { .Some(primary_hover(p)) } else { .Some(surface_hover(p)) },
-        color: rgb(if !services { 0xffffff } else { p.text }),
+        bg: rgb(if general { p.primary } else { p.base }),
+        hover_bg: if general { .Some(primary_hover(p)) } else { .Some(surface_hover(p)) },
+        color: rgb(if general { 0xffffff } else { p.text }),
         font, pad, radius: SUBTLE_RADIUS, animate: true
     })
     let services_style = v.style(ui.Style {
@@ -48,12 +137,116 @@ priv fn settings_tabs(mut v: ui.View<Event>, p: AppPalette, current: str, count:
         color: rgb(if services { 0xffffff } else { p.text }),
         font, pad, radius: SUBTLE_RADIUS, animate: true
     })
+    let remote_style = v.style(ui.Style {
+        bg: rgb(if remote { p.primary } else { p.base }),
+        hover_bg: if remote { .Some(primary_hover(p)) } else { .Some(surface_hover(p)) },
+        color: rgb(if remote { 0xffffff } else { p.text }),
+        font, pad, radius: SUBTLE_RADIUS, animate: true
+    })
     let svc_label = if count > 0 { "Services & MCP   $count" } else { "Services & MCP" }
     v.row("tabs", ui.Box { w: .Hug, align: .Center, style: track, snap: true }) { mut v =>
         v.button_styled("general", "General", general_style, .Key { code: 'g' })
-        v.describe(if !services { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, "General  g")
+        v.describe(if general { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, "General  g")
         v.button_styled("services", svc_label, services_style, .Key { code: 's' })
         v.describe(if services { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, "Services & MCP  s")
+        if !demo {
+            v.button_styled("remote", "Remote", remote_style, .Key { code: 'R' })
+            v.describe(if remote { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, "Remote  Shift+R")
+        }
+    }
+}
+
+priv fn settings_remote(mut v: ui.View<Event>, s: Desktop, p: AppPalette, tile: ui.StyleId) {
+    let label = strong(mut v, p.text, 14.0)
+    let dim = type_style(mut v, p.subtle, 13.0)
+    let alert = type_style(mut v, p.caution, 13.0)
+    let positive = strong(mut v, p.positive, 13.0)
+    let mono = live_type(mut v, p.accent, 13.0)
+    v.col("remote-client", ui.Box { style: tile, gap: 8.0 }) { mut v =>
+        v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text("title", "Connect to Tuneiform", label)
+            let mode = if s.view.target.remote {
+                let host = remote_host_label(s.view.target.base)
+                if host.is_empty() { "Remote" } else { "Remote · $host" }
+            } else { "Local" }
+            v.text("mode", mode, if s.view.target.remote { positive } else { dim })
+            if s.view.targetOverride { v.text("override", "CLI / Env", dim) }
+        }
+        if s.view.authError {
+            v.text_box("auth-error", "Remote access token rejected. Update the token or switch back to Local.", .Fill, .Hug, alert)
+        } else if !s.view.target.base.is_empty() {
+            v.text_box("current-url", s.view.target.base, .Fill, .Hug, mono)
+        }
+        if s.view.settings.remoteFormOpen {
+            v.text("url-label", "Remote Tuneiform URL (or paste URL + space + token)", dim)
+            v.field("url", "https://host.ts.net:17402", s.view.settings.remoteUrlDraft, ui.FieldSpec {}, { move value =>
+                Event.Remote { action: .EditUrl { value: move value } }
+            })
+            v.text("token-label", "Access token", dim)
+            v.field("token", "Paste bearer token from remote host", s.view.settings.remoteTokenDraft, ui.FieldSpec {}, { move value =>
+                Event.Remote { action: .EditToken { value: move value } }
+            })
+            if !s.view.settings.remoteFormError.is_empty() {
+                v.text_box("form-error", s.view.settings.remoteFormError, .Fill, .Hug, alert)
+            }
+            v.row("form-actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                panel_button(mut v, p, "cancel", "Cancel", .Remote { action: .CancelForm })
+                v.spacer("gap", .Fill, .Hug)
+                panel_button(mut v, p, "submit", "Connect", .Remote { action: .SubmitForm }, true)
+            }
+        } else {
+            v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                panel_button(mut v, p, "connect-remote", if s.view.target.remote { "Edit remote" } else { "Connect remote" },
+                    .Remote { action: .OpenForm }, !s.view.target.remote)
+                if s.view.target.remote && !s.view.localTarget.base.is_empty() {
+                    panel_button(mut v, p, "use-local", "Use local", .Key { code: 'l' })
+                } else if !s.view.target.remote && !s.view.savedRemote.url.is_empty() {
+                    panel_button(mut v, p, "reconnect-saved", "Reconnect saved", .Key { code: 'u' })
+                }
+            }
+            v.text_box("help", "Switch between this Mac's local board server and a remote Tuneiform instance.", .Fill, .Hug, dim)
+        }
+    }
+    v.col("remote-server", ui.Box { style: tile, gap: 8.0 }) { mut v =>
+        v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text("title", "Share this instance", label)
+            v.text("state", if s.data.remoteAccess { "On" } else { "Off" }, if s.data.remoteAccess { positive } else { dim })
+        }
+        let status_text = if !s.data.remoteStatus.is_empty() { s.data.remoteStatus.clone() }
+            else if s.data.remoteAccess { "Remote access active." }
+            else { "Allow another Mac or terminal to connect with a bearer token (uses Tailscale Serve by default)." }
+        v.text_box("status", status_text, .Fill, .Hug, dim)
+        let share_url = remote_share_url(s.data, s.view)
+        let tok = s.view.settings.remoteToken
+        if s.data.remoteAccess {
+            if !share_url.is_empty() {
+                v.row("url-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text_box("url", share_url, .Fill, .Hug, mono)
+                    panel_button(mut v, p, "copy-url", "Copy URL", .Key { code: 'y' })
+                }
+            } else if !s.view.settings.remoteBind.is_empty() && s.view.settings.remotePort != 0 {
+                v.text_box("bind", "Listening on ${s.view.settings.remoteBind}:${s.view.settings.remotePort}", .Fill, .Hug, mono)
+            }
+            if !tok.is_empty() {
+                v.row("token-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text_box("token", "Token   ${mask_token(tok)}", .Fill, .Hug, dim)
+                    panel_button(mut v, p, "copy-token", "Copy token", .Key { code: 'k' })
+                    if !share_url.is_empty() {
+                        panel_button(mut v, p, "copy-pair", "Copy pair", .Key { code: 'p' })
+                    }
+                }
+            }
+        }
+        if s.view.request.is_empty() {
+            v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                if !s.data.remoteAccess {
+                    panel_button(mut v, p, "enable", "Enable remote access", .Key { code: 'e' }, true)
+                } else {
+                    panel_button(mut v, p, "disable", "Disable remote access", .Key { code: 'd' })
+                    panel_button(mut v, p, "rotate", "Rotate token", .Key { code: 'w' })
+                }
+            }
+        }
     }
 }
 
@@ -66,7 +259,7 @@ priv fn settings_connection(mut v: ui.View<Event>, s: Desktop, p: AppPalette, ti
     v.col("connection", ui.Box { style: tile, gap: 6.0 }) { mut v =>
         v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             v.text("title", "T3 MCP URL", label)
-            v.text("status", connection_label(s.data, s.offline), status)
+            v.text("status", connection_label(s.data, s.offline, s.view.target.remote, s.view.authError), status)
             v.spacer("gap", .Fill, .Hug)
             if !s.view.panelBusy && s.view.settings.error.is_empty() && !url.is_empty() {
                 panel_button(mut v, p, "copy", "Copy URL", .Key { code: 'y' })
@@ -145,6 +338,7 @@ priv fn settings_services(mut v: ui.View<Event>, s: Desktop, p: AppPalette, widt
 priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
     let p = active_palette(s)
     let services = s.view.settings.tab == "services"
+    let remote_tab = s.view.settings.tab == "remote" && !s.data.demo
     let active_modal = !s.view.theme.open && !s.view.mcp.open
     let width = std.num.min(640.0, content_width(v.width()))
     let panel = v.style(modal_panel_style(p, ui.Insets.all(16.0), active_modal, active_modal, true))
@@ -155,7 +349,7 @@ priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
     let title = strong(mut v, p.text, 18.0)
     let label = strong(mut v, p.text, 14.0)
     let dim = type_style(mut v, p.subtle, 13.0)
-    let max_h: f32 = if services { 540.0 } else if s.data.demo { 324.0 } else { 444.0 }
+    let max_h: f32 = if services || remote_tab { 540.0 } else if s.data.demo { 324.0 } else { 444.0 }
     let layer = v.style(ui.Style { overlay: active_modal, blocks_input: false })
     v.row("settings", ui.Box { justify: .Center, align: .Center, h: .Fill, style: layer }) { mut v =>
         settings_shortcuts(mut v, s)
@@ -167,9 +361,11 @@ priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
                 v.spacer("gap", .Fill, .Hug)
                 panel_button(mut v, p, "close", "Esc   Close", .Key { code: terminal.KEY_ESCAPE })
             }
-            settings_tabs(mut v, p, s.view.settings.tab, s.data.services.len())
+            settings_tabs(mut v, p, s.view.settings.tab, s.data.services.len(), s.data.demo)
             v.scroll("details", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
-                if services {
+                if remote_tab {
+                    settings_remote(mut v, s, p, tile)
+                } else if services {
                     settings_services(mut v, s, p, width, tile)
                 } else {
                     v.col("inbox", ui.Box { style: tile, gap: 6.0 }) { mut v =>

@@ -293,7 +293,7 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
     }
     let count: u64 = 0
     for c in s.cards { if c.inbox == "Open" { count += 1 } }
-    let status = connection_label(s, offline)
+    let status = connection_label(s, offline, v.target.remote, v.authError)
     let names = ["b  Board", "i  Inbox $count", "f  Fleet ${s.hosts.len()}", "w  Workspace"]
     let codes: Vec<u32> = ['b', 'i', 'f', 'w']
     let pages: Vec<Page> = [.Board, .Inbox, .Fleet, .Workspace]
@@ -301,6 +301,13 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
     label(mut g, 1, 0, 1, "π", mint(), true)
     label(mut g, 3, 0, 9, "TUNEIFORM", blue(), true)
     let x: u64 = 15
+    if v.target.remote && w >= 64 {
+        let tag = "REMOTE"
+        shade(mut g, x - 1, 0, tag.len() + 2, 1, focus())
+        label(mut g, x, 0, tag.len(), tag, lilac(), true)
+        if v.editing == .None { hits.push(Hit { x: x - 1, y: 0, w: tag.len() + 2, code: ',' }) }
+        x += tag.len() + 3
+    }
     for i in 0..names.len() {
         if w + 2 * outer < 102 && v.page != pages[i] { continue }
         if v.page == pages[i] { shade(mut g, x - 1, 0, names[i].len() + 2, 1, focus()) }

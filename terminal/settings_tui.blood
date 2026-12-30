@@ -65,6 +65,78 @@ priv fn draw_settings_services(mut g: terminal.Grid, s: Snapshot, mut v: View, m
     label(mut g, 1, h - 1, w - 2, status, mint())
 }
 
+priv fn draw_settings_remote(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: Vec<Hit>, gap: u64) {
+    let w = g.cols
+    let h = g.rows
+    let wide = w >= 56
+    let top: u64 = 2 + gap
+    let mode_label = if v.target.remote {
+        let host = remote_host_label(v.target.base)
+        if host.is_empty() { "Remote" } else { "Remote · $host" }
+    } else { "Local" }
+    let header = if v.targetOverride { "Connect to Tuneiform · $mode_label (override)" }
+        else { "Connect to Tuneiform · $mode_label" }
+    label(mut g, 2, top, w - 4, header, ink(), true)
+    top += 1
+    let detail = if v.authError { "Token rejected · Update remote URL/token" }
+        else if !v.target.base.is_empty() { v.target.base.clone() }
+        else { "Local board server" }
+    label(mut g, 2, top, w - 4, detail, if v.authError { amber() } else { muted() })
+    top += 1
+    let x: u64 = 1
+    if v.request.is_empty() {
+        action(mut g, mut hits, mut x, top, 'c', if v.target.remote { if wide { "c Edit remote" } else { "c Edit" } }
+            else if wide { "c Connect remote" } else { "c Remote" }, !v.target.remote)
+        if v.target.remote && !v.localTarget.base.is_empty() {
+            action(mut g, mut hits, mut x, top, 'l', if wide { "l Use local" } else { "l Local" })
+        } else if !v.target.remote && !v.savedRemote.url.is_empty() {
+            action(mut g, mut hits, mut x, top, 'u', if wide { "u Reconnect saved" } else { "u Saved" })
+        }
+    }
+    top += 1 + gap
+    if top + 2 < h {
+        let share_title = if s.remoteAccess { "Share this instance · On" } else { "Share this instance · Off" }
+        label(mut g, 2, top, w - 4, share_title, if s.remoteAccess { mint() } else { ink() }, true)
+        top += 1
+        let status_text = if !s.remoteStatus.is_empty() { s.remoteStatus.clone() }
+            else if s.remoteAccess { "Remote access active." }
+            else { "Enable to connect from another Mac or terminal (uses Tailscale Serve by default)." }
+        label(mut g, 2, top, w - 4, status_text, muted())
+        top += 1
+        let share_url = remote_share_url(s, v)
+        let tok = v.settings.remoteToken
+        if s.remoteAccess && top + 2 < h {
+            if !share_url.is_empty() {
+                label(mut g, 2, top, w - 4, "URL    $share_url", blue())
+                top += 1
+            } else if !v.settings.remoteBind.is_empty() && v.settings.remotePort != 0 {
+                label(mut g, 2, top, w - 4, "Bind   ${v.settings.remoteBind}:${v.settings.remotePort}", blue())
+                top += 1
+            }
+            if !tok.is_empty() && top + 1 < h {
+                label(mut g, 2, top, w - 4, "Token  ${mask_token(tok)}", ink())
+                top += 1
+            }
+        }
+        if v.request.is_empty() && top < h - 1 {
+            x = 1
+            if !s.remoteAccess {
+                action(mut g, mut hits, mut x, top, 'e', if wide { "e Enable remote access" } else { "e Enable" }, true)
+            } else {
+                action(mut g, mut hits, mut x, top, 'd', if wide { "d Disable" } else { "d Off" })
+                action(mut g, mut hits, mut x, top, 'w', if wide { "w Rotate" } else { "w Rot" })
+                if !share_url.is_empty() && x + 11 < w { action(mut g, mut hits, mut x, top, 'y', if wide { "y Copy URL" } else { "y URL" }) }
+                if !tok.is_empty() && x + 12 < w { action(mut g, mut hits, mut x, top, 'k', if wide { "k Copy token" } else { "k Tok" }) }
+                if !share_url.is_empty() && !tok.is_empty() && x + 13 < w { action(mut g, mut hits, mut x, top, 'p', "p Copy pair") }
+            }
+        }
+    }
+    let footer = if !v.message.is_empty() { v.message.clone() }
+        else if !v.updateStatus.is_empty() { v.updateStatus.clone() }
+        else { "Tab switch   Esc close" }
+    label(mut g, 1, h - 1, w - 2, footer, mint())
+}
+
 priv fn draw_settings(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: Vec<Hit>) {
     hits.clear()
     let w = g.cols
@@ -73,16 +145,22 @@ priv fn draw_settings(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: 
     let gap: u64 = if h >= 16 { 1 } else { 0 }
     let wide = w >= 52
     let services = v.settings.tab == "services"
+    let remote_tab = v.settings.tab == "remote" && !s.demo
     shade(mut g, 0, 0, w, h, canvas())
     shade(mut g, 0, 0, w, 1, panel())
     let x: u64 = 1
     action(mut g, mut hits, mut x, 0, terminal.KEY_ESCAPE, "Esc Back")
     label(mut g, x + 1, 0, 9, "Settings", mint(), true)
-    label(mut g, w - 16, 0, 15, connection_label(s, false), muted())
+    label(mut g, w - 16, 0, 15, connection_label(s, false, v.target.remote, v.authError), muted())
     x = 1
-    action(mut g, mut hits, mut x, 1, 'g', "g General", !services)
-    action(mut g, mut hits, mut x, 1, 's', if wide { "s Services & MCP" } else { "s Services" }, services)
-    if w >= 60 { label(mut g, x + 1, 1, w - x - 2, "Tab switch", muted()) }
+    action(mut g, mut hits, mut x, 1, 'g', "g General", !services && !remote_tab)
+    action(mut g, mut hits, mut x, 1, 's', if w >= 56 { "s Services & MCP" } else { "s Services" }, services)
+    if !s.demo { action(mut g, mut hits, mut x, 1, 'R', "R Remote", remote_tab) }
+    if w >= 66 { label(mut g, x + 1, 1, w - x - 2, "Tab switch", muted()) }
+    if remote_tab {
+        draw_settings_remote(mut g, s, mut v, mut hits, gap)
+        return
+    }
     if services {
         draw_settings_services(mut g, s, mut v, mut hits, gap)
         return

@@ -10,6 +10,9 @@ Press **c** in the terminal or choose **Connect T3** in the Mac window. No confi
 | `TUNEIFORM_TAILSCALE` | Optional path to the Tailscale CLI on the board computer. |
 | `T3_HOME` | T3 data directory on the board computer. Defaults to `~/.t3`. Tuneiform reads the local environment ID here for [folder browsing](#project-folders). |
 | `PORT` | Loopback port. Defaults are 7400 for live work and 7402 for the isolated demo. Use the same port for the server, TUI and board MCP tools. |
+| `TUNEIFORM_REMOTE_URL` | Optional remote Tuneiform URL override for the TUI and Mac app (equivalent to `--remote`). |
+| `TUNEIFORM_REMOTE_TOKEN` | Bearer token for connecting to a remote Tuneiform instance (preferred over `--token`). |
+| `TUNEIFORM_REMOTE_ACCESS_TOKEN` | Optional fixed bearer token for the server's authenticated remote operator listener. |
 
 The `t3` object accepts `refreshSeconds` from 5 to 600 and `includeSettled` as a boolean. A shorter interval or a large history increases MCP traffic. T3 permissions determine whether a thread can be read, messaged or launched. Tuneiform can display only the resources returned by the selected server and its links.
 
@@ -175,7 +178,40 @@ On Windows set `command` to the absolute path of `tuneiform.exe` and keep the sa
 
 Use only trusted MCP endpoints. Blood 0.0.26 is pre-alpha, including its native HTTP and TLS libraries. The connection flow uses browser authorization with PKCE and requires an HTTPS or loopback HTTP URL. Tuneiform requests a public OAuth client through dynamic registration when the server requires sign-in.
 
+## Remote Tuneiform instances
+
+Both the terminal interface and the native macOS app can connect to a Tuneiform server running on another computer.
+
+### Share a Tuneiform instance
+
+On the host computer running Tuneiform, open **Settings → Remote** (**⌘,** then **Shift+R** on Mac, or **,** then **R** in the terminal) and choose **Enable remote access** (**e**). You can also start a standalone server with `./tuneiform --server --remote-access`.
+
+- **Default transport (Tailscale Serve).** Tuneiform starts a separate authenticated operator API listener on loopback port **17402** and configures a private Tailscale Serve HTTPS route at `https://<host>.ts.net:17402`. Every request requires `Authorization: Bearer <token>`. The unauthenticated loopback listener on `PORT` and `/oauth/callback` stay local.
+- **Reverse proxy or direct bind.** Configure the `remote` object in `~/.tuneiform/config.json` (or pass `--remote-port`, `--remote-bind`, `--remote-url` to `--server`). Setting `remote.url` uses your own HTTPS or private-network reverse proxy and skips Tailscale Serve. Setting `remote.bind` (for example `0.0.0.0` or a Tailscale/LAN IPv4 address) binds the authenticated listener directly to that interface.
+
+```json
+{
+  "remote": {
+    "enabled": true,
+    "port": 17402,
+    "bind": "127.0.0.1",
+    "url": "https://board.example"
+  }
+}
+```
+
+Use **Copy URL** (**y**), **Copy token** (**k**) or **Copy pair** (**p**) in **Settings → Remote** to copy credentials for another client. Use **Rotate token** (**w**) to revoke the current token immediately, or **Disable remote access** (**d**) to stop the listener and remove the managed Tailscale Serve route.
+
+### Connect from the Mac app or terminal
+
+- **In-app Settings.** Open **Settings → Remote** and choose **Connect remote** (**c**). Enter the remote URL and access token—or paste the copied `URL token` pair into the URL field to fill both at once—and connect. The choice is saved in `~/.tuneiform/client.json` across restarts. Choose **Use local** (**l**) to return to your local server, or **Reconnect saved** (**u**) to switch back.
+- **CLI & environment overrides.** Run `./tuneiform --remote https://<host>.ts.net:17402` with `TUNEIFORM_REMOTE_TOKEN=<token>` (or `--token <token>`), or set `TUNEIFORM_REMOTE_URL` and `TUNEIFORM_REMOTE_TOKEN`. Pass `--local` to force the local server for a single session.
+- **Transport safety.** Clients require HTTPS for public hostnames and allow plaintext HTTP only on loopback, Tailscale (`.ts.net`, `100.64.0.0/10`, `fd7a:115c:a1e0::/48`), `.local` and RFC 1918 private LAN addresses.
+
 ## Storage
+
+- `client.json` records the client's local/remote target selection and saved remote URL and bearer token. Treat it as a credential.
+- `remote_access.json` records the server's remote operator access state, bearer token, digest and managed Tailscale Serve port. Treat it as a credential.
 
 - `appearance.json` records the selected theme in the local data directory. Both clients default to Graphite when no saved choice is available. Demo mode skips this file.
 - Queue messages and PR check details are fetched on demand by separate workers. The server keeps a bounded in-memory response cache for up to 90 seconds. It discards responses on connection changes.

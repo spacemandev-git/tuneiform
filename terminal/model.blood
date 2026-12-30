@@ -69,6 +69,7 @@ priv struct Snapshot {
     doneDays: u64 = 30, providerPicker: bool = false,
     refreshing: bool = false, loadedThreads: u64 = 0, boardTools: str = "",
     fleetSharing: bool = false, fleetStatus: str = "", fleetUrl: str = "",
+    remoteAccess: bool = false, remoteStatus: str = "", remoteUrl: str = "",
     demo: bool = false, swarm: bool = false, queued: u64 = 0, slots: u64 = 0, connection: str = "", error: str = "",
     projects: Vec<Project> = [], cards: Vec<Card> = [], hosts: Vec<Node> = [], services: Vec<Endpoint> = [],
     notes: Vec<Note> = []
@@ -87,9 +88,12 @@ priv enum BoardMode { Kanban, Live, Swarm }
 priv enum Scope { All, Agents, Tasks, Top }
 
 @derive(Copy, Eq)
-priv enum Editing { None, Search, Decision, Guide, Connect, BoardTools, Disconnect, Title, Brief, Dispatch, Reply, Answer, Update, Message, Attach, Rename }
+priv enum Editing { None, Search, Decision, Guide, Connect, BoardTools, Disconnect, Title, Brief, Dispatch, Reply, Answer, Update, Message, Attach, Rename, RemoteUrl, RemoteToken }
 
 priv struct View {
+    target: Target = Target {}, localTarget: Target = Target {}, targetRev: u64 = 0,
+    savedRemote: RemoteClientFile = RemoteClientFile {}, targetOverride: bool = false,
+    switchTarget: Option<Target> = .None, switchSave: bool = false, authError: bool = false,
     settings: SettingsPanel = SettingsPanel {},
     helpOpen: bool = false, helpScroll: u64 = 0,
     mcp: BoardMcp = BoardMcp {},
@@ -215,8 +219,11 @@ priv fn sync_count(s: Snapshot) -> str {
     if s.loadedThreads == 1 { "1 thread loaded" } else { "${s.loadedThreads} threads loaded" }
 }
 
-priv fn connection_label(s: Snapshot, offline: bool) -> str {
-    if offline { return "Local offline" }
+priv fn connection_label(s: Snapshot, offline: bool, remote: bool = false, authError: bool = false) -> str {
+    if offline {
+        if authError { return "Remote auth" }
+        return if remote { "Remote offline" } else { "Local offline" }
+    }
     if s.demo { return "DEMO" }
     if loading_fleet(s) { return "Syncing T3" }
     if s.connection == "error" { return "T3 error" }

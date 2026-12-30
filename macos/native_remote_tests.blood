@@ -1,0 +1,83 @@
+namespace tuneiform
+
+test "native settings Remote tab connects via URL+token form, shows toolbar badge and toggles server remote access" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop {
+            compact: false,
+            data: Snapshot {
+                connection: "connected",
+                remoteAccess: false,
+                remoteStatus: "Remote access is off."
+            },
+            view: View {
+                target: local_target(7400),
+                localTarget: local_target(7400)
+            }
+        }
+        assert desktop_frame(mut r, mut s)
+        let root = ui.key("root")
+        let nav = root.child("navigation")
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        assert slot.session.scene.rect_of(nav.child("remote-badge")).is_none()
+        r.restore_slot(0, move slot)
+        desktop_click(mut r, mut s, nav.child("settings"))
+        assert s.view.settings.open && s.view.settings.tab == "general"
+        s.view.panelBusy = false
+        let panel = root.child("settings").child("panel")
+        let tabs = panel.child("tabs")
+        let details = panel.child("details")
+        desktop_click(mut r, mut s, tabs.child("remote"))
+        assert s.view.settings.tab == "remote"
+        // Enable remote access on the server.
+        desktop_click(mut r, mut s, details.child("remote-server").child("actions").child("enable"))
+        assert s.view.request == r#"{"type":"remoteAccess","enabled":true}"#
+        s.view.request = ""
+        s.data.remoteAccess = true
+        s.data.remoteUrl = "https://studio.example.ts.net:17402"
+        s.view.settings.remoteUrl = s.data.remoteUrl.clone()
+        s.view.settings.remoteToken = "native_token_12345678"
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        // Copy URL, token, and pair.
+        desktop_click(mut r, mut s, details.child("remote-server").child("url-row").child("copy-url"))
+        assert s.view.mcp.copy == "https://studio.example.ts.net:17402"
+        s.view.mcp.copy = ""
+        desktop_click(mut r, mut s, details.child("remote-server").child("token-row").child("copy-token"))
+        assert s.view.mcp.copy == "native_token_12345678"
+        s.view.mcp.copy = ""
+        desktop_click(mut r, mut s, details.child("remote-server").child("token-row").child("copy-pair"))
+        assert s.view.mcp.copy == "https://studio.example.ts.net:17402 native_token_12345678"
+        s.view.mcp.copy = ""
+        // Open inline Connect Remote form and submit a combined URL + token paste.
+        click_control(mut r, mut s, details.child("remote-client").child("actions").child("connect-remote"))
+        assert s.view.settings.remoteFormOpen && s.actions.is_empty()
+        let cmds = ui.Cmds.new<Event>()
+        apply_event(mut s, .Remote { action: .EditUrl { value: "https://remote.example.ts.net:17402 tok_native_99" } }, mut cmds)
+        assert s.view.settings.remoteUrlDraft == "https://remote.example.ts.net:17402"
+        assert s.view.settings.remoteTokenDraft == "tok_native_99"
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        click_control(mut r, mut s, details.child("remote-client").child("form-actions").child("submit"))
+        assert !s.view.settings.remoteFormOpen && s.actions.is_empty()
+        assert s.view.switchTarget is .Some(next) && next.remote && next.base == "https://remote.example.ts.net:17402" && next.token == "tok_native_99"
+        // Simulate switched remote state and verify the Remote badge opens Settings -> Remote.
+        s.view.switchTarget = .None
+        s.view.target = Target { base: "https://remote.example.ts.net:17402", token: "tok_native_99", remote: true }
+        close_settings(mut s.view)
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        let .Some(remote_bar) = r.take_slot(0) else { assert false; return }
+        assert remote_bar.session.scene.rect_of(nav.child("remote-badge")).is_some()
+        r.restore_slot(0, move remote_bar)
+        click_control(mut r, mut s, nav.child("remote-badge"))
+        assert s.view.settings.open && s.view.settings.tab == "remote" && s.actions.is_empty()
+        s.view.panelBusy = false
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        desktop_click(mut r, mut s, details.child("remote-client").child("actions").child("use-local"))
+        assert s.view.switchTarget is .Some(back) && !back.remote && back.base == "http://127.0.0.1:7400"
+    }
+}

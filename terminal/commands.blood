@@ -42,14 +42,16 @@ priv fn open_link(link: str) -> str needs { std.sys.Process } {
 // thread ID that the scheduler obtains later, after reserving a slot.
 priv struct TaskReceipt { id: str = "", error: str = "" }
 
-priv fn post(base: str, move data: str) -> Received needs { http.Client, std.sys.Process } {
+priv fn post_target(target: Target, move data: str) -> Received needs { http.Client, std.sys.Process } {
     let creating = str_field(std.json.Value.parse(data) ?? .Null, "type") == "create"
-    let .Ok(result) = try http.Client.post("$base/api/v1/command", .Json { data }, http.RequestOptions {
-        headers: [("Origin", base.clone()), ("X-Tuneiform", "1")],
-        timeout: .Some(http.ClientTimeout { total_ms: if creating { 8000 } else { 30000 } })
-    }) else {
+    let timeout: u64 = if creating { 8000 } else { 30000 }
+    let .Ok(result) = try http.Client.post("${target.base}/api/v1/command", .Json { data }, target_options(target, timeout)) else {
         if creating { return Received { task: .Some(TaskReceipt { error: "Save unconfirmed. Check the board before retrying." }) } }
         return Received { message: .Some("Request unconfirmed. Check the source before retrying.") }
+    }
+    if result.status == 401 {
+        if creating { return Received { unauthorized: true, task: .Some(TaskReceipt { error: "Remote access token rejected. Update it in Settings." }) } }
+        return Received { unauthorized: true, message: .Some("Remote access token rejected. Update it in Settings.") }
     }
     let json = std.json.Cursor.new(result.body)
     if creating {
@@ -65,6 +67,10 @@ priv fn post(base: str, move data: str) -> Received needs { http.Client, std.sys
     if !authorize.is_empty() { return Received { message: .Some(open_link(authorize)) } }
     if (json.str_or("status", "") ?? "") == "error" { return Received { message: .Some("Check your T3 MCP URL and access.") } }
     Received { message: .Some(json.str_or("warning", "Saved") ?? "Saved") }
+}
+
+priv fn post(base: str, move data: str) -> Received needs { http.Client, std.sys.Process } {
+    post_target(Target { base: base.clone() }, move data)
 }
 
 priv fn project_name(s: Snapshot, v: View) -> str {
@@ -107,6 +113,8 @@ priv fn editor_title(s: Snapshot, v: View) -> str {
         .Message => if s.demo { "Demo message · stays in memory" } else { "Message T3 · may start paid work" },
         .Attach => "Image or video · paste a local file path, then Enter to add",
         .Answer => "Answer and record decision",
+        .RemoteUrl => "Remote Tuneiform URL · e.g. https://host.ts.net:17402 (or URL + space + token)",
+        .RemoteToken => "Remote access token · copy from Settings → Remote on the remote host",
         .None => "",
     }
 }
@@ -283,6 +291,39 @@ priv fn submit(mut v: View, s: Snapshot) {
         }
         v.title = value.replace("\n", " ").replace("\t", " ")
         return_to_task(mut v)
+        return
+    }
+    if v.editing == .RemoteUrl {
+        let pair = split_remote_input(value)
+        let url = match parse_remote_url(pair.0) {
+            .Ok(u) => u,
+            .Err(msg) => { v.message = msg; return }
+        }
+        if !pair.1.is_empty() {
+            if !valid_remote_token(pair.1) { v.message = "Invalid remote access token."; return }
+            let next = Target { base: url, token: pair.1, remote: true }
+            finish_edit(mut v)
+            request_target_switch(mut v, next, true)
+            return
+        }
+        v.title = url.clone()
+        v.draft = if v.target.remote && v.target.base == url { v.target.token.clone() }
+            else if v.savedRemote.url == url { v.savedRemote.token.clone() }
+            else { "" }
+        v.editing = .RemoteToken
+        v.message = ""
+        return
+    }
+    if v.editing == .RemoteToken {
+        let url = v.title.clone()
+        let tok = value.trim()
+        if !tok.is_empty() && !valid_remote_token(tok) {
+            v.message = "Invalid remote access token."
+            return
+        }
+        let next = Target { base: url, token: tok, remote: true }
+        finish_edit(mut v)
+        request_target_switch(mut v, next, true)
         return
     }
     if value.is_empty() && v.attachment.is_empty() {
