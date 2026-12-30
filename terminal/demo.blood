@@ -14,6 +14,12 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
                 index: 0, vendor: "apple", name: "Apple M4 Pro", utilPercent: 24.0,
                 memUsedMb: 12288, memTotalMb: 32768, unifiedMemory: true, tempC: 54.0, powerW: 18.5, processes: []
             }]
+        }),
+        disks: .Some(DiskHost {
+            sampledAt: "2026-12-30T20:00:00Z", ageSeconds: 12, stale: false, source: "macos-df", error: "",
+            disks: [
+                DiskVolume { mount: "/", fsType: "apfs", totalGb: 1000.0, usedGb: 330.0, freeGb: 670.0, readOnly: false, network: false }
+            ]
         })
     })
     s.hosts.push(Node {
@@ -25,6 +31,13 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
                 memUsedMb: 18432, memTotalMb: 24576, unifiedMemory: false, tempC: 68.0, powerW: 342.5,
                 processes: [GpuProcess { pid: 4242, name: "python3", memMb: 17920 }]
             }]
+        }),
+        disks: .Some(DiskHost {
+            sampledAt: "2026-12-30T20:00:00Z", ageSeconds: 15, stale: false, source: "statvfs", error: "",
+            disks: [
+                DiskVolume { mount: "/", fsType: "ext4", totalGb: 2000.0, usedGb: 1430.0, freeGb: 570.0, readOnly: false, network: false },
+                DiskVolume { mount: "/data", fsType: "xfs", totalGb: 4000.0, usedGb: 3720.0, freeGb: 280.0, readOnly: false, network: false }
+            ]
         })
     })
     s.hosts.push(Node {
@@ -36,6 +49,13 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
                 memUsedMb: 24576, memTotalMb: 65536, unifiedMemory: true, tempC: 62.0, powerW: 34.0,
                 processes: [GpuProcess { pid: 1820, name: "mlx-worker", memMb: 22528 }]
             }]
+        }),
+        disks: .Some(DiskHost {
+            sampledAt: "2026-12-30T20:00:00Z", ageSeconds: 18, stale: false, source: "macos-df", error: "",
+            disks: [
+                DiskVolume { mount: "/", fsType: "apfs", totalGb: 1000.0, usedGb: 530.0, freeGb: 470.0, readOnly: false, network: false },
+                DiskVolume { mount: "/Volumes/Archive", fsType: "nfs", totalGb: 8000.0, usedGb: 3200.0, freeGb: 4800.0, readOnly: false, network: true }
+            ]
         })
     })
     s.hosts.push(Node {
@@ -46,6 +66,12 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
                 index: 0, vendor: "amd", name: "AMD Radeon 780M", utilPercent: 8.0,
                 memUsedMb: 512, memTotalMb: 16384, unifiedMemory: true, tempC: 44.0, powerW: -1.0, processes: []
             }]
+        }),
+        disks: .Some(DiskHost {
+            sampledAt: "2026-12-30T20:00:00Z", ageSeconds: 20, stale: false, source: "statvfs", error: "",
+            disks: [
+                DiskVolume { mount: "/", fsType: "ext4", totalGb: 500.0, usedGb: 130.0, freeGb: 370.0, readOnly: false, network: false }
+            ]
         })
     })
     for h in mut s.hosts {

@@ -1,0 +1,223 @@
+namespace tuneiform
+
+priv const SAMPLE_PROBE_WITH_DISKS: str = r#"{"version":1,"host":"gpu-host","os":"linux","sampledAt":"2026-12-30T20:31:00Z","intervalSeconds":10,"source":"nvidia-smi","error":"","gpus":[{"index":0,"vendor":"nvidia","name":"NVIDIA GeForce RTX 4090","utilPercent":37.0,"memUsedMb":10240,"memTotalMb":16303,"unifiedMemory":false,"tempC":61.0,"powerW":212.5,"processes":[{"pid":4242,"name":"python3","memMb":9800}]}],"diskSource":"statvfs","diskError":"","diskSampledAt":"2026-12-30T20:31:00Z","disks":[{"mount":"/","fsType":"ext4","totalGb":3725.3,"usedGb":503.1,"freeGb":3031.0,"readOnly":false,"network":false,"extraField":123},{"mount":"/data","fsType":"xfs","totalGb":2000.0,"usedGb":1840.0,"freeGb":160.0,"readOnly":false,"network":false},{"mount":"/mnt/nas","fsType":"nfs","totalGb":8000.0,"usedGb":3200.0,"freeGb":4800.0,"readOnly":true,"network":true}]}"#
+
+test "disk probe decoder parses contract fields, handles -1, drops malformed entries and caps at 32" {
+    let .Some(sample) = gpu_decode_probe(bytes_of(SAMPLE_PROBE_WITH_DISKS)) else { assert false; return }
+    assert sample.diskSource == "statvfs" && sample.diskError.is_empty()
+    assert sample.diskSampledAt == "2026-12-30T20:31:00Z"
+    assert sample.disks.len() == 3
+    assert sample.disks[0].mount == "/" && sample.disks[0].fsType == "ext4"
+    assert sample.disks[0].totalGb == 3725.3 && sample.disks[0].usedGb == 503.1 && sample.disks[0].freeGb == 3031.0
+    assert !sample.disks[0].readOnly && !sample.disks[0].network
+    assert sample.disks[1].mount == "/data" && disk_volume_high(sample.disks[1])
+    assert sample.disks[2].mount == "/mnt/nas" && sample.disks[2].readOnly && sample.disks[2].network
+
+    // Unknown -1 values, anonymized --no-disk-paths mounts, and malformed entries dropped leniently.
+    let mixed = r#"{"version":1,"source":"none","gpus":[],"diskSource":"macos-df","diskError":"","diskSampledAt":"2026-12-30T20:31:00Z","disks":["bad",42,{"mount":"","totalGb":100},{"mount":"disk1","fsType":"apfs","totalGb":1000.0,"usedGb":-1,"freeGb":650.0,"readOnly":false,"network":false},{"mount":"disk2","fsType":"","totalGb":-1,"usedGb":-1,"freeGb":-1,"readOnly":false,"network":false}]}"#
+    let .Some(dec) = gpu_decode_probe(bytes_of(mixed)) else { assert false; return }
+    assert dec.diskSource == "macos-df" && dec.disks.len() == 2
+    assert dec.disks[0].mount == "disk1" && dec.disks[0].usedGb == -1.0 && dec.disks[0].freeGb == 650.0
+    assert std.f64.round(disk_used_percent(dec.disks[0])).to_u64() == 35
+    assert dec.disks[1].mount == "disk2" && dec.disks[1].totalGb == -1.0 && disk_used_percent(dec.disks[1]) == -1.0
+
+    // Cap at 32 volumes.
+    let vols: Vec<str> = []
+    for i in 0..40 {
+        vols.push("{\"mount\":\"/mnt/v$i\",\"fsType\":\"ext4\",\"totalGb\":100.0,\"usedGb\":10.0,\"freeGb\":90.0,\"readOnly\":false,\"network\":false}")
+    }
+    let many = "{\"version\":1,\"source\":\"none\",\"gpus\":[],\"diskSource\":\"statvfs\",\"diskSampledAt\":\"2026-12-30T20:31:00Z\",\"disks\":[${std.text.join(vols, ",")}]}"
+    let .Some(capped) = gpu_decode_probe(bytes_of(many)) else { assert false; return }
+    assert capped.disks.len() == 32
+}
+
+test "disk staleness uses max of 3 disk intervals or 3 minutes and omits diskSource none" {
+    let base_ms = time_of("2026-12-30T20:31:00Z")
+    assert base_ms > 0
+    let .Some(sample) = gpu_decode_probe(bytes_of(SAMPLE_PROBE_WITH_DISKS)) else { assert false; return }
+    let rec = GpuRecord { sample, receivedAt: base_ms }
+
+    // Default 60s disk interval -> 3 intervals = 180s (3 min).
+    let .Some(at_180) = disk_host_view(rec, base_ms + 180_000) else { assert false; return }
+    assert at_180.ageSeconds == 180 && !at_180.stale
+    let .Some(at_181) = disk_host_view(rec, base_ms + 181_000) else { assert false; return }
+    assert at_181.ageSeconds == 181 && at_181.stale
+
+    // Shorter 20s disk interval still uses minimum 3 minutes (180s).
+    let short_rec = rec.clone()
+    short_rec.sample.diskIntervalSeconds = 20
+    let .Some(short_ok) = disk_host_view(short_rec, base_ms + 180_000) else { assert false; return }
+    assert !short_ok.stale
+    let .Some(short_stale) = disk_host_view(short_rec, base_ms + 181_000) else { assert false; return }
+    assert short_stale.stale
+
+    // Longer 90s disk interval uses 3 * 90 = 270s.
+    let long_rec = rec.clone()
+    long_rec.sample.diskIntervalSeconds = 90
+    let .Some(long_ok) = disk_host_view(long_rec, base_ms + 270_000) else { assert false; return }
+    assert !long_ok.stale
+    let .Some(long_stale) = disk_host_view(long_rec, base_ms + 271_000) else { assert false; return }
+    assert long_stale.stale
+
+    // diskSource == "none" omits hosts[].disks.
+    let none_rec = rec.clone()
+    none_rec.sample.diskSource = "none"
+    none_rec.sample.disks.clear()
+    assert disk_host_view(none_rec, base_ms + 5_000).is_none()
+}
+
+test "Fleet disk totals match probe volume by freeGb, fall back to root, and respect explicit config" {
+    let now = time_of("2026-12-30T20:31:00Z") + 10_000
+    let h_match = machine_reading(std.json.Value.parse(r#"{"environmentId":"h-match","machine":{"cpuCount":16,"cpuUsedPercent":20,"memoryTotalGb":64,"memoryAvailableGb":48,"diskFreeGb":160.8}}"#)?, "MatchBox", "h-match", now, false)
+    let h_root = machine_reading(std.json.Value.parse(r#"{"environmentId":"h-root","machine":{"cpuCount":8,"cpuUsedPercent":10,"memoryTotalGb":32,"memoryAvailableGb":24,"diskFreeGb":400.0}}"#)?, "RootBox", "h-root", now, false)
+    let h_cfg = machine_reading(std.json.Value.parse(r#"{"environmentId":"h-cfg","machine":{"cpuCount":8,"cpuUsedPercent":10,"memoryTotalGb":32,"memoryAvailableGb":24,"diskFreeGb":160.5}}"#)?, "CfgBox", "h-cfg", now, false)
+    let h_local = machine_reading(std.json.Value.parse(r#"{"environmentId":"h-local","machine":{"cpuCount":8,"cpuUsedPercent":10,"memoryTotalGb":32,"memoryAvailableGb":24,"diskFreeGb":250.0}}"#)?, "LocalBox", "h-local", now, false)
+
+    let .Some(sample) = gpu_decode_probe(bytes_of(SAMPLE_PROBE_WITH_DISKS)) else { assert false; return }
+    let e = Engine { demo: false, port: 7400, localT3: "h-local" }
+    e.data.connection = "connected"
+    e.data.hosts = [h_match, h_root, h_cfg, h_local]
+    e.storage.totals = disk_totals(std.json.Value.parse(r#"{"h-cfg":999.0}"#)?)
+    e.storage.detected = 500.0
+    e.gpu.samples.insert("h-match", GpuRecord { sample: sample.clone(), receivedAt: now - 5_000 })
+    e.gpu.samples.insert("h-root", GpuRecord { sample: sample.clone(), receivedAt: now - 5_000 })
+    e.gpu.samples.insert("h-cfg", GpuRecord { sample: sample.clone(), receivedAt: now - 5_000 })
+
+    let snap = snapshot(e, now)
+    // h-match: diskFreeGb 160.8 matches /data freeGb 160.0 (within 1% = 1.608 GB) -> total 2000 GB!
+    assert snap.hosts[0].diskTotal == 2000
+    assert host_capacity(snap.hosts[0]).disk == "160.8/2000 GB"
+    // h-root: diskFreeGb 400.0 matches none -> falls back to root "/" total 3725.3 GB!
+    assert snap.hosts[1].diskTotal == 3725
+    assert host_capacity(snap.hosts[1]).disk == "400/3725.3 GB"
+    // h-cfg: explicit t3.diskTotalGbByEnvironment (999 GB) beats probe volumes!
+    assert snap.hosts[2].diskTotal == 999
+    assert host_capacity(snap.hosts[2]).disk == "160.5/999 GB"
+    // h-local: no probe -> keeps existing local df detection (500 GB)!
+    assert snap.hosts[3].diskTotal == 500
+    assert host_capacity(snap.hosts[3]).disk == "250/500 GB"
+
+    // Combined fleet disk pool now has real total and free percentage (no dashes)!
+    let totals = fleet_totals(snap)
+    assert totals.capacity.diskFree != "—" && totals.capacity.disk == "971.3/7224.3 GB"
+    assert totals.capacity.diskFree == "13%"
+}
+
+test "API state JSON and MCP fleet_status include hosts[].disks when present and omit when none or offline" {
+    let now = time_of("2026-12-30T20:31:00Z") + 12_000
+    let .Some(sample) = gpu_decode_probe(bytes_of(SAMPLE_PROBE_WITH_DISKS)) else { assert false; return }
+    let none_sample = sample.clone()
+    none_sample.diskSource = "none"
+    none_sample.disks.clear()
+
+    let e = Engine { demo: false, port: 7400 }
+    e.data.connection = "connected"
+    e.data.hosts = [
+        Node { id: "h-disks", name: "gpu-host", status: "live", model: "linux · x64", error: "", cpu: 20, memory: 30, ram: 64, cores: 16, free: 3031, slots: 10 },
+        Node { id: "h-none", name: "no-disk-box", status: "live", model: "linux · x64", error: "", cpu: 10, memory: 20, ram: 32, cores: 8, free: 200, slots: 4 },
+        Node { id: "h-down", name: "offline-box", status: "down", model: "", error: "Unreachable", cpu: -1, memory: -1, ram: 0, cores: 0, free: -1, slots: 0 }
+    ]
+    e.gpu.samples.insert("h-disks", GpuRecord { sample: sample.clone(), receivedAt: now - 12_000 })
+    e.gpu.samples.insert("h-none", GpuRecord { sample: none_sample, receivedAt: now - 12_000 })
+    e.gpu.samples.insert("h-down", GpuRecord { sample, receivedAt: now - 12_000 })
+
+    let state_resp = read_board(e, 2, now)
+    assert state_resp.status == 200
+    let doc = std.json.Value.parse(std.text.from_utf8_slice(state_resp.body.as_bytes()) ?? "")?
+    let hosts = list_field(field(doc, "overview"), "hosts")
+    assert hosts[0].get_view("disks").is_some()
+    assert hosts[1].get_view("disks").is_none()
+    assert hosts[2].get_view("disks").is_none()
+    let dh = field(hosts[0], "disks")
+    assert str_field(dh, "source") == "statvfs" && uint_field(dh, "ageSeconds") == 12 && !bool_field(dh, "stale")
+    assert list_field(dh, "disks").len() == 3
+
+    // Verify MCP fleet_status includes compact disks object and omits when absent/none/offline.
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let base = "http://127.0.0.1:7498"
+        http.ClientStubCtrl.on(.Get, .Url { url: "$base/api/v1/overview" }, 200, std.json.encode(snapshot(e, now)))
+        let reply = board_rpc(base, bytes_of(r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"fleet_status","arguments":{}}}"#))
+        assert reply.status == 200
+        let rpc = std.json.Value.parse(reply.body)?
+        let text = str_field(list_field(field(rpc, "result"), "content")[0], "text")
+        let payload = std.json.Value.parse(text)?
+        let machines = list_field(payload, "machines")
+        assert machines.len() == 3
+        assert machines[0].get_view("disks").is_some()
+        assert list_field(field(machines[0], "disks"), "disks").len() == 3
+        assert machines[1].get_view("disks").is_none()
+        assert machines[2].get_view("disks").is_none()
+    }
+}
+
+test "Fleet TUI renders Disks row, >=90% warning and summary, no probe, and detail view across widths" {
+    provide { std.sys.Host } {
+        let s = demo_snapshot(2_000_000_000)
+        // Demo has 1 volume >= 90% (/data on forge-01 at 93%).
+        assert fleet_totals(s).diskHigh == 1
+        assert disk_fleet_summary(fleet_totals(s)) == "! 1 volume over 90 %"
+
+        // Add a second >= 90% volume on studio to verify plural summary, and remove disks on edge-02 for "no probe".
+        s.hosts[0].disks = .Some(DiskHost {
+            sampledAt: "2026-12-30T20:31:00Z", ageSeconds: 10, stale: false, source: "statvfs", error: "",
+            disks: [
+                DiskVolume { mount: "/", fsType: "ext4", totalGb: 3725.3, usedGb: 503.1, freeGb: 3031.0, readOnly: false, network: false },
+                DiskVolume { mount: "D:", fsType: "ntfs", totalGb: 1000.0, usedGb: 610.0, freeGb: 390.0, readOnly: false, network: false },
+                DiskVolume { mount: "/scratch", fsType: "xfs", totalGb: 500.0, usedGb: 470.0, freeGb: 30.0, readOnly: false, network: false },
+                DiskVolume { mount: "/mnt/nas", fsType: "nfs", totalGb: 8000.0, usedGb: 1000.0, freeGb: 7000.0, readOnly: false, network: true }
+            ]
+        })
+        s.hosts[3].disks = .None
+        assert fleet_totals(s).diskHigh == 2
+        assert disk_fleet_summary(fleet_totals(s)) == "! 2 volumes over 90 %"
+
+        for w in [40u64, 64, 101, 102, 140] {
+            for h in [12u64, 17, 32] {
+                let v = View { page: .Fleet }
+                let rows = visible(s, v)
+                let g = terminal.new_grid(w, h)
+                let hits: Vec<Hit> = []
+                render(mut g, s, mut v, rows, "", false, mut hits)
+                let body = ""
+                for y in 2..h - 1 { body.push(role_row(g, y)) }
+                if w >= 102 || h >= 17 {
+                    assert body.contains("2 volumes over 90 %")
+                    assert body.contains("Disks")
+                }
+                if w >= 102 && h >= 32 {
+                    assert body.contains("/ 14% used 503/3725 GB")
+                    assert body.contains("D: 61%")
+                    assert body.contains("! /scratch 94%")
+                    assert body.contains("+1")
+                    assert body.contains("no probe")
+                }
+                for hit in hits { assert hit.x + hit.w <= w && hit.y + hit.h <= g.rows }
+            }
+        }
+
+        // Detail view on studio lists all 4 volumes including fsType and network tag.
+        let detail = View { page: .Fleet, cursor: 0, detail: true }
+        let dg = terminal.new_grid(120, 26)
+        let dhits: Vec<Hit> = []
+        render(mut dg, s, mut detail, visible(s, detail), "", false, mut dhits)
+        let dtext = ""
+        for y in 2..25 { dtext.push(role_row(dg, y)) }
+        assert dtext.contains("Disks · statvfs") && dtext.contains("ext4") && dtext.contains("ntfs")
+        assert dtext.contains("/mnt/nas") && dtext.contains("nfs") && dtext.contains("network")
+
+        // When no volume is >= 90%, summary line omits "over 90 %".
+        let calm = demo_snapshot(2_000_000_000)
+        calm.hosts[1].disks = .Some(DiskHost {
+            sampledAt: "2026-12-30T20:31:00Z", ageSeconds: 10, stale: false, source: "statvfs", error: "",
+            disks: [DiskVolume { mount: "/", fsType: "ext4", totalGb: 2000.0, usedGb: 1000.0, freeGb: 1000.0, readOnly: false, network: false }]
+        })
+        assert fleet_totals(calm).diskHigh == 0 && disk_fleet_summary(fleet_totals(calm)).is_empty()
+        let cg = terminal.new_grid(120, 28)
+        let cv = View { page: .Fleet }
+        let chits: Vec<Hit> = []
+        render(mut cg, calm, mut cv, visible(calm, cv), "", false, mut chits)
+        let ctext = ""
+        for y in 2..27 { ctext.push(role_row(cg, y)) }
+        assert !ctext.contains("over 90 %")
+    }
+}

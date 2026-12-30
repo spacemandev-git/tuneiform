@@ -17,7 +17,8 @@ priv struct FleetTotals {
     capacity: Capacity = Capacity {},
     online: u64 = 0, hosts: u64, slots: u64 = 0, running: u64 = 0,
     offline: u64 = 0, highLoad: u64 = 0,
-    gpuOnline: u64 = 0, gpuBusy: u64 = 0, gpuStale: u64 = 0
+    gpuOnline: u64 = 0, gpuBusy: u64 = 0, gpuStale: u64 = 0,
+    diskHigh: u64 = 0
 }
 
 @derive(Copy)
@@ -127,6 +128,11 @@ priv fn fleet_totals(s: Snapshot) -> FleetTotals {
                     pool.gpuOnline += 1
                     if gpu_device_busy(d) { pool.gpuBusy += 1 }
                 }
+            }
+        }
+        if h.disks is .Some(dh) && !dh.stale {
+            for vol in dh.disks {
+                if disk_volume_high(vol) { pool.diskHigh += 1 }
             }
         }
         add_host(mut resources, h)

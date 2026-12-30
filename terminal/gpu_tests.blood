@@ -74,12 +74,12 @@ test "GPU probe config and URL resolution follow explicit overrides, loopback, T
         Endpoint { id: "env-svc/docs", host: "svc-box", machine: "env-svc", name: "docs", transport: "HTTP", enabled: true, tailscaleUrl: "https://svc-box.example.ts.net/docs/mcp" }
     ]
 
-    assert gpu_host_url(e, gpu_test_node("env-explicit", "box", "live")) == .Some("http://100.64.0.10:17403/v1/gpu")
-    assert gpu_host_url(e, gpu_test_node("env-local", "local", "live")) == .Some("http://127.0.0.1:17409/v1/gpu")
-    assert gpu_host_url(e, gpu_test_node("env-link", "linked", "live")) == .Some("http://gpu-host.example.ts.net:17409/v1/gpu")
-    assert gpu_host_url(e, gpu_test_node("env-peer-a", "worker-a", "live")) == .Some("http://100.64.0.21:17409/v1/gpu")
-    assert gpu_host_url(e, gpu_test_node("env-peer-b", "worker-b", "live")) == .Some("http://worker-b.example.ts.net:17409/v1/gpu")
-    assert gpu_host_url(e, gpu_test_node("env-svc", "svc-box", "live")) == .Some("http://svc-box.example.ts.net:17409/v1/gpu")
+    assert gpu_host_url(e, gpu_test_node("env-explicit", "box", "live")) == .Some("http://100.64.0.10:17403/v1/probe")
+    assert gpu_host_url(e, gpu_test_node("env-local", "local", "live")) == .Some("http://127.0.0.1:17409/v1/probe")
+    assert gpu_host_url(e, gpu_test_node("env-link", "linked", "live")) == .Some("http://gpu-host.example.ts.net:17409/v1/probe")
+    assert gpu_host_url(e, gpu_test_node("env-peer-a", "worker-a", "live")) == .Some("http://100.64.0.21:17409/v1/probe")
+    assert gpu_host_url(e, gpu_test_node("env-peer-b", "worker-b", "live")) == .Some("http://worker-b.example.ts.net:17409/v1/probe")
+    assert gpu_host_url(e, gpu_test_node("env-svc", "svc-box", "live")) == .Some("http://svc-box.example.ts.net:17409/v1/probe")
     assert gpu_host_url(e, gpu_test_node("env-explicit", "box", "down")).is_none()
 }
 
@@ -93,7 +93,7 @@ test "GPU polling retains last good sample across bad responses, marks stale aft
             Node { id: "env-2", name: "offline-box", status: "down", model: "", error: "Unreachable", cpu: -1, memory: -1, ram: 0, cores: 0, free: -1, slots: 0 }
         ]
         e.gpu.config = GpuConfig { port: 17403, intervalSeconds: 10, disabled: false }
-        let url = "http://127.0.0.1:17403/v1/gpu"
+        let url = "http://127.0.0.1:17403/v1/probe"
         http.ClientStubCtrl.on(.Get, .Url { url: url.clone() }, 200, SAMPLE_GPU_JSON)
         let store = std.sync.Mutex.new(move e)
         defer { let _ = store.into_inner() }

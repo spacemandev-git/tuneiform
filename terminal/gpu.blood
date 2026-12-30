@@ -45,7 +45,12 @@ priv struct GpuSample {
     intervalSeconds: u64 = 0,
     source: str = "none",
     error: str = "",
-    gpus: Vec<GpuDevice> = []
+    gpus: Vec<GpuDevice> = [],
+    diskSource: str = "none",
+    diskError: str = "",
+    diskSampledAt: str = "",
+    diskIntervalSeconds: u64 = DISK_DEFAULT_INTERVAL,
+    disks: Vec<DiskVolume> = []
 }
 
 priv struct GpuRecord {
@@ -86,7 +91,7 @@ priv fn gpu_normalize_base_url(raw: str) -> Option<str> {
     if u.host.is_empty() || u.port == 0 || u.target.contains("..") { return .None }
     let clean = trimmed.clone()
     while clean.ends_with("/") { clean = clean[0..clean.len() - 1].clone() }
-    if clean.ends_with("/v1/gpu") { clean = clean[0..clean.len() - 7].clone() }
+    if clean.ends_with("/v1/probe") { clean = clean[0..clean.len() - 9].clone() }
     while clean.ends_with("/") { clean = clean[0..clean.len() - 1].clone() }
     if clean.len() <= 8 { return .None }
     .Some(move clean)
@@ -202,7 +207,7 @@ priv fn gpu_service_host(e: Engine, h: Node) -> Option<str> {
 priv fn gpu_host_url(e: Engine, h: Node) -> Option<str> {
     if h.status != "live" || h.id.is_empty() { return .None }
     if e.gpu.config.urlByEnvironment.get_view(h.id) is .Some(base) {
-        return .Some("$base/v1/gpu")
+        return .Some("$base/v1/probe")
     }
     let port = e.gpu.config.port
     let is_local = !e.localT3.is_empty() && h.id == e.localT3
@@ -211,28 +216,28 @@ priv fn gpu_host_url(e: Engine, h: Node) -> Option<str> {
             is_local = true
         } else if (try http.parse_url(e.t3.login.endpoint)) is .Ok(u) {
             if service_loopback(u.host) { is_local = true }
-            else if tailnet_host(u.host) { return .Some("http://${gpu_format_host(u.host)}:$port/v1/gpu") }
+            else if tailnet_host(u.host) { return .Some("http://${gpu_format_host(u.host)}:$port/v1/probe") }
         }
     }
-    if is_local { return .Some("http://127.0.0.1:$port/v1/gpu") }
+    if is_local { return .Some("http://127.0.0.1:$port/v1/probe") }
     if e.gpu.linkHosts.get_view(h.id) is .Some(host) {
-        return .Some("http://$host:$port/v1/gpu")
+        return .Some("http://$host:$port/v1/probe")
     }
     if gpu_extract_tailnet_host(h.name) is .Some(host) {
-        return .Some("http://$host:$port/v1/gpu")
+        return .Some("http://$host:$port/v1/probe")
     }
     let key = std.text.lower(h.name.trim())
     if !key.is_empty() {
         if e.gpu.tailscalePeers.get_view(key) is .Some(addr) {
-            return .Some("http://$addr:$port/v1/gpu")
+            return .Some("http://$addr:$port/v1/probe")
         }
         let short = gpu_first_label(key)
         if !short.is_empty() && e.gpu.tailscalePeers.get_view(short) is .Some(addr) {
-            return .Some("http://$addr:$port/v1/gpu")
+            return .Some("http://$addr:$port/v1/probe")
         }
     }
     if gpu_service_host(e, h) is .Some(host) {
-        return .Some("http://$host:$port/v1/gpu")
+        return .Some("http://$host:$port/v1/probe")
     }
     .None
 }
@@ -283,13 +288,19 @@ priv fn gpu_decode_probe(raw: [u8]) -> Option<GpuSample> {
     if ver.as_i64() != .Some(1) { return .None }
     if doc.get_view("gpus").is_some() && !field(doc, "gpus").is_array() { return .None }
     let source = str_field(doc, "source").trim()
+    let disk_interval = uint_field(doc, "diskIntervalSeconds")
     let sample = GpuSample {
         host: terminal.sanitize_visible(str_field(doc, "host").trim()),
         os: terminal.sanitize_visible(str_field(doc, "os").trim()),
         sampledAt: terminal.sanitize_visible(str_field(doc, "sampledAt").trim()),
         intervalSeconds: uint_field(doc, "intervalSeconds"),
         source: if source.is_empty() { "none" } else { terminal.sanitize_visible(source) },
-        error: terminal.sanitize_visible(str_field(doc, "error").trim())
+        error: terminal.sanitize_visible(str_field(doc, "error").trim()),
+        diskSource: disk_source_name(str_field(doc, "diskSource")),
+        diskError: terminal.sanitize_visible(str_field(doc, "diskError").trim()),
+        diskSampledAt: terminal.sanitize_visible(str_field(doc, "diskSampledAt").trim()),
+        diskIntervalSeconds: if disk_interval > 0 { disk_interval } else { DISK_DEFAULT_INTERVAL },
+        disks: disk_decode_volumes(doc)
     }
     let items = list_field(doc, "gpus")
     let limit = std.num.min(items.len(), GPU_MAX_DEVICES)
@@ -345,23 +356,32 @@ priv fn gpu_host_view(record: GpuRecord, poll_interval: u64, now: u64) -> GpuHos
 priv fn gpu_snapshot(e: Engine, mut s: Snapshot, now: u64) {
     if e.demo {
         for h in mut s.hosts {
-            if h.status != "live" { h.gpu = .None }
+            if h.status != "live" {
+                h.gpu = .None
+                h.disks = .None
+            }
         }
         return
     }
     if e.gpu.config.disabled {
-        for h in mut s.hosts { h.gpu = .None }
+        for h in mut s.hosts {
+            h.gpu = .None
+            h.disks = .None
+        }
         return
     }
     for h in mut s.hosts {
         if h.status != "live" || h.id.is_empty() {
             h.gpu = .None
+            h.disks = .None
             continue
         }
         if e.gpu.samples.get_cloned(h.id) is .Some(record) {
             h.gpu = .Some(gpu_host_view(record, e.gpu.config.intervalSeconds, now))
+            h.disks = disk_host_view(record, now)
         } else {
             h.gpu = .None
+            h.disks = .None
         }
     }
 }

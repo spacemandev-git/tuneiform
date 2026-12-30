@@ -1,0 +1,212 @@
+namespace tuneiform
+
+priv const DISK_MAX_VOLUMES: u64 = 32
+priv const DISK_DEFAULT_INTERVAL: u64 = 60
+priv const DISK_MIN_STALE_MS: u64 = 180_000
+
+@derive(std.Json)
+priv struct DiskVolume {
+    mount: str = "",
+    fsType: str = "",
+    totalGb: f64 = -1.0,
+    usedGb: f64 = -1.0,
+    freeGb: f64 = -1.0,
+    readOnly: bool = false,
+    network: bool = false
+}
+
+@derive(std.Json)
+priv struct DiskHost {
+    sampledAt: str = "",
+    ageSeconds: u64 = 0,
+    stale: bool = false,
+    source: str = "none",
+    error: str = "",
+    disks: Vec<DiskVolume> = []
+}
+
+priv fn disk_source_name(raw: str) -> str {
+    let s = std.text.lower(raw.trim())
+    match s {
+        "statvfs" | "macos-df" | "windows-cim" | "none" => s,
+        _ => if s.is_empty() { "none" } else { terminal.sanitize_visible(s) }
+    }
+}
+
+priv fn disk_decode_volumes(doc: std.json.Value) -> Vec<DiskVolume> {
+    let out: Vec<DiskVolume> = []
+    let raw = field(doc, "disks")
+    if !raw.is_array() { return out }
+    let items = list_field(doc, "disks")
+    for item in items {
+        if out.len() >= DISK_MAX_VOLUMES { break }
+        if !item.is_object() { continue }
+        let mount = terminal.sanitize_visible(str_field(item, "mount").trim())
+        if mount.is_empty() { continue }
+        let fs = terminal.sanitize_visible(str_field(item, "fsType").trim())
+        let total = gpu_num(item, "totalGb")
+        let used = gpu_num(item, "usedGb")
+        let free = gpu_num(item, "freeGb")
+        out.push(DiskVolume {
+            mount,
+            fsType: fs,
+            totalGb: total,
+            usedGb: used,
+            freeGb: free,
+            readOnly: bool_field(item, "readOnly"),
+            network: bool_field(item, "network")
+        })
+    }
+    out
+}
+
+priv fn disk_host_view(record: GpuRecord, now: u64) -> Option<DiskHost> {
+    let src = record.sample.diskSource
+    if src.is_empty() || src == "none" { return .None }
+    let received_age_ms = if now >= record.receivedAt { now - record.receivedAt } else { 0 }
+    let sampled_ms = time_of(record.sample.diskSampledAt)
+    let sample_age_ms = if sampled_ms > 0 && now >= sampled_ms { now - sampled_ms } else { 0 }
+    let age_ms = if sampled_ms > 0 { std.num.max(sample_age_ms, received_age_ms) } else { received_age_ms }
+    let interval_s = if record.sample.diskIntervalSeconds > 0 { record.sample.diskIntervalSeconds } else { DISK_DEFAULT_INTERVAL }
+    let stale_after_ms = std.num.max(interval_s * 3000, DISK_MIN_STALE_MS)
+    .Some(DiskHost {
+        sampledAt: record.sample.diskSampledAt.clone(),
+        ageSeconds: age_ms / 1000,
+        stale: age_ms > stale_after_ms,
+        source: src.clone(),
+        error: record.sample.diskError.clone(),
+        disks: record.sample.disks.clone()
+    })
+}
+
+priv fn disk_is_root_mount(mount: str) -> bool {
+    let m = mount.trim()
+    if m == "/" { return true }
+    let up = std.text.upper(m)
+    up == "C:" || up == "C:\\" || up == "C:/"
+}
+
+// Match the volume whose free space agrees with T3's diskFreeGb (within 1 GB
+// or 1%), otherwise fall back to the root volume (or the first non-network
+// volume when mount paths are anonymized with --no-disk-paths).
+priv fn disk_probe_total(disks: Option<DiskHost>, t3_free_gb: f64) -> f64 {
+    let .Some(dh) = disks else { return -1.0 }
+    if dh.disks.is_empty() { return -1.0 }
+    if t3_free_gb >= 0.0 {
+        let tolerance = std.num.max(1.0, t3_free_gb * 0.01)
+        let best_diff = tolerance + 1.0
+        let best_total = -1.0
+        for v in dh.disks {
+            if v.freeGb < 0.0 || !valid_disk_total(v.totalGb, t3_free_gb) { continue }
+            let diff = std.f64.abs(v.freeGb - t3_free_gb)
+            if diff <= tolerance && diff < best_diff {
+                best_diff = diff
+                best_total = v.totalGb
+            }
+        }
+        if best_total > 0.0 { return best_total }
+    }
+    for v in dh.disks {
+        if disk_is_root_mount(v.mount) && valid_disk_total(v.totalGb, t3_free_gb) {
+            return v.totalGb
+        }
+    }
+    let first = dh.disks[0]
+    if !first.network && valid_disk_total(first.totalGb, t3_free_gb) {
+        return first.totalGb
+    }
+    -1.0
+}
+
+priv fn disk_used_percent(v: DiskVolume) -> f64 {
+    if v.totalGb <= 0.0 { return -1.0 }
+    if v.usedGb >= 0.0 { return std.num.clamp(100.0 * v.usedGb / v.totalGb, 0.0, 100.0) }
+    if v.freeGb >= 0.0 && v.freeGb <= v.totalGb {
+        return std.num.clamp(100.0 * (v.totalGb - v.freeGb) / v.totalGb, 0.0, 100.0)
+    }
+    -1.0
+}
+
+priv fn disk_volume_high(v: DiskVolume) -> bool {
+    disk_used_percent(v) >= 90.0
+}
+
+priv fn disk_gb_short(gb: f64) -> str {
+    if gb < 0.0 { return "—" }
+    if gb >= 100.0 { "${std.f64.round(gb).to_u64()}" } else { fleet_amount(gb) }
+}
+
+priv fn disk_volume_chip(v: DiskVolume, with_ratio: bool, compact: bool) -> str {
+    let pct = disk_used_percent(v)
+    let pct_str = if pct >= 0.0 { "${std.f64.round(pct).to_u64()}%" } else { "—%" }
+    let mark = if pct >= 90.0 { "! " } else { "" }
+    if !with_ratio {
+        return "$mark${v.mount} $pct_str"
+    }
+    let used = if v.usedGb >= 0.0 { disk_gb_short(v.usedGb) }
+        else if v.totalGb > 0.0 && v.freeGb >= 0.0 && v.freeGb <= v.totalGb { disk_gb_short(v.totalGb - v.freeGb) }
+        else { "—" }
+    let total = disk_gb_short(v.totalGb)
+    if compact {
+        "$mark${v.mount} $pct_str $used/${total}G"
+    } else {
+        "$mark${v.mount} $pct_str used $used/$total GB"
+    }
+}
+
+priv struct DiskRowSummary {
+    text: str,
+    alert: bool = false,
+    muted: bool = false
+}
+
+priv fn disk_row_summary(h: Node, width: u64) -> DiskRowSummary {
+    let .Some(dh) = h.disks else { return DiskRowSummary { text: "no probe", muted: true } }
+    if dh.disks.is_empty() {
+        let base = if !dh.error.is_empty() { dh.error.clone() } else { "no disks" }
+        if dh.stale {
+            return DiskRowSummary { text: "STALE · $base", alert: true }
+        }
+        return DiskRowSummary { text: base, alert: !dh.error.is_empty(), muted: dh.error.is_empty() }
+    }
+    let compact = width < 56
+    let any_high = for v in dh.disks {
+        if disk_volume_high(v) { break true }
+    } else { false }
+    // Show up to 3 volumes: always include the first volume (root), and if a
+    // later volume is >= 90% used surface it within the 3 shown slots.
+    let picks: Vec<u64> = []
+    picks.push(0)
+    for i in 1..dh.disks.len() {
+        if picks.len() >= 3 { break }
+        if disk_volume_high(dh.disks[i]) { picks.push(i) }
+    }
+    for i in 1..dh.disks.len() {
+        if picks.len() >= 3 { break }
+        if !picks.contains(i) { picks.push(i) }
+    }
+    picks.sort()
+
+    let full_parts: Vec<str> = []
+    let brief_parts: Vec<str> = []
+    for k in 0..picks.len() {
+        let v = dh.disks[picks[k]]
+        full_parts.push(disk_volume_chip(v, true, compact))
+        brief_parts.push(disk_volume_chip(v, k == 0, compact))
+    }
+    let extra = if dh.disks.len() > 3 { " · +${dh.disks.len() - 3}" } else { "" }
+    let full_line = "${std.text.join(full_parts, " · ")}$extra"
+    let brief_line = "${std.text.join(brief_parts, " · ")}$extra"
+    let prefix = if dh.stale {
+        if compact { "STALE · " } else { "STALE ${gpu_age_text(dh.ageSeconds)} · " }
+    } else { "" }
+    let full_with_prefix = "$prefix$full_line"
+    let line = if std.text.str_width(full_with_prefix) <= width { full_with_prefix }
+        else { "$prefix$brief_line" }
+    DiskRowSummary { text: move line, alert: dh.stale || !dh.error.is_empty() || any_high }
+}
+
+priv fn disk_fleet_summary(pool: FleetTotals) -> str {
+    if pool.diskHigh == 0 { return "" }
+    if pool.diskHigh == 1 { "! 1 volume over 90 %" } else { "! ${pool.diskHigh} volumes over 90 %" }
+}
