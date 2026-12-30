@@ -405,6 +405,18 @@ test "gpu_decode_probe strips trademark marks from GPU and CPU names and produce
         gpu: .Some(GpuHost { sampledAt: hsample.sampledAt.clone(), ageSeconds: 2, stale: false, source: hsample.source.clone(), error: "", gpus: hsample.gpus.clone() })
     }
     assert host_hardware_label(host) == "AMD Ryzen 7 6800H · AMD Radeon Graphics + AMD Radeon RX 6600M"
+
+    // APU integrated Radeon suffix stripped on server decode so "<cpu> · <gpu>" is consistent.
+    let apu_raw = r#"{"version":1,"host":"apu-box","os":"linux","sampledAt":"2026-12-30T20:31:00Z","intervalSeconds":10,"source":"amd-sysfs","error":"","cpu":{"model":"AMD Ryzen 5 3550H with Radeon Vega Mobile Gfx","cores":4,"threads":8},"gpus":[{"index":0,"vendor":"amd","name":"AMD Radeon Vega","utilPercent":0.0,"memUsedMb":128,"memTotalMb":3072}]}"#
+    let .Some(asample) = gpu_decode_probe(bytes_of(apu_raw)) else { assert false; return }
+    assert asample.cpu == .Some(CpuInfo { model: "AMD Ryzen 5 3550H", cores: 4, threads: 8 })
+    let apu_host = Node {
+        id: "apu-box", name: "apu-box", status: "live", model: "linux · x64", error: "",
+        cpu: 5, memory: 20, ram: 16, cores: 8, free: 400, slots: 8,
+        cpuInfo: asample.cpu.clone(),
+        gpu: .Some(GpuHost { sampledAt: asample.sampledAt.clone(), ageSeconds: 2, stale: false, source: asample.source.clone(), error: "", gpus: asample.gpus.clone() })
+    }
+    assert host_hardware_label(apu_host) == "AMD Ryzen 5 3550H · AMD Radeon Vega"
 }
 
 test "fleet HTTP MCP listener serves fleet_status to authorized peers" {

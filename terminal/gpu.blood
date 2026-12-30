@@ -313,7 +313,7 @@ priv fn gpu_decode_probe(raw: [u8]) -> Option<GpuSample> {
     let cpu_opt: Option<CpuInfo> = .None
     let cpu_val = field(doc, "cpu")
     if cpu_val.is_object() {
-        let cmodel = gpu_strip_trademarks(str_field(cpu_val, "model"))
+        let cmodel = probe_strip_radeon_igpu_suffix(gpu_strip_trademarks(str_field(cpu_val, "model")))
         let ccores = uint_field(cpu_val, "cores")
         let cthreads = uint_field(cpu_val, "threads")
         if !cmodel.is_empty() || ccores > 0 || cthreads > 0 {

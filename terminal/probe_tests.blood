@@ -942,6 +942,9 @@ test "Probe CPU model cleaning and Linux x86, Linux ARM, macOS and Windows parse
     assert probe_clean_cpu_model("Intel(R) Core(TM) i9-14900K   CPU @ 3.20GHz") == "Intel Core i9-14900K"
     assert probe_clean_cpu_model("Intel(R) Xeon(R) Platinum 8480+ @ 2.00GHz") == "Intel Xeon Platinum 8480+"
     assert probe_clean_cpu_model("AMD Ryzen 9 6900HX with Radeon Graphics") == "AMD Ryzen 9 6900HX"
+    assert probe_clean_cpu_model("AMD Ryzen 5 3550H with Radeon Vega Mobile Gfx") == "AMD Ryzen 5 3550H"
+    assert probe_clean_cpu_model("AMD Ryzen 7 8845HS w/ Radeon 780M Graphics") == "AMD Ryzen 7 8845HS"
+    assert probe_clean_cpu_model("AMD Ryzen 7 5800X") == "AMD Ryzen 7 5800X"
     assert probe_clean_cpu_model("Apple M4 Max") == "Apple M4 Max"
 
     // Linux x86 /proc/cpuinfo (2 cores, 4 threads).

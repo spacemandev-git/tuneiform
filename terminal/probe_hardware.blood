@@ -66,6 +66,18 @@ priv fn probe_strip_core_suffix(s: str) -> str {
     cur
 }
 
+priv fn probe_strip_radeon_igpu_suffix(raw: str) -> str {
+    let s = raw.trim()
+    let low = std.text.lower(s)
+    for marker in [" with radeon", " w/ radeon"] {
+        if (try low.find(marker)) is .Ok(pos) && pos <= s.len() {
+            s = s[0..pos].trim()
+            low = std.text.lower(s)
+        }
+    }
+    s
+}
+
 priv fn probe_clean_cpu_model(raw: str) -> str {
     let s = raw.replace("\t", " ")
         .replace("(R)", "").replace("(r)", "")
@@ -84,14 +96,8 @@ priv fn probe_clean_cpu_model(raw: str) -> str {
         }
     }
 
-    // Strip generic integrated-graphics suffix so GPU naming stays consistent in the header.
-    let low = std.text.lower(s)
-    for igpu_suffix in [" with radeon graphics", " w/ radeon graphics"] {
-        if low.ends_with(igpu_suffix) {
-            s = s[0..s.len() - igpu_suffix.len()].trim()
-            break
-        }
-    }
+    // Strip integrated Radeon suffix so APU headers consistently read "<cpu> · <gpu>".
+    s = probe_strip_radeon_igpu_suffix(s)
 
     s = probe_strip_core_suffix(s)
     s = probe_strip_core_suffix(s)
