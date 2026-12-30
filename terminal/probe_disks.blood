@@ -150,9 +150,18 @@ priv fn probe_linux_is_network_fs(fs_type: str) -> bool {
         f == "fuse.sshfs" || f == "fuse.rclone" || f == "9p"
 }
 
+priv fn probe_mount_rank(path: str) -> u64 {
+    if path == "/" { return 0 }
+    if path == "/var/home" || path == "/home" { return 1 }
+    if path == "/sysroot" { return 2 }
+    if path == "/var" { return 3 }
+    4
+}
+
 priv fn probe_mount_better(candidate: str, existing: str) -> bool {
-    if candidate == "/" && existing != "/" { return true }
-    if existing == "/" && candidate != "/" { return false }
+    let cr = probe_mount_rank(candidate)
+    let er = probe_mount_rank(existing)
+    if cr != er { return cr < er }
     if candidate.len() != existing.len() { return candidate.len() < existing.len() }
     candidate < existing
 }
@@ -191,16 +200,18 @@ priv fn probe_parse_mountinfo(text: str, include_network: bool) -> Vec<ProbeMoun
         })
     }
 
-    // Deduplicate by mount source device, keeping the shortest mount path (preferring "/").
+    // Deduplicate by mount source device, preferring /, /var/home|/home, /sysroot, /var, then shortest path.
     let dedup: Vec<ProbeMountEntry> = []
     for entry in raw {
         let key = if entry.network { "${entry.fsType}|${entry.source}" } else { entry.source.clone() }
         let replaced = for i in 0..dedup.len() {
             let cur_key = if dedup[i].network { "${dedup[i].fsType}|${dedup[i].source}" } else { dedup[i].source.clone() }
             if cur_key == key && !key.is_empty() {
+                let writable = !dedup[i].readOnly || !entry.readOnly
                 if probe_mount_better(entry.mount, dedup[i].mount) {
                     dedup[i] = entry.clone()
                 }
+                dedup[i].readOnly = !writable
                 break true
             }
         } else { false }
@@ -447,8 +458,27 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ProbeStatvfsSys } {
 }
 
 // ---------------------------------------------------------------------------
-// macOS df -k -P [-l] parser
+// macOS mount + df -k -P [-l] parser
 // ---------------------------------------------------------------------------
+
+priv struct ProbeMacMountMeta {
+    source: str = "",
+    mount: str = "",
+    fsType: str = "",
+    readOnly: bool = false,
+    nobrowse: bool = false,
+    local: bool = false
+}
+
+priv fn probe_macos_is_network_fs(fs_type: str) -> bool {
+    let f = std.text.lower(fs_type.trim())
+    f == "smbfs" || f == "nfs" || f == "afpfs" || f == "webdav" || f == "cifs"
+}
+
+priv fn probe_macos_is_virtual_fs(fs_type: str) -> bool {
+    let f = std.text.lower(fs_type.trim())
+    f == "devfs" || f == "autofs" || f == "nullfs" || f == "mtmfs" || f == "fdesc"
+}
 
 priv fn probe_macos_fs_info(filesystem: str, orig_mount: str) -> (str, bool) {
     let fs = filesystem.trim()
@@ -460,31 +490,116 @@ priv fn probe_macos_fs_info(filesystem: str, orig_mount: str) -> (str, bool) {
     ("", false)
 }
 
-priv fn probe_parse_macos_df(stdout: str, include_network: bool, include_paths: bool) -> Vec<ProbeDisk> {
+// Parse macOS `mount` output lines of the form:
+//   /dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse)
+priv fn probe_parse_macos_mount(stdout: str) -> Vec<ProbeMacMountMeta> {
+    let out: Vec<ProbeMacMountMeta> = []
+    for line in stdout.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || !trimmed.ends_with(")") { continue }
+        // Find the last " (" before the trailing ")".
+        let paren_pos: i64 = -1
+        let search: u64 = 0
+        while search < trimmed.len() {
+            let .Ok(hit) = try trimmed.find_from(" (", search) else { break }
+            paren_pos = hit.to_i64()
+            search = hit + 2
+        }
+        if paren_pos <= 0 { continue }
+        let left = trimmed[0..paren_pos.to_u64()].trim()
+        let flags_str = trimmed[(paren_pos.to_u64() + 2)..(trimmed.len() - 1)].trim()
+        let .Ok(on_pos) = try left.find(" on ") else { continue }
+        let source = left[0..on_pos].trim()
+        let mount = left[on_pos + 4..left.len()].trim()
+        if source.is_empty() || mount.is_empty() { continue }
+
+        let fs_type = ""
+        let read_only = false
+        let nobrowse = false
+        let local = false
+        let first_tok = true
+        for raw_tok in flags_str.split(",") {
+            let tok = std.text.lower(raw_tok.trim())
+            if tok.is_empty() { continue }
+            if first_tok {
+                fs_type = tok
+                first_tok = false
+                continue
+            }
+            if tok == "read-only" { read_only = true }
+            else if tok == "nobrowse" { nobrowse = true }
+            else if tok == "local" { local = true }
+        }
+        out.push(ProbeMacMountMeta {
+            source,
+            mount,
+            fsType: fs_type,
+            readOnly: read_only,
+            nobrowse,
+            local
+        })
+    }
+    out
+}
+
+priv fn probe_macos_find_meta(metas: [ProbeMacMountMeta], mount: str) -> Option<ProbeMacMountMeta> {
+    for i in 0..metas.len() {
+        if metas[i].mount == mount { return .Some(metas[i].clone()) }
+    }
+    .None
+}
+
+priv fn probe_parse_macos_disks(df_stdout: str, mount_stdout: str, include_network: bool, include_paths: bool) -> Vec<ProbeDisk> {
     let rows: Vec<ProbeDfRow> = []
     let has_data_volume = false
-    for line in stdout.lines() {
+    for line in df_stdout.lines() {
         let .Some(row) = probe_parse_df_line(line) else { continue }
         if row.mount == "/System/Volumes/Data" { has_data_volume = true }
         rows.push(move row)
     }
+    let metas = probe_parse_macos_mount(mount_stdout)
 
     let disks: Vec<ProbeDisk> = []
     for row in rows {
         let low_fs = std.text.lower(row.filesystem)
         if low_fs == "devfs" || low_fs.starts_with("map ") { continue }
         if row.mount == "/dev" { continue }
+        let is_data_vol = row.mount == "/System/Volumes/Data"
         if has_data_volume && row.mount == "/" { continue }
-        let mapped_mount = if row.mount == "/System/Volumes/Data" {
-            "/"
-        } else if row.mount.starts_with("/System/Volumes/") {
-            continue
-        } else {
-            row.mount.clone()
+        if !is_data_vol && row.mount.starts_with("/System/Volumes/") { continue }
+        if row.mount.starts_with("/Library/Developer/CoreSimulator/") { continue }
+
+        let meta_opt = probe_macos_find_meta(metas.view_of(), row.mount)
+        let mapped_mount = if is_data_vol { "/" } else { row.mount.clone() }
+
+        // Keep "/" (APFS Data container) and real volumes under /Volumes/.
+        // Drop hidden nobrowse system/recovery mounts and simulator or read-only disk images.
+        if !is_data_vol {
+            if mapped_mount == "/Volumes/Recovery" { continue }
+            if mapped_mount != "/" && !mapped_mount.starts_with("/Volumes/") { continue }
+            if meta_opt is .Some(m) && m.nobrowse { continue }
         }
-        let (fs_type, is_net) = probe_macos_fs_info(row.filesystem, row.mount)
+
+        let (fallback_fs, fallback_net) = probe_macos_fs_info(row.filesystem, row.mount)
+        let fs_type = fallback_fs
+        let is_net = fallback_net
+        let read_only = false
+        if meta_opt is .Some(m) {
+            if !m.fsType.is_empty() { fs_type = m.fsType.clone() }
+            if probe_macos_is_virtual_fs(fs_type) { continue }
+            if probe_macos_is_network_fs(fs_type) { is_net = true }
+            read_only = m.readOnly
+        }
+        if is_data_vol && fs_type.is_empty() { fs_type = "apfs" }
         if is_net && !include_network { continue }
+        // Exclude local read-only volumes under /Volumes/ (mounted .dmg / ISO disk images).
+        if !is_net && !is_data_vol && mapped_mount != "/" && read_only { continue }
         if row.totalBytes < PROBE_MIN_DISK_BYTES { continue }
+
+        let already = for d in disks {
+            if d.mount == mapped_mount { break true }
+        } else { false }
+        if already { continue }
 
         disks.push(ProbeDisk {
             mount: mapped_mount,
@@ -492,16 +607,34 @@ priv fn probe_parse_macos_df(stdout: str, include_network: bool, include_paths: 
             totalGb: probe_bytes_to_gb(row.totalBytes),
             usedGb: probe_bytes_to_gb(row.usedBytes),
             freeGb: probe_bytes_to_gb(row.freeBytes),
-            readOnly: false,
+            readOnly: read_only,
             network: is_net
         })
     }
     probe_finalize_disks(move disks, include_paths)
 }
 
+priv fn probe_parse_macos_df(stdout: str, include_network: bool, include_paths: bool) -> Vec<ProbeDisk> {
+    probe_parse_macos_disks(stdout, "", include_network, include_paths)
+}
+
+priv fn probe_macos_read_mount() -> str needs { std.sys.Process } {
+    match probe_run_cmd_timeout("/sbin/mount", [], PROBE_CMD_TIMEOUT_NS) {
+        .Ok { stdout } => stdout,
+        .NotFound => {
+            match probe_run_cmd_timeout("mount", [], PROBE_CMD_TIMEOUT_NS) {
+                .Ok { stdout } => stdout,
+                _ => ""
+            }
+        },
+        .Failed { .. } => ""
+    }
+}
+
 priv fn probe_sample_macos_disks(include_network: bool, include_paths: bool) -> ProbeDiskSnapshot
 needs { std.sys.Process, std.sys.Clock } {
     let sampled_at = probe_now_rfc3339()
+    let mount_stdout = probe_macos_read_mount()
     let args: Vec<str> = if include_network { ["-k", "-P"] } else { ["-k", "-P", "-l"] }
     let timeout = if include_network { PROBE_NET_DISK_TIMEOUT_NS } else { PROBE_CMD_TIMEOUT_NS }
     match probe_run_cmd_timeout("df", move args, timeout) {
@@ -510,7 +643,7 @@ needs { std.sys.Process, std.sys.Clock } {
                 diskSource: "macos-df",
                 diskError: "",
                 diskSampledAt: sampled_at,
-                disks: probe_parse_macos_df(stdout, include_network, include_paths)
+                disks: probe_parse_macos_disks(stdout, mount_stdout, include_network, include_paths)
             }
         },
         .NotFound => {
@@ -529,7 +662,7 @@ needs { std.sys.Process, std.sys.Clock } {
                         diskSource: "macos-df",
                         diskError: message,
                         diskSampledAt: sampled_at,
-                        disks: probe_parse_macos_df(stdout, false, include_paths)
+                        disks: probe_parse_macos_disks(stdout, mount_stdout, false, include_paths)
                     }
                 }
             }

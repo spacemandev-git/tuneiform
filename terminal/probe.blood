@@ -256,16 +256,211 @@ priv fn probe_peer_allowed(peer: u32, allow_ips: [u32]) -> bool {
     probe_ip_in_list(peer, allow_ips)
 }
 
+priv fn probe_is_cgnat_ipv4(addr: u32) -> bool {
+    (addr >> 22) == (0x64400000u32 >> 22)
+}
+
+@derive(std.Eq, std.Show)
+priv struct ProbeIfAddr {
+    name: str = "",
+    addr: u32 = 0,
+    isUp: bool = true
+}
+
+priv fn probe_if_tailnet_rank(name: str) -> u64 {
+    let low = std.text.lower(name.trim())
+    if low.contains("tailscale") { return 0 }
+    if low.starts_with("utun") { return 1 }
+    2
+}
+
+priv fn probe_pick_tailscale_ipv4(ifaces: [ProbeIfAddr]) -> Option<u32> {
+    let best_rank: u64 = 99
+    let best_addr: Option<u32> = .None
+    for i in 0..ifaces.len() {
+        let item = ifaces[i]
+        if !item.isUp || probe_is_loopback_ip(item.addr) || !probe_is_cgnat_ipv4(item.addr) { continue }
+        let rank = probe_if_tailnet_rank(item.name)
+        if best_addr.is_none() || rank < best_rank {
+            best_rank = rank
+            best_addr = .Some(item.addr)
+        }
+    }
+    best_addr
+}
+
+// 64-bit Linux and macOS prefix of POSIX `struct ifaddrs` (32 of 56 bytes).
+@repr(C)
+@derive(Copy)
+priv struct ProbeIfaddrsNode {
+    ifa_next: u64 = 0,
+    ifa_name: u64 = 0,
+    ifa_flags: u32 = 0,
+    _pad: u32 = 0,
+    ifa_addr: u64 = 0
+}
+
+priv shareable extern service ProbeIfaddrsSys {
+    @target(os: "linux")
+    fn getifaddrs(mut out: u64) -> i32 fails { std.os.Errno } = "getifaddrs";
+    @target(os: "linux")
+    fn freeifaddrs(ptr: u64) = "freeifaddrs";
+    @target(os: "macos")
+    fn getifaddrs_mac(mut out: u64) -> i32 fails { std.os.Errno } = "getifaddrs";
+    @target(os: "macos")
+    fn freeifaddrs_mac(ptr: u64) = "freeifaddrs";
+}
+
+priv fn probe_read_cstr_ptr(raw_ptr: u64) -> str needs { std.Unsafe } {
+    if raw_ptr == 0u64 { return "" }
+    let p = std.ffi.Ptr.from_raw<u8>(raw_ptr)
+    let out = std.bytes.Bytes.with_capacity(32)
+    for i in 0..64 {
+        let b = p.read_at(i)
+        if b == 0u8 { break }
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn probe_read_sockaddr_ipv4(raw_ptr: u64, is_macos: bool) -> Option<u32> needs { std.Unsafe } {
+    if raw_ptr == 0u64 { return .None }
+    let p = std.ffi.Ptr.from_raw<u8>(raw_ptr)
+    let b0 = p.read_at(0)
+    let b1 = p.read_at(1)
+    let is_inet = if is_macos { b1 == 2u8 } else { b0 == 2u8 && b1 == 0u8 }
+    if !is_inet { return .None }
+    let a = p.read_at(4).to_u32()
+    let b = p.read_at(5).to_u32()
+    let c = p.read_at(6).to_u32()
+    let d = p.read_at(7).to_u32()
+    let addr = (a << 24) | (b << 16) | (c << 8) | d
+    if addr == 0u32 { .None } else { .Some(addr) }
+}
+
+priv fn probe_read_ifaddrs() -> Vec<ProbeIfAddr> needs { ProbeIfaddrsSys, std.Unsafe } {
+    let out: Vec<ProbeIfAddr> = []
+    let is_macos = std.os.target() is .MacOs
+    let is_linux = std.os.target() is .Linux
+    if !is_linux && !is_macos { return out }
+    let head: u64 = 0u64
+    let ok = if is_macos {
+        try {
+            let rc = ProbeIfaddrsSys.getifaddrs_mac(mut head)?
+            rc == 0
+        } catch {
+            std.os.Errno { .. } => false
+        }
+    } else {
+        try {
+            let rc = ProbeIfaddrsSys.getifaddrs(mut head)?
+            rc == 0
+        } catch {
+            std.os.Errno { .. } => false
+        }
+    }
+    if !ok || head == 0u64 { return out }
+    defer {
+        if is_macos { ProbeIfaddrsSys.freeifaddrs_mac(head) }
+        else { ProbeIfaddrsSys.freeifaddrs(head) }
+    }
+    let cur = head
+    for _ in 0..1024 {
+        if cur == 0u64 { break }
+        let node = std.ffi.Ptr.from_raw<ProbeIfaddrsNode>(cur).read()
+        let is_up = (node.ifa_flags & 1u32) != 0u32
+        if probe_read_sockaddr_ipv4(node.ifa_addr, is_macos) is .Some(addr) {
+            let name = probe_read_cstr_ptr(node.ifa_name)
+            out.push(ProbeIfAddr { name, addr, isUp: is_up })
+        }
+        cur = node.ifa_next
+    }
+    out
+}
+
+priv const PROBE_WINDOWS_IFACE_SCRIPT: str = r"[System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | ForEach-Object { $n=$_.Name; $d=$_.Description; $up=if($_.OperationalStatus -eq 'Up'){'1'}else{'0'}; foreach($u in $_.GetIPProperties().UnicastAddresses){ if($u.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork){ Write-Output ('IF|'+$n+' '+$d+'|'+$up+'|'+$u.Address.IPAddressToString) } } }"
+
+priv fn probe_parse_windows_interfaces(stdout: str) -> Vec<ProbeIfAddr> {
+    let out: Vec<ProbeIfAddr> = []
+    for line in stdout.lines() {
+        let trimmed = line.trim()
+        if !trimmed.starts_with("IF|") { continue }
+        let parts = trimmed.split("|")
+        if parts.len() < 4 { continue }
+        let name = parts[1].trim()
+        let is_up = parts[2].trim() == "1"
+        let .Some(addr) = probe_parse_ipv4_strict(parts[3].trim()) else { continue }
+        out.push(ProbeIfAddr { name, addr, isUp: is_up })
+    }
+    out
+}
+
+priv fn probe_windows_ifaces() -> Vec<ProbeIfAddr> needs { std.sys.Process } {
+    if !(std.os.target() is .Windows) { return [] }
+    let args: Vec<str> = ["-NoProfile", "-NonInteractive", "-Command", PROBE_WINDOWS_IFACE_SCRIPT]
+    match probe_run_cmd("powershell", move args) {
+        .Ok { stdout } => probe_parse_windows_interfaces(stdout),
+        _ => []
+    }
+}
+
+priv fn probe_env_with_term_dumb() -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let k = pair.0
+        if k.is_empty() || k == "TERM" || k.contains("=") { continue }
+        entries.push("$k=${pair.1}")
+    }
+    entries.push("TERM=dumb")
+    entries
+}
+
+priv fn probe_run_cmd_with_env(program: str, move args: Vec<str>, env: [str]) -> ProbeCmdResult
+needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    let env_vec: Vec<str> = []
+    for i in 0..env.len() { env_vec.push(env[i].clone()) }
+    cmd.env = .Some(move env_vec)
+    cmd.timeout_ns = PROBE_CMD_TIMEOUT_NS
+    try {
+        let output = std.sys.Process.run(cmd)?
+        ProbeCmdResult.Ok { stdout: move output.stdout }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { ProbeCmdResult.NotFound }
+            else if kind is .TimedOut { ProbeCmdResult.Failed { message: "$program timed out after 5s" } }
+            else { ProbeCmdResult.Failed { message: "$program failed to execute" } }
+        },
+        std.sys.Nonzero { output } => {
+            if output.timed_out { ProbeCmdResult.Failed { message: "$program timed out after 5s" } }
+            else { ProbeCmdResult.Failed { message: "$program exited nonzero" } }
+        }
+    }
+}
+
 priv fn probe_parse_tailscale_ipv4(stdout: str) -> Option<u32> {
     for line in stdout.lines() {
         let .Some(addr) = probe_parse_ipv4_strict(line) else { continue }
-        if !probe_is_loopback_ip(addr) { return .Some(addr) }
+        if !probe_is_loopback_ip(addr) && probe_is_cgnat_ipv4(addr) { return .Some(addr) }
     }
     .None
 }
 
-priv fn probe_tailscale_ipv4(cli: str) -> Option<u32> needs { std.sys.Process } {
-    if probe_run_cmd(cli, ["ip", "-4"]) is .Ok { stdout } {
+// Discover the Tailscale IPv4 from local network interfaces first (in-process
+// getifaddrs on Linux/macOS, .NET NetworkInterface on Windows), falling back
+// to the Tailscale CLI with TERM=dumb (needed under bare launchd on macOS).
+priv fn probe_tailscale_ipv4(cli: str, cli_env: [str]) -> Option<u32>
+needs { std.sys.Process, ProbeIfaddrsSys, std.Unsafe } {
+    let ifaces = if std.os.target() is .Windows {
+        probe_windows_ifaces()
+    } else {
+        probe_read_ifaddrs()
+    }
+    if probe_pick_tailscale_ipv4(ifaces.view_of()) is .Some(addr) {
+        return .Some(addr)
+    }
+    if !cli.is_empty() && probe_run_cmd_with_env(cli, ["ip", "-4"], cli_env) is .Ok { stdout } {
         return probe_parse_tailscale_ipv4(stdout)
     }
     .None
@@ -801,11 +996,12 @@ priv fn probe_serve_loop(
     cache: std.sync.Mutex<str>,
     stopping: std.sync.Atomic<bool>,
     tailscale_cli_path: str,
+    tailscale_cli_env: [str],
     want_tailscale_retry: bool,
     port: u16,
     move signals: Option<std.sys.SignalWatcher>,
     deny_loopback_for_test: bool = false
-) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.os.Libc } {
+) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.os.Libc, ProbeIfaddrsSys, std.Unsafe } {
     let .Ok(poller) = try std.sys.Poll.open() else {
         for l in listeners { probe_close_raw_fd(l.rawFd) }
         probe_close_signals(move signals)
@@ -897,7 +1093,7 @@ priv fn probe_serve_loop(
 
             if retry_tailscale && after_ms >= next_ts_retry_ms {
                 next_ts_retry_ms = after_ms + PROBE_TAILSCALE_RETRY_MS
-                if probe_tailscale_ipv4(tailscale_cli_path) is .Some(ts_addr) {
+                if probe_tailscale_ipv4(tailscale_cli_path, tailscale_cli_env) is .Some(ts_addr) {
                     let already = for i in 0..listeners.len() {
                         if listeners[i].addr == ts_addr { break true }
                     } else { false }
@@ -943,7 +1139,7 @@ priv fn probe_usage() needs { std.sys.Stdio } {
 }
 
 priv fn run_probe(args: Vec<str>) -> u8
-needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.os.Libc, ProbeStatvfsSys } {
+needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.os.Libc, ProbeStatvfsSys, ProbeIfaddrsSys, std.Unsafe } {
     let cfg = match probe_parse_config(
         args,
         ProbeEnv {
@@ -973,6 +1169,7 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs, 
     let sig_watcher: Option<std.sys.SignalWatcher> = try std.sys.Signals.open([.Int, .Term])
 
     let ts_cli = if cfg.explicitListen { "" } else { tailscale_cli() }
+    let ts_cli_env = if cfg.explicitListen { [] } else { probe_env_with_term_dumb() }
     let listeners: Vec<ProbeListenerSlot> = []
     let want_ts_retry = false
 
@@ -997,7 +1194,7 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs, 
                 return 1
             }
         }
-        match probe_tailscale_ipv4(ts_cli) {
+        match probe_tailscale_ipv4(ts_cli, ts_cli_env.view_of()) {
             .Some(ts_addr) => {
                 match probe_bind_nonblocking(ts_addr, cfg.port) {
                     .Ok(fd) => listeners.push(ProbeListenerSlot { addr: ts_addr, rawFd: std.os.into_raw(move fd) }),
@@ -1045,6 +1242,7 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs, 
             cache,
             stopping,
             ts_cli,
+            ts_cli_env.view_of(),
             want_ts_retry,
             cfg.port,
             move sig_watcher

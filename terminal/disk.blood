@@ -128,7 +128,7 @@ priv fn disk_used_percent(v: DiskVolume) -> f64 {
 }
 
 priv fn disk_volume_high(v: DiskVolume) -> bool {
-    disk_used_percent(v) >= 90.0
+    !v.readOnly && disk_used_percent(v) >= 90.0
 }
 
 priv fn disk_gb_short(gb: f64) -> str {
@@ -139,7 +139,7 @@ priv fn disk_gb_short(gb: f64) -> str {
 priv fn disk_volume_chip(v: DiskVolume, with_ratio: bool, compact: bool) -> str {
     let pct = disk_used_percent(v)
     let pct_str = if pct >= 0.0 { "${std.f64.round(pct).to_u64()}%" } else { "—%" }
-    let mark = if pct >= 90.0 { "! " } else { "" }
+    let mark = if disk_volume_high(v) { "! " } else { "" }
     if !with_ratio {
         return "$mark${v.mount} $pct_str"
     }

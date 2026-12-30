@@ -531,7 +531,8 @@ priv fn probe_test_roundtrip(port: u16, raw_request: str) -> str needs { std.sys
 }
 
 test "Live probe listener serves 200 JSON, 404, 405 and enforces 403 empty body for disallowed peer" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, ProbeIfaddrsSys } {
     let cached = "{\"version\":1,\"host\":\"example-host\",\"os\":\"linux\",\"sampledAt\":\"2026-12-30T20:31:00Z\",\"intervalSeconds\":10,\"source\":\"none\",\"error\":\"\",\"gpus\":[]}"
 
     // Case 1: allowed loopback peer -> 200, 404, 405.
@@ -551,7 +552,8 @@ test "Live probe listener serves 200 JSON, 404, 405 and enforces 403 empty body 
         let srv = fork {
             let listeners1: Vec<ProbeListenerSlot> = [ProbeListenerSlot { addr: http.LOOPBACK, rawFd: raw1 }]
             let allow_empty: Vec<u32> = []
-            let _ = probe_serve_loop(mut listeners1, allow_empty.view_of(), cache1, stop1, "", false, port1, move .None, false)
+            let env_empty: Vec<str> = []
+            let _ = probe_serve_loop(mut listeners1, allow_empty.view_of(), cache1, stop1, "", env_empty.view_of(), false, port1, move .None, false)
         }
         let ok_wire = probe_test_roundtrip(port1, "GET /v1/probe HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         assert ok_wire.starts_with("HTTP/1.1 200 OK\r\n")
@@ -587,7 +589,8 @@ test "Live probe listener serves 200 JSON, 404, 405 and enforces 403 empty body 
         let srv = fork {
             let listeners2: Vec<ProbeListenerSlot> = [ProbeListenerSlot { addr: http.LOOPBACK, rawFd: raw2 }]
             let allow_empty: Vec<u32> = []
-            let _ = probe_serve_loop(mut listeners2, allow_empty.view_of(), cache2, stop2, "", false, port2, move .None, true)
+            let env_empty: Vec<str> = []
+            let _ = probe_serve_loop(mut listeners2, allow_empty.view_of(), cache2, stop2, "", env_empty.view_of(), false, port2, move .None, true)
         }
         let f403 = probe_test_roundtrip(port2, "GET /v1/probe HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         assert f403.starts_with("HTTP/1.1 403 Forbidden\r\n")
@@ -597,6 +600,7 @@ test "Live probe listener serves 200 JSON, 404, 405 and enforces 403 empty body 
         stop2.store(true, .Release)
         let _ = probe_test_roundtrip(port2, "GET /v1/probe HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         std.tasks.Task.cancel(move srv)
+    }
     }
     }
 }
@@ -776,4 +780,159 @@ test "Windows CIM parser reads fixed drives, sorts C: first, filters network dri
     assert anon.len() == 2
     assert anon[0].mount == "disk1" && anon[0].totalGb == 1000.0
     assert anon[1].mount == "disk2" && anon[1].totalGb == 2000.0
+}
+
+priv fn probe_test_ip(s: str) -> u32 {
+    probe_parse_ipv4_strict(s) ?? 0u32
+}
+
+test "macOS mount + df parser skips CoreSimulator images, Recovery nobrowse and read-only dmgs, fills fsType" {
+    let mac_df = """
+        Filesystem              1024-blocks       Used  Available Capacity  Mounted on
+        /dev/disk3s1s1            971350180   11023456  542100000     2%    /
+        devfs                           203        203          0   100%    /dev
+        /dev/disk3s5              971350180  412000000  542100000    44%    /System/Volumes/Data
+        /dev/disk3s3              971350180     512000  542100000     1%    /Volumes/Recovery
+        /dev/disk5s1               17675781   17145507     530274    97%    /Library/Developer/CoreSimulator/Volumes/iOS_23F77
+        /dev/disk6s1                2097152    2050000      47152    98%    /Volumes/AppInstaller
+        /dev/disk4s1             1953125000  300000000 1653125000    16%    /Volumes/StudioSSD
+        //user@nas.local/Archive 3906250000 3750000000  156250000    96%    /Volumes/Archive
+        """
+    let mac_mount = """
+        /dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+        devfs on /dev (devfs, local, nobrowse)
+        /dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, protect, root data)
+        /dev/disk3s3 on /Volumes/Recovery (apfs, local, journaled, nobrowse)
+        /dev/disk5s1 on /Library/Developer/CoreSimulator/Volumes/iOS_23F77 (apfs, local, nodev, nosuid, read-only, journaled, noatime, nobrowse)
+        /dev/disk6s1 on /Volumes/AppInstaller (hfs, local, nodev, nosuid, read-only, noowners, quarantine)
+        /dev/disk4s1 on /Volumes/StudioSSD (apfs, local, nodev, nosuid, journaled)
+        //user@nas.local/Archive on /Volumes/Archive (smbfs, nodev, nosuid, read-only, mounted by user)
+        """
+
+    let local = probe_parse_macos_disks(mac_df, mac_mount, false, true)
+    assert local.len() == 2
+    assert local[0].mount == "/" && local[0].fsType == "apfs" && !local[0].readOnly && local[0].totalGb == 994.7
+    assert local[1].mount == "/Volumes/StudioSSD" && local[1].fsType == "apfs" && !local[1].readOnly && local[1].totalGb == 2000.0
+
+    // With --disk-network: keeps read-only network share with fsType, still drops CoreSimulator/Recovery/RO dmg.
+    let with_net = probe_parse_macos_disks(mac_df, mac_mount, true, true)
+    assert with_net.len() == 3
+    assert with_net[1].mount == "/Volumes/Archive" && with_net[1].fsType == "smbfs" && with_net[1].readOnly && with_net[1].network
+
+    // Read-only volume >= 90% used must never trigger the >= 90% warning.
+    let ro_vol = DiskVolume { mount: "/Volumes/Archive", fsType: "smbfs", totalGb: 4000.0, usedGb: 3840.0, freeGb: 160.0, readOnly: true, network: true }
+    assert !disk_volume_high(ro_vol)
+    let rw_vol = DiskVolume { mount: "/data", fsType: "xfs", totalGb: 4000.0, usedGb: 3840.0, freeGb: 160.0, readOnly: false, network: false }
+    assert disk_volume_high(rw_vol)
+    let host = Node {
+        id: "mac-1", name: "studio", status: "live", model: "macos · arm64", error: "",
+        cpu: 10, memory: 20, ram: 32, cores: 12, free: 555, diskTotal: 995, slots: 8,
+        disks: .Some(DiskHost { sampledAt: "2026-12-30T20:31:00Z", ageSeconds: 5, stale: false, source: "macos-df", error: "", disks: [ro_vol] })
+    }
+    let snap = Snapshot { hosts: [host.clone()] }
+    assert fleet_totals(snap).diskHigh == 0
+    assert disk_fleet_summary(fleet_totals(snap)).is_empty()
+    let row = disk_row_summary(host, 120)
+    assert !row.alert && !row.text.contains("! ")
+}
+
+test "Immutable Linux composefs + btrfs layout names volume /var/home or /, never /etc" {
+    let composefs_layout = """
+        20 1 0:29 / / ro,relatime shared:1 - overlay composefs ro,lowerdir+=/sysroot/ostree/deploy/default/deploy/abc
+        29 20 0:25 / /sysroot ro,relatime shared:2 - btrfs /dev/nvme0n1p3 rw,subvol=/
+        31 20 0:25 /ostree/deploy/default/deploy/abc/etc /etc rw,relatime shared:3 - btrfs /dev/nvme0n1p3 rw,subvol=/
+        32 20 0:25 /ostree/deploy/default/var /var rw,relatime shared:4 - btrfs /dev/nvme0n1p3 rw,subvol=/
+        33 32 0:25 /home /var/home rw,relatime shared:5 - btrfs /dev/nvme0n1p3 rw,subvol=/home
+        41 20 259:2 / /boot rw,relatime shared:6 - ext4 /dev/nvme0n1p2 rw
+        """
+    let entries = probe_parse_mountinfo(composefs_layout, false)
+    assert entries.len() == 2
+    let btrfs = for e in entries { if e.fsType == "btrfs" { break e.mount.clone() } } else { "" }
+    let btrfs_ro = for e in entries { if e.fsType == "btrfs" { break e.readOnly } } else { true }
+    assert (btrfs == "/" || btrfs == "/var/home") && btrfs != "/etc"
+    assert !btrfs_ro
+    let has_boot = for e in entries { if e.mount == "/boot" && e.fsType == "ext4" { break true } } else { false }
+    assert has_boot
+
+    // Without /var/home or /home, prefer /sysroot over /var and /etc; without /sysroot, prefer /var over /etc.
+    let no_home = """
+        29 20 0:25 / /sysroot ro,relatime shared:2 - btrfs /dev/nvme0n1p3 rw,subvol=/
+        31 20 0:25 /etc /etc rw,relatime shared:3 - btrfs /dev/nvme0n1p3 rw,subvol=/
+        32 20 0:25 /var /var rw,relatime shared:4 - btrfs /dev/nvme0n1p3 rw,subvol=/
+        """
+    let e2 = probe_parse_mountinfo(no_home, false)
+    assert e2.len() == 1 && e2[0].mount == "/sysroot" && !e2[0].readOnly
+
+    let var_etc = """
+        31 20 0:25 /etc /etc rw,relatime shared:3 - btrfs /dev/nvme0n1p3 rw,subvol=/
+        32 20 0:25 /var /var rw,relatime shared:4 - btrfs /dev/nvme0n1p3 rw,subvol=/
+        """
+    let e3 = probe_parse_mountinfo(var_etc, false)
+    assert e3.len() == 1 && e3[0].mount == "/var"
+}
+
+test "Tailscale IPv4 picker selects CGNAT 100.64.0.0/10 on tailnet interfaces, ignores non-CGNAT 100.x, and sets TERM=dumb" {
+    assert probe_is_cgnat_ipv4(probe_test_ip("100.64.0.1"))
+    assert probe_is_cgnat_ipv4(probe_test_ip("100.127.255.254"))
+    assert !probe_is_cgnat_ipv4(probe_test_ip("100.63.255.255"))
+    assert !probe_is_cgnat_ipv4(probe_test_ip("100.128.0.0"))
+    assert !probe_is_cgnat_ipv4(probe_test_ip("100.0.0.1"))
+    assert !probe_is_cgnat_ipv4(probe_test_ip("127.0.0.1"))
+    assert !probe_is_cgnat_ipv4(probe_test_ip("192.168.1.10"))
+
+    // Several interfaces: non-CGNAT 100.x and down utun skipped; utun beats non-tailnet CGNAT on en0.
+    let mac_ifaces: Vec<ProbeIfAddr> = [
+        ProbeIfAddr { name: "lo0", addr: probe_test_ip("127.0.0.1"), isUp: true },
+        ProbeIfAddr { name: "en0", addr: probe_test_ip("100.63.255.1"), isUp: true },
+        ProbeIfAddr { name: "en1", addr: probe_test_ip("100.128.0.5"), isUp: true },
+        ProbeIfAddr { name: "en2", addr: probe_test_ip("100.64.0.2"), isUp: true },
+        ProbeIfAddr { name: "utun2", addr: probe_test_ip("100.64.0.99"), isUp: false },
+        ProbeIfAddr { name: "utun4", addr: probe_test_ip("100.64.0.42"), isUp: true }
+    ]
+    assert probe_pick_tailscale_ipv4(mac_ifaces.view_of()) == .Some(probe_test_ip("100.64.0.42"))
+
+    // Named tailscale interface beats utun and generic CGNAT interfaces.
+    let linux_ifaces: Vec<ProbeIfAddr> = [
+        ProbeIfAddr { name: "utun0", addr: probe_test_ip("100.64.0.11"), isUp: true },
+        ProbeIfAddr { name: "tailscale0", addr: probe_test_ip("100.64.0.22"), isUp: true }
+    ]
+    assert probe_pick_tailscale_ipv4(linux_ifaces.view_of()) == .Some(probe_test_ip("100.64.0.22"))
+
+    // Non-CGNAT 100.x only -> None.
+    let none_ifaces: Vec<ProbeIfAddr> = [
+        ProbeIfAddr { name: "eth0", addr: probe_test_ip("100.63.1.1"), isUp: true },
+        ProbeIfAddr { name: "eth1", addr: probe_test_ip("100.128.1.1"), isUp: true },
+        ProbeIfAddr { name: "utun0", addr: probe_test_ip("100.64.0.7"), isUp: false }
+    ]
+    assert probe_pick_tailscale_ipv4(none_ifaces.view_of()).is_none()
+
+    // Windows interface list parsing.
+    let win_out = "IF|Ethernet Intel(R)|1|192.168.1.20\nIF|Tailscale Tailscale Tunnel|1|100.64.0.77\nIF|Wi-Fi|0|100.64.0.88\n"
+    let win_ifaces = probe_parse_windows_interfaces(win_out)
+    assert probe_pick_tailscale_ipv4(win_ifaces.view_of()) == .Some(probe_test_ip("100.64.0.77"))
+
+    // CLI fallback parser rejects non-CGNAT 100.x as well.
+    assert probe_parse_tailscale_ipv4("100.63.0.1\n100.64.0.55\n") == .Some(probe_test_ip("100.64.0.55"))
+    assert probe_parse_tailscale_ipv4("100.128.0.1\n").is_none()
+
+    // TERM=dumb helper always sets TERM=dumb and preserves other vars.
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let env_bare = probe_env_with_term_dumb()
+        assert env_bare.contains("TERM=dumb") && env_bare.contains("PATH=/usr/bin:/bin")
+        std.sys.Env.Test.set("TERM", "xterm-256color")
+        let env_over = probe_env_with_term_dumb()
+        assert env_over.contains("TERM=dumb") && !env_over.contains("TERM=xterm-256color")
+    }
+
+    // In-process getifaddrs smoke test on Linux/macOS.
+    provide { std.Unsafe } {
+        provide { ProbeIfaddrsSys } {
+            if std.os.target() is .Linux || std.os.target() is .MacOs {
+                let live = probe_read_ifaddrs()
+                let has_lo = for item in live { if probe_is_loopback_ip(item.addr) { break true } } else { false }
+                assert has_lo
+            }
+        }
+    }
 }

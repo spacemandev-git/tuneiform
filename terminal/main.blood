@@ -181,18 +181,21 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
 }
 
 pub fn main() -> u8 {
-    provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Host, std.tasks.PoolTasks, ProbeStatvfsSys, http.DnsLookup,
-        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        let args = std.os.args()
-        if is_probe_mode(args) {
-            return run_probe(args)
-        }
-        launch { state, check, move owned =>
-            if check {
-                close_owned(move owned)
-                check_demo(state.target.base, state.initial)
-            } else {
-                terminal_ui(state, move owned)
+    provide { std.Unsafe } {
+        provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Host, std.tasks.PoolTasks,
+            ProbeStatvfsSys, ProbeIfaddrsSys, http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let args = std.os.args()
+            if is_probe_mode(args) {
+                return run_probe(args)
+            }
+            launch { state, check, move owned =>
+                if check {
+                    close_owned(move owned)
+                    check_demo(state.target.base, state.initial)
+                } else {
+                    terminal_ui(state, move owned)
+                }
             }
         }
     }
