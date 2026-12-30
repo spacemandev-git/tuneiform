@@ -148,3 +148,172 @@ test "native fleet on Kanban and Live shows one row of free resources with disk 
         }
     }
 }
+
+test "native fleet shows GPU and disk summaries, caution color for high volumes, no probe and stale states" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: demo_snapshot(2_000_000_000), view: View { page: .Fleet } }
+        let p = app_palette(theme_name(s.view.theme))
+        let content = ui.key("root").child("body").child("content")
+        let pool = content.child("pool")
+        let items = content.child("items")
+        assert desktop_frame(mut r, mut s)
+        {
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let d = slot.session.scene.slab.v.decl
+            let probe = pool.child("probe-summary")
+            assert fleet_text(d, probe.child("gpu")) == "GPU 4 online, 2 busy"
+            assert fleet_text(d, probe.child("disk-warn")) == "! 1 volume over 90 %"
+            let .Some(warn_node) = d.find(probe.child("disk-warn")) else { assert false; return }
+            assert d.style_of(warn_node.to_u64()).color == rgb(p.caution)
+
+            let studio = items.child("studio")
+            assert fleet_text(d, studio.child("gpu").child("label")) == "GPU"
+            assert fleet_text(d, studio.child("gpu").child("value")) == "Apple M4 Pro · 24% · unified, 12 GB in use · 54°C"
+            let .Some(studio_gpu) = d.find(studio.child("gpu").child("value")) else { assert false; return }
+            assert d.style_of(studio_gpu.to_u64()).color == rgb(p.text)
+            assert fleet_text(d, studio.child("disks").child("label")) == "Disks"
+            assert fleet_text(d, studio.child("disks").child("value")) == "/ 33% used 330/1000 GB"
+            let .Some(studio_disk) = d.find(studio.child("disks").child("value")) else { assert false; return }
+            assert d.style_of(studio_disk.to_u64()).color == rgb(p.text)
+
+            let forge = items.child("forge-01")
+            assert fleet_text(d, forge.child("gpu").child("value")) == "NVIDIA GeForce RTX 4090 · 78% · 18/24 GB · 68°C · python3 17.5 GB"
+            let .Some(forge_gpu) = d.find(forge.child("gpu").child("value")) else { assert false; return }
+            assert d.style_of(forge_gpu.to_u64()).color == rgb(p.caution)
+            assert fleet_text(d, forge.child("disks").child("value")) == "/ 72% used 1430/2000 GB · ! /data 93% used 3720/4000 GB"
+            let .Some(forge_disk) = d.find(forge.child("disks").child("value")) else { assert false; return }
+            assert d.style_of(forge_disk.to_u64()).color == rgb(p.caution)
+        }
+
+        // Remove high-usage volume, drop probe on one host, mark another stale.
+        s.data.hosts[1].disks = .Some(DiskHost {
+            sampledAt: "2026-12-30T20:00:00Z", ageSeconds: 15, stale: false, source: "statvfs", error: "",
+            disks: [DiskVolume { mount: "/", fsType: "ext4", totalGb: 2000.0, usedGb: 1000.0, freeGb: 1000.0 }]
+        })
+        s.data.hosts[2].gpu = .Some(GpuHost {
+            sampledAt: "2026-12-30T19:55:00Z", ageSeconds: 300, stale: true, source: "macos-ioreg", error: "",
+            gpus: [GpuDevice {
+                index: 0, vendor: "apple", name: "Apple M3 Max", utilPercent: 12.0,
+                memUsedMb: 8192, memTotalMb: 65536, unifiedMemory: true, tempC: 48.0, powerW: -1.0, processes: []
+            }]
+        })
+        s.data.hosts[3].gpu = .None
+        s.data.hosts[3].disks = .None
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        {
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let d = slot.session.scene.slab.v.decl
+            let probe = pool.child("probe-summary")
+            assert fleet_text(d, probe.child("gpu")) == "GPU 2 online, 1 busy · 1 stale"
+            assert d.find(probe.child("disk-warn")).is_none()
+
+            let nova_gpu = items.child("nova").child("gpu").child("value")
+            assert fleet_text(d, nova_gpu).starts_with("STALE 5m · ")
+            let .Some(nova_node) = d.find(nova_gpu) else { assert false; return }
+            assert d.style_of(nova_node.to_u64()).color == rgb(p.caution)
+
+            let edge = items.child("edge-02")
+            assert fleet_text(d, edge.child("gpu").child("value")) == "no probe"
+            assert fleet_text(d, edge.child("disks").child("value")) == "no probe"
+            let .Some(edge_gpu) = d.find(edge.child("gpu").child("value")) else { assert false; return }
+            assert d.style_of(edge_gpu.to_u64()).color == rgb(p.subtle)
+        }
+    }
+}
+
+test "native fleet machine detail lists all GPUs and all disk volumes" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: demo_snapshot(2_000_000_000), view: View { page: .Fleet } }
+        s.data.hosts[1].gpu = .Some(GpuHost {
+            sampledAt: "2026-12-30T20:00:00Z", ageSeconds: 12, stale: false, source: "nvidia-smi", error: "",
+            gpus: [
+                GpuDevice {
+                    index: 0, vendor: "nvidia", name: "NVIDIA GeForce RTX 4090", utilPercent: 78.0,
+                    memUsedMb: 18432, memTotalMb: 24576, unifiedMemory: false, tempC: 68.0, powerW: 342.5,
+                    processes: [
+                        GpuProcess { pid: 4242, name: "python3", memMb: 17920 },
+                        GpuProcess { pid: 4300, name: "worker", memMb: 512 }
+                    ]
+                },
+                GpuDevice {
+                    index: 1, vendor: "nvidia", name: "NVIDIA GeForce RTX 4080", utilPercent: 10.0,
+                    memUsedMb: 2048, memTotalMb: 16384, unifiedMemory: false, tempC: 45.0, powerW: 40.0,
+                    processes: []
+                }
+            ]
+        })
+        s.data.hosts[1].disks = .Some(DiskHost {
+            sampledAt: "2026-12-30T20:00:00Z", ageSeconds: 20, stale: false, source: "statvfs", error: "",
+            disks: [
+                DiskVolume { mount: "/", fsType: "ext4", totalGb: 2000.0, usedGb: 1430.0, freeGb: 570.0 },
+                DiskVolume { mount: "/data", fsType: "xfs", totalGb: 4000.0, usedGb: 3720.0, freeGb: 280.0 },
+                DiskVolume { mount: "/scratch", fsType: "ext4", totalGb: 1000.0, usedGb: 250.0, freeGb: 750.0 },
+                DiskVolume { mount: "/mnt/shared", fsType: "nfs", totalGb: 8000.0, usedGb: 1600.0, freeGb: 6400.0, readOnly: true, network: true }
+            ]
+        })
+        let p = app_palette(theme_name(s.view.theme))
+        let forge = ui.key("root").child("body").child("content").child("items").child("forge-01")
+        assert desktop_frame(mut r, mut s)
+        {
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let d = slot.session.scene.slab.v.decl
+            // Summary row shows up to 3 volumes plus +1, and +1 GPU.
+            assert fleet_text(d, forge.child("gpu").child("value")).contains("+1 GPU")
+            assert fleet_text(d, forge.child("disks").child("value")).contains("+1")
+            assert d.find(forge.child("detail")).is_none()
+        }
+
+        // Clicking the machine card opens its detail with all GPUs and all 4 volumes.
+        pick(mut s, 1)
+        assert s.view.cursor == 1 && s.view.detail
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        {
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let d = slot.session.scene.slab.v.decl
+            let detail = forge.child("detail")
+            let gpus = detail.child("gpus")
+            assert fleet_text(d, gpus.child("heading")) == "GPU · nvidia-smi · 12s ago"
+            assert fleet_text(d, gpus.child("gpu-0").child("line")) == "#0 NVIDIA GeForce RTX 4090 · 78% · 18/24 GB · 68°C · 342.5 W"
+            assert fleet_text(d, gpus.child("gpu-0").child("processes")) == "Compute: python3 17.5 GB, worker 512 MB"
+            assert fleet_text(d, gpus.child("gpu-1").child("line")) == "#1 NVIDIA GeForce RTX 4080 · 10% · 2/16 GB · 45°C · 40 W"
+            assert d.find(gpus.child("gpu-1").child("processes")).is_none()
+
+            let disks = detail.child("disks")
+            assert fleet_text(d, disks.child("heading")) == "Disks · statvfs · 20s ago"
+            assert fleet_text(d, disks.child("disk-0")) == "/ · 72% used · 1430/2000 GB · 570 GB free · ext4"
+            assert fleet_text(d, disks.child("disk-1")) == "! /data · 93% used · 3720/4000 GB · 280 GB free · xfs"
+            assert fleet_text(d, disks.child("disk-2")) == "/scratch · 25% used · 250/1000 GB · 750 GB free · ext4"
+            assert fleet_text(d, disks.child("disk-3")) == "/mnt/shared · 20% used · 1600/8000 GB · 6400 GB free · nfs · network · ro"
+            let .Some(high_vol) = d.find(disks.child("disk-1")) else { assert false; return }
+            let .Some(ok_vol) = d.find(disks.child("disk-2")) else { assert false; return }
+            assert d.style_of(high_vol.to_u64()).color == rgb(p.caution)
+            assert d.style_of(ok_vol.to_u64()).color == rgb(p.text)
+        }
+
+        // Clicking the same card again collapses detail.
+        pick(mut s, 1)
+        assert !s.view.detail
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        {
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let d = slot.session.scene.slab.v.decl
+            assert d.find(forge.child("detail")).is_none()
+            assert d.find(forge.child("gpu")).is_some()
+            assert d.find(forge.child("disks")).is_some()
+        }
+    }
+}

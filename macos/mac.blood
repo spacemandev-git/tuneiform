@@ -61,6 +61,15 @@ priv fn pick(mut state: Desktop, index: u64) {
     if state.view.editing != .None || !state.view.reader.id.is_empty() || panel_open(state.view) || state.view.theme.open { return }
     let rows = visible(state.data, state.view)
     if index >= rows.len() { return }
+    if state.view.page == .Fleet {
+        if state.view.cursor == index {
+            state.view.detail = !state.view.detail
+        } else {
+            state.view.cursor = index
+            state.view.detail = true
+        }
+        return
+    }
     state.view.cursor = index
     if state.view.page == .Board || state.view.page == .Inbox {
         open_card(mut state.view, state.data.cards[rows[index]])
@@ -269,7 +278,7 @@ priv fn list_page(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
             v.col(row_id(s.data, s.view.page, index), ui.Box { gap: 7.0, style }) { mut v =>
                 v.on_click(.Pick { index: i })
                 if s.view.page == .Fleet {
-                    fleet_machine(mut v, p, s.data.hosts[index])
+                    fleet_machine(mut v, p, s.data.hosts[index], s.view.detail && s.view.cursor == i)
                 } else if s.view.page == .Workspace {
                     let note = s.data.notes[index]
                     v.text("scope", note.label, heading)
@@ -521,6 +530,9 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
                     v.key(.Enter, ui.Mods {}, .Key { code: terminal.KEY_ENTER })
                     v.key(.Char { ch: 'n' }, ui.Mods {}, .Key { code: 'n' })
                     v.key(.Char { ch: '/' }, ui.Mods {}, .Key { code: '/' })
+                } else if s.view.page == .Fleet {
+                    v.key(.Enter, ui.Mods {}, .Key { code: terminal.KEY_ENTER })
+                    if s.view.detail { v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE }) }
                 }
             }
         }
