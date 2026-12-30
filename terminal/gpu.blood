@@ -476,15 +476,6 @@ priv fn gpu_host_busy(g: GpuHost) -> bool {
     false
 }
 
-priv fn gpu_top_process(d: GpuDevice) -> Option<GpuProcess> {
-    if d.processes.is_empty() { return .None }
-    let best: u64 = 0
-    for i in 1..d.processes.len() {
-        if d.processes[i].memMb > d.processes[best].memMb { best = i }
-    }
-    .Some(d.processes[best].clone())
-}
-
 priv fn gpu_gb_amount(mb: i64) -> str {
     if mb < 0 { return "—" }
     fleet_amount(mb.to_f64() / 1024.0)
@@ -520,55 +511,104 @@ priv fn gpu_age_text(age_s: u64) -> str {
     else { "${age_s / 3600}h" }
 }
 
-priv fn gpu_device_line(d: GpuDevice, width: u64, show_name: bool) -> str {
-    let compact = width < 56
-    let parts: Vec<str> = []
-    if show_name && !d.name.is_empty() { parts.push(d.name.clone()) }
-    if d.utilPercent >= 0.0 { parts.push("${std.f64.round(d.utilPercent).to_u64()}%") }
-    else { parts.push("—%") }
-    parts.push(gpu_vram_text(d, compact))
-    if d.tempC >= 0.0 { parts.push("${std.f64.round(d.tempC).to_u64()}°C") }
-    if gpu_top_process(d) is .Some(p) {
-        let mem = gpu_proc_mem(p.memMb, compact)
-        if !p.name.is_empty() && !mem.is_empty() { parts.push("${p.name} $mem") }
-        else if !p.name.is_empty() { parts.push(p.name.clone()) }
-        else if !mem.is_empty() { parts.push(mem) }
-    }
-    std.text.join(parts, " · ")
-}
-
-priv struct GpuRowSummary {
-    text: str,
+priv struct GpuColumn {
+    label: str = "GPU",
+    percent: str = "—",
+    value: str = "no probe",
+    subtitle: str = "",
     alert: bool = false,
-    muted: bool = false
+    muted: bool = false,
+    subtitleAlert: bool = false
 }
 
-priv fn gpu_row_summary(h: Node, width: u64) -> GpuRowSummary {
-    let .Some(g) = h.gpu else { return GpuRowSummary { text: "no probe", muted: true } }
-    if g.gpus.is_empty() {
-        let base = if !g.error.is_empty() { g.error.clone() } else { "no GPU" }
-        if g.stale {
-            return GpuRowSummary { text: "STALE · $base", alert: true }
+priv fn gpu_free_percent_str(gpus: Vec<GpuDevice>) -> str {
+    let sum = 0.0
+    let count: u64 = 0
+    for d in gpus {
+        if d.utilPercent >= 0.0 && d.utilPercent <= 100.0 {
+            sum += d.utilPercent
+            count += 1
         }
-        return GpuRowSummary { text: base, alert: !g.error.is_empty(), muted: g.error.is_empty() }
     }
-    let pick: u64 = 0
-    for i in 0..g.gpus.len() {
-        if gpu_device_busy(g.gpus[i]) { pick = i; break }
-    }
-    let compact = width < 56
-    let line = gpu_device_line(g.gpus[pick], width, !compact && width >= 72)
-    if g.gpus.len() > 1 { line.push(" · +${g.gpus.len() - 1} GPU") }
-    if g.stale {
-        let tag = if compact { "STALE" } else { "STALE ${gpu_age_text(g.ageSeconds)}" }
-        line = "$tag · $line"
-    }
-    GpuRowSummary { text: move line, alert: g.stale || !g.error.is_empty() || gpu_host_busy(g) }
+    if count == 0 { return "—" }
+    let free = std.num.clamp(100.0 - sum / count.to_f64(), 0.0, 100.0)
+    "${std.f64.round(free).to_u64()}%"
 }
 
-priv fn gpu_fleet_summary(pool: FleetTotals) -> str {
-    if pool.gpuOnline == 0 && pool.gpuStale == 0 { return "GPU 0 online" }
-    let text = "GPU ${pool.gpuOnline} online, ${pool.gpuBusy} busy"
-    if pool.gpuStale > 0 { text.push(" · ${pool.gpuStale} stale") }
-    text
+priv fn gpu_column_memory(gpus: Vec<GpuDevice>) -> str {
+    if gpus.is_empty() { return "—" }
+    let all_unified = true
+    let used_mb: i64 = 0
+    let total_mb: i64 = 0
+    let used_known = true
+    let total_known = true
+    for d in gpus {
+        if !d.unifiedMemory { all_unified = false }
+        if d.memUsedMb >= 0 { used_mb += d.memUsedMb } else { used_known = false }
+        if d.memTotalMb > 0 { total_mb += d.memTotalMb } else { total_known = false }
+    }
+    if all_unified {
+        if used_known { "${gpu_gb_amount(used_mb)} GB in use" } else { "unified" }
+    } else if used_known && total_known {
+        "${gpu_gb_amount(used_mb)}/${gpu_gb_amount(total_mb)} GB"
+    } else if used_known {
+        "${gpu_gb_amount(used_mb)} GB in use"
+    } else if total_known {
+        "—/${gpu_gb_amount(total_mb)} GB"
+    } else {
+        "—"
+    }
+}
+
+priv fn host_gpu_column(h: Node) -> GpuColumn {
+    let .Some(g) = h.gpu else { return GpuColumn { label: "GPU", percent: "—", value: "no probe", muted: true } }
+    if g.gpus.is_empty() {
+        let val = if !g.error.is_empty() { g.error.clone() } else { "no GPU" }
+        let sub = if g.stale { "STALE ${gpu_age_text(g.ageSeconds)}" } else { "" }
+        let alert = g.stale || !g.error.is_empty()
+        return GpuColumn { label: "GPU", percent: "—", value: val, subtitle: sub, alert, muted: !alert, subtitleAlert: g.stale }
+    }
+    let pct = gpu_free_percent_str(g.gpus)
+    let mem = gpu_column_memory(g.gpus)
+    let name = if g.gpus.len() > 1 {
+        "${g.gpus.len()} GPUs"
+    } else if !g.gpus[0].name.is_empty() {
+        g.gpus[0].name.clone()
+    } else if g.gpus[0].vendor != "unknown" {
+        g.gpus[0].vendor.clone()
+    } else { "" }
+    let subtitle = if g.stale {
+        let tag = "STALE ${gpu_age_text(g.ageSeconds)}"
+        if name.is_empty() { tag } else { "$tag · $name" }
+    } else if !g.error.is_empty() {
+        if name.is_empty() { g.error.clone() } else { "${g.error} · $name" }
+    } else {
+        name
+    }
+    let sub_alert = g.stale || !g.error.is_empty()
+    GpuColumn {
+        label: "GPU free",
+        percent: pct,
+        value: mem,
+        subtitle,
+        alert: sub_alert || gpu_host_busy(g),
+        muted: false,
+        subtitleAlert: sub_alert
+    }
+}
+
+priv fn pool_gpu_column(pool: FleetTotals) -> GpuColumn {
+    if pool.gpuOnline == 0 && pool.gpuStale == 0 {
+        return GpuColumn { label: "GPU", percent: "—", value: "0 online", muted: true }
+    }
+    let val = "${pool.gpuOnline} online · ${pool.gpuBusy} busy"
+    if pool.gpuStale > 0 { val.push(" · ${pool.gpuStale} stale") }
+    let lbl = if pool.gpuOnline > 0 { "GPU free" } else { "GPU" }
+    GpuColumn {
+        label: lbl,
+        percent: pool.gpuFree.clone(),
+        value: move val,
+        alert: pool.gpuStale > 0 || pool.gpuBusy > 0,
+        muted: false
+    }
 }

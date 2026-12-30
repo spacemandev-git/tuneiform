@@ -18,7 +18,40 @@ priv struct FleetTotals {
     online: u64 = 0, hosts: u64, slots: u64 = 0, running: u64 = 0,
     offline: u64 = 0, highLoad: u64 = 0,
     gpuOnline: u64 = 0, gpuBusy: u64 = 0, gpuStale: u64 = 0,
+    gpuFree: str = "—",
     diskHigh: u64 = 0
+}
+
+priv struct CapacityColumn {
+    key: str,
+    label: str,
+    percent: str,
+    value: str,
+    note: str = "",
+    caution: bool = false,
+    muted: bool = false,
+    noteAlert: bool = false
+}
+
+priv fn build_capacity_columns(cap: Capacity, disk_warn: str, gpu: GpuColumn) -> Vec<CapacityColumn> {
+    let cores = if cap.cores == "—" { "—" } else { "${cap.cores} cores" }
+    let disk_alert = !disk_warn.is_empty()
+    [
+        CapacityColumn { key: "cpu", label: "CPU free", percent: cap.cpuFree.clone(), value: cores },
+        CapacityColumn { key: "ram", label: "RAM free", percent: cap.ramFree.clone(), value: cap.ram.clone() },
+        CapacityColumn { key: "disk", label: "Disk free", percent: cap.diskFree.clone(), value: cap.disk.clone(),
+            note: disk_warn.clone(), caution: disk_alert, noteAlert: disk_alert },
+        CapacityColumn { key: "gpu", label: gpu.label.clone(), percent: gpu.percent.clone(), value: gpu.value.clone(),
+            note: gpu.subtitle.clone(), caution: gpu.alert, muted: gpu.muted, noteAlert: gpu.subtitleAlert }
+    ]
+}
+
+priv fn pool_capacity_columns(pool: FleetTotals) -> Vec<CapacityColumn> {
+    build_capacity_columns(pool.capacity, disk_fleet_summary(pool), pool_gpu_column(pool))
+}
+
+priv fn host_capacity_columns(h: Node) -> Vec<CapacityColumn> {
+    build_capacity_columns(host_capacity(h), host_disk_warning(h), host_gpu_column(h))
 }
 
 @derive(Copy)
@@ -112,6 +145,8 @@ priv fn host_high_load(h: Node) -> bool {
 priv fn fleet_totals(s: Snapshot) -> FleetTotals {
     let pool = FleetTotals { hosts: s.hosts.len() }
     let resources = ResourcePool {}
+    let gpu_util_sum = 0.0
+    let gpu_util_count: u64 = 0
     for h in s.hosts {
         if h.status != "live" {
             pool.offline += 1
@@ -127,6 +162,10 @@ priv fn fleet_totals(s: Snapshot) -> FleetTotals {
                 for d in g.gpus {
                     pool.gpuOnline += 1
                     if gpu_device_busy(d) { pool.gpuBusy += 1 }
+                    if d.utilPercent >= 0.0 && d.utilPercent <= 100.0 {
+                        gpu_util_sum += d.utilPercent
+                        gpu_util_count += 1
+                    }
                 }
             }
         }
@@ -139,6 +178,10 @@ priv fn fleet_totals(s: Snapshot) -> FleetTotals {
     }
     for t in s.cards { if !t.covered && t.lane == "Running" { pool.running += 1 } }
     if pool.online > 0 { pool.capacity = pool_capacity(resources) }
+    if gpu_util_count > 0 {
+        let free = std.num.clamp(100.0 - gpu_util_sum / gpu_util_count.to_f64(), 0.0, 100.0)
+        pool.gpuFree = "${std.f64.round(free).to_u64()}%"
+    }
     pool
 }
 

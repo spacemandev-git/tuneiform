@@ -7,7 +7,7 @@ priv fn fleet_text(d: ui.engine.Decl, id: ui.Id) -> str {
     std.text.from_utf8_slice(d.bytes.view_of()[start..start + d.text_len[i].to_u64()]) ?? ""
 }
 
-test "native fleet shows pool and machine capacity without history controls at maximum zoom" {
+test "native fleet shows four columns and wraps cleanly to 2x2 at compact and maximum zoom" {
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
         defer r.close()
@@ -29,6 +29,9 @@ test "native fleet shows pool and machine capacity without history controls at m
             let d = scene.slab.v.decl
             assert scene.rect_of(root.child("actions")).is_none()
             assert scene.rect_of(host.child("chart")).is_none()
+            assert d.find(pool.child("probe-summary")).is_none()
+            assert d.find(host.child("gpu")).is_none()
+            assert d.find(host.child("disks")).is_none()
             assert fleet_text(d, pool.child("heading").child("slots")) == "44 open slots"
             assert fleet_text(d, host.child("name").child("slots")) == "7 open slots"
             for card in [pool, host] {
@@ -36,10 +39,12 @@ test "native fleet shows pool and machine capacity without history controls at m
                 let .Some(rect) = scene.rect_of(capacity) else { assert false; return }
                 let values = if card == pool {
                     [("cpu", "46.6/68 cores", "69%"), ("ram", "138.6/240 GB", "58%"),
-                     ("disk", if total { "2080/4500 GB" } else { "2080/— GB" }, if total { "46%" } else { "—" })]
+                     ("disk", if total { "2080/4500 GB" } else { "2080/— GB" }, if total { "46%" } else { "—" }),
+                     ("gpu", "4 online · 2 busy", "58%")]
                 } else {
                     [("cpu", "7.4/12 cores", "62%"), ("ram", "21.4/32 GB", "67%"),
-                     ("disk", if total { "670/1000 GB" } else { "670/— GB" }, if total { "67%" } else { "—" })]
+                     ("disk", if total { "670/1000 GB" } else { "670/— GB" }, if total { "67%" } else { "—" }),
+                     ("gpu", "12 GB in use", "76%")]
                 }
                 for metric in values {
                     let column = capacity.child(metric.0)
@@ -48,12 +53,20 @@ test "native fleet shows pool and machine capacity without history controls at m
                     let .Some(amount) = scene.rect_of(column.child("amount")) else { assert false; return }
                     assert amount.right() <= rect.right() + 1.0 && amount.bottom() <= rect.bottom() + 1.0
                 }
+                // Compact + zoomed wraps cleanly into a 2x2 grid (CPU/RAM above Disk/GPU).
+                let .Some(cpu_r) = scene.rect_of(capacity.child("cpu")) else { assert false; return }
+                let .Some(ram_r) = scene.rect_of(capacity.child("ram")) else { assert false; return }
+                let .Some(disk_r) = scene.rect_of(capacity.child("disk")) else { assert false; return }
+                let .Some(gpu_r) = scene.rect_of(capacity.child("gpu")) else { assert false; return }
+                assert std.f32.abs(cpu_r.y - ram_r.y) < 0.5 && std.f32.abs(disk_r.y - gpu_r.y) < 0.5
+                assert disk_r.y >= cpu_r.bottom() - 0.5
+                assert std.f32.abs(cpu_r.x - disk_r.x) < 0.5 && std.f32.abs(ram_r.x - gpu_r.x) < 0.5
             }
         }
     }
 }
 
-test "native fleet aligns metric columns across host cards and renders CPU and RAM history charts" {
+test "native fleet aligns four metric columns across host cards on wide window and renders history charts" {
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
         defer r.close()
@@ -66,7 +79,9 @@ test "native fleet aligns metric columns across host cards and renders CPU and R
                 h.history.push([slot_i.to_i64(), cpu, ram])
             }
         }
-        let items = ui.key("root").child("body").child("content").child("items")
+        let content = ui.key("root").child("body").child("content")
+        let pool = content.child("pool")
+        let items = content.child("items")
         let studio = items.child("studio")
         let forge = items.child("forge-01")
         for name in ["Graphite", "Paper", "Dusk", "Mist"] {
@@ -78,10 +93,19 @@ test "native fleet aligns metric columns across host cards and renders CPU and R
             defer r.restore_slot(0, move slot)
             let scene = slot.session.scene
             let d = scene.slab.v.decl
-            for col in ["cpu", "ram", "disk"] {
+            for col in ["cpu", "ram", "disk", "gpu"] {
                 let .Some(a) = scene.rect_of(studio.child("capacity").child(col)) else { assert false; return }
                 let .Some(b) = scene.rect_of(forge.child("capacity").child(col)) else { assert false; return }
                 assert std.f32.abs(a.x - b.x) < 0.5 && std.f32.abs(a.w - b.w) < 0.5
+            }
+            // Wide window places all four columns on a single row in both pool summary and cards.
+            for card in [pool, studio] {
+                let cap = card.child("capacity")
+                let .Some(c0) = scene.rect_of(cap.child("cpu")) else { assert false; return }
+                let .Some(c1) = scene.rect_of(cap.child("ram")) else { assert false; return }
+                let .Some(c2) = scene.rect_of(cap.child("disk")) else { assert false; return }
+                let .Some(c3) = scene.rect_of(cap.child("gpu")) else { assert false; return }
+                assert std.f32.abs(c0.y - c3.y) < 0.5 && c0.right() < c1.x && c1.right() < c2.x && c2.right() < c3.x
             }
             let history = studio.child("history")
             let cpu_chart = history.child("cpu-chart")
@@ -149,7 +173,7 @@ test "native fleet on Kanban and Live shows one row of free resources with disk 
     }
 }
 
-test "native fleet shows GPU and disk summaries, caution color for high volumes, no probe and stale states" {
+test "native fleet puts GPU and high-disk warnings in columns without repeated rows, handling busy, stale and no probe" {
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
         defer r.close()
@@ -164,32 +188,60 @@ test "native fleet shows GPU and disk summaries, caution color for high volumes,
             let .Some(slot) = r.take_slot(0) else { assert false; return }
             defer r.restore_slot(0, move slot)
             let d = slot.session.scene.slab.v.decl
-            let probe = pool.child("probe-summary")
-            assert fleet_text(d, probe.child("gpu")) == "GPU 4 online, 2 busy"
-            assert fleet_text(d, probe.child("disk-warn")) == "! 1 volume over 90 %"
-            let .Some(warn_node) = d.find(probe.child("disk-warn")) else { assert false; return }
-            assert d.style_of(warn_node.to_u64()).color == rgb(p.caution)
+            // Pool summary has GPU as fourth box and Disk warning inside Disk box, no extra probe-summary line.
+            assert d.find(pool.child("probe-summary")).is_none()
+            let pool_gpu = pool.child("capacity").child("gpu")
+            assert fleet_text(d, pool_gpu.child("heading").child("label")) == "GPU free"
+            assert fleet_text(d, pool_gpu.child("heading").child("percent")) == "58%"
+            assert fleet_text(d, pool_gpu.child("amount")) == "4 online · 2 busy"
+            let .Some(pg_pct) = d.find(pool_gpu.child("heading").child("percent")) else { assert false; return }
+            assert d.style_of(pg_pct.to_u64()).color == rgb(p.caution)
 
+            let pool_disk = pool.child("capacity").child("disk")
+            assert fleet_text(d, pool_disk.child("note")) == "! 1 volume over 90 %"
+            let .Some(pd_note) = d.find(pool_disk.child("note")) else { assert false; return }
+            assert d.style_of(pd_note.to_u64()).color == rgb(p.caution)
+
+            // studio: idle unified GPU, normal disk, no separate GPU/Disks rows.
             let studio = items.child("studio")
-            assert fleet_text(d, studio.child("gpu").child("label")) == "GPU"
-            assert fleet_text(d, studio.child("gpu").child("value")) == "Apple M4 Pro · 24% · unified, 12 GB in use · 54°C"
-            let .Some(studio_gpu) = d.find(studio.child("gpu").child("value")) else { assert false; return }
-            assert d.style_of(studio_gpu.to_u64()).color == rgb(p.text)
-            assert fleet_text(d, studio.child("disks").child("label")) == "Disks"
-            assert fleet_text(d, studio.child("disks").child("value")) == "/ 33% used 330/1000 GB"
-            let .Some(studio_disk) = d.find(studio.child("disks").child("value")) else { assert false; return }
-            assert d.style_of(studio_disk.to_u64()).color == rgb(p.text)
+            assert d.find(studio.child("gpu")).is_none()
+            assert d.find(studio.child("disks")).is_none()
+            let studio_gpu = studio.child("capacity").child("gpu")
+            assert fleet_text(d, studio_gpu.child("heading").child("label")) == "GPU free"
+            assert fleet_text(d, studio_gpu.child("heading").child("percent")) == "76%"
+            assert fleet_text(d, studio_gpu.child("amount")) == "12 GB in use"
+            assert fleet_text(d, studio_gpu.child("note")) == "Apple M4 Pro"
+            let .Some(sg_pct) = d.find(studio_gpu.child("heading").child("percent")) else { assert false; return }
+            let .Some(sg_val) = d.find(studio_gpu.child("amount")) else { assert false; return }
+            let .Some(sg_note) = d.find(studio_gpu.child("note")) else { assert false; return }
+            assert d.style_of(sg_pct.to_u64()).color == rgb(p.positive)
+            assert d.style_of(sg_val.to_u64()).color == rgb(p.text)
+            assert d.style_of(sg_note.to_u64()).color == rgb(p.subtle)
+            assert d.find(studio.child("capacity").child("disk").child("note")).is_none()
 
+            // forge-01: busy discrete GPU (caution) and >= 90% disk volume (caution + short warning).
             let forge = items.child("forge-01")
-            assert fleet_text(d, forge.child("gpu").child("value")) == "NVIDIA GeForce RTX 4090 · 78% · 18/24 GB · 68°C · python3 17.5 GB"
-            let .Some(forge_gpu) = d.find(forge.child("gpu").child("value")) else { assert false; return }
-            assert d.style_of(forge_gpu.to_u64()).color == rgb(p.caution)
-            assert fleet_text(d, forge.child("disks").child("value")) == "/ 72% used 1430/2000 GB · ! /data 93% used 3720/4000 GB"
-            let .Some(forge_disk) = d.find(forge.child("disks").child("value")) else { assert false; return }
-            assert d.style_of(forge_disk.to_u64()).color == rgb(p.caution)
+            assert d.find(forge.child("gpu")).is_none()
+            assert d.find(forge.child("disks")).is_none()
+            let forge_gpu = forge.child("capacity").child("gpu")
+            assert fleet_text(d, forge_gpu.child("heading").child("label")) == "GPU free"
+            assert fleet_text(d, forge_gpu.child("heading").child("percent")) == "22%"
+            assert fleet_text(d, forge_gpu.child("amount")) == "18/24 GB"
+            assert fleet_text(d, forge_gpu.child("note")) == "NVIDIA GeForce RTX 4090"
+            let .Some(fg_pct) = d.find(forge_gpu.child("heading").child("percent")) else { assert false; return }
+            let .Some(fg_val) = d.find(forge_gpu.child("amount")) else { assert false; return }
+            assert d.style_of(fg_pct.to_u64()).color == rgb(p.caution)
+            assert d.style_of(fg_val.to_u64()).color == rgb(p.caution)
+
+            let forge_disk = forge.child("capacity").child("disk")
+            assert fleet_text(d, forge_disk.child("note")) == "! /data 93%"
+            let .Some(fd_pct) = d.find(forge_disk.child("heading").child("percent")) else { assert false; return }
+            let .Some(fd_note) = d.find(forge_disk.child("note")) else { assert false; return }
+            assert d.style_of(fd_pct.to_u64()).color == rgb(p.caution)
+            assert d.style_of(fd_note.to_u64()).color == rgb(p.caution)
         }
 
-        // Remove high-usage volume, drop probe on one host, mark another stale.
+        // Remove high-usage volume, mark nova stale, drop probe on edge-02.
         s.data.hosts[1].disks = .Some(DiskHost {
             sampledAt: "2026-12-30T20:00:00Z", ageSeconds: 15, stale: false, source: "statvfs", error: "",
             disks: [DiskVolume { mount: "/", fsType: "ext4", totalGb: 2000.0, usedGb: 1000.0, freeGb: 1000.0 }]
@@ -209,25 +261,34 @@ test "native fleet shows GPU and disk summaries, caution color for high volumes,
             let .Some(slot) = r.take_slot(0) else { assert false; return }
             defer r.restore_slot(0, move slot)
             let d = slot.session.scene.slab.v.decl
-            let probe = pool.child("probe-summary")
-            assert fleet_text(d, probe.child("gpu")) == "GPU 2 online, 1 busy · 1 stale"
-            assert d.find(probe.child("disk-warn")).is_none()
+            let pool_gpu = pool.child("capacity").child("gpu")
+            assert fleet_text(d, pool_gpu.child("heading").child("percent")) == "49%"
+            assert fleet_text(d, pool_gpu.child("amount")) == "2 online · 1 busy · 1 stale"
+            assert d.find(pool.child("capacity").child("disk").child("note")).is_none()
 
-            let nova_gpu = items.child("nova").child("gpu").child("value")
-            assert fleet_text(d, nova_gpu).starts_with("STALE 5m · ")
-            let .Some(nova_node) = d.find(nova_gpu) else { assert false; return }
-            assert d.style_of(nova_node.to_u64()).color == rgb(p.caution)
+            let nova_gpu = items.child("nova").child("capacity").child("gpu")
+            assert fleet_text(d, nova_gpu.child("heading").child("percent")) == "88%"
+            assert fleet_text(d, nova_gpu.child("amount")) == "8 GB in use"
+            assert fleet_text(d, nova_gpu.child("note")).starts_with("STALE 5m · ")
+            let .Some(ng_pct) = d.find(nova_gpu.child("heading").child("percent")) else { assert false; return }
+            let .Some(ng_note) = d.find(nova_gpu.child("note")) else { assert false; return }
+            assert d.style_of(ng_pct.to_u64()).color == rgb(p.caution)
+            assert d.style_of(ng_note.to_u64()).color == rgb(p.caution)
 
-            let edge = items.child("edge-02")
-            assert fleet_text(d, edge.child("gpu").child("value")) == "no probe"
-            assert fleet_text(d, edge.child("disks").child("value")) == "no probe"
-            let .Some(edge_gpu) = d.find(edge.child("gpu").child("value")) else { assert false; return }
-            assert d.style_of(edge_gpu.to_u64()).color == rgb(p.subtle)
+            let edge_gpu = items.child("edge-02").child("capacity").child("gpu")
+            assert fleet_text(d, edge_gpu.child("heading").child("label")) == "GPU"
+            assert fleet_text(d, edge_gpu.child("heading").child("percent")) == "—"
+            assert fleet_text(d, edge_gpu.child("amount")) == "no probe"
+            assert d.find(edge_gpu.child("note")).is_none()
+            let .Some(eg_pct) = d.find(edge_gpu.child("heading").child("percent")) else { assert false; return }
+            let .Some(eg_val) = d.find(edge_gpu.child("amount")) else { assert false; return }
+            assert d.style_of(eg_pct.to_u64()).color == rgb(p.subtle)
+            assert d.style_of(eg_val.to_u64()).color == rgb(p.subtle)
         }
     }
 }
 
-test "native fleet machine detail lists all GPUs and all disk volumes" {
+test "native fleet combines multiple GPUs in the column and toggles full GPU and volume detail without repeating columns" {
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
         defer r.close()
@@ -267,13 +328,17 @@ test "native fleet machine detail lists all GPUs and all disk volumes" {
             let .Some(slot) = r.take_slot(0) else { assert false; return }
             defer r.restore_slot(0, move slot)
             let d = slot.session.scene.slab.v.decl
-            // Summary row shows up to 3 volumes plus +1, and +1 GPU.
-            assert fleet_text(d, forge.child("gpu").child("value")).contains("+1 GPU")
-            assert fleet_text(d, forge.child("disks").child("value")).contains("+1")
+            let gpu_col = forge.child("capacity").child("gpu")
+            assert fleet_text(d, gpu_col.child("heading").child("percent")) == "56%"
+            assert fleet_text(d, gpu_col.child("amount")) == "20/40 GB"
+            assert fleet_text(d, gpu_col.child("note")) == "2 GPUs"
+            assert fleet_text(d, forge.child("capacity").child("disk").child("note")) == "! /data 93%"
+            assert d.find(forge.child("gpu")).is_none()
+            assert d.find(forge.child("disks")).is_none()
             assert d.find(forge.child("detail")).is_none()
         }
 
-        // Clicking the machine card opens its detail with all GPUs and all 4 volumes.
+        // Clicking the machine card opens its detail with all GPUs and all 4 volumes, without repeating capacity columns.
         pick(mut s, 1)
         assert s.view.cursor == 1 && s.view.detail
         r.invalidate_all()
@@ -283,6 +348,7 @@ test "native fleet machine detail lists all GPUs and all disk volumes" {
             defer r.restore_slot(0, move slot)
             let d = slot.session.scene.slab.v.decl
             let detail = forge.child("detail")
+            assert d.find(detail.child("capacity")).is_none()
             let gpus = detail.child("gpus")
             assert fleet_text(d, gpus.child("heading")) == "GPU · nvidia-smi · 12s ago"
             assert fleet_text(d, gpus.child("gpu-0").child("line")) == "#0 NVIDIA GeForce RTX 4090 · 78% · 18/24 GB · 68°C · 342.5 W"
@@ -302,7 +368,7 @@ test "native fleet machine detail lists all GPUs and all disk volumes" {
             assert d.style_of(ok_vol.to_u64()).color == rgb(p.text)
         }
 
-        // Clicking the same card again collapses detail.
+        // Clicking the same card again collapses detail, with no separate GPU/Disks rows.
         pick(mut s, 1)
         assert !s.view.detail
         r.invalidate_all()
@@ -312,8 +378,9 @@ test "native fleet machine detail lists all GPUs and all disk volumes" {
             defer r.restore_slot(0, move slot)
             let d = slot.session.scene.slab.v.decl
             assert d.find(forge.child("detail")).is_none()
-            assert d.find(forge.child("gpu")).is_some()
-            assert d.find(forge.child("disks")).is_some()
+            assert d.find(forge.child("gpu")).is_none()
+            assert d.find(forge.child("disks")).is_none()
+            assert d.find(forge.child("capacity").child("gpu")).is_some()
         }
     }
 }

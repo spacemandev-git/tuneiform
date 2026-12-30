@@ -1,6 +1,6 @@
 namespace tuneiform
 
-test "fleet header keeps percentages, free amounts and totals on compact and wide screens" {
+test "fleet header and cards render four columns, wrap 2x2 on narrow screens, and toggle detail without repeating columns" {
     provide { std.sys.Host } {
         let s = demo_snapshot(2_000_000_000)
         s.hosts[3].pressure = "elevated"
@@ -15,11 +15,22 @@ test "fleet header keeps percentages, free amounts and totals on compact and wid
                 let body = ""
                 for y in 2..h - 1 { body.push(role_row(g, y)) }
                 assert body.contains("Fleet capacity") && body.contains("4/4 online") && body.contains("44")
-                assert body.contains("69% free") && body.contains("46.6/68 cores")
-                assert body.contains("58% free") && body.contains("138.6/240 GB")
-                assert body.contains("46% free") && body.contains("2080/4500 GB")
-                assert body.contains("7.4/12 cores") && body.contains("21.4/32 GB") && body.contains("670/1000 GB")
-                assert body.contains("7 slots") && !body.contains("history")
+                assert body.contains("CPU free 69%") && body.contains("46.6/68 cores")
+                assert body.contains("RAM free 58%") && body.contains("138.6/240 GB")
+                assert body.contains("Disk free 46%") && body.contains("2080/4500 GB")
+                assert body.contains("GPU free 58%") && body.contains("4 online · 2 busy")
+                assert body.contains("7.4/12 cores") && body.contains("21.4/32 GB") && body.contains("670/1000 GB") && body.contains("12 GB in use")
+                assert body.contains("7 slots") && !body.contains("history") && !body.contains("Disks")
+                // Verify 4-column single row on wide terminals and 2x2 wrap on narrow terminals.
+                if w >= 102 {
+                    let row = role_row(g, 3)
+                    assert row.contains("CPU free 69%") && row.contains("RAM free 58%") && row.contains("Disk free 46%") && row.contains("GPU free 58%")
+                } else {
+                    let top_pair = role_row(g, 3)
+                    let bot_pair = role_row(g, 5)
+                    assert top_pair.contains("CPU free 69%") && top_pair.contains("RAM free 58%") && !top_pair.contains("Disk free")
+                    assert bot_pair.contains("Disk free 46%") && bot_pair.contains("GPU free 58%") && !bot_pair.contains("CPU free")
+                }
                 for hit in hits { assert hit.x + hit.w <= w && hit.y + hit.h <= g.rows }
                 input(mut v, s, rows, terminal.KEY_END)
                 render(mut g, s, mut v, rows, "", false, mut hits)
@@ -27,7 +38,10 @@ test "fleet header keeps percentages, free amounts and totals on compact and wid
                 assert last > 0 && role_row(g, last).contains("edge-02")
                 input(mut v, s, rows, terminal.KEY_ENTER)
                 render(mut g, s, mut v, rows, "", false, mut hits)
-                assert role_row(g, 4).contains("read only") && role_row(g, 8).contains("elevated")
+                let detail_body = ""
+                for y in 2..h - 1 { detail_body.push(role_row(g, y)) }
+                assert role_row(g, 4).contains("read only") && role_row(g, 5).contains("elevated")
+                assert !detail_body.contains("CPU free") && !detail_body.contains("RAM free")
                 input(mut v, s, rows, terminal.KEY_ESCAPE)
                 assert !v.detail && v.page == .Fleet
             }
