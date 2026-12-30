@@ -1498,7 +1498,7 @@ def test_fleet_sharing():
             assert init["protocolVersion"] == "2025-11-25" and "task_create" in init["instructions"]
             rpc(east, "notifications/initialized", status=202)
             names = {item["name"] for item in rpc(east, "tools/list")["tools"]}
-            assert names == {"tasks_list", "task_show", "task_update", "board_overview", "task_claim", "task_create"}
+            assert names == {"tasks_list", "task_show", "task_update", "board_overview", "task_claim", "task_create", "fleet_status"}
             draft = dict(requestId="fleet-1", title="Check revisions", brief="Report verification")
             assert rpc(east, "tools/call", name="task_create", arguments=dict(draft, type="create"))["isError"]
             receipt = rpc(east, "tools/call", name="task_create", arguments=draft)
@@ -1885,9 +1885,10 @@ def test_agent(task_id):
     try:
         rpc("initialize", protocolVersion="2025-06-18")
         tools = {t["name"]: t for t in rpc("tools/list")["tools"]}
-        assert set(tools) == {"tasks_list", "task_show", "task_update", "board_overview", "task_claim", "task_create"}
+        assert set(tools) == {"tasks_list", "task_show", "task_update", "board_overview", "task_claim", "task_create", "fleet_status"}
         assert not tools["task_create"]["inputSchema"]["additionalProperties"]
         assert tools["board_overview"]["annotations"]["readOnlyHint"]
+        assert tools["fleet_status"]["annotations"]["readOnlyHint"]
         done_id = command(type="create", title="Agent handoff", project="Board", brief="Verify")["id"]
         expected = {c["id"] for c in api()["cards"] if not c["covered"]}
         overview = tool("board_overview")
