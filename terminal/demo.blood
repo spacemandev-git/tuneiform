@@ -8,6 +8,7 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
     }
     s.hosts.push(Node {
         id: "studio", name: "studio", model: "Apple M4 Pro", status: "live", cpu: 38, memory: 33, cores: 12, ram: 32, free: 670, diskTotal: 1000, slots: 7, error: "", history: [],
+        cpuInfo: .Some(CpuInfo { model: "Apple M4 Pro", cores: 12, threads: 12 }),
         gpu: .Some(GpuHost {
             sampledAt: "2026-12-30T20:00:00Z", ageSeconds: 4, stale: false, source: "macos-ioreg", error: "",
             gpus: [GpuDevice {
@@ -24,6 +25,7 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
     })
     s.hosts.push(Node {
         id: "forge-01", name: "forge-01", model: "AMD Ryzen 9", status: "live", cpu: 45, memory: 39, cores: 32, ram: 128, free: 570, diskTotal: 2000, slots: 17, error: "", history: [],
+        cpuInfo: .Some(CpuInfo { model: "AMD Ryzen 9", cores: 16, threads: 32 }),
         gpu: .Some(GpuHost {
             sampledAt: "2026-12-30T20:00:00Z", ageSeconds: 3, stale: false, source: "nvidia-smi", error: "",
             gpus: [GpuDevice {
@@ -42,6 +44,7 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
     })
     s.hosts.push(Node {
         id: "nova", name: "nova", model: "Apple M3 Max", status: "live", cpu: 8, memory: 49, cores: 16, ram: 64, free: 470, diskTotal: 1000, slots: 14, error: "", history: [],
+        cpuInfo: .Some(CpuInfo { model: "Apple M3 Max", cores: 16, threads: 16 }),
         gpu: .Some(GpuHost {
             sampledAt: "2026-12-30T20:00:00Z", ageSeconds: 6, stale: false, source: "macos-ioreg", error: "",
             gpus: [GpuDevice {
@@ -60,6 +63,7 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
     })
     s.hosts.push(Node {
         id: "edge-02", name: "edge-02", model: "Intel Core i7", status: "live", cpu: 14, memory: 60, cores: 8, ram: 16, free: 370, diskTotal: 500, slots: 6, error: "", history: [],
+        cpuInfo: .Some(CpuInfo { model: "Intel Core i7", cores: 8, threads: 16 }),
         gpu: .Some(GpuHost {
             sampledAt: "2026-12-30T20:00:00Z", ageSeconds: 5, stale: false, source: "amd-sysfs", error: "",
             gpus: [GpuDevice {

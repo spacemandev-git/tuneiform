@@ -224,7 +224,7 @@ test "Fleet TUI renders GPU as fourth column with unified, busy, multi-GPU, stal
                 if w >= 102 && h >= 32 {
                     assert body.contains("studio  Apple M4 Pro") && !body.contains("Apple M4 Pro · Apple M4")
                     assert body.contains("12 GB in use")
-                    assert body.contains("AMD Ryzen 9 · NVIDIA GeForce RTX 4090, NVIDIA GeForce RTX 4080")
+                    assert body.contains("AMD Ryzen 9 · NVIDIA GeForce RTX 4090 + NVIDIA GeForce RTX 4080")
                     assert body.contains("12/32 GB") && !body.contains("2 GPUs")
                     assert body.contains("STALE 45s") && !body.contains("STALE 45s · ")
                     assert body.contains("edge-02  Intel Core i7") && body.contains("GPU —") && body.contains("no probe")
@@ -303,11 +303,23 @@ test "host_hardware_label combines CPU and GPU cleanly and host_gpu_column omits
 
     // Contained match (case-insensitive): e.g. OS prefix or APU model containing GPU name -> shown once.
     let contained = s.hosts[0].clone()
+    contained.cpuInfo = .None
     contained.model = "darwin · arm64 · Apple M4 Pro"
     assert host_hardware_label(contained) == "darwin · arm64 · Apple M4 Pro"
     let apu = s.hosts[3].clone()
-    apu.model = "AMD Ryzen AI w/ AMD Radeon 780M"
-    assert host_hardware_label(apu) == "AMD Ryzen AI w/ AMD Radeon 780M"
+    apu.cpuInfo = .Some(CpuInfo { model: "AMD Ryzen AI w/ Radeon 780M Graphics", cores: 8, threads: 16 })
+    assert host_hardware_label(apu) == "AMD Ryzen AI w/ Radeon 780M Graphics"
+
+    // Probe CPU model overrides generic T3 model ("linux · x64").
+    let probed_linux = s.hosts[1].clone()
+    probed_linux.model = "linux · x64"
+    probed_linux.cpuInfo = .Some(CpuInfo { model: "AMD Ryzen 9 9955HX", cores: 16, threads: 32 })
+    if probed_linux.gpu is .Some(g) {
+        let next = g.clone()
+        next.gpus[0].name = "AMD Radeon Graphics"
+        probed_linux.gpu = .Some(next)
+    }
+    assert host_hardware_label(probed_linux) == "AMD Ryzen 9 9955HX · AMD Radeon Graphics"
 
     // Different CPU and GPU -> joined with middle dot; GPU column has no subtitle.
     assert host_hardware_label(s.hosts[1]) == "AMD Ryzen 9 · NVIDIA GeForce RTX 4090"
@@ -325,25 +337,41 @@ test "host_hardware_label combines CPU and GPU cleanly and host_gpu_column omits
     assert host_hardware_label(dual_same) == "AMD Ryzen 9 · 2× NVIDIA GeForce RTX 4090"
     assert host_gpu_column(dual_same).subtitle.is_empty()
 
-    // Several distinct GPUs -> names joined.
+    // Several distinct GPUs -> joined with " + ".
     let dual_diff = s.hosts[1].clone()
+    dual_diff.cpuInfo = .Some(CpuInfo { model: "AMD Ryzen 9 6900HX", cores: 8, threads: 16 })
     if dual_diff.gpu is .Some(g) {
         let next = g.clone()
+        next.gpus[0].name = "AMD Radeon RX 6600M"
         let second = next.gpus[0].clone()
         second.index = 1
-        second.name = "NVIDIA GeForce RTX 4080"
+        second.name = "AMD Radeon Graphics"
         next.gpus.push(second)
         dual_diff.gpu = .Some(next)
     }
-    assert host_hardware_label(dual_diff) == "AMD Ryzen 9 · NVIDIA GeForce RTX 4090, NVIDIA GeForce RTX 4080"
+    assert host_hardware_label(dual_diff) == "AMD Ryzen 9 6900HX · AMD Radeon RX 6600M + AMD Radeon Graphics"
 
-    // No probe -> CPU model alone; empty CPU model -> GPU name alone.
+    // No probe -> falls back to T3 CPU model alone; empty CPU model -> GPU name alone.
     let no_probe = s.hosts[3].clone()
+    no_probe.cpuInfo = .None
     no_probe.gpu = .None
     assert host_hardware_label(no_probe) == "Intel Core i7"
     let no_cpu = s.hosts[1].clone()
+    no_cpu.cpuInfo = .None
     no_cpu.model = ""
     assert host_hardware_label(no_cpu) == "NVIDIA GeForce RTX 4090"
+
+    // Probe CPU object round-trips through decoder, overview hosts[].cpuInfo, and fleet_status machines[].cpu.
+    let encoded_cpu = std.json.encode(ProbeSample {
+        version: 1, host: "gpu-host", os: "linux", sampledAt: "2026-12-30T20:31:00Z",
+        intervalSeconds: 10, source: "amd-sysfs", error: "",
+        cpu: .Some(ProbeCpu { model: "AMD Ryzen 9 9955HX", cores: 16, threads: 32 }),
+        gpus: [ProbeGpu { index: 0, vendor: "amd", name: "AMD Radeon Graphics", utilPercent: 0.0, memUsedMb: 15, memTotalMb: 2048 }]
+    })
+    let .Some(dec_cpu) = gpu_decode_probe(bytes_of(encoded_cpu)) else { assert false; return }
+    assert dec_cpu.cpu == .Some(CpuInfo { model: "AMD Ryzen 9 9955HX", cores: 16, threads: 32 })
+    let m = fleet_status_machine(probed_linux)
+    assert m.cpu == .Some(CpuInfo { model: "AMD Ryzen 9 9955HX", cores: 16, threads: 32 })
 
     // Stale GPU column keeps only the STALE marker, never repeating the GPU name.
     let stale_host = s.hosts[1].clone()

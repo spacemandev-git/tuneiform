@@ -1,0 +1,522 @@
+namespace tuneiform
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct ProbeCpu {
+    model: str = "",
+    cores: u64 = 0,
+    threads: u64 = 0
+}
+
+priv struct ProbePciQuery {
+    card: str,
+    vendor: str,
+    vendorHex: str,
+    deviceHex: str,
+    subsysVendorHex: str = "",
+    subsysDeviceHex: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// CPU model cleaning & platform parsers (read once at probe startup)
+// ---------------------------------------------------------------------------
+
+priv fn probe_collapse_spaces(raw: str) -> str {
+    let parts: Vec<str> = []
+    for tok in raw.split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() { parts.push(t) }
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn probe_is_digits_only(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+priv fn probe_strip_core_suffix(s: str) -> str {
+    let cur = s.trim()
+    let low = std.text.lower(cur)
+    for suffix in [" processor", " cpu"] {
+        if low.ends_with(suffix) {
+            cur = cur[0..cur.len() - suffix.len()].trim()
+            low = std.text.lower(cur)
+        }
+    }
+    // Strip trailing "<N>-Core" or word-Core (e.g. "16-Core", "Quad-Core", "Eight-Core").
+    if low.ends_with("-core") {
+        let base = cur[0..cur.len() - 5].clone()
+        let cut: i64 = -1
+        for i in 0..base.len() {
+            if base.byte(i) == 32u8 { cut = i.to_i64() }
+        }
+        let token = if cut >= 0 { base[(cut + 1).to_u64()..base.len()].clone() } else { base.clone() }
+        let tlow = std.text.lower(token)
+        let is_count = probe_is_digits_only(token) ||
+            tlow == "dual" || tlow == "quad" || tlow == "six" || tlow == "eight" ||
+            tlow == "ten" || tlow == "twelve" || tlow == "sixteen" || tlow == "hexa" || tlow == "octa"
+        if is_count && cut > 0 {
+            cur = base[0..cut.to_u64()].trim()
+        }
+    }
+    cur
+}
+
+priv fn probe_clean_cpu_model(raw: str) -> str {
+    let s = raw.replace("\t", " ")
+        .replace("(R)", "").replace("(r)", "")
+        .replace("(TM)", "").replace("(tm)", "")
+        .replace("(C)", "").replace("(c)", "")
+        .replace("®", "").replace("™", "")
+    s = probe_collapse_spaces(s)
+
+    // Drop trailing "@ 3.20GHz" / "CPU @ 2.40 GHz" clock-speed suffix.
+    if (try s.find(" @ ")) is .Ok(at_pos) {
+        s = s[0..at_pos].trim()
+    } else if (try s.find("@")) is .Ok(at_pos) {
+        let tail = std.text.lower(s[at_pos + 1..s.len()].trim())
+        if tail.contains("ghz") || tail.contains("mhz") {
+            s = s[0..at_pos].trim()
+        }
+    }
+
+    // Strip generic integrated-graphics suffix so GPU naming stays consistent in the header.
+    let low = std.text.lower(s)
+    for igpu_suffix in [" with radeon graphics", " w/ radeon graphics"] {
+        if low.ends_with(igpu_suffix) {
+            s = s[0..s.len() - igpu_suffix.len()].trim()
+            break
+        }
+    }
+
+    s = probe_strip_core_suffix(s)
+    s = probe_strip_core_suffix(s)
+    probe_collapse_spaces(s)
+}
+
+priv fn probe_norm_hex4(raw: str) -> str {
+    let s = std.text.lower(raw.trim())
+    if s.starts_with("0x") { s = s[2..s.len()].clone() }
+    s
+}
+
+priv fn probe_arm_midr_name(implementer: str, part: str) -> Option<str> {
+    let imp = probe_norm_hex4(implementer)
+    let p = probe_norm_hex4(part)
+    if imp == "41" {
+        return match p {
+            "d85" => .Some("Cortex-X925"),
+            "d82" => .Some("Cortex-X4"),
+            "d4e" => .Some("Cortex-X3"),
+            "d48" => .Some("Cortex-X2"),
+            "d44" => .Some("Cortex-X1"),
+            "d87" => .Some("Cortex-A725"),
+            "d81" => .Some("Cortex-A720"),
+            "d4d" => .Some("Cortex-A715"),
+            "d47" => .Some("Cortex-A710"),
+            "d4a" => .Some("Cortex-A78C"),
+            "d42" => .Some("Cortex-A78AE"),
+            "d41" => .Some("Cortex-A78"),
+            "d0d" => .Some("Cortex-A77"),
+            "d0b" => .Some("Cortex-A76"),
+            "d09" => .Some("Cortex-A73"),
+            "d08" => .Some("Cortex-A72"),
+            "d80" => .Some("Cortex-A520"),
+            "d46" => .Some("Cortex-A510"),
+            "d05" => .Some("Cortex-A55"),
+            "d03" => .Some("Cortex-A53"),
+            "d84" => .Some("Neoverse-V3"),
+            "d4f" => .Some("Neoverse-V2"),
+            "d40" => .Some("Neoverse-V1"),
+            "d8e" => .Some("Neoverse-N3"),
+            "d49" => .Some("Neoverse-N2"),
+            "d0c" => .Some("Neoverse-N1"),
+            _ => .None
+        }
+    }
+    if imp == "4e" && p == "004" { return .Some("NVIDIA Carmel") }
+    if imp == "51" && (p == "001" || p == "0001") { return .Some("Qualcomm Oryon") }
+    if imp == "c0" {
+        if p == "ac3" { return .Some("Ampere-1") }
+        if p == "ac4" { return .Some("Ampere-1A") }
+    }
+    if imp == "61" { return .Some("Apple Silicon") }
+    .None
+}
+
+priv fn probe_arm_core_tier(name: str) -> u64 {
+    if name.starts_with("Cortex-X") || name.starts_with("Neoverse-V") { return 0 }
+    if name.starts_with("Cortex-A7") || name.starts_with("Neoverse-N") { return 1 }
+    if name.starts_with("Cortex-A5") { return 2 }
+    3
+}
+
+priv fn probe_usable_dt_model(raw: str) -> str {
+    let clean = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 0u8 { break }
+        clean.push_byte(b)
+    }
+    let s = probe_clean_cpu_model(clean.to_str() ?? "")
+    let low = std.text.lower(s)
+    if s.is_empty() || low == "unknown" || low == "default string" ||
+        low.contains("dummy-virt") || low.contains("to be filled by") {
+        return ""
+    }
+    s
+}
+
+priv fn probe_parse_u64_zero(raw: str) -> u64 {
+    let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+    parsed ?? 0
+}
+
+priv struct ProbeCpuinfoAcc {
+    inStanza: bool = false,
+    curPhys: str = "",
+    curCore: str = "",
+    curImp: str = "",
+    curPart: str = "",
+    sawArmField: bool = false,
+    coreKeys: Set<str> = Set.new(),
+    armNames: Vec<str> = [],
+    armCounts: Vec<u64> = []
+}
+
+priv fn probe_flush_cpuinfo_stanza(mut acc: ProbeCpuinfoAcc) {
+    if !acc.inStanza { return }
+    if !acc.curCore.is_empty() {
+        let pid = if acc.curPhys.is_empty() { "0" } else { acc.curPhys.clone() }
+        let _ = acc.coreKeys.insert("$pid:${acc.curCore}")
+    }
+    if !acc.curImp.is_empty() && !acc.curPart.is_empty() {
+        acc.sawArmField = true
+        if probe_arm_midr_name(acc.curImp, acc.curPart) is .Some(cname) {
+            let found = for i in 0..acc.armNames.len() {
+                if acc.armNames[i] == cname {
+                    acc.armCounts[i] += 1
+                    break true
+                }
+            } else { false }
+            if !found {
+                acc.armNames.push(cname)
+                acc.armCounts.push(1)
+            }
+        }
+    }
+    acc.inStanza = false
+    acc.curPhys = ""
+    acc.curCore = ""
+    acc.curImp = ""
+    acc.curPart = ""
+}
+
+priv fn probe_parse_linux_cpuinfo(cpuinfo: str, dt_model: str = "") -> ProbeCpu {
+    let threads: u64 = 0
+    let model_name = ""
+    let reported_cpu_cores: u64 = 0
+    let physical_ids: Set<str> = Set.new()
+    let acc = ProbeCpuinfoAcc {}
+
+    for line in cpuinfo.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            probe_flush_cpuinfo_stanza(mut acc)
+            continue
+        }
+        let .Some((key_raw, val)) = probe_split_colon_kv(trimmed) else { continue }
+        let key = std.text.lower(key_raw)
+        if key == "processor" {
+            probe_flush_cpuinfo_stanza(mut acc)
+            acc.inStanza = true
+            threads += 1
+        } else if key == "model name" {
+            if model_name.is_empty() && !val.is_empty() {
+                model_name = probe_clean_cpu_model(val)
+            }
+        } else if key == "cpu cores" {
+            if reported_cpu_cores == 0 {
+                let c = probe_parse_u64_zero(val)
+                if c > 0 { reported_cpu_cores = c }
+            }
+        } else if key == "physical id" {
+            acc.curPhys = val.clone()
+            let _ = physical_ids.insert(val)
+        } else if key == "core id" {
+            acc.curCore = val
+        } else if key == "cpu implementer" {
+            acc.curImp = val
+            acc.sawArmField = true
+        } else if key == "cpu part" {
+            acc.curPart = val
+            acc.sawArmField = true
+        }
+    }
+    probe_flush_cpuinfo_stanza(mut acc)
+
+    let cores = if acc.coreKeys.len() > 0 {
+        acc.coreKeys.len()
+    } else if reported_cpu_cores > 0 {
+        let sockets = std.num.max(1, physical_ids.len())
+        reported_cpu_cores * sockets
+    } else {
+        threads
+    }
+
+    if !model_name.is_empty() {
+        return ProbeCpu { model: model_name, cores, threads }
+    }
+
+    let dt = probe_usable_dt_model(dt_model)
+    if !dt.is_empty() {
+        return ProbeCpu { model: dt, cores, threads }
+    }
+
+    if !acc.armNames.is_empty() {
+        let pairs: Vec<(u64, str, u64)> = []
+        for i in 0..acc.armNames.len() {
+            pairs.push((probe_arm_core_tier(acc.armNames[i]), acc.armNames[i].clone(), acc.armCounts[i]))
+        }
+        pairs.sort_by { a, b =>
+            if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+        }
+        let parts: Vec<str> = []
+        for item in pairs {
+            if item.2 > 1 { parts.push("${item.2}× ${item.1}") }
+            else { parts.push(item.1.clone()) }
+        }
+        return ProbeCpu { model: std.text.join(parts, " + "), cores, threads }
+    }
+
+    if acc.sawArmField && threads > 0 {
+        return ProbeCpu { model: "Arm, $threads cores", cores, threads }
+    }
+
+    ProbeCpu { model: "", cores, threads }
+}
+
+priv const PROBE_WINDOWS_CPU_SCRIPT: str = r"$m=(Get-ItemProperty -Path 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -Name ProcessorNameString -ErrorAction SilentlyContinue).ProcessorNameString; $c=0; $t=0; Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | ForEach-Object { $c+=[int]$_.NumberOfCores; $t+=[int]$_.NumberOfLogicalProcessors }; if($t -le 0){ $t=[Environment]::ProcessorCount }; if($c -le 0){ $c=$t }; Write-Output ('CPU|'+$m+'|'+$c+'|'+$t)"
+
+priv fn probe_parse_windows_cpu(stdout: str) -> ProbeCpu {
+    for line in stdout.lines() {
+        let trimmed = line.trim()
+        if !trimmed.starts_with("CPU|") { continue }
+        let parts = trimmed.split("|")
+        if parts.len() < 4 { continue }
+        let model = probe_clean_cpu_model(parts[1])
+        let cores = probe_parse_u64_zero(parts[2])
+        let threads = probe_parse_u64_zero(parts[3])
+        let final_cores = if cores > 0 { cores } else { threads }
+        return ProbeCpu { model, cores: final_cores, threads }
+    }
+    ProbeCpu {}
+}
+
+priv fn probe_collect_cpu_info(mac_brand: str) -> ProbeCpu needs { std.sys.Fs, std.sys.Process } {
+    match std.os.target() {
+        .Linux => {
+            let cpuinfo = std.sys.Fs.read_text("/proc/cpuinfo") ?? ""
+            let dt = std.sys.Fs.read_text("/sys/firmware/devicetree/base/model") ?? ""
+            if dt.is_empty() {
+                dt = std.sys.Fs.read_text("/proc/device-tree/model") ?? ""
+            }
+            probe_parse_linux_cpuinfo(cpuinfo, dt)
+        },
+        .MacOs => {
+            let model = probe_clean_cpu_model(mac_brand)
+            let cores: u64 = 0
+            let threads: u64 = 0
+            if probe_run_cmd("sysctl", ["-n", "hw.physicalcpu"]) is .Ok { stdout } {
+                cores = probe_parse_u64_zero(stdout)
+            }
+            if probe_run_cmd("sysctl", ["-n", "hw.logicalcpu"]) is .Ok { stdout } {
+                threads = probe_parse_u64_zero(stdout)
+            }
+            if cores == 0 { cores = threads }
+            if threads == 0 { threads = cores }
+            ProbeCpu { model, cores, threads }
+        },
+        .Windows => {
+            let args: Vec<str> = ["-NoProfile", "-NonInteractive", "-Command", PROBE_WINDOWS_CPU_SCRIPT]
+            match probe_run_cmd("powershell.exe", move args) {
+                .Ok { stdout } => probe_parse_windows_cpu(stdout),
+                _ => ProbeCpu {}
+            }
+        },
+        .Wasm => ProbeCpu {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linux PCI GPU name resolution (product_name + single-pass pci.ids scan)
+// ---------------------------------------------------------------------------
+
+priv fn probe_pci_subsys_is_gpu(raw_name: str) -> bool {
+    let low = std.text.lower(raw_name)
+    low.contains("radeon") || low.contains(" rx ") || low.contains("vega") ||
+        low.contains("instinct") || low.contains("firepro") || low.contains("arc ") ||
+        low.contains("iris") || low.contains("uhd") || low.contains("hd graphics") ||
+        low.contains("graphics") || low.contains("gpu")
+}
+
+priv fn probe_format_pci_gpu_name(vendor: str, raw_name: str) -> str {
+    let s = raw_name.trim()
+    if s.is_empty() { return "" }
+
+    // Prefer the human-readable marketing name inside [...] when present.
+    if (try s.find("[")) is .Ok(open) {
+        if (try s.find_from("]", open + 1)) is .Ok(close) && close > open + 1 {
+            s = s[open + 1..close].trim()
+        }
+    }
+
+    // Collapse verbose slash-separated series alternatives like
+    // "Radeon Vega Series / Radeon Vega Mobile Series" -> "Radeon Vega".
+    if (try s.find(" / ")) is .Ok(slash) {
+        s = s[0..slash].trim()
+    }
+    let low = std.text.lower(s)
+    if low.ends_with(" series") {
+        s = s[0..s.len() - 7].trim()
+        low = std.text.lower(s)
+    }
+    if s.is_empty() { return "" }
+
+    if vendor == "amd" {
+        if low.starts_with("amd ") { return s }
+        if low.starts_with("ati ") { return "AMD ${s[4..s.len()].trim()}" }
+        return "AMD $s"
+    }
+    if vendor == "intel" {
+        if low.starts_with("intel ") { return s }
+        return "Intel $s"
+    }
+    s
+}
+
+priv fn probe_lookup_pci_ids_text(pci_ids_text: str, queries: Vec<ProbePciQuery>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if queries.is_empty() || pci_ids_text.is_empty() { return out }
+
+    let dev_names: Vec<str> = Vec.filled<str>(queries.len(), "")
+    let sub_names: Vec<str> = Vec.filled<str>(queries.len(), "")
+
+    let cur_vendor = ""
+    let cur_vendor_wanted = false
+    let cur_device = ""
+    let cur_device_wanted = false
+
+    for line in pci_ids_text.lines() {
+        if line.is_empty() { continue }
+        let b0 = line.byte(0)
+        if b0 == 35u8 { continue } // '#'
+        if b0 == 67u8 && line.starts_with("C ") { break } // PCI classes section starts after all vendors
+
+        if b0 != 9u8 {
+            // Vendor line: "<vvvv>  <vendor name>"
+            if line.len() >= 4 {
+                cur_vendor = std.text.lower(line[0..4].clone())
+                cur_vendor_wanted = for q in queries {
+                    if q.vendorHex == cur_vendor { break true }
+                } else { false }
+            } else {
+                cur_vendor = ""
+                cur_vendor_wanted = false
+            }
+            cur_device = ""
+            cur_device_wanted = false
+            continue
+        }
+
+        if !cur_vendor_wanted { continue }
+
+        if line.len() > 2 && line.byte(1) == 9u8 {
+            // Subsystem line: "\t\t<svvv> <sddd>  <subsys name>"
+            if !cur_device_wanted { continue }
+            let rest = line[2..line.len()].trim()
+            if rest.len() < 11 { continue }
+            let sv = std.text.lower(rest[0..4].clone())
+            let sd = std.text.lower(rest[5..9].clone())
+            let sname = rest[9..rest.len()].trim()
+            if sname.is_empty() { continue }
+            for i in 0..queries.len() {
+                if queries[i].vendorHex == cur_vendor && queries[i].deviceHex == cur_device &&
+                    !queries[i].subsysVendorHex.is_empty() &&
+                    queries[i].subsysVendorHex == sv && queries[i].subsysDeviceHex == sd {
+                    sub_names[i] = sname.clone()
+                }
+            }
+            continue
+        }
+
+        // Device line: "\t<dddd>  <device name>"
+        let rest = line[1..line.len()].trim()
+        if rest.len() < 6 { continue }
+        cur_device = std.text.lower(rest[0..4].clone())
+        let dname = rest[4..rest.len()].trim()
+        cur_device_wanted = false
+        for i in 0..queries.len() {
+            if queries[i].vendorHex == cur_vendor && queries[i].deviceHex == cur_device {
+                cur_device_wanted = true
+                if !dname.is_empty() { dev_names[i] = dname.clone() }
+            }
+        }
+    }
+
+    for i in 0..queries.len() {
+        let raw = if !sub_names[i].is_empty() && probe_pci_subsys_is_gpu(sub_names[i]) {
+            sub_names[i].clone()
+        } else {
+            dev_names[i].clone()
+        }
+        let pretty = probe_format_pci_gpu_name(queries[i].vendor, raw)
+        if !pretty.is_empty() {
+            out.insert(queries[i].card.clone(), pretty)
+        }
+    }
+    out
+}
+
+priv fn probe_read_pci_ids_file() -> str needs { std.sys.Fs } {
+    for path in ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids", "/usr/share/pci.ids"] {
+        let text = std.sys.Fs.read_text(path) ?? ""
+        if !text.is_empty() { return text }
+    }
+    ""
+}
+
+priv fn probe_resolve_sysfs_gpu_names(drm_root: str) -> Map<str, str> needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(drm_root) else { return Map.new() }
+    let queries: Vec<ProbePciQuery> = []
+    for entry in entries {
+        if probe_parse_card_index(entry.name).is_none() { continue }
+        let dev_dir = std.path.join(std.path.join(drm_root, entry.name), "device")
+        let vendor_raw = probe_read_sysfs_trimmed(std.path.join(dev_dir, "vendor"))
+        let vendor = probe_sysfs_vendor(vendor_raw)
+        if vendor.is_empty() { continue }
+        let prod_name = probe_read_sysfs_trimmed(std.path.join(dev_dir, "product_name"))
+        if !prod_name.is_empty() { continue }
+        let dev_raw = probe_read_sysfs_trimmed(std.path.join(dev_dir, "device"))
+        let vhex = probe_norm_hex4(vendor_raw)
+        let dhex = probe_norm_hex4(dev_raw)
+        if vhex.len() != 4 || dhex.len() != 4 { continue }
+        let svhex = probe_norm_hex4(probe_read_sysfs_trimmed(std.path.join(dev_dir, "subsystem_vendor")))
+        let sdhex = probe_norm_hex4(probe_read_sysfs_trimmed(std.path.join(dev_dir, "subsystem_device")))
+        queries.push(ProbePciQuery {
+            card: entry.name.clone(),
+            vendor,
+            vendorHex: vhex,
+            deviceHex: dhex,
+            subsysVendorHex: if svhex.len() == 4 { svhex } else { "" },
+            subsysDeviceHex: if sdhex.len() == 4 { sdhex } else { "" }
+        })
+    }
+    if queries.is_empty() { return Map.new() }
+    let text = probe_read_pci_ids_file()
+    probe_lookup_pci_ids_text(text, queries)
+}

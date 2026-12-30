@@ -935,3 +935,129 @@ test "Tailscale IPv4 picker selects CGNAT 100.64.0.0/10 on tailnet interfaces, i
         }
     }
 }
+
+test "Probe CPU model cleaning and Linux x86, Linux ARM, macOS and Windows parsers" {
+    // Boilerplate stripping across AMD, Intel and Apple strings.
+    assert probe_clean_cpu_model("AMD Ryzen 9 9955HX 16-Core Processor") == "AMD Ryzen 9 9955HX"
+    assert probe_clean_cpu_model("Intel(R) Core(TM) i9-14900K   CPU @ 3.20GHz") == "Intel Core i9-14900K"
+    assert probe_clean_cpu_model("Intel(R) Xeon(R) Platinum 8480+ @ 2.00GHz") == "Intel Xeon Platinum 8480+"
+    assert probe_clean_cpu_model("AMD Ryzen 9 6900HX with Radeon Graphics") == "AMD Ryzen 9 6900HX"
+    assert probe_clean_cpu_model("Apple M4 Max") == "Apple M4 Max"
+
+    // Linux x86 /proc/cpuinfo (2 cores, 4 threads).
+    let x86_info = """
+        processor\t: 0
+        model name\t: AMD Ryzen 9 9955HX 16-Core Processor
+        physical id\t: 0
+        core id\t\t: 0
+        cpu cores\t: 2
+
+        processor\t: 1
+        model name\t: AMD Ryzen 9 9955HX 16-Core Processor
+        physical id\t: 0
+        core id\t\t: 1
+        cpu cores\t: 2
+
+        processor\t: 2
+        model name\t: AMD Ryzen 9 9955HX 16-Core Processor
+        physical id\t: 0
+        core id\t\t: 0
+        cpu cores\t: 2
+
+        processor\t: 3
+        model name\t: AMD Ryzen 9 9955HX 16-Core Processor
+        physical id\t: 0
+        core id\t\t: 1
+        cpu cores\t: 2
+        """
+    let x86_cpu = probe_parse_linux_cpuinfo(x86_info, "")
+    assert x86_cpu == ProbeCpu { model: "AMD Ryzen 9 9955HX", cores: 2, threads: 4 }
+
+    // Linux ARM with device-tree model naming the SoC.
+    let arm_dt_info = """
+        processor\t: 0
+        CPU implementer\t: 0x41
+        CPU part\t: 0xd0b
+
+        processor\t: 1
+        CPU implementer\t: 0x41
+        CPU part\t: 0xd0b
+        """
+    let arm_dt_cpu = probe_parse_linux_cpuinfo(arm_dt_info, "Example ARM SoC Board\0")
+    assert arm_dt_cpu == ProbeCpu { model: "Example ARM SoC Board", cores: 2, threads: 2 }
+
+    // Linux ARM without device-tree (ACPI): 10x Cortex-A725 + 10x Cortex-X925 -> ordered big-core first.
+    let arm_gb = std.bytes.Bytes.new()
+    for i in 0..10 {
+        arm_gb.push_str("processor\t: $i\nCPU implementer\t: 0x41\nCPU part\t: 0xd87\n\n")
+    }
+    for i in 10..20 {
+        arm_gb.push_str("processor\t: $i\nCPU implementer\t: 0x41\nCPU part\t: 0xd85\n\n")
+    }
+    let arm_gb_cpu = probe_parse_linux_cpuinfo(arm_gb.to_str() ?? "", "")
+    assert arm_gb_cpu == ProbeCpu { model: "10× Cortex-X925 + 10× Cortex-A725", cores: 20, threads: 20 }
+
+    // Linux ARM with unknown MIDR part falls back to "Arm, N cores".
+    let arm_unk = """
+        processor\t: 0
+        CPU implementer\t: 0x41
+        CPU part\t: 0xfff
+
+        processor\t: 1
+        CPU implementer\t: 0x41
+        CPU part\t: 0xfff
+
+        processor\t: 2
+        CPU implementer\t: 0x41
+        CPU part\t: 0xfff
+
+        processor\t: 3
+        CPU implementer\t: 0x41
+        CPU part\t: 0xfff
+        """
+    let arm_unk_cpu = probe_parse_linux_cpuinfo(arm_unk, "linux,dummy-virt")
+    assert arm_unk_cpu == ProbeCpu { model: "Arm, 4 cores", cores: 4, threads: 4 }
+
+    // Windows registry + CIM parser.
+    let win_cpu = probe_parse_windows_cpu("CPU|AMD Ryzen 9 6900HX with Radeon Graphics|8|16\n")
+    assert win_cpu == ProbeCpu { model: "AMD Ryzen 9 6900HX", cores: 8, threads: 16 }
+    let win_intel = probe_parse_windows_cpu("CPU|Intel(R) Core(TM) i7-13700K CPU @ 3.40GHz|16|24\n")
+    assert win_intel == ProbeCpu { model: "Intel Core i7-13700K", cores: 16, threads: 24 }
+}
+
+test "Linux sysfs GPU names resolve via product_name, pci.ids lookup and hex fallback" {
+    let pci_fixture = """
+        # Minimal pci.ids fixture
+        1002  Advanced Micro Devices, Inc. [AMD/ATI]
+        \t13c0  Granite Ridge [Radeon Graphics]
+        \t\t1f4c b021  OEM Motherboard Entry
+        \t15d8  Picasso/Raven 2 [Radeon Vega Series / Radeon Vega Mobile Series]
+        \t73ff  Navi 23 [Radeon RX 6600/6600 XT/6600M]
+        \t\t1462 1234  Radeon RX 6600M
+        8086  Intel Corporation
+        \t46a6  Alder Lake-P GT2 [Iris Xe Graphics]
+        \t7d55  Meteor Lake-P [Intel Arc Graphics]
+        C 03  Display controller
+        """
+    let queries: Vec<ProbePciQuery> = [
+        ProbePciQuery { card: "card0", vendor: "amd", vendorHex: "1002", deviceHex: "13c0", subsysVendorHex: "1f4c", subsysDeviceHex: "b021" },
+        ProbePciQuery { card: "card1", vendor: "amd", vendorHex: "1002", deviceHex: "15d8" },
+        ProbePciQuery { card: "card2", vendor: "amd", vendorHex: "1002", deviceHex: "73ff", subsysVendorHex: "1462", subsysDeviceHex: "1234" },
+        ProbePciQuery { card: "card3", vendor: "intel", vendorHex: "8086", deviceHex: "46a6" },
+        ProbePciQuery { card: "card4", vendor: "intel", vendorHex: "8086", deviceHex: "7d55" },
+        ProbePciQuery { card: "card5", vendor: "amd", vendorHex: "1002", deviceHex: "9999" }
+    ]
+    let resolved = probe_lookup_pci_ids_text(pci_fixture, queries)
+    assert resolved.get_cloned("card0") == .Some("AMD Radeon Graphics")
+    assert resolved.get_cloned("card1") == .Some("AMD Radeon Vega")
+    assert resolved.get_cloned("card2") == .Some("AMD Radeon RX 6600M")
+    assert resolved.get_cloned("card3") == .Some("Intel Iris Xe Graphics")
+    assert resolved.get_cloned("card4") == .Some("Intel Arc Graphics")
+    assert resolved.get_cloned("card5").is_none()
+
+    // Priority: product_name > pci.ids > hex fallback.
+    assert probe_sysfs_gpu_name(ProbeSysfsGpuNameInput { vendor: "amd", productName: "AMD Radeon Pro W7900", pciName: "AMD Radeon Graphics", deviceId: "0x13c0" }) == "AMD Radeon Pro W7900"
+    assert probe_sysfs_gpu_name(ProbeSysfsGpuNameInput { vendor: "amd", pciName: "AMD Radeon Graphics", deviceId: "0x13c0" }) == "AMD Radeon Graphics"
+    assert probe_sysfs_gpu_name(ProbeSysfsGpuNameInput { vendor: "amd", deviceId: "0x13c0" }) == "AMD GPU 0x13c0"
+    assert probe_sysfs_gpu_name(ProbeSysfsGpuNameInput { vendor: "intel", deviceId: "0x46a6" }) == "Intel GPU 0x46a6"
+}

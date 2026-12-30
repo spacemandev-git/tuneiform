@@ -80,6 +80,7 @@ priv struct FleetMachine {
     memoryTotalGb: f64,
     diskFreeGb: f64,
     openSlots: u64,
+    @std.Json(omit_empty) cpu: Option<CpuInfo> = .None,
     @std.Json(omit_empty) gpu: Option<GpuHost> = .None,
     @std.Json(omit_empty) disks: Option<DiskHost> = .None
 }
@@ -102,7 +103,7 @@ priv fn fleet_status_machine(h: Node) -> FleetMachine {
         return FleetMachine {
             id: h.id.clone(), name: h.name.clone(), online: false, access,
             cpuUsedPercent: -1.0, memoryAvailableGb: -1.0, memoryTotalGb: -1.0,
-            diskFreeGb: -1.0, openSlots: 0, gpu: .None, disks: .None
+            diskFreeGb: -1.0, openSlots: 0, cpu: .None, gpu: .None, disks: .None
         }
     }
     let cpu = -1.0
@@ -127,7 +128,7 @@ priv fn fleet_status_machine(h: Node) -> FleetMachine {
     FleetMachine {
         id: h.id.clone(), name: h.name.clone(), online: true, access,
         cpuUsedPercent: cpu, memoryAvailableGb: mem_avail, memoryTotalGb: mem_total,
-        diskFreeGb: disk_free, openSlots: h.slots, gpu: h.gpu.clone(), disks: h.disks.clone()
+        diskFreeGb: disk_free, openSlots: h.slots, cpu: h.cpuInfo.clone(), gpu: h.gpu.clone(), disks: h.disks.clone()
     }
 }
 

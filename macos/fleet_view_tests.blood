@@ -335,7 +335,7 @@ test "native fleet combines multiple GPUs in the column and toggles full GPU and
             defer r.restore_slot(0, move slot)
             let d = slot.session.scene.slab.v.decl
             let gpu_col = forge.child("capacity").child("gpu")
-            assert fleet_text(d, forge.child("name").child("model")) == "AMD Ryzen 9 · NVIDIA GeForce RTX 4090, NVIDIA GeForce RTX 4080"
+            assert fleet_text(d, forge.child("name").child("model")) == "AMD Ryzen 9 · NVIDIA GeForce RTX 4090 + NVIDIA GeForce RTX 4080"
             assert fleet_text(d, gpu_col.child("heading").child("percent")) == "56%"
             assert fleet_text(d, gpu_col.child("amount")) == "20/40 GB"
             assert d.find(gpu_col.child("note")).is_none()

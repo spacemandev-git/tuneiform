@@ -33,6 +33,7 @@ priv struct ProbeSample {
     intervalSeconds: u64 = 10,
     source: str = "none",
     error: str = "",
+    @std.Json(omit_empty) cpu: Option<ProbeCpu> = .None,
     gpus: Vec<ProbeGpu> = [],
     diskSource: str = "none",
     diskError: str = "",
@@ -44,7 +45,9 @@ priv struct ProbeStaticInfo {
     host: str = "unknown",
     os: str = "linux",
     macBrand: str = "",
-    macMemTotalMb: i64 = -1
+    macMemTotalMb: i64 = -1,
+    cpu: ProbeCpu = ProbeCpu {},
+    sysfsGpuNames: Map<str, str> = Map.new()
 }
 
 priv fn probe_os_name() -> str {
@@ -385,11 +388,20 @@ priv fn probe_sysfs_vendor(raw: str) -> str {
     ""
 }
 
-priv fn probe_sysfs_gpu_name(vendor: str, product_name: str, device_id: str) -> str {
-    let prod = product_name.trim()
+priv struct ProbeSysfsGpuNameInput {
+    vendor: str = "",
+    productName: str = "",
+    pciName: str = "",
+    deviceId: str = ""
+}
+
+priv fn probe_sysfs_gpu_name(input: ProbeSysfsGpuNameInput) -> str {
+    let prod = input.productName.trim()
     if !prod.is_empty() { return prod }
-    let hex = probe_hex_id(device_id)
-    let prefix = if vendor == "amd" { "AMD GPU" } else if vendor == "intel" { "Intel GPU" } else { "GPU" }
+    let resolved = input.pciName.trim()
+    if !resolved.is_empty() { return resolved }
+    let hex = probe_hex_id(input.deviceId)
+    let prefix = if input.vendor == "amd" { "AMD GPU" } else if input.vendor == "intel" { "Intel GPU" } else { "GPU" }
     if hex.is_empty() { prefix } else { "$prefix $hex" }
 }
 
@@ -411,7 +423,7 @@ priv fn probe_read_sysfs_trimmed(path: str) -> str needs { std.sys.Fs } {
     (std.sys.Fs.read_text(path) ?? "").trim()
 }
 
-priv fn probe_scan_sysfs_dir(drm_root: str) -> (str, Vec<ProbeGpu>) needs { std.sys.Fs } {
+priv fn probe_scan_sysfs_dir(drm_root: str, pci_names: Map<str, str> = Map.new()) -> (str, Vec<ProbeGpu>) needs { std.sys.Fs } {
     let .Ok(entries) = try std.sys.Fs.list(drm_root) else { return ("", []) }
     let cards: Vec<(u32, str)> = []
     for entry in entries {
@@ -434,7 +446,10 @@ priv fn probe_scan_sysfs_dir(drm_root: str) -> (str, Vec<ProbeGpu>) needs { std.
         if vendor == "intel" { saw_intel = true }
         let dev_id = probe_read_sysfs_trimmed(std.path.join(dev_dir, "device"))
         let prod_name = probe_read_sysfs_trimmed(std.path.join(dev_dir, "product_name"))
-        let name = probe_sysfs_gpu_name(vendor, prod_name, dev_id)
+        let pci_name = pci_names.get_cloned(card.1) ?? ""
+        let name = probe_sysfs_gpu_name(ProbeSysfsGpuNameInput {
+            vendor: vendor.clone(), productName: prod_name, pciName: pci_name, deviceId: dev_id
+        })
         let busy_raw = probe_read_sysfs_trimmed(std.path.join(dev_dir, "gpu_busy_percent"))
         let util = probe_parse_f64_opt(busy_raw) ?? -1.0
         let vram_used = probe_bytes_to_mib(probe_read_sysfs_trimmed(std.path.join(dev_dir, "mem_info_vram_used")))
@@ -972,7 +987,7 @@ priv fn probe_try_macos_ioreg(info: ProbeStaticInfo) -> (bool, Result<Vec<ProbeG
     }
 }
 
-priv fn probe_collect_static_info() -> ProbeStaticInfo needs { std.sys.Env, std.sys.Process } {
+priv fn probe_collect_static_info() -> ProbeStaticInfo needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     let raw_host = std.sys.Env.hostname() ?? ""
     let info = ProbeStaticInfo {
         host: probe_short_hostname(raw_host),
@@ -986,7 +1001,19 @@ priv fn probe_collect_static_info() -> ProbeStaticInfo needs { std.sys.Env, std.
             info.macMemTotalMb = probe_bytes_to_mib(stdout.trim())
         }
     }
+    info.cpu = probe_collect_cpu_info(info.macBrand)
+    if std.os.target() is .Linux {
+        info.sysfsGpuNames = probe_resolve_sysfs_gpu_names("/sys/class/drm")
+    }
     info
+}
+
+priv fn probe_static_cpu_opt(info: ProbeStaticInfo) -> Option<ProbeCpu> {
+    if info.cpu.model.is_empty() && info.cpu.cores == 0 && info.cpu.threads == 0 {
+        .None
+    } else {
+        .Some(info.cpu.clone())
+    }
 }
 
 priv fn probe_sample_once(info: ProbeStaticInfo, interval_seconds: u64, include_processes: bool) -> ProbeSample
@@ -999,6 +1026,7 @@ needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
         intervalSeconds: interval_seconds,
         source: "none",
         error: "",
+        cpu: probe_static_cpu_opt(info),
         gpus: []
     }
     let failed_source = ""
@@ -1019,7 +1047,7 @@ needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
                     .Err(msg) => { failed_source = "nvidia-smi"; failed_error = msg }
                 }
             }
-            let (sysfs_src, sysfs_gpus) = probe_scan_sysfs_dir("/sys/class/drm")
+            let (sysfs_src, sysfs_gpus) = probe_scan_sysfs_dir("/sys/class/drm", info.sysfsGpuNames)
             if !sysfs_gpus.is_empty() {
                 sample.source = sysfs_src
                 sample.gpus = move sysfs_gpus

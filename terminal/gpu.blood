@@ -28,6 +28,13 @@ priv struct GpuDevice {
     processes: Vec<GpuProcess> = []
 }
 
+@derive(std.Json, std.Eq, std.Show)
+priv struct CpuInfo {
+    model: str = "",
+    cores: u64 = 0,
+    threads: u64 = 0
+}
+
 @derive(std.Json)
 priv struct GpuHost {
     sampledAt: str = "",
@@ -45,6 +52,7 @@ priv struct GpuSample {
     intervalSeconds: u64 = 0,
     source: str = "none",
     error: str = "",
+    cpu: Option<CpuInfo> = .None,
     gpus: Vec<GpuDevice> = [],
     diskSource: str = "none",
     diskError: str = "",
@@ -289,6 +297,16 @@ priv fn gpu_decode_probe(raw: [u8]) -> Option<GpuSample> {
     if doc.get_view("gpus").is_some() && !field(doc, "gpus").is_array() { return .None }
     let source = str_field(doc, "source").trim()
     let disk_interval = uint_field(doc, "diskIntervalSeconds")
+    let cpu_opt: Option<CpuInfo> = .None
+    let cpu_val = field(doc, "cpu")
+    if cpu_val.is_object() {
+        let cmodel = terminal.sanitize_visible(str_field(cpu_val, "model").trim())
+        let ccores = uint_field(cpu_val, "cores")
+        let cthreads = uint_field(cpu_val, "threads")
+        if !cmodel.is_empty() || ccores > 0 || cthreads > 0 {
+            cpu_opt = .Some(CpuInfo { model: cmodel, cores: ccores, threads: cthreads })
+        }
+    }
     let sample = GpuSample {
         host: terminal.sanitize_visible(str_field(doc, "host").trim()),
         os: terminal.sanitize_visible(str_field(doc, "os").trim()),
@@ -296,6 +314,7 @@ priv fn gpu_decode_probe(raw: [u8]) -> Option<GpuSample> {
         intervalSeconds: uint_field(doc, "intervalSeconds"),
         source: if source.is_empty() { "none" } else { terminal.sanitize_visible(source) },
         error: terminal.sanitize_visible(str_field(doc, "error").trim()),
+        cpu: move cpu_opt,
         diskSource: disk_source_name(str_field(doc, "diskSource")),
         diskError: terminal.sanitize_visible(str_field(doc, "diskError").trim()),
         diskSampledAt: terminal.sanitize_visible(str_field(doc, "diskSampledAt").trim()),
@@ -357,6 +376,7 @@ priv fn gpu_snapshot(e: Engine, mut s: Snapshot, now: u64) {
     if e.demo {
         for h in mut s.hosts {
             if h.status != "live" {
+                h.cpuInfo = .None
                 h.gpu = .None
                 h.disks = .None
             }
@@ -365,6 +385,7 @@ priv fn gpu_snapshot(e: Engine, mut s: Snapshot, now: u64) {
     }
     if e.gpu.config.disabled {
         for h in mut s.hosts {
+            h.cpuInfo = .None
             h.gpu = .None
             h.disks = .None
         }
@@ -372,14 +393,17 @@ priv fn gpu_snapshot(e: Engine, mut s: Snapshot, now: u64) {
     }
     for h in mut s.hosts {
         if h.status != "live" || h.id.is_empty() {
+            h.cpuInfo = .None
             h.gpu = .None
             h.disks = .None
             continue
         }
         if e.gpu.samples.get_cloned(h.id) is .Some(record) {
+            h.cpuInfo = record.sample.cpu.clone()
             h.gpu = .Some(gpu_host_view(record, e.gpu.config.intervalSeconds, now))
             h.disks = disk_host_view(record, now)
         } else {
+            h.cpuInfo = .None
             h.gpu = .None
             h.disks = .None
         }
@@ -593,17 +617,29 @@ priv fn gpu_hardware_name(gpus: Vec<GpuDevice>) -> str {
         if counts[i] > 1 { parts.push("${counts[i]}× ${names[i]}") }
         else { parts.push(names[i].clone()) }
     }
-    std.text.join(parts, ", ")
+    std.text.join(parts, " + ")
 }
 
 priv fn gpu_name_in_model(gpu_name: str, cpu_model: str) -> bool {
     let g = std.text.lower(gpu_name.trim())
     let m = std.text.lower(cpu_model.trim())
-    !g.is_empty() && !m.is_empty() && m.contains(g)
+    if g.is_empty() || m.is_empty() { return false }
+    if m.contains(g) { return true }
+    if g.starts_with("amd ") && m.starts_with("amd ") && m.contains(g[4..g.len()].trim()) { return true }
+    if g.starts_with("intel ") && m.starts_with("intel ") && m.contains(g[6..g.len()].trim()) { return true }
+    false
+}
+
+priv fn host_cpu_label(h: Node) -> str {
+    if h.status == "live" && h.cpuInfo is .Some(c) {
+        let m = c.model.trim()
+        if !m.is_empty() { return m }
+    }
+    h.model.trim()
 }
 
 priv fn host_hardware_label(h: Node) -> str {
-    let cpu = h.model.trim()
+    let cpu = host_cpu_label(h)
     let gpu = if h.status == "live" && h.gpu is .Some(g) { gpu_hardware_name(g.gpus) } else { "" }
     if gpu.is_empty() { return cpu }
     if cpu.is_empty() { return gpu }
