@@ -1,0 +1,790 @@
+namespace tuneiform
+
+priv const PROBE_DEFAULT_PORT: u16 = 17403
+priv const PROBE_DEFAULT_INTERVAL: u64 = 10
+priv const PROBE_MIN_INTERVAL: u64 = 2
+priv const PROBE_MAX_INTERVAL: u64 = 300
+priv const PROBE_TAILSCALE_RETRY_MS: u64 = 30_000
+priv const PROBE_MAX_HEAD: u64 = 4096
+priv const PROBE_MAX_HEADERS: u64 = 32
+priv const PROBE_MAX_CONNS: u64 = 32
+priv const PROBE_CONN_TIMEOUT_MS: u64 = 2000
+
+priv const PROBE_TOKEN_SIGNAL: u64 = 1
+priv const PROBE_TOKEN_LISTENER_BASE: u64 = 100
+priv const PROBE_TOKEN_CLIENT_BASE: u64 = 1000
+
+@derive(std.Eq, std.Show)
+priv struct ProbeConfig {
+    port: u16 = PROBE_DEFAULT_PORT,
+    listenAddrs: Vec<u32> = [],
+    explicitListen: bool = false,
+    allowIps: Vec<u32> = [],
+    intervalSeconds: u64 = PROBE_DEFAULT_INTERVAL,
+    includeProcesses: bool = true,
+    showHelp: bool = false
+}
+
+priv fn is_probe_mode(args: Vec<str>) -> bool {
+    args.contains("--probe")
+}
+
+priv fn probe_format_ipv4(addr: u32) -> str {
+    let a = (addr >> 24) & 255u32
+    let b = (addr >> 16) & 255u32
+    let c = (addr >> 8) & 255u32
+    let d = addr & 255u32
+    "$a.$b.$c.$d"
+}
+
+priv fn probe_is_loopback_ip(addr: u32) -> bool {
+    (addr >> 24) == 127u32
+}
+
+priv fn probe_parse_ipv4_strict(text: str) -> Option<u32> {
+    let s = text.trim()
+    if s.is_empty() { return .None }
+    let .Some(ip) = http.parse_ip(s) else { return .None }
+    match ip {
+        .V4 { addr } => if addr == 0u32 { .None } else { .Some(addr) },
+        .V6 { .. } => .None
+    }
+}
+
+priv fn probe_parse_ip_list(raw: str, label: str) -> Result<Vec<u32>, str> {
+    let s = raw.trim()
+    if s.is_empty() { return .Ok([]) }
+    let out: Vec<u32> = []
+    for part in s.split(",") {
+        let token = part.trim()
+        if token.is_empty() {
+            return .Err("Invalid empty IPv4 address in $label.")
+        }
+        if token == "0.0.0.0" {
+            return .Err("0.0.0.0 is not allowed in $label. Specify explicit interface or peer IPv4 addresses.")
+        }
+        let .Some(addr) = probe_parse_ipv4_strict(token) else {
+            return .Err("Invalid IPv4 address '$token' in $label.")
+        }
+        if !out.contains(addr) { out.push(addr) }
+    }
+    .Ok(move out)
+}
+
+priv fn probe_parse_bool_env(raw: str) -> Option<bool> {
+    let s = std.text.lower(raw.trim())
+    if s.is_empty() { return .None }
+    if s == "0" || s == "false" || s == "no" || s == "off" { return .Some(false) }
+    if s == "1" || s == "true" || s == "yes" || s == "on" { return .Some(true) }
+    .None
+}
+
+priv fn probe_parse_port(raw: str, label: str) -> Result<u16, str> {
+    let s = raw.trim()
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    let .Some(p) = parsed else {
+        return .Err("Invalid $label '$s' (use 1-65535).")
+    }
+    if p == 0 || p > 65535 {
+        return .Err("Invalid $label '$s' (use 1-65535).")
+    }
+    .Ok(p.to_u16())
+}
+
+priv fn probe_parse_interval(raw: str, label: str) -> Result<u64, str> {
+    let s = raw.trim()
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    let .Some(v) = parsed else {
+        return .Err("Invalid $label '$s' (use integer seconds, clamped to 2-300).")
+    }
+    .Ok(std.num.clamp(v, PROBE_MIN_INTERVAL, PROBE_MAX_INTERVAL))
+}
+
+@derive(std.Eq, std.Show)
+priv struct ProbeEnv {
+    port: str = "",
+    listen: str = "",
+    allow: str = "",
+    interval: str = "",
+    processes: str = ""
+}
+
+priv fn probe_parse_config(args: Vec<str>, env: ProbeEnv) -> Result<ProbeConfig, str> {
+    let cfg = ProbeConfig {}
+    if !env.port.trim().is_empty() {
+        cfg.port = probe_parse_port(env.port, "TUNEIFORM_PROBE_PORT")?
+    }
+    if !env.listen.trim().is_empty() {
+        cfg.listenAddrs = probe_parse_ip_list(env.listen, "TUNEIFORM_PROBE_LISTEN")?
+        cfg.explicitListen = true
+    }
+    if !env.allow.trim().is_empty() {
+        cfg.allowIps = probe_parse_ip_list(env.allow, "TUNEIFORM_PROBE_ALLOW")?
+    }
+    if !env.interval.trim().is_empty() {
+        cfg.intervalSeconds = probe_parse_interval(env.interval, "TUNEIFORM_PROBE_INTERVAL")?
+    }
+    if !env.processes.trim().is_empty() {
+        let .Some(enabled) = probe_parse_bool_env(env.processes) else {
+            return .Err("Invalid TUNEIFORM_PROBE_PROCESSES '${env.processes.trim()}' (use 0 or 1).")
+        }
+        cfg.includeProcesses = enabled
+    }
+
+    let cli_listen: Vec<u32> = []
+    let saw_cli_listen = false
+    let cli_allow: Vec<u32> = []
+    let saw_cli_allow = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--probe" { }
+        else if arg == "--help" || arg == "-h" { cfg.showHelp = true }
+        else if arg == "--no-processes" { cfg.includeProcesses = false }
+        else {
+            let matched = false
+            match flag_value(args, mut i, "--port") {
+                .Ok(.Some(v)) => { cfg.port = probe_parse_port(v, "--port")?; matched = true },
+                .Ok(.None) => {},
+                .Err(msg) => return .Err(msg)
+            }
+            if !matched {
+                match flag_value(args, mut i, "--listen") {
+                    .Ok(.Some(v)) => {
+                        let parsed = probe_parse_ip_list(v, "--listen")?
+                        if parsed.is_empty() { return .Err("--listen requires at least one IPv4 address.") }
+                        for ip in parsed { if !cli_listen.contains(ip) { cli_listen.push(ip) } }
+                        saw_cli_listen = true
+                        matched = true
+                    },
+                    .Ok(.None) => {},
+                    .Err(msg) => return .Err(msg)
+                }
+            }
+            if !matched {
+                match flag_value(args, mut i, "--allow") {
+                    .Ok(.Some(v)) => {
+                        let parsed = probe_parse_ip_list(v, "--allow")?
+                        for ip in parsed { if !cli_allow.contains(ip) { cli_allow.push(ip) } }
+                        saw_cli_allow = true
+                        matched = true
+                    },
+                    .Ok(.None) => {},
+                    .Err(msg) => return .Err(msg)
+                }
+            }
+            if !matched {
+                match flag_value(args, mut i, "--interval") {
+                    .Ok(.Some(v)) => {
+                        cfg.intervalSeconds = probe_parse_interval(v, "--interval")?
+                        matched = true
+                    },
+                    .Ok(.None) => {},
+                    .Err(msg) => return .Err(msg)
+                }
+            }
+            if !matched {
+                return .Err("Unknown probe argument: $arg. See --probe --help.")
+            }
+        }
+        i += 1
+    }
+    if saw_cli_listen {
+        cfg.listenAddrs = move cli_listen
+        cfg.explicitListen = true
+    }
+    if saw_cli_allow {
+        cfg.allowIps = move cli_allow
+    }
+    .Ok(move cfg)
+}
+
+priv fn probe_ip_in_list(peer: u32, allow_ips: [u32]) -> bool {
+    for ip in allow_ips {
+        if ip == peer { return true }
+    }
+    false
+}
+
+priv fn probe_peer_allowed(peer: u32, allow_ips: [u32]) -> bool {
+    if probe_is_loopback_ip(peer) { return true }
+    probe_ip_in_list(peer, allow_ips)
+}
+
+priv fn probe_parse_tailscale_ipv4(stdout: str) -> Option<u32> {
+    for line in stdout.lines() {
+        let .Some(addr) = probe_parse_ipv4_strict(line) else { continue }
+        if !probe_is_loopback_ip(addr) { return .Some(addr) }
+    }
+    .None
+}
+
+priv fn probe_tailscale_ipv4(cli: str) -> Option<u32> needs { std.sys.Process } {
+    if probe_run_cmd(cli, ["ip", "-4"]) is .Ok { stdout } {
+        return probe_parse_tailscale_ipv4(stdout)
+    }
+    .None
+}
+
+// Pure HTTP decision logic for one request head (never reads request bodies).
+priv fn probe_route_request(peer_allowed: bool, rx: [u8], head_end: u64, cached_json: str) -> http.Response {
+    if !peer_allowed {
+        return http.Response.empty(403)
+    }
+    if head_end > rx.len() || head_end > PROBE_MAX_HEAD {
+        return http.Response.empty(431)
+    }
+    let limits = http.ConnLimits {
+        max_head: PROBE_MAX_HEAD,
+        max_headers: PROBE_MAX_HEADERS,
+        max_body: 0
+    }
+    let head = try {
+        http.parse_head(rx, head_end, limits)?
+    } catch {
+        http.Rejected { status, .. } => return http.Response.empty(status)
+    }
+    let path_start = head.target.off.to_u64()
+    let path_end = path_start + head.path_len.to_u64()
+    if path_end > rx.len() {
+        return http.Response.empty(400)
+    }
+    let path = std.text.from_utf8_slice(rx[path_start..path_end]) ?? ""
+    if path != "/v1/gpu" {
+        return http.Response.empty(404)
+    }
+    if !(head.method is .Get) {
+        return http.Response.empty(405).with_header("Allow", "GET")
+    }
+    http.Response.text(200, cached_json.clone())
+        .with_content_type("application/json")
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn probe_encode_http_response(move resp: http.Response) -> std.bytes.Bytes {
+    let tx = std.bytes.Bytes.with_capacity(256)
+    http.write_response(mut tx, move resp, b"", true, .Full)
+    tx
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking multi-listener HTTP server (zero busy waiting)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct ProbeListenerSlot {
+    addr: u32,
+    rawFd: i32
+}
+
+priv struct ProbeClientSlot {
+    active: bool = false,
+    rawFd: i32 = -1,
+    allowed: bool = false,
+    writing: bool = false,
+    deadlineMs: u64 = 0,
+    lastScan: u64 = 0,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    txOff: u64 = 0
+}
+
+priv fn probe_bind_nonblocking(addr: u32, port: u16) -> Result<std.os.Fd, std.sys.IoError>
+needs { std.sys.Net } {
+    try {
+        let fd = http.listen_on(addr, port)?
+        if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+            std.sys.Net.close_quiet(move fd)
+            fail std.sys.io_of(std.os.EINVAL, "")
+        }
+        .Ok(move fd)
+    } catch {
+        err => .Err(err)
+    }
+}
+
+priv fn probe_close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0 {
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+    }
+}
+
+priv fn probe_close_signals(move signals: Option<std.sys.SignalWatcher>) needs { std.sys.Signals, std.sys.Stdio } {
+    if move signals is .Some(w) {
+        if (try std.sys.Signals.close(move w)).is_err() {
+            std.sys.Stdio.eprintln("Warning: failed to close GPU probe signal watcher.")
+        }
+    }
+}
+
+priv fn probe_close_client(mut poller: std.sys.Poller, mut slot: ProbeClientSlot)
+needs { std.sys.Poll, std.sys.Net } {
+    if !slot.active { return }
+    let raw = slot.rawFd
+    slot.active = false
+    slot.rawFd = -1
+    slot.writing = false
+    slot.lastScan = 0
+    slot.txOff = 0
+    slot.rx.clear()
+    slot.tx.clear()
+    if raw >= 0 {
+        let dereg_ok = (try std.sys.Poll.deregister(mut poller, raw)).is_ok()
+        if !dereg_ok { probe_close_raw_fd(raw); return }
+        probe_close_raw_fd(raw)
+    }
+}
+
+priv fn probe_begin_write(
+    mut poller: std.sys.Poller,
+    mut slot: ProbeClientSlot,
+    slot_idx: u64,
+    move resp: http.Response
+) needs { std.sys.Poll, std.sys.Net } {
+    slot.tx = probe_encode_http_response(move resp)
+    slot.txOff = 0
+    slot.writing = true
+    let fd = std.os.from_raw(slot.rawFd)
+    let closed = false
+    loop {
+        if slot.txOff >= slot.tx.len() {
+            closed = true
+            break
+        }
+        let sent: Result<u64, bool> = try {
+            let n = std.sys.Net.send_from(fd, slot.tx, slot.txOff)?
+            .Ok(n)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { .Err(true) } else { .Err(false) }
+            }
+        }
+        match sent {
+            .Ok(n) => {
+                if n == 0 { closed = true; break }
+                slot.txOff += n
+            },
+            .Err(would_block) => {
+                if !would_block { closed = true }
+                break
+            }
+        }
+    }
+    let raw = std.os.into_raw(move fd)
+    slot.rawFd = raw
+    if closed {
+        probe_close_client(mut poller, mut slot)
+        return
+    }
+    let token = std.sys.Token { raw: PROBE_TOKEN_CLIENT_BASE + slot_idx }
+    if (try std.sys.Poll.modify(mut poller, raw, token, std.sys.Interest.of(.Writable))).is_err() {
+        probe_close_client(mut poller, mut slot)
+    }
+}
+
+priv fn probe_step_client_read(
+    mut poller: std.sys.Poller,
+    mut slot: ProbeClientSlot,
+    slot_idx: u64,
+    cache: std.sync.Mutex<str>
+) needs { std.sys.Poll, std.sys.Net } {
+    let fd = std.os.from_raw(slot.rawFd)
+    let eof_or_err = false
+    let max_read = PROBE_MAX_HEAD + 1
+    while slot.rx.len() < max_read {
+        let cap = max_read - slot.rx.len()
+        let got: Result<u64, bool> = try {
+            let n = std.sys.Net.recv_upto(fd, mut slot.rx, cap)?
+            .Ok(n)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { .Err(true) } else { .Err(false) }
+            }
+        }
+        match got {
+            .Ok(n) => {
+                if n == 0 { eof_or_err = true; break }
+            },
+            .Err(would_block) => {
+                if !would_block { eof_or_err = true }
+                break
+            }
+        }
+    }
+    let raw = std.os.into_raw(move fd)
+    slot.rawFd = raw
+
+    if (try http.scan_head(slot.rx.view_of(), mut slot.lastScan)) is .Ok(head_end) {
+        let payload = if slot.allowed {
+            cache.with { mut s => s.clone() }
+        } else { "" }
+        let resp = probe_route_request(slot.allowed, slot.rx.view_of(), head_end, payload)
+        probe_begin_write(mut poller, mut slot, slot_idx, move resp)
+        return
+    }
+    if slot.rx.len() > PROBE_MAX_HEAD {
+        let resp = if slot.allowed { http.Response.empty(431) } else { http.Response.empty(403) }
+        probe_begin_write(mut poller, mut slot, slot_idx, move resp)
+        return
+    }
+    if eof_or_err {
+        if !slot.allowed && slot.rx.len() > 0 {
+            probe_begin_write(mut poller, mut slot, slot_idx, http.Response.empty(403))
+        } else {
+            probe_close_client(mut poller, mut slot)
+        }
+    }
+}
+
+priv fn probe_step_client_write(
+    mut poller: std.sys.Poller,
+    mut slot: ProbeClientSlot
+) needs { std.sys.Poll, std.sys.Net } {
+    let fd = std.os.from_raw(slot.rawFd)
+    let done = false
+    loop {
+        if slot.txOff >= slot.tx.len() { done = true; break }
+        let sent: Result<u64, bool> = try {
+            let n = std.sys.Net.send_from(fd, slot.tx, slot.txOff)?
+            .Ok(n)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { .Err(true) } else { .Err(false) }
+            }
+        }
+        match sent {
+            .Ok(n) => {
+                if n == 0 { done = true; break }
+                slot.txOff += n
+            },
+            .Err(would_block) => {
+                if !would_block { done = true }
+                break
+            }
+        }
+    }
+    let raw = std.os.into_raw(move fd)
+    slot.rawFd = raw
+    if done {
+        probe_close_client(mut poller, mut slot)
+    }
+}
+
+priv fn probe_accept_listener(
+    mut poller: std.sys.Poller,
+    listener_raw: i32,
+    mut clients: Vec<ProbeClientSlot>,
+    allow_ips: [u32],
+    deny_loopback_for_test: bool,
+    now_ms: u64
+) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
+    let lfd = std.os.from_raw(listener_raw)
+    loop {
+        let accepted: Result<std.os.Fd, ()> = try {
+            let cfd = std.sys.Net.accept_nonblocking(lfd)?
+            .Ok(move cfd)
+        } catch {
+            std.sys.IoError { .. } => .Err(())
+        }
+        let .Ok(cfd) = move accepted else { break }
+        let peer_allowed = match try std.os.peer_addr(cfd) {
+            .Ok(peer) => {
+                if deny_loopback_for_test && probe_is_loopback_ip(peer) {
+                    probe_ip_in_list(peer, allow_ips)
+                } else {
+                    probe_peer_allowed(peer, allow_ips)
+                }
+            },
+            .Err(_) => false
+        }
+        let free_idx: i64 = -1
+        for i in 0..clients.len() {
+            if !clients[i].active { free_idx = i.to_i64(); break }
+        }
+        if free_idx < 0 {
+            std.sys.Net.close_quiet(move cfd)
+            continue
+        }
+        let idx = free_idx.to_u64()
+        let raw = std.os.into_raw(move cfd)
+        let token = std.sys.Token { raw: PROBE_TOKEN_CLIENT_BASE + idx }
+        if (try std.sys.Poll.register(mut poller, raw, token, std.sys.Interest.of(.Readable))).is_err() {
+            probe_close_raw_fd(raw)
+            continue
+        }
+        clients[idx].active = true
+        clients[idx].rawFd = raw
+        clients[idx].allowed = peer_allowed
+        clients[idx].writing = false
+        clients[idx].deadlineMs = now_ms + PROBE_CONN_TIMEOUT_MS
+        clients[idx].lastScan = 0
+        clients[idx].txOff = 0
+        clients[idx].rx.clear()
+        clients[idx].tx.clear()
+    }
+    let _ = std.os.into_raw(move lfd)
+}
+
+priv fn probe_sampler_loop(
+    cache: std.sync.Mutex<str>,
+    stopping: std.sync.Atomic<bool>,
+    info: ProbeStaticInfo,
+    interval_seconds: u64,
+    include_processes: bool
+) needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    let wait_dur = std.time.seconds(interval_seconds.to_i64())
+    while !stopping.load(.Acquire) && !std.tasks.scope_cancelled() {
+        if (try std.tasks.sleep(wait_dur)).is_err() { break }
+        if stopping.load(.Acquire) || std.tasks.scope_cancelled() { break }
+        let sample = probe_sample_once(info, interval_seconds, include_processes)
+        let encoded = std.json.encode(sample)
+        cache.with { mut s => s = move encoded }
+    }
+}
+
+priv fn probe_serve_loop(
+    mut listeners: Vec<ProbeListenerSlot>,
+    allow_ips: [u32],
+    cache: std.sync.Mutex<str>,
+    stopping: std.sync.Atomic<bool>,
+    tailscale_cli_path: str,
+    want_tailscale_retry: bool,
+    port: u16,
+    move signals: Option<std.sys.SignalWatcher>,
+    deny_loopback_for_test: bool = false
+) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.os.Libc } {
+    let .Ok(poller) = try std.sys.Poll.open() else {
+        for l in listeners { probe_close_raw_fd(l.rawFd) }
+        probe_close_signals(move signals)
+        std.sys.Stdio.eprintln("Could not initialize poller for GPU probe.")
+        return 1
+    }
+    let clients: Vec<ProbeClientSlot> = []
+    for _ in 0..PROBE_MAX_CONNS {
+        clients.push(ProbeClientSlot {})
+    }
+    let exit_code: u8 = 0
+    let ok = for i in 0..listeners.len() {
+        let tok = std.sys.Token { raw: PROBE_TOKEN_LISTENER_BASE + i }
+        if (try std.sys.Poll.register(mut poller, listeners[i].rawFd, tok, std.sys.Interest.of(.Readable))).is_err() {
+            std.sys.Stdio.eprintln("Could not register GPU probe listener.")
+            exit_code = 1
+            break false
+        }
+    } else { true }
+    if ok {
+        if signals is .Some(ref_sig) {
+            if std.sys.Signals.poll_fd(ref_sig) is .Some(sfd) {
+                if (try std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: PROBE_TOKEN_SIGNAL }, std.sys.Interest.of(.Readable))).is_err() {
+                    std.sys.Stdio.eprintln("Warning: could not register GPU probe signal descriptor.")
+                }
+            }
+        }
+
+        let retry_tailscale = want_tailscale_retry
+        let next_ts_retry_ms = clock_ms() + PROBE_TAILSCALE_RETRY_MS
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+
+        while !stopping.load(.Acquire) {
+            let now_ms = clock_ms()
+            let timeout_ms: Option<u64> = .None
+            if retry_tailscale {
+                let rem = if now_ms >= next_ts_retry_ms { 0u64 } else { next_ts_retry_ms - now_ms }
+                timeout_ms = .Some(rem)
+            }
+            for i in 0..clients.len() {
+                if !clients[i].active { continue }
+                let rem = if now_ms >= clients[i].deadlineMs { 0u64 } else { clients[i].deadlineMs - now_ms }
+                timeout_ms = match timeout_ms {
+                    .Some(cur) => .Some(std.num.min(cur, rem)),
+                    .None => .Some(rem)
+                }
+            }
+            let wait_ns: Option<u64> = match timeout_ms {
+                .Some(ms) => .Some(ms * 1_000_000u64),
+                .None => if signals.is_some() { .None } else { .Some(100_000_000u64) }
+            }
+            let _ready = std.sys.Poll.wait(mut poller, mut events, wait_ns) ?? 0
+            let after_ms = clock_ms()
+
+            for ev in events {
+                let tok = ev.token.raw
+                if tok == PROBE_TOKEN_SIGNAL {
+                    if signals is .Some(ref_sig) {
+                        while (std.sys.Signals.try_recv(ref_sig) ?? .None).is_some() {
+                            stopping.store(true, .Release)
+                        }
+                    }
+                } else if tok >= PROBE_TOKEN_LISTENER_BASE && tok < PROBE_TOKEN_CLIENT_BASE {
+                    let lidx = tok - PROBE_TOKEN_LISTENER_BASE
+                    if lidx < listeners.len() {
+                        probe_accept_listener(mut poller, listeners[lidx].rawFd, mut clients, allow_ips, deny_loopback_for_test, after_ms)
+                    }
+                } else if tok >= PROBE_TOKEN_CLIENT_BASE {
+                    let cidx = tok - PROBE_TOKEN_CLIENT_BASE
+                    if cidx < clients.len() && clients[cidx].active {
+                        if ev.error {
+                            probe_close_client(mut poller, mut clients[cidx])
+                        } else if clients[cidx].writing {
+                            if ev.writable { probe_step_client_write(mut poller, mut clients[cidx]) }
+                        } else if ev.readable || ev.hangup {
+                            probe_step_client_read(mut poller, mut clients[cidx], cidx, cache)
+                        }
+                    }
+                }
+            }
+
+            if stopping.load(.Acquire) { break }
+
+            for i in 0..clients.len() {
+                if clients[i].active && after_ms >= clients[i].deadlineMs {
+                    probe_close_client(mut poller, mut clients[i])
+                }
+            }
+
+            if retry_tailscale && after_ms >= next_ts_retry_ms {
+                next_ts_retry_ms = after_ms + PROBE_TAILSCALE_RETRY_MS
+                if probe_tailscale_ipv4(tailscale_cli_path) is .Some(ts_addr) {
+                    let already = for i in 0..listeners.len() {
+                        if listeners[i].addr == ts_addr { break true }
+                    } else { false }
+                    if already {
+                        retry_tailscale = false
+                    } else if probe_bind_nonblocking(ts_addr, port) is .Ok(tfd) {
+                        let raw = std.os.into_raw(move tfd)
+                        let lidx = listeners.len()
+                        let tok = std.sys.Token { raw: PROBE_TOKEN_LISTENER_BASE + lidx }
+                        if (try std.sys.Poll.register(mut poller, raw, tok, std.sys.Interest.of(.Readable))).is_ok() {
+                            listeners.push(ProbeListenerSlot { addr: ts_addr, rawFd: raw })
+                            retry_tailscale = false
+                            std.sys.Stdio.eprintln("GPU probe bound Tailscale address ${probe_format_ipv4(ts_addr)}:$port")
+                        } else {
+                            probe_close_raw_fd(raw)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0..clients.len() {
+        if clients[i].active { probe_close_client(mut poller, mut clients[i]) }
+    }
+    for i in 0..listeners.len() {
+        if (try std.sys.Poll.deregister(mut poller, listeners[i].rawFd)).is_err() {
+            probe_close_raw_fd(listeners[i].rawFd)
+            continue
+        }
+        probe_close_raw_fd(listeners[i].rawFd)
+    }
+    if (try std.sys.Poll.close(mut poller)).is_err() {
+        std.sys.Stdio.eprintln("Warning: failed to close GPU probe poller.")
+    }
+    probe_close_signals(move signals)
+    exit_code
+}
+
+priv fn probe_usage() needs { std.sys.Stdio } {
+    out("tuneiform --probe [--port N] [--listen ADDR[,ADDR]] [--allow IP[,IP]] [--interval SECONDS] [--no-processes]")
+    out("Env: TUNEIFORM_PROBE_PORT, TUNEIFORM_PROBE_LISTEN, TUNEIFORM_PROBE_ALLOW, TUNEIFORM_PROBE_INTERVAL, TUNEIFORM_PROBE_PROCESSES")
+}
+
+priv fn run_probe(args: Vec<str>) -> u8
+needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.os.Libc } {
+    let cfg = match probe_parse_config(
+        args,
+        ProbeEnv {
+            port: std.sys.Env.var("TUNEIFORM_PROBE_PORT") ?? "",
+            listen: std.sys.Env.var("TUNEIFORM_PROBE_LISTEN") ?? "",
+            allow: std.sys.Env.var("TUNEIFORM_PROBE_ALLOW") ?? "",
+            interval: std.sys.Env.var("TUNEIFORM_PROBE_INTERVAL") ?? "",
+            processes: std.sys.Env.var("TUNEIFORM_PROBE_PROCESSES") ?? ""
+        }
+    ) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 1
+        }
+    }
+    if cfg.showHelp {
+        probe_usage()
+        return 0
+    }
+
+    // Open signal watcher before spawning worker tasks so worker threads inherit the signal mask.
+    let sig_watcher: Option<std.sys.SignalWatcher> = try std.sys.Signals.open([.Int, .Term])
+
+    let ts_cli = if cfg.explicitListen { "" } else { tailscale_cli() }
+    let listeners: Vec<ProbeListenerSlot> = []
+    let want_ts_retry = false
+
+    if cfg.explicitListen {
+        for addr in cfg.listenAddrs {
+            match probe_bind_nonblocking(addr, cfg.port) {
+                .Ok(fd) => listeners.push(ProbeListenerSlot { addr, rawFd: std.os.into_raw(move fd) }),
+                .Err(_) => {
+                    for l in listeners { probe_close_raw_fd(l.rawFd) }
+                    probe_close_signals(move sig_watcher)
+                    std.sys.Stdio.eprintln("Could not listen on ${probe_format_ipv4(addr)}:${cfg.port}.")
+                    return 1
+                }
+            }
+        }
+    } else {
+        match probe_bind_nonblocking(http.LOOPBACK, cfg.port) {
+            .Ok(fd) => listeners.push(ProbeListenerSlot { addr: http.LOOPBACK, rawFd: std.os.into_raw(move fd) }),
+            .Err(_) => {
+                probe_close_signals(move sig_watcher)
+                std.sys.Stdio.eprintln("Could not listen on 127.0.0.1:${cfg.port}.")
+                return 1
+            }
+        }
+        match probe_tailscale_ipv4(ts_cli) {
+            .Some(ts_addr) => {
+                match probe_bind_nonblocking(ts_addr, cfg.port) {
+                    .Ok(fd) => listeners.push(ProbeListenerSlot { addr: ts_addr, rawFd: std.os.into_raw(move fd) }),
+                    .Err(_) => { want_ts_retry = true }
+                }
+            },
+            .None => { want_ts_retry = true }
+        }
+    }
+
+    let info = probe_collect_static_info()
+    let initial_sample = probe_sample_once(info, cfg.intervalSeconds, cfg.includeProcesses)
+    let initial_source = initial_sample.source.clone()
+    let initial_json = std.json.encode(initial_sample)
+
+    let bound_labels: Vec<str> = []
+    for l in listeners {
+        bound_labels.push("${probe_format_ipv4(l.addr)}:${cfg.port}")
+    }
+    let tail_note = if want_ts_retry { "; Tailscale bind pending (retrying every 30s)" } else { "" }
+    std.sys.Stdio.eprintln("Tuneiform GPU probe listening on ${std.text.join(bound_labels, ", ")} (interval ${cfg.intervalSeconds}s, source $initial_source$tail_note)")
+
+    let cache = std.sync.Mutex.new<str>(move initial_json)
+    defer { let _ = cache.into_inner() }
+    let stopping = std.sync.Atomic.new(false)
+    defer { let _ = stopping.into_inner() }
+
+    let exit_code: u8 = 0
+    scope {
+        let sampler = fork {
+            probe_sampler_loop(cache, stopping, info, cfg.intervalSeconds, cfg.includeProcesses)
+        }
+        exit_code = probe_serve_loop(
+            mut listeners,
+            cfg.allowIps.view_of(),
+            cache,
+            stopping,
+            ts_cli,
+            want_ts_retry,
+            cfg.port,
+            move sig_watcher
+        )
+        stopping.store(true, .Release)
+        std.tasks.Task.cancel(move sampler)
+    }
+    exit_code
+}

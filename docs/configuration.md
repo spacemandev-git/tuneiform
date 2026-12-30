@@ -57,7 +57,7 @@ T3 readings take precedence, followed by configured sizes and then the local vol
 
 ### GPU probe polling
 
-Tuneiform can poll lightweight GPU probe endpoints (`GET /v1/gpu`, default port `17403`) on a background worker without blocking board refreshes or the UI. Configure polling under `probes` in `~/.tuneiform/config.json`:
+Tuneiform can poll lightweight [GPU probe](#gpu-probe) endpoints (`GET /v1/gpu`, default port `17403`) on a background worker without blocking board refreshes or the UI. Configure polling under `probes` in `~/.tuneiform/config.json`:
 
 ```json
 {
@@ -253,3 +253,98 @@ To import tasks from an existing compatible board, add the following section to 
 ```
 
 Tuneiform polls `/data.json` at the configured refresh interval. The adapter in [t3.blood](../terminal/t3.blood) reads projects and tasks. Add an `operator` string to this object only if you intend to send explicit replies through the board's `task_say` tool on `/mcp`. This adapter assumes the board is reachable from your private network and accepts that identity. Use a trusted transport. The built-in board works independently.
+
+## GPU probe
+
+Run `tuneiform --probe` on any machine whose GPUs you want to expose to Tuneiform. The probe runs in the foreground as a small, read-only HTTP service without a TUI, a T3 connection or a Tuneiform data directory.
+
+```sh
+tuneiform --probe [--port N] [--listen ADDR[,ADDR]] [--allow IP[,IP]] [--interval SECONDS] [--no-processes]
+```
+
+| Flag | Environment variable | Default | Meaning |
+| --- | --- | --- | --- |
+| `--port N` | `TUNEIFORM_PROBE_PORT` | `17403` | TCP port to listen on (`1`–`65535`). |
+| `--listen ADDR[,ADDR]` | `TUNEIFORM_PROBE_LISTEN` | `127.0.0.1` + Tailscale IPv4 | Comma-separated IPv4 addresses to bind. Wildcard `0.0.0.0` is refused. |
+| `--allow IP[,IP]` | `TUNEIFORM_PROBE_ALLOW` | *(empty: loopback only)* | Comma-separated IPv4 client addresses permitted in addition to loopback (`127.0.0.0/8`). |
+| `--interval SECONDS` | `TUNEIFORM_PROBE_INTERVAL` | `10` | Background sampling interval in seconds, clamped to `2`–`300`. |
+| `--no-processes` | `TUNEIFORM_PROBE_PROCESSES=0` | enabled (`1`) | Privacy switch that leaves `processes` empty (`[]`) and skips GPU process queries. |
+
+CLI flags override the corresponding environment variables. When `--listen` and `TUNEIFORM_PROBE_LISTEN` are unset, the probe listens on `127.0.0.1` and discovers the machine's Tailscale IPv4 address with `tailscale ip -4` (honouring `TUNEIFORM_TAILSCALE`, and checking standard macOS and Windows install paths). If Tailscale is not up yet, the probe keeps serving loopback and retries the Tailscale bind every 30 seconds.
+
+**Private network without Tailscale.** Tailscale is optional. Pass `--listen` (or `TUNEIFORM_PROBE_LISTEN`) with explicit loopback and private interface IPv4 addresses, together with the Tuneiform host's IPv4 address in `--allow`:
+
+```sh
+tuneiform --probe --listen 127.0.0.1,192.0.2.10 --allow 192.0.2.20 --interval 10
+```
+
+### GPU sources and sampling
+
+The probe samples on a background timer and caches the latest JSON snapshot in memory; incoming HTTP requests never trigger hardware queries. Every external command has a 5-second timeout, and a failing source reports its `error` text with an empty `gpus` list rather than exiting. Between samples the process sleeps in the OS poller without busy waiting.
+
+Sources are chosen automatically (first available):
+
+- **NVIDIA (Linux and Windows):** queries `nvidia-smi` for GPU utilization, memory, temperature, power draw and compute processes (`nvidia-smi.exe` from `PATH` or `C:\Windows\System32` on Windows). GPUs with unknown total memory are marked `unifiedMemory: true`.
+- **AMD and Intel (Linux):** reads `/sys/class/drm/card*/device` (`0x1002` / `0x8086`) and its `hwmon` temperature and power sensors directly from sysfs.
+- **Windows without NVIDIA (AMD / Intel):** runs a single non-interactive PowerShell query per sample for 3D engine utilization (`\GPU Engine(*engtype_3D)\Utilization Percentage`, summed per adapter and capped at 100), dedicated VRAM usage (`\GPU Adapter Memory(*)\Dedicated Usage`), adapter names (`Win32_VideoController`) and 64-bit VRAM totals (`HardwareInformation.qwMemorySize`).
+- **macOS (Apple Silicon):** reads `ioreg -r -d 1 -w 0 -c IOAccelerator` for device utilization and in-use system memory, with model and unified memory total from `sysctl`.
+- **None:** when no supported GPU is found, returns `source: "none"` and `gpus: []`.
+
+### Security and privacy
+
+- **Restricted bind addresses.** The probe binds only to loopback and Tailscale IPv4 by default, or to the explicit IPv4 addresses passed in `--listen`. It refuses `0.0.0.0`.
+- **Explicit peer allow list.** By default, `--allow` is empty and only loopback (`127.0.0.0/8`) is permitted. Add the IPv4 address of the Tuneiform server with `--allow` (for example `--allow 100.64.0.10`). Any other peer receives HTTP `403 Forbidden` with an empty body.
+- **Minimal read-only surface.** Only `GET /v1/gpu` returns `200 OK` (`application/json`). Other paths return `404` and other methods return `405` (`Allow: GET`). The server caps request header size and never reads request bodies.
+- **Process metadata.** When process reporting is enabled, at most eight processes per GPU are included, sorted by memory descending, with base executable names only (no directory paths and no command-line arguments). Pass `--no-processes` or set `TUNEIFORM_PROBE_PROCESSES=0` to omit process names completely.
+
+### Service examples
+
+Replace the executable path and the example allow-listed IPv4 address (`100.64.0.10`) with your own Tuneiform server address.
+
+**Linux (systemd user unit)** — save to `~/.config/systemd/user/tuneiform-gpu-probe.service`, then run `systemctl --user daemon-reload && systemctl --user enable --now tuneiform-gpu-probe.service`:
+
+```ini
+[Unit]
+Description=Tuneiform GPU Probe
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/tuneiform --probe --allow 100.64.0.10 --interval 10
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+**macOS (launchd LaunchAgent)** — save to `~/Library/LaunchAgents/com.tuneiform.gpu-probe.plist`, then load with `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.tuneiform.gpu-probe.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.tuneiform.gpu-probe</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/tuneiform</string>
+    <string>--probe</string>
+    <string>--allow</string>
+    <string>100.64.0.10</string>
+    <string>--interval</string>
+    <string>30</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+</dict>
+</plist>
+```
+
+**Windows (Scheduled Task)** — run in an elevated PowerShell or Command Prompt:
+
+```powershell
+schtasks /Create /TN "TuneiformGpuProbe" /SC ONSTART /RU "NT AUTHORITY\LOCAL SERVICE" /TR "\"C:\Program Files\Tuneiform\tuneiform.exe\" --probe --allow 100.64.0.10 --interval 10" /F
+```

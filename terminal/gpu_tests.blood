@@ -308,3 +308,41 @@ test "fleet HTTP MCP listener serves fleet_status to authorized peers" {
         assert text.contains("forge-01") && text.contains("NVIDIA GeForce RTX 4090")
     }
 }
+
+test "probe encoder output round-trips directly through fleet GPU decoder across discrete, unified and no-processes modes" {
+    let gpu_csv = "0, GPU-aaaa, NVIDIA GeForce RTX 4090, 42, 10240, 24576, 63, 215.5\n1, GPU-bbbb, NVIDIA Unified GPU, [N/A], 8192, [N/A], 51, [N/A]\n"
+    let apps_csv = "GPU-aaaa, 4242, /usr/bin/python3 --train, 9800\n"
+
+    let .Ok(with_procs) = probe_parse_nvidia_smi(gpu_csv, apps_csv, true) else { assert false; return }
+    let encoded_with = std.json.encode(ProbeSample {
+        version: 1, host: "gpu-host", os: "linux", sampledAt: "2026-12-30T20:31:00Z",
+        intervalSeconds: 10, source: "nvidia-smi", error: "", gpus: move with_procs
+    })
+    let .Some(dec_with) = gpu_decode_probe(bytes_of(encoded_with)) else { assert false; return }
+    assert dec_with.host == "gpu-host" && dec_with.source == "nvidia-smi" && dec_with.gpus.len() == 2
+    assert dec_with.gpus[0].name == "NVIDIA GeForce RTX 4090" && dec_with.gpus[0].utilPercent == 42.0
+    assert dec_with.gpus[0].memUsedMb == 10240 && dec_with.gpus[0].memTotalMb == 24576 && !dec_with.gpus[0].unifiedMemory
+    assert dec_with.gpus[0].tempC == 63.0 && dec_with.gpus[0].powerW == 215.5
+    assert dec_with.gpus[0].processes.len() == 1 && dec_with.gpus[0].processes[0].name == "python3" && dec_with.gpus[0].processes[0].memMb == 9800
+    assert dec_with.gpus[1].unifiedMemory && dec_with.gpus[1].utilPercent == -1.0 && dec_with.gpus[1].memTotalMb == -1 && dec_with.gpus[1].powerW == -1.0
+
+    let .Ok(no_procs) = probe_parse_nvidia_smi(gpu_csv, apps_csv, false) else { assert false; return }
+    let encoded_no = std.json.encode(ProbeSample {
+        version: 1, host: "gpu-host", os: "linux", sampledAt: "2026-12-30T20:31:00Z",
+        intervalSeconds: 10, source: "nvidia-smi", error: "", gpus: move no_procs
+    })
+    let .Some(dec_no) = gpu_decode_probe(bytes_of(encoded_no)) else { assert false; return }
+    assert dec_no.gpus.len() == 2 && dec_no.gpus[0].processes.is_empty() && dec_no.gpus[1].processes.is_empty()
+
+    let ioreg = "+-o AGXAccelerator  <class AGXAccelerator>\n  \"model\" = \"Apple M4\"\n  \"PerformanceStatistics\" = {\"Device Utilization %\"=24,\"In use system memory\"=12884901888}\n"
+    let .Ok(mac_gpus) = probe_parse_macos_ioreg(ioreg, "Apple M4", -1) else { assert false; return }
+    let encoded_mac = std.json.encode(ProbeSample {
+        version: 1, host: "studio", os: "macos", sampledAt: "2026-12-30T20:31:00Z",
+        intervalSeconds: 10, source: "macos-ioreg", error: "", gpus: move mac_gpus
+    })
+    let .Some(dec_mac) = gpu_decode_probe(bytes_of(encoded_mac)) else { assert false; return }
+    assert dec_mac.source == "macos-ioreg" && dec_mac.gpus.len() == 1
+    assert dec_mac.gpus[0].vendor == "apple" && dec_mac.gpus[0].unifiedMemory
+    assert dec_mac.gpus[0].utilPercent == 24.0 && dec_mac.gpus[0].memUsedMb == 12288 && dec_mac.gpus[0].memTotalMb == -1
+    assert dec_mac.gpus[0].tempC == -1.0 && dec_mac.gpus[0].powerW == -1.0 && dec_mac.gpus[0].processes.is_empty()
+}

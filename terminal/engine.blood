@@ -302,6 +302,7 @@ needs { http.Client, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock,
     if args.contains("--help") {
         out("tuneiform [--remote URL [--token TOKEN] | --local] [--demo]")
         out("tuneiform --server [--demo] [--remote-access] [--remote-port PORT] [--remote-bind IP] [--remote-url URL]")
+        out("tuneiform --probe [OPTIONS]  (see tuneiform --probe --help)")
         out("tuneiform --mcp | --mcp-config | --check | --version | --check-updates | --update")
         return 0
     }
