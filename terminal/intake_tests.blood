@@ -1,0 +1,81 @@
+namespace tuneiform
+
+test "intake requires an explicitly marked, empty, unstarted T3 thread" {
+    let t = test_card("t3:demo:one", "Queued", "t3:demo:p")
+    t.status = "idle"
+    t.threadId = "one"
+    for title in ["Draft", "Notes about Tuneiform: Feature", "Tuneiform:", "Tuneiform:   ", "Tuneiform: x\ny"] {
+        t.title = title.clone()
+        assert !backlog_request(t)
+    }
+    t.title = "Tuneiform: Fix the build"
+    assert backlog_request(t)
+    for status in ["queued", "running", "completed", "waiting"] {
+        let other = t.clone()
+        other.status = status.clone()
+        assert !backlog_request(other)
+    }
+    for field in ["parent", "history", "active", "settled", "snoozed", "pending", "request", "answered"] {
+        let other = t.clone()
+        match field {
+            "parent" => other.parent = "t3:demo:root",
+            "history" => other.itemCount = 2,
+            "active" => other.activeRunId = "run",
+            "settled" => other.settled = true,
+            "snoozed" => other.snoozed = true,
+            "pending" => other.pendingChildren = true,
+            "request" => other.reason = "Question",
+            _ => other.runId = "last",
+        }
+        assert !backlog_request(other)
+    }
+}
+
+test "intake keeps one claimable task per sender through rediscovery and completion" {
+    let row = r#"{"title":"Tuneiform: Verify a release","threadId":"same","projectId":"p","status":"idle","itemCount":0}"#
+    let e = Engine { demo: false, port: 1, data: linked_scan(row, row) }
+    assert collect_submissions(mut e.ledger, e.data, 2)
+    assert !collect_submissions(mut e.ledger, e.data, 3)
+    assert e.ledger.tasks.len() == 2 && candidate(e, 3).is_none()
+    let s = snapshot(e, 3)
+    assert s.swarm && s.queued == 0 && s.slots == 8 && s.loadedThreads == 2
+    assert visible(s, View {}) == [2, 3]
+    assert visible(s, View { scope: .Tasks, query: "east" }) == [3]
+    assert swarm_tree(s, View {}).is_empty()
+    assert live_stats(s, live_rows(s, View {})).backlog == 2
+    assert s.cards[2].id != s.cards[3].id && s.cards[2].waitReason == "From West"
+    assert s.cards[2].lane == "Backlog" && s.cards[2].link == s.cards[0].link
+    assert s.cards[2].target.is_empty() && s.cards[2].agent.is_empty() && !s.cards[2].dispatch
+    let v = View {}
+    open_card(mut v, s.cards[2])
+    assert v.reader.view == "board"
+    record(mut e.ledger.tasks[0], "done", "Verified", "agent", 4)
+    e.data.cards[0].title = "Tuneiform: Renamed after pickup"
+    assert !collect_submissions(mut e.ledger, e.data, 5)
+    let after = snapshot(e, 5)
+    assert after.cards[0].covered && after.cards[2].lane == "Done"
+    assert after.cards[2].title == "Verify a release" && visible(after, View {}) == [3]
+    // If the sender later starts a real turn, it is a live thread of its own.
+    e.data.cards[0].status = "running"
+    e.data.cards[0].lane = "Running"
+    let live = snapshot(e, 6)
+    assert !live.cards[0].covered && swarm_tree(live, View {}).len() == 1
+}
+
+test "intake validates exact fields and cannot dispatch, forge an origin or set operator flags" {
+    let start = r#"{"title":"Check changes","brief":"Inspect logs""#
+    for field in [r#""agent":"Other""#, r#""target":"t3:west:p""#, r#""source":{}"#, r#""orchestrate":true"#,
+        r#""type":"create""#, r#""project":false"#, r#""requestId":"" "#, r#""urgent":true"#] {
+        let raw = std.json.Value.parse("$start,$field}") ?? .Null
+        assert raw.is_object() && submission(raw).is_none()
+    }
+    let .Some(task) = submission(std.json.Value.parse("$start}") ?? .Null) else { assert false; return }
+    assert task.project == "Workspace" && task.requestId.is_empty() && task.type == "intake"
+    for field in ["title", "brief", "requestId"] {
+        let input = task.clone()
+        if field == "title" { input.title = std.text.repeat("é", 81) }
+        if field == "brief" { input.brief = std.text.repeat("x", 8001) }
+        if field == "requestId" { input.requestId = std.text.repeat("x", 257) }
+        assert submission(std.json.Value.parse(std.json.encode(input)) ?? .Null).is_none()
+    }
+}

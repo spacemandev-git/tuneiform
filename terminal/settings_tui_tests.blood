@@ -31,6 +31,7 @@ test "Settings fits beside startup progress and exposes each action across displ
             let top: u64 = if h < 16 { 2 } else { 4 }
             assert role_row(g, top).contains("Hide Done inbox items after 30 days")
             assert role_row(g, top + 2).contains("T3 threads stay unchanged")
+            if w >= 52 { assert role_row(g, top + 5).contains("Tuneiform: <task>") }
             for hit in hits { if hit.code == '1' { panel_click(mut v, s, hits, hit.x, hit.y) } }
             assert v.request.contains("retention") && v.request.contains("7")
             render(mut g, s, mut v, [], "", false, mut hits)

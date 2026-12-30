@@ -1,0 +1,140 @@
+namespace tuneiform
+
+// A GUI launch often has neither Homebrew nor the Tailscale wrapper on PATH.
+priv fn tailscale_cli() -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("TUNEIFORM_TAILSCALE") ?? ""
+    if !path.is_empty() { return path }
+    if std.os.target() is .MacOs {
+        for candidate in ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"] {
+            if std.sys.Fs.exists(candidate) ?? false { return candidate.clone() }
+        }
+    }
+    if std.os.target() is .Windows {
+        let folder = std.sys.Env.var("ProgramFiles") ?? "C:\\Program Files"
+        let exe = std.path.join(folder, "Tailscale\\tailscale.exe")
+        if std.sys.Fs.exists(exe) ?? false { return exe }
+        return "tailscale.exe"
+    }
+    "tailscale"
+}
+
+// Never publish CLI output in the board UI. It can include private machine
+// information, proxy settings or an interactive admin authorization URL.
+priv fn tailscale_run(cli: str, move args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(cli)
+    cmd.args = move args
+    cmd.timeout_ns = 4_000_000_000
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(response) = result else { return .None }
+    .Some(move response.stdout)
+}
+
+priv fn serve_host(status: std.json.Value, setup: bool) -> Result<str, str> {
+    if str_field(status, "BackendState") != "Running" {
+        return .Err("Connect Tailscale on the board computer and retry.")
+    }
+    let name = str_field(field(status, "Self"), "DNSName")
+    if name.ends_with(".") { name = name[0..name.len() - 1].clone() }
+    let invalid = "Enable MagicDNS on the board computer and retry."
+    if !name.contains(".") || name.len() > 253 { return .Err(invalid) }
+    for label in name.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return .Err(invalid) }
+        for ch in label.chars() {
+            if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '-') {
+                return .Err(invalid)
+            }
+        }
+    }
+    // Avoid the CLI's interactive HTTPS activation flow in a desktop app.
+    if setup {
+        for domain in list_field(status, "CertDomains") {
+            if (domain.as_str() ?? "") == name { return .Ok(name) }
+        }
+        return .Err("Enable HTTPS certificates in Tailscale DNS settings and retry.")
+    }
+    .Ok(name)
+}
+
+@derive(Copy)
+priv enum ServeRoute { Free, Matching, Conflict }
+
+// Only the exact single-purpose background route we create is reusable.
+// Foreground sessions, stale hostnames and Funnel flags also reserve a port.
+priv fn serve_route(config: std.json.Value, host: str, port: u16) -> ServeRoute {
+    if config.is_null() { return .Free }
+    if !config.is_object() { return .Conflict }
+    for section in ["TCP", "Web", "AllowFunnel", "Foreground"] {
+        let entries = field(config, section)
+        if entries.is_null() { continue }
+        let .Object { keys, values } = entries else { return .Conflict }
+        for i in 0..keys.len() {
+            if section == "Foreground" {
+                if !(serve_route(values[i], host, port) is .Free) { return .Conflict }
+            } else if keys[i].ends_with(":$port") {
+                if section != "Web" || keys[i] != "$host:$port" { return .Conflict }
+            }
+        }
+    }
+    let tcp = field(field(config, "TCP"), "$port")
+    let web = field(field(config, "Web"), "$host:$port")
+    if tcp.is_null() && web.is_null() { return .Free }
+    let handlers = field(web, "Handlers")
+    let mcp = field(handlers, "/mcp")
+    if tcp.len() == 1 && bool_field(tcp, "HTTPS") && web.len() == 1 && handlers.len() == 1 &&
+        mcp.len() == 1 && str_field(mcp, "Proxy") == "http://127.0.0.1:$port/mcp" { return .Matching }
+    .Conflict
+}
+
+priv fn inspect_serve(cli: str, host: str, port: u16) -> Result<ServeRoute, str> needs { std.sys.Process } {
+    let raw = tailscale_run(cli, ["serve", "status", "--json"]) ?? ""
+    let .Ok(config) = try std.json.Value.parse(raw) else {
+        return .Err("Could not read Tailscale Serve routes. Check tailscale serve status.")
+    }
+    .Ok(serve_route(config, host, port))
+}
+
+priv fn serve_change(before: ServeRoute, port: u16, setup: bool, managed: bool) -> Result<Vec<str>, str> {
+    if before is .Conflict || (before is .Matching && !managed) {
+        return .Err("Port $port has an existing Tailscale route. Check tailscale serve status.")
+    }
+    if (setup && before is .Matching) || (!setup && before is .Free) { return .Ok([]) }
+    // Always specify the path, including on removal. A bare 'off' can
+    // remove other routes if the config changes after the status check.
+    let args: Vec<str> = ["serve", "--yes", "--https=$port", "--set-path=/mcp"]
+    if setup {
+        args.push("--bg")
+        args.push("http://127.0.0.1:$port/mcp")
+    } else { args.push("off") }
+    .Ok(move args)
+}
+
+priv fn configure_serve(cli: str, port: u16, setup: bool, managed: bool) -> Result<str, str>
+needs { std.sys.Process } {
+    if port == 0 { return .Err("Choose a nonzero port for the shared board.") }
+    let raw = tailscale_run(cli, ["status", "--json", "--peers=false"]) ?? ""
+    let .Ok(status) = try std.json.Value.parse(raw) else {
+        return .Err("Check the Tailscale CLI or set TUNEIFORM_TAILSCALE to its executable.")
+    }
+    let host = serve_host(status, setup)?
+    let url = "https://$host:$port/mcp"
+    let args = serve_change(inspect_serve(cli, host, port)?, port, setup, managed)?
+    if args.is_empty() { return .Ok(url) }
+    if tailscale_run(cli, move args).is_none() {
+        return .Err("Could not change Tailscale Serve on port $port. Check Serve permissions and status.")
+    }
+    let after = inspect_serve(cli, host, port)?
+    if (setup && after is .Matching) || (!setup && after is .Free) { return .Ok(url) }
+    .Err("Could not verify the Tailscale Serve change on port $port. Check Serve permissions and status.")
+}
+
+// Persist the port only on success. Pass managed=true only for that same
+// recorded port, never for an unrelated route that happens to look identical.
+priv fn prepare_serve(cli: str, port: u16, managed: bool = false) -> Result<str, str>
+needs { std.sys.Process } {
+    configure_serve(cli, port, true, managed)
+}
+
+priv fn remove_serve(cli: str, port: u16) -> Result<(), str> needs { std.sys.Process } {
+    let _ = configure_serve(cli, port, false, true)?
+    .Ok(())
+}

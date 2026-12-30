@@ -191,7 +191,7 @@ priv fn draw(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, base: s
     render(mut g, s, mut view, rows, base, offline, mut hits)
 }
 
-priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, base: str, offline: bool, mut hits: Vec<Hit>) {
+priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, base: str, offline: bool, mut hits: Vec<Hit>, outer: u64 = 0) {
     terminal.clear(mut g)
     hits.clear()
     v.across = 0
@@ -218,7 +218,7 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
     label(mut g, 3, 0, 9, "TUNEIFORM", blue(), true)
     let x: u64 = 15
     for i in 0..names.len() {
-        if w < 102 && v.page != pages[i] { continue }
+        if w + 2 * outer < 102 && v.page != pages[i] { continue }
         if v.page == pages[i] { shade(mut g, x - 1, 0, names[i].len() + 2, 1, focus()) }
         hits.push(Hit { x, y: 0, w: names[i].len(), code: codes[i] })
         label(mut g, x, 0, names[i].len(), names[i], if pages[i] == v.page { blue() } else { muted() }, pages[i] == v.page)
@@ -285,7 +285,7 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
         triage_bar(mut g, s, v, rows, top, mut hits)
         top += 1
     }
-    let draft = draft_layout(g, v)
+    let draft = draft_layout(g, v, outer)
     let footer = h - draft.height - editor_rows(g, v.editing)
     // On a short screen the editor can replace the board, down to the
     // navigation bar. Don't pass an inverted viewport to the board views.
@@ -337,9 +337,21 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
     if v.editing != .None {
         let prompt = prompt(s, v)
         if v.editing == .BoardTools {
-            label(mut g, 1, footer, w - 2, if w < 102 { "Board tools · all local T3 projects?" } else { prompt }, mint(), true)
             let skip = if v.title.is_empty() { "cancel" } else { "connect only" }
-            label(mut g, 1, footer + 1, w - 2, "y enable   n $skip   Esc cancel", ink())
+            if w < 93 {
+                label(mut g, 1, footer, w - 2, "All projects · read, add, edit tasks", mint(), true)
+                label(mut g, 1, footer + 1, w - 2, "Use tools only with T3 on this host.", muted())
+                label(mut g, 1, footer + 2, w - 2, "Fleet · current + future full-access", muted())
+                label(mut g, 1, footer + 3, w - 2, "links via Tailscale Serve by default.", muted())
+                label(mut g, 1, footer + 4, w - 2, "y enable here   f here + fleet", ink())
+                let hint = if s.fleetSharing { "Fleet stays on" } else { "Esc cancel" }
+                label(mut g, 1, footer + 5, w - 2, "n $skip   $hint", ink())
+            } else {
+                label(mut g, 1, footer, w - 2, "$prompt Use tools only with local T3.", mint(), true)
+                let hint = if s.fleetSharing { "Fleet stays on" } else { "Tasks go to Backlog" }
+                label(mut g, 1, footer + 1, w - 2, "Fleet covers current and future full-access T3 links. $FLEET_TRANSPORT", muted())
+                label(mut g, 1, footer + 2, w - 2, "y enable here   f here + fleet   n $skip   Esc cancel   ·   $hint", ink())
+            }
             return
         }
         let help = if !v.message.is_empty() { v.message.clone() } else { "$prompt    Enter save    Esc cancel" }

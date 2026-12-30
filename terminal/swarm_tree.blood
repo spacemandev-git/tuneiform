@@ -25,6 +25,7 @@ priv fn swarm_branches(s: Snapshot) -> Vec<SwarmBranch> {
     for i in 0..s.cards.len() {
         let c = s.cards[i]
         if c.kind != "thread" || c.id.is_empty() || ids.contains(c.id) { continue }
+        if c.covered && backlog_request(c) { continue }
         ids.insert(c.id.clone(), branches.len())
         branches.push(SwarmBranch { index: i, touched: c.touched, age: c.age,
             rank: if needs_decision(c) { 0 } else { 1 + live_rank(c.lane) } })

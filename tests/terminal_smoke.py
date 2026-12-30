@@ -197,13 +197,13 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
                 assert summer in latest and "Subagent · Iris".encode() in latest, (zone, latest)
                 assert b"review complete" in latest and b"docs.example" not in thread
 
-                # On the 145 x 34 screen the last reply starts at (16, 30).
+                # On the 145 x 34 screen the last reply starts at (16, 29).
                 # Hold the button through the link and check the highlight before release.
-                send("\x1b[<0;16;30M\x1b[<32;37;30M")
+                send("\x1b[<0;16;29M\x1b[<32;37;29M")
                 drag = expect(b"review complete")
                 # Graphite uses its primary blue for the selected range.
                 assert b"48;2;33;95;203" in drag and b"Summer " in drag, drag
-                send("\x1b[<0;37;30my")
+                send("\x1b[<0;37;29my")
                 # Capture the OSC 52 write at the PTY, never forwarding it to a real terminal.
                 expect(b"\x1b]52;c;" + base64.b64encode(b"Summer review complete") + b"\x07")
                 send("q")
@@ -312,7 +312,7 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
                 expect(b"q quit")
 
                 # Click the first card (SGR mouse coordinates are one-based).
-                send("\x1b[<0;6;11M\x1b[<0;6;11m")
+                send("\x1b[<0;8;12M\x1b[<0;8;12m")
                 expect(b"Esc Back")
                 send("\x1b")
                 expect(b"q quit")
@@ -346,7 +346,7 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
                 # Project search and paste apply only to the dropdown.
                 send("n")
                 expect(b"Ctrl+P project")
-                send("\x1b[<0;24;31M\x1b[<0;24;31m")
+                send("\x1b[<0;24;30M\x1b[<0;24;30m")
                 expect(b"Search projects")
                 send("missing-project")
                 expect(b"No matching projects")
@@ -472,7 +472,7 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
                 assert task["brief"] == "Check the output\nSecond line\nLast line"
                 assert task["lane"] == "Backlog"
                 # The Backlog header remains clickable with no expanded cards.
-                send("\x1b[<0;4;4M\x1b[<0;4;4m")
+                send("\x1b[<0;6;5M\x1b[<0;6;5m")
                 expect("▸".encode())
                 send("1")
                 expect(b"Check the output")

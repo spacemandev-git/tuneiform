@@ -118,7 +118,7 @@ priv fn dispatch_one(mut e: Engine, i: u64) -> http.Response needs { http.Client
 
 priv fn reconcile(mut e: Engine, now: u64) needs { std.sys.Fs } {
     let b = e.ledger.clone()
-    let changed = false
+    let changed = collect_submissions(mut b, e.data, now)
     for t in mut b.tasks {
         if t.reserved {
             t.reserved = false
@@ -148,7 +148,10 @@ priv fn reconcile(mut e: Engine, now: u64) needs { std.sys.Fs } {
             break
         }
     }
-    if changed && persist(e, b) { e.ledger = move b }
+    if changed {
+        if persist(e, b) { e.ledger = move b }
+        else { e.data.error = "Could not save board changes. Check storage before the next sync." }
+    }
 }
 
 priv fn candidate(e: Engine, now: u64) -> Option<u64> {

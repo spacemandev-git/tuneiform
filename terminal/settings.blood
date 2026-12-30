@@ -60,9 +60,9 @@ priv fn settings_key(mut v: View, s: Snapshot, code: u32) {
     }
     if s.demo { return }
     if code == 'y' && !v.settings.url.is_empty() { v.mcp.copy = v.settings.url.clone() }
-    else if code == 'M' {
+    else if code == 'f' || code == 'M' {
         if v.panelBusy { cancel_panel(mut v) }
-        open_board_mcp(mut v, s)
+        open_board_mcp(mut v, s, code == 'f')
     } else if code == 'c' {
         v.draft = v.settings.url.clone()
         close_settings(mut v)

@@ -18,7 +18,7 @@ priv struct Node {
     id: str, name: str, status: str, model: str, error: str,
     cpu: i64, memory: i64, ram: u64, cores: u64, free: i64,
     history: Vec<Vec<i64>>, slots: u64 = 0, pressure: str = "", at: u64 = 0, readonly: bool = false,
-    telemetry: Option<Telemetry> = .None, canSelectModel: bool = false
+    telemetry: Option<Telemetry> = .None, canSelectModel: bool = false, access: str = "", boardAccess: str = ""
 }
 
 @derive(std.Json)
@@ -30,6 +30,11 @@ priv struct Endpoint {
 priv struct Question {
     id: str, title: str, multiple: bool, options: Vec<str>, custom: bool = true, minimum: u64 = 1,
     labels: Vec<str> = [], descriptions: Vec<str> = [], required: bool = true, initial: str = ""
+}
+
+@derive(std.Json)
+priv struct TaskSource {
+    label: str, environmentId: str = "", threadId: str = ""
 }
 
 @derive(std.Json)
@@ -46,6 +51,7 @@ priv struct Card {
     snoozed: bool = false, canSettle: bool = false, canRename: bool = false,
     canQueue: bool = false, activeRunId: str = "",
     @std.Json(omit_empty) modelSelection: Option<ModelSelection> = .None,
+    @std.Json(omit_empty) source: Option<TaskSource> = .None,
     canReview: bool = false, prCount: u64 = 0, prUrl: str = "", pullRequests: Vec<ReviewRef> = [],
     waitReason: str = "", waitTarget: str = "", dependsOn: Vec<str> = [], attempt: u64 = 0
 }
@@ -60,6 +66,7 @@ priv struct Decision { type: str, project: Option<str>, text: str }
 priv struct Snapshot {
     doneDays: u64 = 30, providerPicker: bool = false,
     refreshing: bool = false, loadedThreads: u64 = 0, boardTools: str = "",
+    fleetSharing: bool = false, fleetStatus: str = "", fleetUrl: str = "",
     demo: bool = false, swarm: bool = false, queued: u64 = 0, slots: u64 = 0, connection: str = "", error: str = "",
     projects: Vec<Project> = [], cards: Vec<Card> = [], hosts: Vec<Node> = [], services: Vec<Endpoint> = [],
     notes: Vec<Note> = []
@@ -192,6 +199,7 @@ priv fn connection_label(s: Snapshot, offline: bool) -> str {
 
 priv fn matches(c: Card, v: View) -> bool {
     if !v.project.is_empty() && c.project != v.project { return false }
+    if c.source is .Some(origin) && std.text.lower(origin.label).contains(v.query) { return true }
     v.query.is_empty() || std.text.lower("${c.title} ${c.agent} ${c.host} ${c.group} ${c.detail} ${c.parentTitle} ${role_label(c)}").contains(v.query)
 }
 

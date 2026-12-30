@@ -237,7 +237,7 @@ priv fn native_swarm(mut v: ui.View<Event>, s: Desktop, width: f32) {
         v.text_box("no-agents", why, .Fill, .Fill, dim)
         return
     }
-    let space = width - (if width < 940.0 { 24.0 } else { 40.0 }) - 12.0
+    let space = content_width(width) - 12.0
     let layout = map_layout(nodes, space)
     v.scroll("map", ui.Box { h: .Fill }) { mut v =>
         v.row("plot", ui.Box { gap: NODE_LINK, h: .Fixed { pt: layout.height } }) { mut v =>

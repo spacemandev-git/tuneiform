@@ -84,8 +84,9 @@ priv fn native_models(mut v: ui.View<Event>, s: Desktop) {
     let models = s.view.models
     let scoped = !models.providerId.is_empty()
     let count = models.options.len()
-    let width = std.num.min(660.0, v.width() - 40.0)
-    let capacity = std.num.min(10, (std.num.max(52.0, v.height() - 211.0) / 52.0).to_u64())
+    let width = std.num.min(660.0, content_width(v.width()))
+    let rows_height = content_height(v.height()) - 172.0
+    let capacity = std.num.min(10, (std.num.max(52.0, rows_height) / 52.0).to_u64())
     let first = offset(models.cursor, count, capacity)
     let title = strong(mut v, 0xf2f2f7, 18.0)
     let dim = type_style(mut v, 0xb6b6bf, 13.0)
@@ -95,7 +96,7 @@ priv fn native_models(mut v: ui.View<Event>, s: Desktop) {
     let search = v.style(ui.Style { bg: rgb(0x101012), color: rgb(0xf3f4f9), border: rgb(0x468ce7),
         pad: ui.Insets.xy(10.0, 8.0), radius: 8.0, border_w: 1.0, font: ui.Font { size_pt: 14.0 } })
     // Keep the search field still as asynchronous results change the row count.
-    let inset = std.num.max(0.0, (v.height() - 212.0 - capacity.to_f32() * 52.0) / 2.0)
+    let inset = std.num.max(0.0, (rows_height - capacity.to_f32() * 52.0) / 2.0)
     v.row("models", ui.Box { justify: .Center, align: .Start, h: .Fill, pad: ui.Insets { top: inset } }) { mut v =>
         v.col("catalog", ui.Box { style: panel, w: .Fixed { pt: width }, gap: 8.0 }) { mut v =>
             v.row("heading", ui.Box { gap: 10.0, align: .Center }) { mut v =>

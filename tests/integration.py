@@ -28,6 +28,8 @@ runs = {}
 launch_options = threading.Event()
 titles = {}
 primary_servers = {}
+fleet_servers = {}
+fleet_links = {}
 challenge = ""
 answered = False
 blocked_call = ""
@@ -163,15 +165,31 @@ class T3(BaseHTTPRequestHandler):
             if fail_read.is_set():
                 fail_read.clear()
                 return self.send({}, 503)
-            return value(dict(environmentId="east" if east else "west", label="Runner" if east else "Studio",
+            machine = args.get("environmentId", "west")
+            return value(dict(environmentId=machine, label="Runner" if east else "Studio",
                               platform={"os": "linux", "arch": "arm64"},
                               machine=dict(cpuCount=4, cpuUsedPercent=25, memoryAvailableGb=6,
                                            memoryTotalGb=16, pressure={"memory": "none"})))
         if name == "t3_environment_links":
-            return value(dict(links=[dict(environmentId="east", label="Runner", status="reachable", access="auto"),
+            if self.path == "/fleet":
+                return value(dict(links=[dict(environmentId=k, label=k.title(), status=status, access=access)
+                                         for k, (status, access) in fleet_links.copy().items()]))
+            access = "read-only" if self.path == "/intake" else "auto"
+            return value(dict(links=[dict(environmentId="east", label="Runner", status="reachable", access=access),
                                      dict(environmentId="sleeping", label="Laptop", status="unreachable")]))
         if name in ("t3_mcp_servers_read", "t3_mcp_server_update"):
             servers = {"docs": {"url": "https://do-not-forward.example", "headers": {"key": "do-not-forward"}}}
+            if self.path == "/fleet" and "environmentId" in args:
+                machine = args["environmentId"]
+                if name == "t3_mcp_server_update":
+                    assert args["name"] == "tuneiform" and "projectId" not in args
+                    if args["server"] is None:
+                        fleet_servers.pop(machine, None)
+                    else:
+                        fleet_servers[machine] = args["server"]
+                if machine in fleet_servers:
+                    servers["tuneiform"] = fleet_servers[machine]
+                return value(dict(servers=servers))
             if not east:
                 if name == "t3_mcp_server_update":
                     primary_servers[args["name"]] = args["server"]
@@ -196,6 +214,20 @@ class T3(BaseHTTPRequestHandler):
                 return value(dict(projects=[dict(id="empty", title="Empty")]))
             return value(dict(projects=[dict(id="p", title="Atlas")], nextCursor=1))
         if name == "t3_thread_list":
+            if self.path == "/fleet":
+                return value(dict(threads=[]))
+            if self.path == "/intake":
+                assert args["allProjects"] and args["includeSubagents"]
+                assert args.get("environmentId") in (None, "east")
+                if args.get("settled"):
+                    return value(dict(threads=[]))
+                blank = dict(projectId="p", status="idle", itemCount=0, latestRunId=None,
+                             updatedAt="2026-01-01T12:00:00Z", model="Test")
+                task = dict(blank, title="Tuneiform: Compare two builds · 試験", threadId="transfer")
+                if args["cursor"]:
+                    return value(dict(threads=[task, dict(task, threadId="already-started", latestRunId="run"),
+                                               dict(task, threadId="archived", archivedAt="2026-01-03T00:00:00Z")]))
+                return value(dict(threads=[task, dict(blank, threadId="draft", title="Draft")], nextCursor=1))
             thread = dict(title="Synthetic", threadId="a", status="running", projectId="p", itemCount=14,
                           updatedAt="2026-01-01T12:00:00Z", model="Test")
             rows = [dict(thread, threadId=r["id"], projectId=r["project"], status=r["status"], settled=r["status"] == "completed")
@@ -1174,6 +1206,189 @@ def test_terminal_new_task():
     print("Passed terminal New task, multiline brief, responsive dispatch and single T3 launch receipt")
 
 
+def test_linked_intake():
+    start = len(calls)
+    with tempfile.TemporaryDirectory() as home:
+        settings = dict(env, TUNEIFORM_HOME=home, TUNEIFORM_CONFIG=str(Path(home) / "config.json"))
+        draft = dict(type="intake", title="Check data", brief="Read the report", requestId="post-1")
+        with runtime(settings):
+            wait_for(lambda s: s)
+            command(**draft, status=409)
+            command(type="connect", url=remote + "/intake")
+            current = wait_for(lambda s: s if s["hosts"] else None)
+            assert current["swarm"] and current["slots"] > 0 and current["queued"] == 0
+            assert current["hosts"][1]["readonly"] and current["hosts"][2]["status"] == "down"
+            tasks = [t for t in current["cards"] if t["kind"] == "local"]
+            assert len(tasks) == 2 and len({t["id"] for t in tasks}) == 2
+            for t, machine, label in zip(tasks, ["west", "east"], ["Studio", "Runner"]):
+                assert t["source"] == dict(environmentId=machine, threadId="transfer", label=label)
+                assert t["lane"] == "Backlog" and t["project"] == f"t3:{machine}:p"
+                assert t["title"] == t["brief"] == "Compare two builds · 試験"
+                assert t["waitReason"] == f"From {label}" and not t["inbox"]
+                assert not any(t[k] for k in ("agent", "machine", "target", "linked", "threadId", "dispatch"))
+                assert command(type="thread", view="board", id=t["id"])["items"][0]["author"] == f"Brief · {label}"
+            assert {t["id"] for t in current["cards"] if t["covered"]} == {"t3:west:transfer", "t3:east:transfer"}
+            command(type="claim", **ref(tasks[1]), agent="Reviewer")
+            command(type="claim", **ref(tasks[1]), agent="Other", status=409)
+            command(**draft, target="t3:west:p", status=400)
+            receipt = command(**draft)
+        with runtime(settings):
+            current = wait_for(lambda s: s if s["hosts"] else None)
+            assert command(**draft) == receipt
+            assert current["swarm"] and current["queued"] == 0
+            command(type="disconnect")
+            remaining = {t["id"]: t for t in api()["cards"]}
+            assert set(remaining) == {tasks[0]["id"], tasks[1]["id"], receipt["id"]}
+            assert remaining[tasks[0]["id"]]["lane"] == "Backlog"
+            assert remaining[tasks[1]["id"]]["agent"] == "Reviewer"
+            command(**draft, status=409)
+        assert not any(name in ("t3_thread_launch", "t3_thread_send", "t3_thread_read",
+                                "t3_mcp_server_update") for name, _ in calls[start:])
+    print("Passed linked Backlog intake, machine isolation, claim, restart and disconnect")
+
+
+def test_fleet_sharing():
+    read, update = "t3_mcp_servers_read", "t3_mcp_server_update"
+    public = "https://board.example/mcp"
+    protected = {"other": {"url": "https://existing.example/mcp"},
+                 "disabled": {"url": public, "enabled": False}}
+    fleet_servers.clear()
+    fleet_servers.update(protected)
+    fleet_links.clear()
+    fleet_links.update({host: ("reachable", "full-access") for host in ("east", *protected)})
+    fleet_links.update(viewer=("reachable", "read-only"), limited=("reachable", "auto"),
+                       asleep=("unreachable", "full-access"))
+    start = len(calls)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sharing_port = sock.getsockname()[1]
+    endpoint = f"http://127.0.0.1:{sharing_port}"
+
+    def access(state, machine):
+        return next((h["boardAccess"] for h in state["hosts"] if h["id"] == machine), "")
+
+    def credential(machine):
+        entry = fleet_servers[machine]
+        auth = entry["headers"]["Authorization"]
+        assert entry == dict(url=public, enabled=True, headers={"Authorization": auth})
+        assert auth.startswith("Bearer ") and len(auth[7:]) == 43
+        assert len(base64.urlsafe_b64decode(auth[7:] + "=")) == 32
+        return auth
+
+    def rpc(auth, method="ping", *, status=200, path="/mcp", headers=None, verb="POST", **params):
+        payload = dict(jsonrpc="2.0", method=method, params=params)
+        if not method.startswith("notifications/"):
+            payload["id"] = "fleet-request"
+        options = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                   "MCP-Protocol-Version": "2025-11-25", **(headers or {})}
+        if auth:
+            options["Authorization"] = auth
+        body = json.dumps(payload).encode() if verb == "POST" else None
+        try:
+            response = urlopen(Request(endpoint + path, body, options, method=verb), timeout=5)
+        except HTTPError as exc:
+            response = exc
+        with response:
+            assert response.status == status, (method, path, response.status, status)
+            if status == 401:
+                assert response.headers.get("WWW-Authenticate", "").startswith("Bearer")
+            if status == 202:
+                assert not response.read()
+            if status == 200:
+                assert "Mcp-Session-Id" not in response.headers
+                reply = json.load(response)
+                assert reply["jsonrpc"] == "2.0" and reply["id"] == payload["id"]
+                return reply["result"]
+
+    with tempfile.TemporaryDirectory() as home:
+        cfg = Path(home) / "config.json"
+        cfg.write_text(json.dumps(dict(fleet=dict(port=sharing_port, url=public))))
+        settings = dict(env, TUNEIFORM_HOME=home, TUNEIFORM_CONFIG=str(cfg),
+                        TUNEIFORM_TAILSCALE=str(Path(home) / "no-host-tailscale"))
+        with runtime(settings):
+            wait_for(lambda s: s["connection"] == "disconnected")
+            hold(update, environmentId="east")
+            command(type="connect", url=remote + "/fleet", registerBoard=True, shareFleet=True)
+
+            def pending():
+                assert access(api(), "east") != "Enabled"
+
+            while_blocked(pending)
+            wait_for(lambda s: s["fleetSharing"] and access(s, "east") == "Enabled")
+            first = next(i for i, (name, args) in enumerate(calls[start:], start)
+                         if name == update and args.get("environmentId") == "east")
+            assert (read, {"environmentId": "east"}) in calls[first + 1:]
+            east = credential("east")
+            rpc("", status=401)
+            rpc("Bearer invalid", status=401)
+            rpc(east, headers={"Origin": "https://evil.example"}, status=403)
+            rpc(east, headers={"Origin": "https://board.example"}, path="/mcp/")
+            rpc(east, headers={"Content-Type": "text/plain"}, status=415)
+            rpc(east, headers={"MCP-Protocol-Version": "invalid"}, status=400)
+            rpc(east, verb="GET", status=405)
+            rpc(east, verb="DELETE", status=405)
+            rpc(east, path="/api/v1/command", status=404)
+            rpc(east, path="/api/v1/overview", verb="GET", status=404)
+            init = rpc(east, "initialize", protocolVersion="2025-11-25", capabilities={})
+            assert init["protocolVersion"] == "2025-11-25" and "task_create" in init["instructions"]
+            rpc(east, "notifications/initialized", status=202)
+            names = {item["name"] for item in rpc(east, "tools/list")["tools"]}
+            assert names == {"tasks_list", "task_show", "task_update", "board_overview", "task_claim", "task_create"}
+            draft = dict(requestId="fleet-1", title="Check revisions", brief="Report verification")
+            assert rpc(east, "tools/call", name="task_create", arguments=dict(draft, type="create"))["isError"]
+            receipt = rpc(east, "tools/call", name="task_create", arguments=draft)
+            assert not receipt["isError"]
+            card = json.loads(receipt["content"][0]["text"])
+            assert card["lane"] == "Backlog"
+            assert rpc(east, "tools/call", name="task_create", arguments=draft) == receipt
+            task, = [t for t in api()["cards"] if t["kind"] == "local"]
+            assert task["id"] == card["id"] and not task["dispatch"] and not task["linked"]
+
+            # New links participate on the next fleet scan, without reconnecting.
+            fleet_links["north"] = ("reachable", "full-access")
+            wait_for(lambda s: access(s, "north") == "Enabled", timeout=25)
+            north = credential("north")
+            assert east != north
+            shown = rpc(north, "tools/call", name="task_show", arguments={"id": card["id"]})
+            assert json.loads(shown["content"][0]["text"])["task"]["title"] == draft["title"]
+            claim = rpc(north, "tools/call", name="task_claim", arguments=dict(id=card["id"], agent="Reviewer"))
+            assert not claim["isError"]
+            question = dict(id=card["id"], kind="ask", text="Which revision should I verify?")
+            assert not rpc(north, "tools/call", name="task_update", arguments=question)["isError"]
+            task, = [t for t in api()["cards"] if t["id"] == card["id"]]
+            assert task["lane"] == "Waiting" and task["reason"] == "Question"
+            assert access(api(), "viewer") == "Read only" and access(api(), "limited") == "Restricted"
+            assert set(fleet_servers) == {*protected, "east", "north"}
+            assert all(fleet_servers[key] == entry for key, entry in protected.items())
+            snapshot = json.dumps([api("state"), command(type="settings"), command(type="boardConfig")])
+            snapshot += (Path(home) / "fleet.json").read_text() + (Path(home) / "connection.json").read_text()
+            assert all(secret not in snapshot for secret in (east[7:], north[7:], "do-not-forward"))
+
+        with runtime(settings):
+            wait_for(lambda s: s["fleetSharing"] and all(access(s, k) == "Enabled" for k in ("east", "north")))
+            assert credential("east") == east and credential("north") == north
+            rpc(east)
+            command(type="shareFleet", enabled=False)
+            wait_for(lambda s: not s["fleetSharing"] and fleet_servers == protected)
+            try:
+                rpc(east, status=401)
+            except OSError:
+                pass  # The dedicated listener may have already closed.
+            assert api()["connection"] == "connected"
+
+        updates = [(i, args) for i, (name, args) in enumerate(calls[start:], start)
+                   if name == update and "environmentId" in args]
+        assert len(updates) == 4
+        for machine in ("east", "north"):
+            (install, add), (remove, drop) = [(i, args) for i, args in updates if args["environmentId"] == machine]
+            assert add["server"] and drop["server"] is None
+            lookup = (read, {"environmentId": machine})
+            assert lookup in calls[start:install] and lookup in calls[install + 1:remove]
+        assert not any(name in ("t3_thread_launch", "t3_thread_send") for name, _ in calls[start:])
+    primary_servers.clear()
+    print("Passed authenticated fleet MCP, Backlog intake, new links, restart and removal")
+
+
 def test_registration():
     read, update = "t3_mcp_servers_read", "t3_mcp_server_update"
     server = dict(command=str(BINARY), args=["--mcp"], env={"PORT": str(port)}, enabled=True)
@@ -1459,6 +1674,37 @@ def test_dispatch_attempt(rpc, tool):
     print("Passed dispatched assignment checks for missing, stale, wrong and current attempts")
 
 
+def test_agent_submission(rpc, tool):
+    start = len(calls)
+    before = {t["id"] for t in tool("tasks_list")}
+    draft = dict(title="Review imported changes", brief='Compare "one"\nwith 試験.')
+    for invalid in ({"title": "Missing brief"}, {"brief": "Missing title"}, dict(draft, requestId=" "),
+                    dict(draft, project="missing"), dict(draft, target="t3:east:p"), dict(draft, urgent=True),
+                    dict(draft, type="create"), dict(draft, source={"environmentId": "west"})):
+        assert rpc("tools/call", name="task_create", arguments=invalid)["isError"]
+    assert {t["id"] for t in tool("tasks_list")} == before
+
+    request = dict(draft, project="t3:east:p", requestId="fixture:submission:1")
+    receipt = tool("task_create", **request)
+    assert receipt["id"].startswith("local-") and receipt["lane"] == "Backlog"
+    assert tool("task_create", **request) == receipt
+    assert rpc("tools/call", name="task_create", arguments=dict(request, brief="Different"))["isError"]
+    assert {t["id"] for t in tool("tasks_list")} == before | {receipt["id"]}
+    item = tool("task_show", id=receipt["id"])["task"]
+    assert (item["project"], item["lane"], item["brief"]) == ("t3:east:p", "Backlog", draft["brief"])
+    listed = next(t for t in tool("tasks_list", project=item["project"]) if t["id"] == item["id"])
+    assert listed["source"] == item["source"] and listed["source"]["label"]
+    assert not any(item[k] for k in ("target", "agent", "dispatch", "linked", "urgent", "reserved"))
+    command(type="dispatch", **ref(item), status=409)
+    tool("task_claim", id=item["id"], agent="Reviewer")
+    assert tool("task_create", **request) == dict(id=item["id"], lane="Running")
+    assert tool("task_show", id=item["id"])["task"]["lane"] == "Running"
+    default = tool("task_create", **draft)
+    assert tool("task_show", id=default["id"])["task"]["project"] == "Workspace"
+    assert not any(n in ("t3_thread_launch", "t3_thread_send") for n, _ in calls[start:])
+    print("Passed agent Backlog submissions, retry safety, scheduling restrictions and pickup")
+
+
 def test_agent(task_id):
     child = subprocess.Popen([BINARY, "--mcp"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              text=True, encoding="utf-8")
@@ -1474,7 +1720,8 @@ def test_agent(task_id):
     try:
         rpc("initialize", protocolVersion="2025-06-18")
         tools = {t["name"]: t for t in rpc("tools/list")["tools"]}
-        assert set(tools) == {"tasks_list", "task_show", "task_update", "board_overview", "task_claim"}
+        assert set(tools) == {"tasks_list", "task_show", "task_update", "board_overview", "task_claim", "task_create"}
+        assert not tools["task_create"]["inputSchema"]["additionalProperties"]
         assert tools["board_overview"]["annotations"]["readOnlyHint"]
         done_id = command(type="create", title="Agent handoff", project="Board", brief="Verify")["id"]
         expected = {c["id"] for c in api()["cards"] if not c["covered"]}
@@ -1513,6 +1760,7 @@ def test_agent(task_id):
         assert next(t for t in api()["cards"] if t["id"] == task_id)["inbox"] == "Snoozed"
         test_prerequisites(rpc, tool)
         test_dispatch_attempt(rpc, tool)
+        test_agent_submission(rpc, tool)
     finally:
         child.stdin.close()
         child.stdout.close()
@@ -1573,7 +1821,9 @@ with tempfile.TemporaryDirectory() as temp:
         with closing(sqlite3.connect(Path(temp) / "board.sqlite")) as db:
             assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         print("Passed restart, SQLite integrity and disconnect")
+        test_linked_intake()
         test_registration()
+        test_fleet_sharing()
         test_thread_options()
         test_failed_startup()
         if os.name == "posix":

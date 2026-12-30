@@ -26,7 +26,7 @@ priv struct Engine {
     interval: u64 = 5000, sent: Vec<str> = [], board_url: str = "", operator: str = "",
     external: Vec<Card> = [], board_next: u64 = 0, generation: u64 = 0,
     conversations: Vec<ConversationJob> = [], executable: str = "", boardTools: str = "",
-    outgoing: Set<str> = Set.new()
+    outgoing: Set<str> = Set.new(), fleet: FleetShare = FleetShare {}
 }
 
 priv layer Backend(store: view std.sync.Mutex<Engine>): http.App
@@ -150,10 +150,12 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
         load_sends(e.home, mut e.outgoing)
         e.data.connection = "disconnected"
         let config_file = std.sys.Env.var("TUNEIFORM_CONFIG") ?? std.path.join(e.home, "config.json")
+        let share = std.json.Value.Null
         if std.sys.Fs.exists(config_file) ?? false {
             let raw = std.sys.Fs.read_text(config_file) ?? ""
             let .Ok(config) = try std.json.Value.parse(raw) else { std.sys.Stdio.eprintln("Invalid configuration"); return 1 }
             let opts = field(config, "t3")
+            share = field(config, "fleet")
             let board_config = field(config, "taskboard")
             e.board_url = str_field(board_config, "url")
             if e.board_url.ends_with("/") { e.board_url = e.board_url[0..e.board_url.len() - 1].clone() }
@@ -162,6 +164,7 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
             e.settled = bool_field(opts, "includeSettled")
             e.interval = std.num.min(600, std.num.max(5, uint_field(opts, "refreshSeconds"))) * 1000
         }
+        load_fleet(mut e, share)
         reconcile(mut e, clock_ms())
         let raw = std.sys.Fs.read_text(std.path.join(e.home, "connection.json")) ?? ""
         if !raw.is_empty() {
@@ -170,10 +173,13 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
             e.data.connection = "connecting"
         }
     }
+    let cli = if demo { "" } else { tailscale_cli() }
     let store = std.sync.Mutex.new<Engine>(move e)
     defer { let _ = store.into_inner() }
     scope {
         let worker = fork { background(store, stopping) }
+        let mcpListener = fork { fleet_listener(store, stopping) }
+        let mcpSetup = fork { fleet_worker(store, stopping, cli) }
         let reader = fork { conversations(store) }
         let queueWorker = fork { panel_worker(store, "queue") }
         let reviewWorker = fork { panel_worker(store, "review") }
@@ -190,6 +196,8 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
         std.tasks.Task.cancel(move reviewWorker)
         std.tasks.Task.cancel(move queueWorker)
         std.tasks.Task.cancel(move reader)
+        std.tasks.Task.cancel(move mcpSetup)
+        std.tasks.Task.cancel(move mcpListener)
         std.tasks.Task.cancel(move worker)
         if result.is_none() {
             std.sys.Stdio.eprintln("Tuneiform server stopped unexpectedly on port $port.")

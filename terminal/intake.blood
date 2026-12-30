@@ -1,0 +1,113 @@
+namespace tuneiform
+
+// Linked computers can submit an idle thread through T3 itself. A title
+// marker is deliberate: ordinary drafts, queued turns and transcripts are
+// never copied to the workspace. There is no network listener on the sender.
+priv const BACKLOG_PREFIX: str = "Tuneiform:"
+priv const BACKLOG_HINT: str = "From any linked computer, name an empty T3 thread “Tuneiform: <task>” to add it to Backlog."
+
+priv fn backlog_request(t: Card) -> bool {
+    if t.kind != "thread" || t.status != "idle" || t.lane != "Queued" || t.itemCount != 0 ||
+        !t.runId.is_empty() || !t.activeRunId.is_empty() || !t.reason.is_empty() || t.snoozed || t.settled ||
+        !t.parent.is_empty() || t.pendingChildren || t.children > 0 || t.threadId.is_empty() || t.machine.is_empty() ||
+        !t.title.starts_with(BACKLOG_PREFIX) { return false }
+    let text = t.title[BACKLOG_PREFIX.len()..t.title.len()].trim()
+    text.len() <= TASK_BRIEF_BYTES && valid_thread_title(text)
+}
+
+// Namespace the two submission channels. A retry after a restart or a lost
+// receipt finds the existing task, even if it has since been claimed or closed.
+priv fn submission_id(channel: str, key: str) -> str {
+    let digest = std.enc.base64_str(std.crypto.sha256(bytes_of(key)), .UrlNoPad)
+    "local-$channel-${digest[0..22]}"
+}
+
+priv fn submitted_task(id: str, group: str, now: u64, project: str, title: str, brief: str, move source: TaskSource) -> Card {
+    // A source is provenance only. Keep the launch target, assignee and
+    // execution thread empty so the normal Backlog claim rules apply.
+    let t = work_item(id, group, now, project, title)
+    t.brief = brief.clone()
+    t.detail = brief.clone()
+    t.source = .Some(move source)
+    t
+}
+
+// Runs only when a complete current-generation scan is published. Merge
+// into the latest ledger so a concurrent claim cannot be undone by a scan.
+priv fn collect_submissions(mut board: Ledger, data: Snapshot, now: u64) -> bool {
+    if data.demo || data.connection != "connected" { return false }
+    let known: Set<str> = Set.new()
+    let changed = false
+    for t in data.cards {
+        if !backlog_request(t) { continue }
+        if known.is_empty() {
+            for item in board.tasks { let _ = known.insert(item.id.clone()) }
+        }
+        let id = submission_id("t3", "${t.machine.len()}:${t.machine}${t.threadId}")
+        if !known.insert(id.clone()) { continue }
+        let brief = t.title[BACKLOG_PREFIX.len()..t.title.len()].trim()
+        let label = if t.host.is_empty() { t.machine.clone() } else { t.host.clone() }
+        let source = TaskSource { label, environmentId: t.machine.clone(), threadId: t.threadId.clone() }
+        let task = submitted_task(id, t.group, now, t.project, title_from_body(brief), brief, move source)
+        task.link = t.link.clone()
+        board.tasks.push(move task)
+        changed = true
+    }
+    changed
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Submission {
+    type: str = "intake", title: str, brief: str, project: str = "Workspace",
+    @std.Json(omit_empty) requestId: str = ""
+}
+
+priv fn submission(cmd: std.json.Value) -> Option<Submission> {
+    let .Ok(input) = try std.json.decode<Submission>(cmd.encode()) else { return .None }
+    input.title = input.title.trim()
+    input.brief = input.brief.trim()
+    input.project = input.project.trim()
+    if input.type != "intake" || input.title.len() > TASK_TITLE_BYTES || !valid_thread_title(input.title) ||
+        input.brief.is_empty() || input.brief.len() > TASK_BRIEF_BYTES ||
+        input.project.is_empty() || input.project.len() > 1024 || input.requestId.len() > 256 ||
+        (cmd.get_view("requestId").is_some() && !valid_thread_title(input.requestId)) { return .None }
+    .Some(move input)
+}
+
+priv fn intake_receipt(id: str, lane: str) -> str {
+    "{\"id\":${quote(id)},\"lane\":${quote(lane)}}"
+}
+
+// Keep the MCP write path separate from operator creation, which can spend
+// compute. Revalidate here under the board mutex, including the connection.
+priv fn accept_submission(mut e: Engine, cmd: std.json.Value, now: u64) -> http.Response needs { std.sys.Fs, std.sys.Random } {
+    if e.demo || e.data.connection != "connected" { return error_reply("Connect T3 to submit a task.") }
+    let .Some(input) = submission(cmd) else {
+        return error_reply("Use a title and brief with an optional project and request ID.", 400)
+    }
+    let id = if input.requestId.is_empty() {
+        let unique = random_key()
+        if unique.len() < 16 { return error_reply("Cannot create a task ID.") }
+        "local-${unique[0..16]}"
+    } else { submission_id("mcp", input.requestId) }
+    for task in e.ledger.tasks {
+        if task.id != id { continue }
+        if task.title != input.title || task.project != input.project || task.brief != input.brief {
+            return error_reply("Request ID already used for a different task.")
+        }
+        let lane = if task.status != "open" { task.lane.clone() }
+            else if prerequisite(e.ledger, task).is_some() { "Waiting" } else { "Backlog" }
+        return json_reply(200, intake_receipt(id, lane))
+    }
+    let group = "Workspace"
+    if input.project != "Workspace" {
+        let data = snapshot(e, now)
+        group = for p in data.projects {
+            if p.name == input.project { break if p.group.is_empty() { p.title.clone() } else { p.group.clone() } }
+        } else { return error_reply("Unknown project. Use a board project key.") }
+    }
+    let b = e.ledger.clone()
+    b.tasks.push(submitted_task(id, group, now, input.project, input.title, input.brief, TaskSource { label: "Board MCP" }))
+    commit_board(mut e, move b, intake_receipt(id, "Backlog"))
+}

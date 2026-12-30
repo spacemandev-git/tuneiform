@@ -30,7 +30,7 @@ These builds are unsigned and the macOS app is unnotarized. Compare the archive'
 1. Run `./tuneiform` on macOS or Linux, or `.\tuneiform.exe` on Windows. You can also open **Tuneiform.app** on macOS.
 2. In T3 Code, copy the MCP URL from **Settings → Sharing & access**. On a headless host, use `t3 mcp url`. See [T3's external client guide](https://github.com/pingdotgg/t3code/blob/main/docs/user/outside-agents.md).
 3. Press **c** or click **Connect T3**, paste the URL and continue.
-4. If T3 runs on this machine, choose **Enable board tools** or press **y** to let agents in all projects read the shared board and update local tasks. Choose **Connect only** or press **n** to skip registration. Finish authorization in your browser if prompted.
+4. Choose **Connect only** (**n**), **Local tools** (**y**) for all projects on this T3 server, or **Local + fleet** (**f**) to include linked computers. The local tools require T3 on the same computer as Tuneiform. Finish authorization in your browser if prompted.
 5. Open **Services → Board MCP** to see the local server command, argument and port. Choose **Copy JSON** for manual setup. To register automatically, choose **Set up board tools** in Services. See [agent access](docs/configuration.md#agent-access) for permissions and remote setups.
 6. Open **Fleet** to see linked environments. On the board, click **All projects** on Mac or press **p** in the terminal to browse projects with active threads.
 
@@ -45,6 +45,16 @@ The terminal and Mac window each check the [latest stable release](https://githu
 Run `./tuneiform --check-updates` to check without installing or `./tuneiform --update` to install now. Use `.\tuneiform.exe` in PowerShell. Set `TUNEIFORM_AUTO_UPDATE=0` to disable background checks. Demo mode, standalone servers, MCP tools and development builds skip automatic checks.
 
 During initial discovery, **Syncing T3** shows the number of threads loaded so far. The board appears when the fleet scan finishes. Subsequent updates run in the background. **T3 error** means the upstream refresh failed and Tuneiform is retrying. **Local offline** means the interface has repeatedly failed to reach the local server.
+
+### Receive tasks from linked computers
+
+To give agents on linked computers the same board, open **Settings → Fleet access → Share with fleet**. In the terminal press **,**, **f**, then **e**. Tuneiform uses Tailscale Serve by default and registers its six board tools on reachable full-access T3 links, including new links as they appear. The other computers need access to the private HTTPS endpoint. Only the board computer needs Tuneiform.
+
+Keep Tuneiform running. Check each computer in **Fleet access** and open a new T3 session there. Ask the agent to use `tuneiform` to submit a Backlog task, check for decisions or report progress. See [fleet access](docs/configuration.md#fleet-access) for credentials, private HTTPS setup and revocation.
+
+Even with sharing off, you can send a task through T3. On the sending computer, create an **empty** T3 thread titled `Tuneiform: Check the release notes`. Leave it idle. The next sync adds **Check the release notes** to **Backlog** with the sender’s name. Ordinary chats stay separate.
+
+Agents with access to this board’s MCP tools can send a longer brief with `task_create`. Both routes leave the task unassigned for pickup, even with automatic dispatch enabled. An existing agent can use `task_claim` to take it. See [sending work to Backlog](docs/configuration.md#sending-work-to-backlog) for examples and retry behavior.
 
 ## Run a swarm
 
@@ -268,7 +278,7 @@ Inside a card the keys change.
 
 Edit the shared instructions in Workspace. Record a decision for all projects or select a project to scope it. New T3 threads receive the brief, instructions and relevant decisions. Existing threads keep their original instructions.
 
-Enable the [board MCP tools](docs/configuration.md#agent-access) during connection or from Services. Agents can inspect the cross-project board, claim a local Backlog task, report progress, ask questions and request review. Without board access, the launch instructions direct agents to use T3 questions and reports.
+Enable the [board MCP tools](docs/configuration.md#agent-access) during connection or from Services. Agents can inspect the cross-project board, submit and claim Backlog tasks, report progress, ask questions and request review. Without board access, the launch instructions direct agents to use T3 questions and reports.
 
 The built-in Blood server owns OAuth, SQLite and the queue. Its [versioned API](docs/api.md) exposes snapshots, events and commands for other clients, including a 3D view of the swarm. See [configuration and storage](docs/configuration.md) for data handling and optional external taskboard integration.
 

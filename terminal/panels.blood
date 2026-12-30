@@ -101,7 +101,7 @@ priv fn panel_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process }
 }
 
 priv fn draw_panel(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: Vec<Hit>) {
-    if v.mcp.open { draw_board_mcp(mut g, mut v, mut hits) }
+    if v.mcp.open { draw_board_mcp(mut g, s, mut v, mut hits) }
     else if v.settings.open { draw_settings(mut g, s, mut v, mut hits) }
     else if v.models.open { draw_models(mut g, mut v, mut hits) }
     else if v.nav.open { draw_navigator(mut g, s, mut v, mut hits) }

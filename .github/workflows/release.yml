@@ -91,6 +91,8 @@ jobs:
           printf '%s\n' "$newest" GLIBC_2.34 | sort -V -C
       - name: Exercise OAuth, discovery, swarm scheduling and board tools
         run: ${{ env.PYTHON }} tests/integration.py
+      - name: Test private sharing with a simulated Tailscale CLI
+        run: ${{ env.PYTHON }} tests/fleet_serve.py
       - name: Test executable updates against a local fixture
         run: ${{ env.PYTHON }} tests/update_smoke.py
       - name: Exercise keyboard input and terminal restoration

@@ -165,8 +165,12 @@ priv fn strong(mut v: ui.View<Event>, color: u32, size: f32) -> ui.StyleId {
     v.style(ui.Style { color: rgb(color), font: ui.Font { size_pt: size, face: ui.FACE_SEMIBOLD } })
 }
 
+priv fn control_padding(width: f32) -> f32 {
+    if width < 620.0 { 6.0 } else if width < 780.0 { 8.0 } else { 12.0 }
+}
+
 priv fn control(mut v: ui.View<Event>, key: str, label: str, code: u32, active: bool) {
-    let pad: f32 = if v.width() < 620.0 { 6.0 } else { 12.0 }
+    let pad = control_padding(v.width())
     let style = v.style(ui.Style {
         color: if active { rgb(0xf5faff) } else { rgb(0xd2d2d7) },
         bg: if active { rgb(0x2669db) } else { rgb(0x1b1b1e) },
@@ -212,7 +216,7 @@ priv fn tile_style(mut v: ui.View<Event>, selected: bool, is_main: bool = false)
 }
 
 priv fn list_page(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
-    let cols = ((v.width() - 80.0) / 8.5).to_u64()
+    let cols = ((content_width(v.width()) - 40.0) / 8.5).to_u64()
     let heading = strong(mut v, 0x79baff, 14.0)
     let body = type_style(mut v, 0xe6edf3, 15.0)
     let muted_text = type_style(mut v, 0xa5b6c8, 13.0)
@@ -350,18 +354,26 @@ priv fn inspector(mut v: ui.View<Event>, s: Desktop) {
         return
     }
     let body = type_style(mut v, 0xeaf1f7, 15.0)
-    let cols = ((v.width() - 84.0) / 8.5).to_u64()
+    let cols = ((content_width(v.width()) - 44.0) / 8.5).to_u64()
     let style = v.style(ui.Style { bg: rgb(0x171719), radius: 9.0, pad: ui.Insets.all(12.0) })
     v.col("editor", ui.Box { style, gap: 10.0 }) { mut v =>
-        lines_of(mut v, prompt(s.data, s.view), cols, 5, body)
         if s.view.editing == .BoardTools {
+            let dim = type_style(mut v, 0xb6b6bf, 13.0)
+            v.text_box("title", prompt(s.data, s.view), .Fill, .Hug, body)
+            let scope = if s.data.fleetSharing { "Sharing stays on for current and future full-access T3 links. Change it in Settings." }
+                else { "Fleet sharing also grants access to all projects on current and future full-access T3 links. $FLEET_TRANSPORT" }
+            v.text_box("intake", "Enable tools only if T3 runs on this Mac. $scope Incoming tasks go to Backlog.", .Fill, .Hug, dim)
             v.row("permissions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 control(mut v, "cancel", "Cancel", terminal.KEY_ESCAPE, false)
                 v.spacer("gap", .Fill, .Hug)
                 if !s.view.title.is_empty() { control(mut v, "skip", "Connect only", 'n', false) }
-                control(mut v, "enable", "Enable board tools", 'y', true)
+                control(mut v, "enable", "Local tools", 'y', true)
+                control(mut v, "fleet", "Local + fleet", 'f', false)
             }
-        } else if !s.view.request.is_empty() { control(mut v, "hide", "Hide", terminal.KEY_ESCAPE, false) }
+            return
+        }
+        lines_of(mut v, prompt(s.data, s.view), cols, 5, body)
+        if !s.view.request.is_empty() { control(mut v, "hide", "Hide", terminal.KEY_ESCAPE, false) }
         else {
             v.row("input", ui.Box { gap: 10.0, align: .Center }) { mut v =>
                 if multiline_input(s.view.editing) {
@@ -375,6 +387,19 @@ priv fn inspector(mut v: ui.View<Event>, s: Desktop) {
         }
     }
 }
+
+// Blood reports the logical window size before root padding. Use the same
+// insets for the layout and any text, image or grid measured by hand.
+priv fn horizontal_padding(width: f32) -> f32 {
+    if width < 620.0 { 16.0 } else if width < 940.0 { 20.0 } else { 32.0 }
+}
+
+priv fn vertical_padding(height: f32) -> f32 {
+    if height < 470.0 { 16.0 } else if height < 670.0 { 20.0 } else { 32.0 }
+}
+
+priv fn content_width(width: f32) -> f32 { width - 2.0 * horizontal_padding(width) }
+priv fn content_height(height: f32) -> f32 { height - 2.0 * vertical_padding(height) }
 
 priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
     // AppKit reports Cmd-Plus on the main keyboard as Cmd-Shift-Equals.
@@ -396,14 +421,15 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
     }
     let width = v.width()
     let height = v.height()
-    let root = v.style(ui.Style { bg: rgb(0x080809), pad: ui.Insets.all(if width < 940.0 { 12.0 } else { 20.0 }) })
+    let pad = ui.Insets.xy(horizontal_padding(width), vertical_padding(height))
+    let root = v.style(ui.Style { bg: rgb(0x080809), pad })
     let gap: f32 = if height < 470.0 { 7.0 } else { 15.0 }
     v.col("root", ui.Box { style: root, h: .Fill, gap }) { mut v =>
         if s.view.theme.open {
             v.stack("appearance", ui.Box.fill()) { mut v =>
                 v.col("preview", ui.Box { h: .Fill, gap }) { mut v =>
                     if s.view.settings.open { native_settings(mut v, s) }
-                    else if !s.view.reader.id.is_empty() { thread_view(mut v, s, width) }
+                    else if !s.view.reader.id.is_empty() { thread_view(mut v, s) }
                     else { toolbar(mut v, s); content(mut v, s, width, height) }
                 }
                 native_themes(mut v, s)
@@ -412,6 +438,10 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
         }
         if s.view.mcp.open { native_board_mcp(mut v, s); return }
         if s.view.settings.open { native_settings(mut v, s); return }
+        if s.view.editing == .BoardTools && height < 470.0 {
+            v.col("setup", ui.Box { h: .Fill, justify: .Center }) { mut v => inspector(mut v, s) }
+            return
+        }
         if s.view.models.open { native_models(mut v, s); return }
         if s.view.nav.open { native_navigator(mut v, s); return }
         if s.view.queue.open { native_queue(mut v, s); return }
@@ -420,7 +450,7 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
         if !s.view.batch.is_empty() { native_batch(mut v, s); return }
         if !s.view.reader.id.is_empty() {
             if !s.selection.text.is_empty() { v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopySelection) }
-            thread_view(mut v, s, width)
+            thread_view(mut v, s)
             return
         }
         if task_input(s.view.editing) {
@@ -666,7 +696,7 @@ priv fn desktop(initial: Snapshot, updates: std.sync.Channel<str>, link: Link, c
         if !s.view.mcp.copy.is_empty() {
             let value = std.mem.take(mut s.view.mcp.copy)
             s.view.message = if !ui.engine.host_clipboard_write(r.window_handle(1), value) { "Clipboard unavailable" }
-                else if value == s.view.settings.url { "URL copied" }
+                else if value == s.view.settings.url || value == s.data.fleetUrl { "URL copied" }
                 else if value == s.view.mcp.command { "Command copied" } else { "JSON copied" }
             r.invalidate_all()
         }

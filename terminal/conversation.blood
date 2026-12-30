@@ -34,7 +34,10 @@ priv fn board_history(t: Card) -> Transcript {
         let author = if note.label.is_empty() { "Board" } else { note.label.clone() }
         page.items.push(Message { author, text: note.text.clone() })
     }
-    if !t.brief.is_empty() { page.items.push(Message { author: "Brief", text: t.brief.clone() }) }
+    if !t.brief.is_empty() {
+        let author = if t.source is .Some(origin) { "Brief · ${origin.label}" } else { "Brief" }
+        page.items.push(Message { author, text: t.brief.clone() })
+    }
     page
 }
 

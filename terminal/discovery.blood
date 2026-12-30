@@ -229,36 +229,56 @@ priv fn link_children(mut data: Snapshot) {
     }
 }
 
-priv fn pending_cards(mut data: Snapshot, host: Node, threads: Vec<std.json.Value>, mut seen: Vec<str>) {
-    for raw in threads {
-        let key = "t3:${host.id}:${str_field(raw, "threadId")}"
-        for task in list_field(raw, "pendingBackgroundTasks") {
-            if str_field(task, "kind") != "subagent" { continue }
-            let child = str_field(task, "childThreadId")
-            if child.is_empty() || child == str_field(raw, "threadId") { continue }
-            let id = "t3:${host.id}:$child"
-            if seen.contains(child) {
-                for row in mut data.cards {
-                    if row.id == id && row.parent.is_empty() { row.parent = key.clone() }
-                }
-                continue
-            }
-            let .Some(parent) = card_by_id(data, key) else { continue }
-            let title = str_field(task, "description")
-            if title.is_empty() { title = "Delegated task" }
-            let t = work_item(id, parent.group, parent.touched, parent.project, title)
-            t.kind = "thread"
-            t.threadId = child.clone()
-            t.parent = key.clone()
-            t.machine = host.id.clone()
-            t.host = host.name.clone()
-            t.lane = "Running"
-            t.status = "running"
-            t.reply = false
-            t.link = "https://app.t3.codes/threads/${encoded(host.id)}/${encoded(child)}"
-            seen.push(child.clone())
-            data.cards.push(move t)
+// T3's pending entry names the child thread but omits its environment.
+// Wait for every computer's delegatedFrom before assuming a local child.
+priv struct PendingChild { parent: u64, child: str, title: str }
+
+priv fn pending_cards(mut data: Snapshot, pending: Vec<PendingChild>) {
+    if pending.is_empty() { return }
+    let seen: Map<str, u64> = Map.new()
+    let reported: Set<(str, str)> = Set.new()
+    for i in 0..data.cards.len() {
+        let t = data.cards[i]
+        seen.insert(t.id.clone(), i)
+        if subagent(t) { let _ = reported.insert((t.parent.clone(), t.threadId.clone())) }
+    }
+    for task in pending {
+        let parent = data.cards[task.parent]
+        if reported.contains((parent.id.clone(), task.child.clone())) { continue }
+        let id = "t3:${parent.machine}:${task.child}"
+        if seen.get_cloned(id) is .Some(i) {
+            if data.cards[i].parent.is_empty() { data.cards[i].parent = parent.id.clone() }
+            continue
         }
+        let title = if task.title.is_empty() { "Delegated task" } else { task.title.clone() }
+        let t = work_item(id, parent.group, parent.touched, parent.project, title)
+        t.kind = "thread"
+        t.threadId = task.child.clone()
+        t.parent = parent.id.clone()
+        t.machine = parent.machine.clone()
+        t.host = parent.host.clone()
+        t.lane = "Running"
+        t.status = "running"
+        t.reply = false
+        t.link = "https://app.t3.codes/threads/${encoded(parent.machine)}/${encoded(task.child)}"
+        seen.insert(id, data.cards.len())
+        data.cards.push(move t)
+    }
+}
+
+// Only charge each running or queued thread to the machine hosting it.
+priv fn fleet_slots(mut data: Snapshot) {
+    let active: Map<str, u64> = Map.new()
+    for t in data.cards {
+        if t.lane != "Running" && t.status != "queued" { continue }
+        let count = active.get_cloned(t.machine) ?? 0
+        active.insert(t.machine.clone(), count + 1)
+    }
+    data.slots = 0
+    for h in mut data.hosts {
+        let count = active.get_cloned(h.id) ?? 0
+        h.slots = std.num.min(h.slots, std.u64.saturating_sub(h.cores, count))
+        data.slots += h.slots
     }
 }
 
@@ -307,10 +327,13 @@ priv fn machine_reading(raw: std.json.Value, label: str, id: str, previous: Snap
     n
 }
 
-priv fn inventory(mut s: Session, mut data: Snapshot, h: Node) needs { http.Client } {
+priv fn inventory(mut s: Session, mut data: Snapshot, mut h: Node) needs { http.Client } {
     let args = scoped(s, h.id)
     let raw = call_tool(mut s, "t3_mcp_servers_read", args)
     let servers = field(raw, "servers")
+    for peer in s.verifyPeers {
+        if peer.machine == h.id { h.boardAccess = peer_entry(servers, .Some(peer.clone())); break }
+    }
     if servers is .Object { keys, values } {
         for i in 0..keys.len() {
             let transport = if str_field(values[i], "url").is_empty() { "stdio" } else { "HTTP" }
@@ -329,7 +352,7 @@ priv fn managed_scratch(item: std.json.Value) -> bool {
     str_field(item, "title") == "No project" || str_field(field(item, "projectIcon"), "name") == "message-square-dashed"
 }
 
-priv fn inspect_host(mut s: Session, mut data: Snapshot, previous: Snapshot, raw: std.json.Value,
+priv fn inspect_host(mut s: Session, mut data: Snapshot, mut pending: Vec<PendingChild>, previous: Snapshot, raw: std.json.Value,
     id: str, name: str, locked: bool, include_settled: bool, running: Vec<Card>, now: u64, progress: u64 -> ()) needs { http.Client } {
     let h = machine_reading(raw, name, id, previous, now, locked)
     if h.status != "live" { data.hosts.push(move h); return }
@@ -358,19 +381,20 @@ priv fn inspect_host(mut s: Session, mut data: Snapshot, previous: Snapshot, raw
     }
     let flags = "\"allProjects\":true,\"archived\":false,\"includeSubagents\":true,"
     if !include_settled { flags.push("\"settled\":false,") }
-    let active: u64 = 0
     let seen: Vec<str> = []
     let prior = data.cards.len()
     if page_items(mut s, id, "threads", flags, { n => progress(prior + n) }, include_settled) is .Some(threads) {
         for item in threads {
             seen.push(str_field(item, "threadId"))
             let t = from_thread(mut s, data, h, item, now, scratch_id)
-            if t.lane == "Running" || t.status == "queued" { active += 1 }
+            for task in list_field(item, "pendingBackgroundTasks") {
+                if str_field(task, "kind") != "subagent" { continue }
+                let child = str_field(task, "childThreadId")
+                if child.is_empty() || child == t.threadId { continue }
+                pending.push(PendingChild { parent: data.cards.len(), child, title: str_field(task, "description") })
+            }
             data.cards.push(move t)
         }
-        let initial = seen.len()
-        pending_cards(mut data, h, threads, mut seen)
-        active += seen.len() - initial
         if !include_settled { completed_children(mut s, mut data, h, mut seen, now, scratch_id) }
         progress(data.cards.len())
         // A run may settle before the next poll. Resolve its original request ID.
@@ -383,7 +407,6 @@ priv fn inspect_host(mut s: Session, mut data: Snapshot, previous: Snapshot, raw
                 for item in rows {
                     if str_field(item, "threadId") != t.threadId || !field(item, "movedTo").is_null() { continue }
                     let row = from_thread(mut s, data, h, item, now, scratch_id)
-                    if row.lane == "Running" || row.status == "queued" { active += 1 }
                     data.cards.push(move row)
                     progress(data.cards.len())
                     seen.push(t.threadId.clone())
@@ -394,10 +417,8 @@ priv fn inspect_host(mut s: Session, mut data: Snapshot, previous: Snapshot, raw
             if !matched && h.slots > 0 { h.slots -= 1 }
         }
     } else { h.error = "Cannot read threads"; progress(prior) }
-    if !writable || !h.error.is_empty() || active >= h.cores { h.slots = 0 }
-    else { h.slots = std.num.min(h.slots, h.cores - active) }
-    inventory(mut s, mut data, h)
-    data.slots += h.slots
+    if !writable || !h.error.is_empty() { h.slots = 0 }
+    inventory(mut s, mut data, mut h)
     data.hosts.push(move h)
 }
 
@@ -410,7 +431,8 @@ priv fn discover(mut s: Session, previous: Snapshot, settled: bool, running: Vec
     let data = Snapshot { connection: "connected" }
     let links = call_tool(mut s, "t3_environment_links", "{}")
     if links.is_null() { data.error = "Linked environments unavailable. Check T3 access." }
-    inspect_host(mut s, mut data, previous, main, primary, str_field(main, "label"), false, settled, running, now, progress)
+    let pending: Vec<PendingChild> = []
+    inspect_host(mut s, mut data, mut pending, previous, main, primary, str_field(main, "label"), false, settled, running, now, progress)
     let visited: Vec<str> = [primary.clone()]
     for item in list_field(links, "links") {
         let id = str_field(item, "environmentId")
@@ -418,8 +440,11 @@ priv fn discover(mut s: Session, previous: Snapshot, settled: bool, running: Vec
         visited.push(id.clone())
         let args = scoped(s, id)
         let raw = if str_field(item, "status") == "reachable" { call_tool(mut s, "t3_environment_read", args) } else { std.json.Value.Null }
-        inspect_host(mut s, mut data, previous, raw, id, str_field(item, "label"), str_field(item, "access") == "read-only", settled, running, now, progress)
+        inspect_host(mut s, mut data, mut pending, previous, raw, id, str_field(item, "label"), str_field(item, "access") == "read-only", settled, running, now, progress)
+        data.hosts[data.hosts.len() - 1].access = str_field(item, "access")
     }
+    pending_cards(mut data, pending)
+    fleet_slots(mut data)
     link_children(mut data)
     data.loadedThreads = data.cards.len()
     .Some(move data)

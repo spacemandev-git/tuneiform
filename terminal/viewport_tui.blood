@@ -1,0 +1,62 @@
+namespace tuneiform
+
+// The outer grid belongs to the terminal. Keep a reusable inner grid so that
+// every page, popover, link and selection uses the same local coordinates.
+priv fn terminal_viewport(cols: u64, rows: u64) -> ui.tokens.Area {
+    let x: u64 = if cols >= 106 { 2 } else if cols >= 80 { 1 } else { 0 }
+    let y: u64 = if rows >= 28 { 1 } else { 0 }
+    terminal.rect(x, y, cols - 2 * x, rows - 2 * y)
+}
+
+priv fn viewport_event(area: ui.tokens.Area, event: terminal.Event) -> terminal.Event {
+    let .Mouse { kind, button, col, row, mods, sub_x, sub_y } = event else { return event }
+    let outside = kind == terminal.MOUSE_PRESS && !terminal.rect_contains(area, col.to_u64(), row.to_u64())
+    // A margin press must miss all targets. Keep drag and release events so
+    // the user can finish a text selection outside the content.
+    let x = if outside { area.w.to_u32() } else { std.u32.saturating_sub(col, area.x.to_u32()) }
+    let y = if outside { area.h.to_u32() } else { std.u32.saturating_sub(row, area.y.to_u32()) }
+    .Mouse { kind, button, col: x, row: y, mods, sub_x, sub_y }
+}
+
+priv fn place_viewport(mut screen: terminal.Grid, body: terminal.Grid, area: ui.tokens.Area) {
+    let left = area.x.to_u64()
+    let top = area.y.to_u64()
+    terminal.clear(mut screen)
+    shade(mut screen, 0, 0, screen.cols, screen.rows, canvas())
+    let pooled = terminal.pool_len(body.pool) != 0
+    for y in 0..body.rows {
+        let offset = y * body.cols
+        let a = std.buf.slice(body.next_a, offset, offset + body.cols)
+        let b = std.buf.slice(body.next_b, offset, offset + body.cols)
+        let start: u64 = 0
+        if pooled {
+            // Compound graphemes use indices local to each grid's pool.
+            // Copy the ordinary runs in bulk and re-intern only these cells.
+            for x in 0..body.cols {
+                if !terminal.is_pooled_glyph(terminal.unpack_glyph(a[x])) { continue }
+                if x > start { let _ = terminal.put_lanes(mut screen, y + top, left + start, a[start..x], b[start..x]) }
+                terminal.put_grapheme(mut screen, x + left, y + top, terminal.cell_text(body, x, y), terminal.cell_style(body, x, y))
+                start = x + terminal.cell_width(body, x, y).to_u64()
+            }
+        }
+        if start < body.cols {
+            let _ = terminal.put_lanes(mut screen, y + top, left + start, a[start..body.cols], b[start..body.cols])
+        }
+    }
+}
+
+priv fn draw_terminal(mut screen: terminal.Grid, mut body: terminal.Grid, s: Snapshot, mut v: View,
+        rows: Vec<u64>, base: str, offline: bool, mut hits: Vec<Hit>) -> ui.tokens.Area {
+    let area = terminal_viewport(screen.cols, screen.rows)
+    if body.cols != area.w.to_u64() || body.rows != area.h.to_u64() {
+        terminal.resize(mut body, area.w.to_u64(), area.h.to_u64())
+    }
+    body.width_method = screen.width_method
+    body.glyphs = screen.glyphs
+    render(mut body, s, mut v, rows, base, offline, mut hits, area.x.to_u64())
+    if v.theme.open { draw_themes(mut body, v.theme, mut hits) }
+    terminal.maybe_compact_pool(mut body)
+    place_viewport(mut screen, body, area)
+    style_grid(mut screen, theme_name(v.theme))
+    area
+}

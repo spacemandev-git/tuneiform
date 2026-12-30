@@ -23,7 +23,51 @@ priv fn mcp_value(mut g: terminal.Grid, title: str, text: str, scroll: u64, top:
     start
 }
 
-priv fn draw_board_mcp(mut g: terminal.Grid, mut v: View, mut hits: Vec<Hit>) {
+priv fn draw_fleet_access(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: Vec<Hit>, x: u64) {
+    let w = g.cols - 4
+    let actionRow = g.rows - 2
+    let title = if s.fleetSharing { "Fleet access · On" } else { "Fleet access · Off" }
+    label(mut g, x + 1, 0, w - x, title, mint(), true)
+    let top: u64 = 1
+    let at: u64 = 0
+    while at < FLEET_SCOPE.len() {
+        let part = ui.tokens.next_wrapped_line(FLEET_SCOPE, w, mut at)
+        label(mut g, 2, top, w, FLEET_SCOPE[part.start..part.end], ink())
+        top += 1
+    }
+    label(mut g, 2, top, w, FLEET_TRANSPORT, muted())
+    top += 1
+    let url = display_endpoint(s.fleetUrl)
+    let details: Vec<str> = [fleet_summary(s)]
+    if url { details.push(s.fleetUrl.clone()) }
+    for n in s.hosts {
+        if !n.boardAccess.is_empty() { details.push("${n.name}  ·  ${n.boardAccess}") }
+    }
+    let rows: Vec<str> = []
+    for line in details {
+        let pos: u64 = 0
+        while pos < line.len() {
+            let part = ui.tokens.next_wrapped_line(line, w, mut pos)
+            rows.push(line[part.start..part.end].clone())
+        }
+    }
+    let count = std.num.min(rows.len(), actionRow - top - 1)
+    let start = std.num.min(v.mcp.scroll, rows.len() - count)
+    v.mcp.scroll = start
+    label(mut g, 2, top, 12, "Fleet MCP", mint(), true)
+    if count < rows.len() { label(mut g, 14, top, w - 12, "↑↓ scroll  ${start + 1}–${start + count} / ${rows.len()}", blue()) }
+    shade(mut g, 1, top + 1, w + 2, count, panel())
+    for i in 0..count { label(mut g, 2, top + 1 + i, w, rows[start + i], ink()) }
+    let left: u64 = 1
+    if v.request.is_empty() {
+        if s.fleetSharing { action(mut g, mut hits, mut left, actionRow, 'd', "d Stop sharing") }
+        else if s.connection == "connected" { action(mut g, mut hits, mut left, actionRow, 'e', "e Share with fleet", true) }
+        if url { action(mut g, mut hits, mut left, actionRow, 'y', "y Copy URL") }
+    }
+    label(mut g, 2, g.rows - 1, w, v.message, muted())
+}
+
+priv fn draw_board_mcp(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: Vec<Hit>) {
     hits.clear()
     let w = g.cols
     let h = g.rows
@@ -32,6 +76,7 @@ priv fn draw_board_mcp(mut g: terminal.Grid, mut v: View, mut hits: Vec<Hit>) {
     shade(mut g, 0, 0, w, 1, panel())
     let x: u64 = 1
     action(mut g, mut hits, mut x, 0, terminal.KEY_ESCAPE, "Esc Back")
+    if v.mcp.fleet { draw_fleet_access(mut g, s, mut v, mut hits, x); return }
     label(mut g, x + 1, 0, w - x - 14, "Board MCP", mint(), true)
     if !v.panelBusy {
         x = w - 12
@@ -40,10 +85,11 @@ priv fn draw_board_mcp(mut g: terminal.Grid, mut v: View, mut hits: Vec<Hit>) {
     let compact = h < 16
     let info = if compact { 1u64 } else { 2 }
     let bottom = h - 4
-    let local = if w >= 74 { "Local only · Add this stdio server to your MCP client on this machine." }
+    let local = if s.fleetSharing { "Local stdio · Use on this host." }
+        else if w >= 74 { "Local only · Add this stdio server to your MCP client on this machine." }
         else { "Local only · Use stdio on this host." }
     label(mut g, 2, bottom, w - 4, local, mint(), true)
-    label(mut g, 2, bottom + 1, w - 4, "Keep Tuneiform running.", muted())
+    if w >= 52 { label(mut g, 2, bottom + 1, w - 28, "Keep Tuneiform running.", muted()) }
     if v.panelBusy { label(mut g, 2, info, w - 4, "Loading board MCP settings…", muted()); return }
     if !v.mcp.error.is_empty() || v.mcp.command.is_empty() || v.mcp.port.is_empty() {
         let error = if v.mcp.error.is_empty() { "Board MCP settings unavailable." } else { v.mcp.error.clone() }
@@ -63,6 +109,8 @@ priv fn draw_board_mcp(mut g: terminal.Grid, mut v: View, mut hits: Vec<Hit>) {
     label(mut g, right + 11, info + 1, 5, v.mcp.port, ink(), true)
     let top = info + if compact { 2 } else { 3 }
     v.mcp.scroll = mcp_value(mut g, "Command", v.mcp.command, v.mcp.scroll, top, bottom - top - 1)
+    x = if w >= 52 { w - 24 } else { 1 }
+    action(mut g, mut hits, mut x, bottom + 1, 'f', fleet_button(s), s.fleetSharing)
     x = 1
     action(mut g, mut hits, mut x, h - 2, 'y', "y Copy command", true)
     action(mut g, mut hits, mut x, h - 2, 'j', "j Copy JSON", true)

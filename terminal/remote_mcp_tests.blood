@@ -1,0 +1,48 @@
+namespace tuneiform
+
+test "disabled sharing exposes neither private routes nor MCP discovery" {
+    let store = std.sync.Mutex.new(Engine { demo: false, port: 7400 })
+    defer { let _ = store.into_inner() }
+    provide { http.Client.Stub(http.ClientStubConfig {}), SharedBoard(store) } {
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#
+        let auth = "Authorization: Bearer fake\r\nContent-Type: application/json\r\n"
+        assert http.call(.Post, "/mcp", auth, body).status == 401
+        assert http.call(.Post, "/mcp/", auth, body).status == 401
+        assert http.call(.Post, "/mcp", "${auth}Origin:\r\n", body).status == 403
+        assert http.call(.Get, "/api/v1/overview", auth).status == 404
+        assert http.call(.Post, "/api/v1/command", auth, body).status == 404
+        assert http.call(.Get, "/oauth/callback", auth).status == 404
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "both board transports reject invalid requests and never execute notification writes" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let base = "http://127.0.0.1:1111"
+        let call = r#""method":"tools/call","params":{"name":"task_create","arguments":{"title":"Verify","brief":"Run tests"}}"#
+        for raw in [r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":5,"result":{}}"#, "{\"jsonrpc\":\"2.0\",$call}"] {
+            let reply = board_rpc(base, raw)
+            assert reply.status == 202 && reply.body.is_empty()
+        }
+        for raw in ["{", "[]", "{\"jsonrpc\":\"2.0\",\"id\":false,$call}", "{\"id\":1,$call}"] {
+            let reply = board_rpc(base, raw)
+            assert reply.status == 400 && reply.body.contains("\"error\"")
+        }
+        let unknown = board_rpc(base, r#"{"jsonrpc":"2.0","id":"a","method":"dispatch"}"#)
+        assert unknown.body.contains("-32601") && unknown.body.contains("\"id\":\"a\"")
+        let tool = board_rpc(base, r#"{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"connect"}}"#)
+        assert tool.body.contains("-32602")
+        assert http.ClientStubCtrl.requests().is_empty()
+
+        let url = "$base/api/v1/command"
+        http.ClientStubCtrl.on(.Post, .Url { url: url.clone() }, 200, r#"{"lane":"Backlog"}"#)
+        let created = board_rpc(base, "{\"jsonrpc\":\"2.0\",\"id\":0,$call}")
+        assert created.body.contains("Backlog")
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1 && requests[0].url == url && !requests[0].headers.contains("Authorization")
+        let .Json { data } = requests[0].body else { assert false; return }
+        let command = std.json.Value.parse(data) ?? .Null
+        assert str_field(command, "type") == "intake" && str_field(command, "title") == "Verify"
+    }
+}

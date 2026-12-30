@@ -102,7 +102,7 @@ priv fn task_editor(mut v: ui.View<Event>, s: Desktop) {
     let space = width
     if brief && !saving {
         let font = ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
-        let button = gap + if v.width() < 620.0 { 12.0 } else { 24.0 }
+        let button = gap + 2.0 * control_padding(v.width())
         space -= v.measure_text(change, font) + v.measure_text(wait, font) + 2.0 * button + gap
         if queue && !scratch { space -= v.measure_text(delivery, font) + button }
     }
@@ -210,8 +210,8 @@ priv fn destination_results(mut v: ui.View<Event>, s: Desktop) {
         return
     }
     // Keep the focused search field while the keyboard highlight moves through live results.
-    let chrome: f32 = 155.0
-    let capacity = std.num.min(8, (std.num.max(32.0, v.height() - chrome) / 32.0).to_u64())
+    let chrome: f32 = 115.0
+    let capacity = std.num.min(8, (std.num.max(32.0, content_height(v.height()) - chrome) / 32.0).to_u64())
     let rows = std.num.min(count, capacity)
     let height = rows.to_f32() * 32.0
     let index = for i in 0..count { if options[i].name == s.destination.highlight { break i } } else { 0 }
@@ -252,7 +252,7 @@ priv fn project_menu(mut v: ui.View<Event>, s: Desktop) {
             pad: ui.Insets.all(6.0), shadow_blur: 14.0, shadow_dy: 6.0, shadow_alpha: 0.4
         })
         if s.view.editing == .Brief {
-            let inset = (v.width() - task_input_width(v.width())) * 0.5 - (if v.width() < 940.0 { 12.0 } else { 20.0 })
+            let inset = (content_width(v.width()) - task_input_width(v.width())) * 0.5
             let pad = ui.Insets { left: inset, right: inset }
             v.col("anchor", ui.Box { h: .Fill, justify: .Center, pad }) { mut v =>
                 v.col("picker", ui.Box { style: panel, max_w: 410.0, gap: 6.0 }) { mut v =>

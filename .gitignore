@@ -9,4 +9,5 @@ tuneiform.local.json
 __pycache__/
 .DS_Store
 connection.json
+fleet.json
 board.sqlite*

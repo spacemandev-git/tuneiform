@@ -1,0 +1,52 @@
+namespace tuneiform
+
+test "Tailscale Serve requires a running node with its own HTTPS name" {
+    let raw = r#"{"BackendState":"Running","Self":{"DNSName":"lab.example.ts.net."},"CertDomains":["lab.example.ts.net"]}"#
+    let status = std.json.Value.parse(raw)?
+    assert serve_host(status, true) is .Ok(host) && host == "lab.example.ts.net"
+    assert serve_host(std.json.Value.parse(raw.replace("Running", "Stopped"))?, true).is_err()
+    assert serve_host(std.json.Value.parse(raw.replace("lab.", "bad/user."))?, true).is_err()
+    assert serve_host(std.json.Value.parse(raw.replace("lab.", "lab.."))?, true).is_err()
+    let missing = std.json.Value.parse(raw.replace("CertDomains", "Other"))?
+    assert serve_host(missing, true).is_err()
+    assert serve_host(missing, false).is_ok()
+}
+
+test "Tailscale Serve refuses to adopt unmanaged routes and removes only the MCP mount" {
+    assert serve_change(.Conflict, 17401, true, true).is_err()
+    assert serve_change(.Conflict, 17401, false, true).is_err()
+    assert serve_change(.Matching, 17401, true, false).is_err()
+    assert serve_change(.Matching, 17401, false, false).is_err()
+    assert serve_change(.Matching, 17401, true, true) is .Ok(resume) && resume.is_empty()
+    assert serve_change(.Free, 17401, false, true) is .Ok(missing) && missing.is_empty()
+    assert serve_change(.Free, 17401, true, false) is .Ok(add) &&
+        std.text.join(add, " ") == "serve --yes --https=17401 --set-path=/mcp --bg http://127.0.0.1:17401/mcp"
+    assert serve_change(.Matching, 17401, false, true) is .Ok(remove) &&
+        std.text.join(remove, " ") == "serve --yes --https=17401 --set-path=/mcp off"
+}
+
+test "Tailscale Serve reserves only the dedicated port and exact private MCP route" {
+    let host = "lab.example.ts.net"
+    let raw = r#"{"TCP":{"17401":{"HTTPS":true}},"Web":{"lab.example.ts.net:17401":{"Handlers":{"/mcp":{"Proxy":"http://127.0.0.1:17401/mcp"}}}}}"#
+    let route = std.json.Value.parse(raw)?
+    assert serve_route(route, host, 17401) is .Matching
+    assert serve_route(route, "other.example.ts.net", 17401) is .Conflict
+    assert serve_route(route, host, 17402) is .Free
+    assert serve_route(.Null, host, 17401) is .Free
+    assert serve_route(std.json.Value.parse("{}")?, host, 17401) is .Free
+    for changed in [
+        raw.replace("HTTPS", "HTTP"),
+        raw.replace("127.0.0.1", "localhost"),
+        raw.replace("17401/mcp", "7400/mcp"),
+        raw.replace("/mcp", "/"),
+        raw.replace(r#""/mcp":"#, r#""/other":{"Text":"extra"},"/mcp":"#),
+        raw.replace(r#""TCP":"#, r#""AllowFunnel":{"lab.example.ts.net:17401":true},"TCP":"#),
+        "{\"Foreground\":{\"active\":$raw}}",
+        r#"{"TCP":{"17401":{"TCPForward":"127.0.0.1:2222"}}}"#,
+        r#"{"AllowFunnel":{"lab.example.ts.net:17401":true}}"#,
+        r#"{"Web":"invalid"}"#,
+        "[]"
+    ] {
+        assert serve_route(std.json.Value.parse(changed)?, host, 17401) is .Conflict
+    }
+}

@@ -17,11 +17,12 @@ priv struct DraftLayout {
     lines: Vec<str> = [], height: u64 = 1, inset: u64 = 1
 }
 
-priv fn draft_layout(g: terminal.Grid, v: View) -> DraftLayout {
+priv fn draft_layout(g: terminal.Grid, v: View, outer: u64 = 0) -> DraftLayout {
     let layout = DraftLayout {}
     if !multiline_input(v.editing) { return layout }
     let task = task_input(v.editing)
-    if task { layout.inset = (g.cols * TASK_INSET_PERCENT + 50) / 100 }
+    // Task fields already have a percentage inset from the window edges.
+    if task { layout.inset = ((g.cols + 2 * outer) * TASK_INSET_PERCENT + 50) / 100 - outer }
     // Keep a cell for the caret before the scrollbar. A full sixth line
     // should only start scrolling when the next character is entered.
     let width = g.cols - 2 * layout.inset - 3

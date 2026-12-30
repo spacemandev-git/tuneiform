@@ -1,0 +1,69 @@
+namespace tuneiform
+
+// One MCP endpoint serves both computers. Return the matching JSON-RPC
+// event for each request so these tests exercise the complete fleet scan.
+priv fn linked_scan(west: str, east: str) -> Snapshot {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let url = "https://t3.example/mcp"
+        let session = Session { login: Login { endpoint: url.clone() }, tools: [
+            "t3_environment_read", "t3_environment_links", "t3_thread_list",
+            "t3_project_list", "t3_thread_launch", "t3_thread_send"
+        ] }
+        let projects = r#"{"projects":[{"id":"p","title":"Test"}]}"#
+        let stats = r#"{"cpuCount":4,"cpuUsedPercent":0,"memoryAvailableGb":8,"memoryTotalGb":8}"#
+        let replies = [
+            "{\"environmentId\":\"west\",\"label\":\"West\",\"machine\":$stats}",
+            r#"{"links":[{"environmentId":"east","label":"East","status":"reachable","access":"auto"}]}"#,
+            projects.clone(), "{\"threads\":[$west]}",
+            "{\"environmentId\":\"east\",\"machine\":$stats}",
+            projects, "{\"threads\":[$east]}"
+        ]
+        let events = ""
+        for i in 0..replies.len() {
+            let result = replies[i].replace("\n", "")
+            events.push("data: {\"id\":${(i + 1) * MCP_LANES},\"result\":{\"structuredContent\":$result}}\n\n")
+        }
+        http.ClientStubCtrl.on(.Post, .Url { url }, 200, events)
+        let .Some(data) = discover(mut session, Snapshot {}, true, [], 1, { _ => }) else {
+            assert false
+            return Snapshot {}
+        }
+        return data
+    }
+}
+
+priv const PENDING_PARENT: str = r#"{"threadId":"lead","title":"Lead","projectId":"p","status":"running",
+    "pendingBackgroundTasks":[{"kind":"subagent","childThreadId":"child","description":"Working"}]}"#
+
+test "linked discovery counts a remote delegate once on its own computer in either scan order" {
+    for first in [true, false] {
+        let source = if first { "west" } else { "east" }
+        let target = if first { "east" } else { "west" }
+        let remote = r#"{"threadId":"child","title":"Actual","projectId":"p","status":"running",
+            "delegatedFrom":{"threadId":"lead","environmentId":"source"}}"#.replace("source", source)
+        let s = if first { linked_scan(PENDING_PARENT, remote) } else { linked_scan(remote, PENDING_PARENT) }
+        assert s.loadedThreads == 2 && s.cards.len() == 2
+        assert s.slots == 6 && s.hosts[0].slots == 3 && s.hosts[1].slots == 3
+        let .Some(parent) = card_by_id(s, "t3:$source:lead") else { assert false; return }
+        let .Some(child) = card_by_id(s, "t3:$target:child") else { assert false; return }
+        assert child.parent == parent.id && child.parentTitle == "Lead" && child.title == "Actual"
+        assert child.reply && child.machine == target && child.project == "t3:$target:p"
+        assert parent.children == 1 && parent.activeChildren == 1
+    }
+}
+
+test "linked discovery leaves a same-ID local thread independent of a confirmed remote delegate" {
+    let local = r#"{"threadId":"child","title":"Unrelated","status":"running"}"#
+    let remote = r#"{"threadId":"child","status":"running","delegatedFrom":{"threadId":"lead","environmentId":"west"}}"#
+    let s = linked_scan("$PENDING_PARENT,$local", remote)
+    assert s.cards.len() == 3 && s.slots == 5
+    assert s.cards[0].children == 1 && s.cards[1].parent.is_empty() && s.cards[2].parent == s.cards[0].id
+}
+
+test "linked discovery requires the full parent identity before suppressing a pending card" {
+    let remote = r#"{"threadId":"child","status":"running","delegatedFrom":{"threadId":"lead","environmentId":"east"}}"#
+    let s = linked_scan(PENDING_PARENT, remote)
+    let .Some(local) = card_by_id(s, "t3:west:child") else { assert false; return }
+    assert !local.reply && local.parent == "t3:west:lead" && local.title == "Working"
+    assert s.loadedThreads == 3 && s.hosts[0].slots == 2 && s.hosts[1].slots == 3
+}

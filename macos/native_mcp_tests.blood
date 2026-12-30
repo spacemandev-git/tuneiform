@@ -93,3 +93,68 @@ test "native board MCP is hidden in demo and keeps all controls visible at maxim
         assert !panel_open(s.view) && s.view.page == .Services
     }
 }
+
+test "native fleet sharing opens without granting access and can be stopped offline" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { compact: true, data: demo_snapshot(2_000_000_000) }
+        s.data.demo = false
+        s.data.connection = "connected"
+        assert desktop_frame(mut r, mut s)
+        let root = ui.key("root")
+        let board = root.child("settings").child("panel").child("details").child("board")
+        let panel = root.child("mcp").child("panel")
+        let footer = panel.child("footer")
+        desktop_click(mut r, mut s, root.child("navigation").child("settings"))
+        desktop_click(mut r, mut s, board.child("fleet"))
+        assert s.view.mcp.fleet && s.view.request.is_empty() && !s.view.panelBusy
+        desktop_click(mut r, mut s, footer.child("enable"))
+        assert s.view.request == r#"{"type":"shareFleet","enabled":true}"#
+        submitted(mut s.view, "Saved")
+        s.data.fleetSharing = true
+        s.data.fleetStatus = "Ready"
+        s.data.fleetUrl = "https://example.test/mcp"
+        s.data.hosts[1].boardAccess = "Enabled"
+        s.data.hosts[2].boardAccess = "Read only"
+        s.data.connection = "disconnected"
+        for step in 1..6 { zoom_key(mut r, mut s, '=', true, 1000 + step * 100) }
+        assert desktop_frame(mut r, mut s)
+        assert desktop_frame(mut r, mut s)
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        let details = panel.child("details")
+        assert slot.session.scene.rect_of(details.child("host-0")).is_none()
+        assert slot.session.scene.rect_of(details.child("host-1")).is_some()
+        assert slot.session.scene.rect_of(details.child("host-2")).is_some()
+        assert slot.session.scene.rect_of(details.child("url")).is_some()
+        r.restore_slot(0, move slot)
+        desktop_click(mut r, mut s, footer.child("copy"))
+        assert s.view.mcp.copy == s.data.fleetUrl
+        desktop_click(mut r, mut s, footer.child("disable"))
+        assert s.view.request == r#"{"type":"shareFleet","enabled":false}"#
+    }
+}
+
+test "native fleet sharing setup keeps all choices reachable at maximum zoom" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { compact: true, view: View { editing: .BoardTools, title: "https://example.test/mcp" } }
+        assert desktop_frame(mut r, mut s)
+        for step in 1..6 { zoom_key(mut r, mut s, '=', true, 1000 + step * 100) }
+        assert desktop_frame(mut r, mut s)
+        assert desktop_frame(mut r, mut s)
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        let controls = ui.key("root").child("setup").child("editor").child("permissions")
+        for key in ["cancel", "skip", "enable", "fleet"] {
+            let .Some(rect) = slot.session.scene.rect_of(controls.child(key)) else { assert false; return }
+            assert rect.x >= 20.0 && rect.x + rect.w <= 460.0 && rect.y >= 12.0 && rect.y + rect.h <= 322.0
+        }
+        r.restore_slot(0, move slot)
+        desktop_click(mut r, mut s, controls.child("fleet"))
+        let cmd = std.json.Value.parse(s.view.request) ?? .Null
+        assert bool_field(cmd, "registerBoard") && bool_field(cmd, "shareFleet")
+    }
+}

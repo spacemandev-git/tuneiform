@@ -1,0 +1,206 @@
+namespace tuneiform
+
+// Make the transport ready before sending a credential to T3. No network or
+// subprocess calls run while the board is locked.
+@derive(Copy)
+priv struct FleetRoute { port: u16, remove: bool, managed: bool }
+
+priv fn next_route(mut e: Engine, now: u64) -> Option<FleetRoute> needs { std.sys.Fs } {
+    if !e.fleet.invalid.is_empty() || now < e.fleet.retry { return .None }
+    let managed = e.fleet.file.managed
+    if managed != 0 && (e.t3.login.fleetGrant.is_empty() || !e.fleet.custom.is_empty() || managed != e.fleet.port) {
+        return .Some(FleetRoute { port: managed, remove: true, managed: true })
+    }
+    if !fleet_live(e) || !e.fleet.ready { return .None }
+    if e.fleet.file.primary != e.t3.primary || e.fleet.file.endpoint != e.t3.login.endpoint {
+        let grant = e.t3.login.fleetGrant.clone()
+        if e.fleet.file.grant == grant {
+            e.fleet.problem = "T3 host changed. Stop sharing and enable it again to approve this host."
+            return .None
+        }
+        let file = FleetFile { managed, endpoint: e.t3.login.endpoint.clone(), primary: e.t3.primary.clone(), grant }
+        if !save_fleet(mut e, move file) { e.fleet.retry = now + 30000; return .None }
+    } else if e.fleet.file.grant != e.t3.login.fleetGrant {
+        let file = e.fleet.file.clone()
+        file.grant = e.t3.login.fleetGrant.clone()
+        if !save_fleet(mut e, move file) { e.fleet.retry = now + 30000; return .None }
+    }
+    if !e.fleet.custom.is_empty() {
+        e.fleet.url = e.fleet.custom.clone()
+        e.fleet.problem = ""
+        return .None
+    }
+    .Some(FleetRoute { port: e.fleet.port, remove: false, managed: managed == e.fleet.port })
+}
+
+priv fn sync_route(store: std.sync.Mutex<Engine>, job: FleetRoute, cli: str)
+needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let result: Result<str, str> = if job.remove {
+        match remove_serve(cli, job.port) { .Ok(_) => .Ok(""), .Err(msg) => .Err(msg.clone()) }
+    } else { prepare_serve(cli, job.port, job.managed) }
+    store.with { mut e =>
+        e.fleet.retry = clock_ms() + 30000
+        if result is .Err(msg) {
+            e.fleet.problem = msg.clone()
+            e.fleet.url = ""
+            return
+        }
+        let port = if job.remove { 0 } else { job.port }
+        if e.fleet.file.managed != port {
+            let file = e.fleet.file.clone()
+            file.managed = port
+            if !save_fleet(mut e, move file) { return }
+        }
+        e.fleet.problem = ""
+        if job.remove || !fleet_live(e) {
+            e.fleet.url = ""
+            e.fleet.retry = 0
+            return
+        }
+        if result is .Ok(url) { e.fleet.url = url.clone() }
+        e.fleet.retry = clock_ms() + 300000
+    }
+}
+
+priv struct FleetJob {
+    id: str, session: Session, url: str, grant: str, generation: u64, previous: Option<FleetPeer>
+}
+
+priv fn fleet_check(mut e: Engine, id: str, state: str, retry: u64) {
+    for check in mut e.fleet.checks {
+        if check.id == id { check.state = state.clone(); check.retry = retry; return }
+    }
+    e.fleet.checks.push(FleetCheck { id: id.clone(), state: state.clone(), retry })
+}
+
+priv fn next_peer(e: Engine, now: u64) -> Option<FleetJob> {
+    let sharing = !e.t3.login.fleetGrant.is_empty()
+    if e.data.connection != "connected" || e.fleet.file.endpoint != e.t3.login.endpoint ||
+        e.fleet.file.primary != e.t3.primary || (sharing && (!fleet_live(e) || !e.fleet.ready || e.fleet.url.is_empty())) ||
+        (!sharing && e.fleet.file.peers.is_empty()) { return .None }
+    for h in e.data.hosts {
+        if !fleet_eligible(h, e.t3.primary) { continue }
+        let skip = for c in e.fleet.checks { if c.id == h.id && c.retry > now { break true } } else { false }
+        if skip { continue }
+        let previous: Option<FleetPeer> = for p in e.fleet.file.peers {
+            if p.machine == h.id { break .Some(p.clone()) }
+        } else { .None }
+        if !sharing && previous.is_none() { continue }
+        let session = e.t3.clone()
+        session.lane = 5
+        return .Some(FleetJob { id: h.id.clone(), session, url: e.fleet.url.clone(), previous,
+            grant: e.t3.login.fleetGrant.clone(), generation: e.generation })
+    }
+    .None
+}
+
+priv fn current_peer(e: Engine, job: FleetJob) -> bool {
+    if e.generation != job.generation || e.data.connection != "connected" || e.t3.primary != job.session.primary ||
+        e.t3.login.fleetGrant != job.grant || (!job.grant.is_empty() && (!e.fleet.ready || e.fleet.url != job.url)) { return false }
+    for h in e.data.hosts { if h.id == job.id { return fleet_eligible(h, e.t3.primary) } }
+    false
+}
+
+// Never adopt a same-named entry. Replacing or removing a remote configuration
+// requires both our recorded URL and its exact credential and settings.
+priv fn peer_entry(servers: std.json.Value, expected: Option<FleetPeer>) -> str {
+    if !servers.is_object() { return "Read failed" }
+    if servers.get_view("tuneiform").is_none() { return "Missing" }
+    let config = field(servers, "tuneiform")
+    if !(field(config, "enabled").as_bool() ?? true) { return "Disabled" }
+    let .Some(peer) = expected else { return "Conflict" }
+    let headers = field(config, "headers")
+    if str_field(config, "url") != peer.url || headers.len() != 1 ||
+        fleet_digest(str_field(headers, "Authorization")) != peer.digest { return "Conflict" }
+    if config is .Object { keys, .. } {
+        for i in 0..keys.len() { let key = keys[i]; if key != "enabled" && key != "headers" && key != "url" { return "Conflict" } }
+    }
+    "Enabled"
+}
+
+priv fn read_peer(mut session: Session, id: str, expected: Option<FleetPeer>) -> str needs { http.Client } {
+    let args = scoped(session, id)
+    let raw = call_tool(mut session, "t3_mcp_servers_read", args)
+    peer_entry(field(raw, "servers"), expected)
+}
+
+priv fn record_peer(mut e: Engine, id: str, peer: Option<FleetPeer>) -> bool needs { std.sys.Fs } {
+    let file = e.fleet.file.clone()
+    file.peers = file.peers.filter { old => old.machine != id }
+    if peer is .Some(p) { file.peers.push(p.clone()) }
+    save_fleet(mut e, move file)
+}
+
+priv fn register_peer(store: std.sync.Mutex<Engine>, mut job: FleetJob) -> str
+needs { http.Client, std.sys.Fs, std.sys.Random } {
+    let state = read_peer(mut job.session, job.id, job.previous)
+    if state != "Missing" && state != "Enabled" { return state }
+    let removing = job.grant.is_empty()
+    if job.previous is .Some(peer) {
+        if !removing && peer.grant == job.grant && peer.url == job.url && (!peer.pending || state == "Enabled") {
+            return if state == "Missing" { "Removed" } else { state }
+        }
+    }
+    if removing && state == "Missing" { return "Removed" }
+    if !job.session.tools.contains("t3_mcp_server_update") { return "No access" }
+    let config = "null"
+    let expected: Option<FleetPeer> = .None
+    if !removing {
+        let key = random_key()
+        if key.is_empty() { return "Key failed" }
+        let auth = "Bearer $key"
+        config = "{\"url\":${quote(job.url)},\"enabled\":true,\"headers\":{\"Authorization\":${quote(auth)}}}"
+        expected = .Some(FleetPeer { machine: job.id.clone(), url: job.url.clone(), digest: fleet_digest(auth), grant: job.grant.clone(), pending: true })
+    }
+    // T3 may probe the server while saving. Persist only the fingerprint
+    // before the call so even a lost reply can be verified on restart.
+    let allowed = store.with { mut e =>
+        if !current_peer(e, job) { return false }
+        if removing { return true }
+        if !record_peer(mut e, job.id, expected) { return false }
+        fleet_check(mut e, job.id, "Registering", 0)
+        true
+    }
+    if !allowed { return "Paused" }
+    let args = scoped(job.session, job.id, "\"name\":\"tuneiform\",\"server\":$config")
+    let _ = call_tool(mut job.session, "t3_mcp_server_update", args)
+    let result = read_peer(mut job.session, job.id, expected)
+    if removing { return if result == "Missing" { "Removed" } else { "Check T3" } }
+    if result == "Missing" {
+        store.with { mut e =>
+            if current_peer(e, job) { let _ = record_peer(mut e, job.id, .None) }
+        }
+        return "Check T3"
+    }
+    result
+}
+
+priv fn fleet_worker(store: std.sync.Mutex<Engine>, stopping: std.sync.Atomic<bool>, cli: str)
+needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    if store.with({ mut e => e.demo }) { return }
+    while !stopping.load(.Acquire) && !std.tasks.scope_cancelled() {
+        let route = store.with { mut e => next_route(mut e, clock_ms()) }
+        if route is .Some(job) { sync_route(store, job, cli) }
+        let pending = store.with { mut e => next_peer(e, clock_ms()) }
+        if pending is .Some(job) {
+            let result = register_peer(store, mut job)
+            store.with { mut e =>
+                if e.generation == job.generation { e.t3.serial = std.num.max(e.t3.serial, job.session.serial) }
+                if current_peer(e, job) {
+                    if job.grant.is_empty() && result == "Removed" { let _ = record_peer(mut e, job.id, .None) }
+                    if result == "Enabled" {
+                        let file = e.fleet.file.clone()
+                        let changed = false
+                        for p in mut file.peers {
+                            if p.machine == job.id && p.pending { p.pending = false; changed = true }
+                        }
+                        if changed { let _ = save_fleet(mut e, move file) }
+                    }
+                    let retry: u64 = if result == "Enabled" { 300000 } else { 30000 }
+                    fleet_check(mut e, job.id, result, clock_ms() + retry)
+                }
+            }
+        }
+        if (try std.tasks.sleep(std.time.Duration { ns: 250_000_000 })).is_err() { break }
+    }
+}

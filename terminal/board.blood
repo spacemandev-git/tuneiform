@@ -121,6 +121,7 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
         for h in mut s.hosts { h.canSelectModel = false }
     }
     s.boardTools = e.boardTools.clone()
+    fleet_snapshot(e, mut s)
     s.swarm = !e.demo && e.ledger.enabled
     s.notes.push(Note { id: "guide", project: "", label: "Agent instructions", text: e.ledger.guidance.clone() })
     for i in 0..e.ledger.decisions.len() { s.notes.push(e.ledger.decisions[e.ledger.decisions.len() - i - 1].clone()) }
@@ -152,6 +153,12 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
         if s.cards[i].kind == "thread" { threads.insert(s.cards[i].id.clone(), i) }
     }
     for i in 0..s.cards.len() {
+        if s.cards[i].source is .Some(origin) && !origin.threadId.is_empty() {
+            let id = "t3:${origin.environmentId}:${origin.threadId}"
+            if threads.get_cloned(id) is .Some(row) && backlog_request(s.cards[row]) {
+                s.cards[row].covered = true
+            }
+        }
         if s.cards[i].kind != "local" || s.cards[i].linked.is_empty() { continue }
         let .Some(source) = threads.get_cloned(s.cards[i].linked) else { continue }
         // A linked review or decision already brings this result to the inbox.
@@ -239,12 +246,18 @@ priv fn change(mut e: Engine, cmd: std.json.Value) -> http.Response
 needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
     let now = clock_ms()
     let kind = str_field(cmd, "type")
+    if kind == "intake" { return accept_submission(mut e, cmd, now) }
     if kind == "thread" || kind == "message" { return conversation(mut e, cmd, now) }
     if kind == "acknowledge" { return acknowledge(mut e, cmd, now) }
-    if kind == "connect" { return connect(mut e, str_field(cmd, "url"), bool_field(cmd, "registerBoard")) }
+    if kind == "connect" { return connect(mut e, str_field(cmd, "url"), bool_field(cmd, "registerBoard"), bool_field(cmd, "shareFleet")) }
+    if kind == "shareFleet" {
+        let .Some(enabled) = field(cmd, "enabled").as_bool() else { return error_reply("Missing enabled flag.", 400) }
+        return toggle_fleet(mut e, enabled)
+    }
     if kind == "registerBoard" {
         if e.demo || e.data.connection != "connected" { return error_reply("Connect T3 first.") }
         e.boardTools = REGISTERING
+        if bool_field(cmd, "shareFleet") { return toggle_fleet(mut e, true) }
         return json_reply(200, "{}")
     }
     if kind == "disconnect" {
@@ -254,6 +267,7 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
             return error_reply("Cannot clear saved sign-in.")
         }
         e.t3 = Session {}
+        fleet_reset(mut e)
         e.boardTools = ""
         e.generation += 1
         e.next = 0

@@ -22,10 +22,46 @@ priv fn mcp_code(mut v: ui.View<Event>, key: str, name: str, text: str) {
     }
 }
 
+priv fn native_fleet_access(mut v: ui.View<Event>, s: Desktop) {
+    let label = strong(mut v, 0xeaf1f7, 14.0)
+    let dim = type_style(mut v, 0xb6b6bf, 13.0)
+    let status = type_style(mut v, 0x90c4ff, 13.0)
+    let url = display_endpoint(s.data.fleetUrl)
+    v.text_box("scope", "${FLEET_SCOPE} ${FLEET_TRANSPORT}", .Fill, .Hug, dim)
+    v.scroll("details", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        v.text_box("status", fleet_summary(s.data), .Fill, .Hug, status)
+        if url { mcp_code(mut v, "url", "Fleet MCP URL", s.data.fleetUrl) }
+        for i in 0..s.data.hosts.len() {
+            let host = s.data.hosts[i]
+            if host.boardAccess.is_empty() { continue }
+            v.row("host-$i", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                v.text_box("name", host.name, .Fill, .Hug, label)
+                v.text("access", host.boardAccess, dim)
+            }
+        }
+    }
+    if !s.view.message.is_empty() { v.text_box("notice", s.view.message, .Fill, .Hug, dim) }
+    if !s.view.request.is_empty() { return }
+    v.row("footer", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        if url {
+            v.key(.Char { ch: 'y' }, ui.Mods {}, .Key { code: 'y' })
+            panel_button(mut v, "copy", "Copy URL", .Key { code: 'y' })
+        }
+        v.spacer("gap", .Fill, .Hug)
+        if s.data.fleetSharing {
+            v.key(.Char { ch: 'd' }, ui.Mods {}, .Key { code: 'd' })
+            panel_button(mut v, "disable", "Stop sharing", .Key { code: 'd' })
+        } else if s.data.connection == "connected" {
+            v.key(.Char { ch: 'e' }, ui.Mods {}, .Key { code: 'e' })
+            panel_button(mut v, "enable", "Share with fleet", .Key { code: 'e' }, true)
+        }
+    }
+}
+
 priv fn native_board_mcp(mut v: ui.View<Event>, s: Desktop) {
     let m = s.view.mcp
     let ready = !s.view.panelBusy && m.error.is_empty() && !m.command.is_empty()
-    let width = std.num.min(680.0, v.width() - 40.0)
+    let width = std.num.min(680.0, content_width(v.width()))
     let title = strong(mut v, 0xf2f2f7, 18.0)
     let dim = type_style(mut v, 0xb6b6bf, 13.0)
     let mint = strong(mut v, 0x85e2c5, 13.0)
@@ -35,13 +71,19 @@ priv fn native_board_mcp(mut v: ui.View<Event>, s: Desktop) {
     v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
     v.row("mcp", ui.Box { justify: .Center, align: .Center, h: .Fill }) { mut v =>
         v.col("panel", ui.Box { style: panel, w: .Fixed { pt: width }, h: .Fill,
-            max_h: if ready { 510.0 } else { 186.0 }, gap: 12.0 }) { mut v =>
+            max_h: if ready || m.fleet { 510.0 } else { 186.0 }, gap: 12.0 }) { mut v =>
             v.row("heading", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                v.text("title", "Board MCP", title)
-                v.text("scope", "Local only", mint)
+                v.text("title", if m.fleet { "Fleet access" } else { "Board MCP" }, title)
+                let scope = if !m.fleet { "Local stdio" } else if s.data.fleetSharing { "On" } else { "Off" }
+                v.text("scope", scope, mint)
                 v.spacer("gap", .Fill, .Hug)
+                if !m.fleet && !s.view.panelBusy {
+                    v.key(.Char { ch: 'f' }, ui.Mods {}, .Key { code: 'f' })
+                    panel_button(mut v, "fleet", "Fleet access   ›", .Key { code: 'f' })
+                }
                 panel_button(mut v, "close", "Esc   Close", .Key { code: terminal.KEY_ESCAPE })
             }
+            if m.fleet { native_fleet_access(mut v, s); return }
             // Long paths and small windows can scroll without hiding the copy or close controls.
             v.scroll("details", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
                 if s.view.panelBusy {

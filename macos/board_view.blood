@@ -43,7 +43,7 @@ priv fn overview_strip(mut v: ui.View<Event>, s: Desktop, width: f32, height: f3
     // Zoom changes the logical window size. Reflow every host into this
     // independently scrollable grid and leave room below it for the board.
     let count = s.data.hosts.len()
-    let available = width - (if width < 940.0 { 24.0 } else { 40.0 })
+    let available = content_width(width)
     let full = std.num.max(1, ((available + 8.0) / 256.0).to_u64())
     let compact = height < 670.0 || count > full * 2
     let across = std.num.min(count, if compact { std.num.max(1, ((available + 8.0) / 226.0).to_u64()) } else { full })
@@ -124,8 +124,8 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
     let alert = strong(mut v, 0xffb96b, 12.0)
     let rule = v.style(ui.Style { bg: rgb(0x303033) })
     let across = board_columns(width)
-    let inner = (width - (if width < 940.0 { 24.0 } else { 40.0 }) + 10.0) / across.to_f32() - 40.0
-    let chars = ((width / across.to_f32() - 58.0) / 8.2).to_u64()
+    let inner = (content_width(width) + 10.0) / across.to_f32() - 40.0
+    let chars = ((inner - 8.0) / 8.2).to_u64()
     let lane_style = v.style(ui.Style { hover_bg: rgb(0x1b1b1e), radius: 6.0, animate: true, pad: ui.Insets.xy(6.0, 4.0) })
     v.scroll("board", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
         for band in groups {

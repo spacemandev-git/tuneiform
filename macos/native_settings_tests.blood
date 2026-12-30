@@ -29,6 +29,8 @@ test "native settings opens with Command comma and returns from board MCP and th
         // Fading board tile backgrounds must not obscure the first Settings frame.
         let shown = settings.session.scene.slab.shown
         assert shown.exiting_from.to_u64() == shown.id.len()
+        let panel = ui.key("root").child("settings").child("panel")
+        assert settings.session.scene.rect_of(panel.child("details").child("connection").child("intake")).is_some()
         assert settings.session.scene.motion.pref == preference
         r.restore_slot(0, move settings)
         let root = ui.key("root")

@@ -50,7 +50,7 @@ priv fn native_navigator(mut v: ui.View<Event>, s: Desktop) {
     let search = v.style(ui.Style { bg: rgb(0x141417), color: rgb(0xf3f4f9), border: rgb(0x468ce7),
         pad: ui.Insets.xy(10.0, 8.0), radius: 8.0, border_w: 1.0, font: ui.Font { size_pt: 15.0 } })
     let h: f32 = 69.0
-    let slots = std.num.max(1, ((v.height() - 178.0) / (h + 6.0)).to_u64())
+    let slots = std.num.max(1, ((content_height(v.height()) - 138.0) / (h + 6.0)).to_u64())
     let first = offset(nav.cursor, count, slots)
     v.col("navigator", ui.Box { h: .Fill, gap: 9.0 }) { mut v =>
         v.row("heading", ui.Box { gap: 12.0, align: .Center }) { mut v =>

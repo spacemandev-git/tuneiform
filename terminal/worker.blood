@@ -14,6 +14,10 @@ priv fn start_scan(mut e: Engine, now: u64) -> Option<Scan> {
     if e.data.hosts.is_empty() { e.data.loadedThreads = 0 }
     let session = e.t3.clone()
     session.lane = 1
+    // Reuse the ordinary service inventory to detect a manual revocation.
+    for peer in e.fleet.file.peers {
+        if peer.grant == session.login.fleetGrant && !peer.pending { session.verifyPeers.push(peer.clone()) }
+    }
     .Some(Scan {
         generation: e.generation, session, connected: e.data.connection == "connected", settled: e.settled,
         previous: Snapshot { hosts: e.data.hosts.clone() },
@@ -46,7 +50,11 @@ priv fn publish_scan(mut e: Engine, job: Scan, result: Option<Snapshot>, now: u6
     let rotated = e.t3.login.access != job.session.login.access || e.t3.login.refresh != job.session.login.refresh ||
         e.t3.login.expires != job.session.login.expires
     let serial = std.num.max(e.t3.serial, job.session.serial)
+    let grant = e.t3.login.fleetGrant.clone()
     e.t3 = job.session.clone()
+    e.t3.verifyPeers.clear()
+    // Never let a concurrent OAuth refresh undo consent or revocation.
+    e.t3.login.fleetGrant = grant
     e.t3.lane = 0
     e.t3.serial = serial
     let saved = !rotated || save_login(e)
@@ -55,6 +63,17 @@ priv fn publish_scan(mut e: Engine, job: Scan, result: Option<Snapshot>, now: u6
     e.next = now + e.interval
     if result is .Some(data) {
         e.data = data.clone()
+        for host in mut e.data.hosts {
+            if !host.boardAccess.is_empty() && e.t3.login.fleetGrant == job.session.login.fleetGrant {
+                for check in mut e.fleet.checks {
+                    if check.id == host.id && check.state == "Enabled" && host.boardAccess != "Enabled" {
+                        check.state = host.boardAccess.clone()
+                        check.retry = now
+                    }
+                }
+            }
+            host.boardAccess = ""
+        }
         reconcile(mut e, now)
     } else {
         if e.data.hosts.is_empty() { e.data.loadedThreads = 0 }

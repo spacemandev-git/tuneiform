@@ -7,6 +7,7 @@ Press **c** in the terminal or choose **Connect T3** in the Mac window. No confi
 | `TUNEIFORM_CONFIG` | Path to a JSON configuration file. The default path is `config.json` under the data directory. |
 | `TUNEIFORM_HOME` | Data directory, normally `~/.tuneiform` |
 | `TUNEIFORM_AUTO_UPDATE` | Set to `0` to skip automatic GitHub update checks. Packaged apps check on startup and every six hours by default. |
+| `TUNEIFORM_TAILSCALE` | Optional path to the Tailscale CLI on the board computer. |
 | `PORT` | Loopback port. Defaults are 7400 for live work and 7402 for the isolated demo. Use the same port for the server, TUI and board MCP tools. |
 
 The `t3` object accepts `refreshSeconds` from 5 to 600 and `includeSettled` as a boolean. A shorter interval or a large history increases MCP traffic. T3 permissions determine whether a thread can be read, messaged or launched. Tuneiform can display only the resources returned by the selected server and its links.
@@ -39,13 +40,67 @@ Open **Provider & model** in New task to load the selected machine’s runnable 
 
 An unconfirmed launch sends the task to Waiting for operator inspection. Further work for a project waits if its first orchestrator launch is unresolved. After checking T3, use **v** to change an unlinked task back to `open` if appropriate. Tasks are never relaunched merely because their thread finished.
 
+## Sending work to Backlog
+
+**From another T3 computer**, create an idle thread on that computer with a title starting with `Tuneiform:`. For example, a T3 client can call `t3_thread_launch` with these arguments on the sending machine.
+
+```json
+{
+  "projectId": "your-project-id",
+  "title": "Tuneiform: Compare the last two builds",
+  "clientRequestId": "build-comparison-42"
+}
+```
+
+Omit `message` and `attachments` so the thread stays idle. If T3 supports Scratch, you can replace `projectId` with `"scratch": true`. Reuse the same `clientRequestId` for a retry. No Tuneiform installation is required on that computer.
+
+Tuneiform checks the connected T3 server and its reachable links on each scan, including links with read-only access. It uses the text after the prefix as the brief. The thread must be empty, top-level, unarchived, unsnoozed and unsettled, with no run or pending work. Tuneiform reads only the thread listing for the submission and leaves the source unchanged.
+
+Each board that can see the marked thread accepts it once per environment and thread ID. The saved card keeps its project, source link and sending computer after disconnect. Renaming the source or scanning again leaves the accepted task and any claim intact. Use a fresh thread to send another task.
+
+**From an agent with access to the board MCP server**, use `task_create` while Tuneiform is connected to T3. This supports a separate multiline brief.
+
+```json
+{
+  "title": "Compare the last two builds",
+  "brief": "Check startup time and peak memory. Include the test setup.",
+  "requestId": "build-comparison-42"
+}
+```
+
+Both routes create an unassigned local **Backlog** card with no launch target. The scheduler leaves it for pickup. An existing agent can find it with `board_overview` filtered by `"lane": "Backlog"`, inspect it with `task_show` and take it with `task_claim`. A T3 link alone does not grant access to the board’s stdio tools.
+
 ## Agent access
 
-If T3 and Tuneiform run on the same machine, choose **Enable board tools** in the connection wizard. This grants T3 agents across all projects access to the shared board, including local task history, workspace instructions and applicable decisions. Choose **Connect only** to skip it. You can return to **Services → Set up board tools** at any time, or press **s**, then **r**, then **y** in the terminal.
+If T3 and Tuneiform run on the same machine, choose **Local tools** in the connection wizard. This grants T3 agents across all projects access to the shared board, including local task history, workspace instructions and applicable decisions. Choose **Connect only** to skip it. You can return to **Services → Set up board tools** at any time, or press **s**, then **r**, then **y** in the terminal.
 
-Tuneiform asks the primary T3 server to register `tuneiform` using `t3_mcp_server_update`. It supplies the absolute path of the executable that started the backend, the argument `--mcp`, and the current `PORT`. It checks the existing entry before writing and verifies the result. Linked environments, other MCP servers and conflicting or disabled entries are left alone. A saved login never reinstalls a removed entry. Disconnecting clears the T3 login and leaves the board server registration in T3. Disable or remove that entry in T3 to revoke access.
+Tuneiform asks the primary T3 server to register `tuneiform` using `t3_mcp_server_update`. It supplies the absolute path of the executable that started the backend, the argument `--mcp`, and the current `PORT`. It checks the existing entry before writing and verifies the result. The local option leaves linked environments, other MCP servers and conflicting or disabled entries alone. A saved login never reinstalls a removed entry. Disconnecting clears the T3 login and leaves the board server registration in T3. Disable or remove that entry in T3 to revoke access.
 
 Keep the app, terminal interface or a standalone `tuneiform --server` running while agents work. Start a new T3 session to pick up newly registered tools. If you move the executable, update the path in T3 or remove the old entry and repeat setup.
+
+### Fleet access
+
+Choose **Local + fleet** (**f**) in the connection wizard to register both the local bridge and the linked computers. If you already have a connection, open **Settings → Fleet access → Share with fleet** (**,**, **f**, **e** in the terminal). That control manages only linked computers. Sharing is off by default. Reconnecting to the same T3 endpoint preserves your choice.
+
+1. Make sure the board computer and the T3 computers can reach each other on a private network. The default uses [Tailscale Serve](https://tailscale.com/kb/1312/serve) with MagicDNS and HTTPS enabled. Allow access to TCP 17401 for the intended computers. Tuneiform sets up a private HTTPS route for `/mcp` and leaves unrelated routes and Funnel settings alone.
+2. Grant Tuneiform’s T3 connection permission to manage environment MCP servers. Tuneiform checks each reachable **full-access** link, calls `t3_mcp_server_update` for the environment, then verifies the result. New links join automatically after discovery. Offline computers wait until reachable. Read-only and restricted links are skipped. A conflicting, disabled or manually removed entry stays untouched.
+3. Look for **Enabled** beside each computer in **Fleet access**. This verifies the T3 configuration. To check the network path, start a new T3 session there and ask the agent to list the Tuneiform Backlog. MCP initialization includes board instructions. No additional app or skill is required on the other computers.
+4. Use **Stop sharing** (**d**) to revoke the credentials immediately. Leave Tuneiform running while it removes its matching Serve route and matching T3 entries. Unreachable computers can retain inactive entries until they reconnect. Disconnecting from T3 revokes access but can leave remote entries behind. Closing the board shuts down the listener and preserves setup for next time.
+
+**Trust boundary.** Every project on each eligible computer can read board cards, local task details, guidance and decisions, and submit, claim and update tasks. Tuneiform generates a separate random bearer credential per computer. T3 stores it as a literal Authorization header. Treat anyone who can read those T3 MCP settings as having board access. Keep the endpoint private, trust all full-access links, and avoid sharing T3 configuration dumps. Tuneiform checks that the link is still live and full-access after each scan. A new opt-in after revocation issues fresh credentials.
+
+**Private HTTPS without Tailscale.** Set `fleet.url` to a private HTTPS address ending in `/mcp`. Route only that path to the dedicated loopback listener, preserving the request body and Authorization header. Use a certificate trusted by every T3 computer. Never proxy the operator API on `PORT`. The optional `fleet.port` selects the dedicated listener port from 1024 through 65535. With Tailscale this also sets the HTTPS port. Configuration alone never enables sharing.
+
+```json
+{
+  "fleet": {
+    "url": "https://board.example/mcp",
+    "port": 17401
+  }
+}
+```
+
+For this example, the proxy target is `http://127.0.0.1:17401/mcp`. Omit `url` to use Tailscale Serve.
 
 ### Manual setup
 
@@ -73,6 +128,7 @@ On Windows set `command` to the absolute path of `tuneiform.exe` and keep the sa
 
 - `board_overview` lists local, imported and T3 cards. Optional `project` and `lane` filters use exact keys. Results include up to 50 cards by default. Pass `nextOffset` as `offset` to continue. The maximum `limit` is 100.
 - `tasks_list` lists local tasks, agents, stages and versions.
+- `task_create` accepts a single-line `title` up to 160 bytes, a `brief` up to 8,000 bytes and an optional exact `project` key. The default is `Workspace`. Supply a unique `requestId` up to 256 bytes to retry safely. An identical retry returns the original ID and current lane, including after pickup or restart. A different payload with that ID is rejected. Without an ID every submission creates a new task.
 - `task_claim` takes an `id` and an `agent` name. It moves an open local Backlog task to Running for an existing agent. The first claim wins and does not launch additional T3 work. If a claim fails, refresh before choosing another task.
 - `task_show` returns the task history, workspace instructions and applicable decisions.
 - `task_update` moves a card to Running with `progress`, Waiting with `ask` or `blocked`, Review with `review` and Done with `done`. Include verification in the completion text. For dispatched work include the numeric `attempt` from the assignment and pass it to delegates. A stale attempt cannot complete a newer reservation. An agent cannot bypass a pending operator question, drop a task or reopen completed work.
@@ -86,6 +142,7 @@ Use only trusted MCP endpoints. Blood 0.0.26 is pre-alpha, including its native 
 - `appearance.json` records the selected theme in the local data directory. Both clients default to Graphite when no saved choice is available. Demo mode skips this file.
 - Queue messages and PR check details are fetched on demand by separate workers. The server keeps a bounded in-memory response cache for up to 90 seconds. It discards responses on connection changes.
 
+- `fleet.json` records the managed Serve port, registration ownership and credential fingerprints. Keep it private with the connection file.
 - `connection.json` contains the selected endpoint, OAuth client registration and tokens. Treat it as a credential. Keep the data directory private. New data directories use mode 0700 on Unix. Changing the callback port can require a fresh sign-in.
 - `board.sqlite` stores local tasks, their updates, decisions, instructions and inbox marks. The `operator_sends` table stores environment, thread and message IDs returned by T3 so the reader can recognize your own sends after a restart. These receipts contain no message text or attachment data. The directory is private by default on Unix. The database contains plaintext. Keep it out of source control and back it up with the service stopped.
 - Discovery results and up to one hour of telemetry live in server memory. Thread pages and file transfers use a separate worker. Pages expire after 90 seconds and are invalidated when the T3 connection changes. The client remembers files sent while the card is open. Media previews require an explicit action. A decision or handoff you choose to save can include information from a thread.

@@ -1,6 +1,8 @@
 namespace tuneiform
 
-// The stdio transport reserves stdout for one JSON-RPC message per line.
+// Both transports advertise the same workflow and expose only these board tools.
+priv const BOARD_INSTRUCTIONS: str = "Use board_overview to find project keys and tasks_list for local work. Submit new work with task_create and a stable requestId. It adds an unassigned Backlog card and never launches paid T3 work. Read task_show for guidance, decisions and history before starting. Claim unassigned work with task_claim only if you are already running. Keep progress, blockers and questions for the operator on the board via task_update. Check task_show for decisions before continuing. Include your assignment attempt when dispatched and report verification before marking done."
+
 priv fn tool_result(text: str, error: bool = false) -> str {
     "{\"content\":[{\"type\":\"text\",\"text\":${quote(text)}}],\"isError\":$error}"
 }
@@ -9,6 +11,7 @@ priv fn tool_catalog() -> str {
     let catalog: Vec<str> = [
         r#"{"name":"board_overview","description":"List visible local, T3 and external cards without transcripts. Filter by project key and lane. Pass nextOffset as offset for the next page.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"project":{"type":"string"},"lane":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":100,"default":50}}}}"#,
         r#"{"name":"tasks_list","description":"List local Tuneiform tasks, lanes, versions and assigned agents.","inputSchema":{"type":"object","properties":{"project":{"type":"string"}}}}"#,
+        r#"{"name":"task_create","description":"Submit an unassigned task to this connected board's Backlog for pickup. Never launches T3 work. Use a stable requestId to retry the same submission.","inputSchema":{"type":"object","additionalProperties":false,"required":["title","brief"],"properties":{"title":{"type":"string","minLength":1,"description":"Single line, up to 160 bytes."},"brief":{"type":"string","minLength":1,"description":"Work to be done, up to 8000 bytes."},"project":{"type":"string","minLength":1,"description":"Exact board project key from board_overview. Defaults to Workspace."},"requestId":{"type":"string","minLength":1,"description":"Unique single-line submission ID, up to 256 bytes."}}}}"#,
         r#"{"name":"task_show","description":"Read a task, history, instructions and decisions before work or handoff.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}"#,
         r#"{"name":"task_claim","description":"Claim an unassigned local Backlog card for an agent already running. No T3 work is launched. Read task_show before starting.","inputSchema":{"type":"object","properties":{"id":{"type":"string","minLength":1},"agent":{"type":"string","minLength":1}},"required":["id","agent"]}}"#,
         r#"{"name":"task_update","description":"Report progress, ask, flag a blocker, request review or report verified completion. For dispatched tasks pass the attempt from your assignment.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"attempt":{"type":"integer","minimum":0},"kind":{"enum":["progress","ask","blocked","review","done"],"type":"string"},"text":{"type":"string"}},"required":["id","kind","text"]}}"#
@@ -21,12 +24,13 @@ priv fn tool_catalog() -> str {
 priv struct AgentCard {
     id: str, title: str, project: str, kind: str, role: str, lane: str,
     state: str, agent: str, version: str, linkedThread: str, parent: str, urgent: bool,
-    attempt: u64, dependsOn: Vec<str>, waitReason: str
+    attempt: u64, dependsOn: Vec<str>, waitReason: str,
+    @std.Json(omit_empty) source: Option<TaskSource> = .None
 }
 
 priv fn agent_card(t: Card) -> AgentCard {
     AgentCard {
-        attempt: t.attempt, dependsOn: t.dependsOn.clone(),
+        attempt: t.attempt, dependsOn: t.dependsOn.clone(), source: t.source.clone(),
         waitReason: if !t.detail.is_empty() && t.waitReason == excerpt(t.detail) { "Blocked" } else { t.waitReason.clone() },
         id: t.id.clone(), title: t.title.clone(), project: t.project.clone(), kind: t.kind.clone(),
         role: card_role(t), lane: t.lane.clone(), state: t.status.clone(), agent: t.agent.clone(),
@@ -60,13 +64,21 @@ priv fn board_overview(data: Snapshot, args: std.json.Value) -> str {
 priv fn task_command(base: str, body: str) -> str needs { http.Client } {
     let .Ok(result) = try http.Client.post("$base/api/v1/command", .Json { data: body.clone() }, http.RequestOptions {
         headers: [("Origin", base.clone()), ("X-Tuneiform", "1")], timeout: .Some(http.ClientTimeout { total_ms: 10000 })
-    }) else { return tool_result("Update unconfirmed. Check task_show.", true) }
+    }) else { return tool_result("Board change unconfirmed. Check tasks_list before retrying.", true) }
     tool_result(result.text() ?? "", !result.is_ok())
 }
 
 priv fn board_tool(base: str, params: std.json.Value) -> str needs { http.Client } {
     let name = str_field(params, "name")
     let args = field(params, "arguments")
+    if name == "task_create" {
+        // Only the bridge chooses the command. An agent cannot request dispatch.
+        if args.get_view("type").is_some() { return tool_result("The command type is fixed.", true) }
+        let .Some(task) = submission(args) else {
+            return tool_result("Use title and brief, with optional project and requestId strings only.", true)
+        }
+        return task_command(base, std.json.encode(task))
+    }
     let .Some(data) = load_board(base) else { return tool_result("Start Tuneiform on this port.", true) }
     if name == "board_overview" { return board_overview(data, args) }
     if name == "tasks_list" {
@@ -109,27 +121,62 @@ priv fn board_tool(base: str, params: std.json.Value) -> str needs { http.Client
     tool_result("Unknown local task or tool.", true)
 }
 
-priv fn respond(base: str, raw: [u8]) needs { http.Client, std.sys.Stdio } {
+priv struct BoardReply { status: u16 = 200, body: str = "" }
+
+priv fn board_rpc_error(status: u16, id: str, code: i32, message: str) -> BoardReply {
+    BoardReply { status, body: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${quote(message)}}}" }
+}
+
+priv fn board_protocol(version: str) -> bool {
+    version == "2025-11-25" || version == "2025-06-18" || version == "2025-03-26" || version == "2024-11-05"
+}
+
+priv fn board_rpc(base: str, raw: [u8]) -> BoardReply needs { http.Client } {
     let .Ok(msg) = try std.json.Value.parse_bytes(raw) else {
-        out(r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#)
-        return
+        return board_rpc_error(400, "null", -32700, "Parse error")
     }
-    let id = field(msg, "id").encode()
-    if id == "null" { return }
+    if str_field(msg, "jsonrpc") != "2.0" {
+        return board_rpc_error(400, "null", -32600, "Invalid request")
+    }
     let method = str_field(msg, "method")
+    let id_value = field(msg, "id")
+    let has_id = id_value.is_number() || id_value.is_str()
+    let has_reply = msg.get_view("result").is_some() || msg.get_view("error").is_some()
+    if has_reply && has_id && msg.get_view("method").is_none() { return BoardReply { status: 202 } }
+    if has_reply || method.is_empty() || (!has_id && msg.get_view("id").is_some()) {
+        return board_rpc_error(400, "null", -32600, "Invalid request")
+    }
+    // A notification never executes a tool, even if it names a mutating method.
+    if !has_id { return BoardReply { status: 202 } }
+    let id = id_value.encode()
     let params = field(msg, "params")
+    if !params.is_object() && msg.get_view("params").is_some() {
+        return board_rpc_error(200, id, -32602, "Invalid params")
+    }
     let result = "{}"
     if method == "initialize" {
         let requested = str_field(params, "protocolVersion")
-        let protocol = if requested == "2025-11-25" || requested == "2025-03-26" || requested == "2024-11-05" { requested.clone() } else { "2025-06-18" }
-        result = "{\"protocolVersion\":\"$protocol\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"tuneiform-board\",\"version\":\"$VERSION\"}}"
+        let protocol = if board_protocol(requested) { requested.clone() } else { "2025-06-18" }
+        result = "{\"protocolVersion\":\"$protocol\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"tuneiform-board\",\"version\":\"$VERSION\"},\"instructions\":${quote(BOARD_INSTRUCTIONS)}}"
     } else if method == "tools/list" { result = tool_catalog() }
-    else if method == "tools/call" { result = board_tool(base, params) }
-    else if method != "ping" {
-        out("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
-        return
+    else if method == "tools/call" {
+        let name = str_field(params, "name")
+        if name != "board_overview" && name != "tasks_list" && name != "task_show" && name != "task_claim" &&
+            name != "task_create" && name != "task_update" { return board_rpc_error(200, id, -32602, "Unknown tool") }
+        if params.get_view("arguments").is_some() && !field(params, "arguments").is_object() {
+            return board_rpc_error(200, id, -32602, "Expected an arguments object")
+        }
+        result = board_tool(base, params)
+    } else if method != "ping" {
+        return board_rpc_error(200, id, -32601, "Method not found")
     }
-    out("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}")
+    BoardReply { body: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}" }
+}
+
+// The stdio transport reserves stdout for one JSON-RPC message per line.
+priv fn respond(base: str, raw: [u8]) needs { http.Client, std.sys.Stdio } {
+    let reply = board_rpc(base, raw)
+    if !reply.body.is_empty() { out(reply.body) }
 }
 
 priv fn agent(base: str) -> u8 needs { http.Client, std.sys.Stdio } {

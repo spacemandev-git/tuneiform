@@ -10,6 +10,7 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
     }
     let size = host.size()
     let screen = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor }, size.ws_col, size.ws_row)
+    let body = terminal.new_grid(0, 0)
     let buf = Vec.filled<u8>(4096, 0)
     let v = View {}
     load_theme(mut v, initial.demo)
@@ -28,9 +29,7 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
             } else { v.message = "Unable to copy. Check clipboard support." }
         }
         let rows = visible(data, v)
-        render(mut screen.grid, data, mut v, rows, base, poll.misses >= 2, mut hits)
-        if v.theme.open { draw_themes(mut screen.grid, v.theme, mut hits) }
-        style_grid(mut screen.grid, theme_name(v.theme))
+        let area = draw_terminal(mut screen.grid, mut body, data, mut v, rows, base, poll.misses >= 2, mut hits)
         rev += 1
         let bytes = screen.present(rev)
         if !host.show(mut screen, bytes) { break }
@@ -38,7 +37,7 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
         if n < 0 { break }
         screen.keys_from_host(host)
         while true {
-            let ev = screen.read_event_at(buf[0..n.to_u64()], host.now())
+            let ev = viewport_event(area, screen.read_event_at(buf[0..n.to_u64()], host.now()))
             if ev is .None { break }
             if v.theme.open {
                 if ev is .Mouse { kind, button, col, row, .. } {
@@ -56,7 +55,7 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
                     else if kind == terminal.MOUSE_SCROLL_DOWN { panel_key(mut v, data, terminal.KEY_DOWN) }
                     continue
                 }
-                if button == 0 && select_text(mut v, screen.grid, kind, col.to_u64(), row.to_u64()) { continue }
+                if button == 0 && select_text(mut v, body, kind, col.to_u64(), row.to_u64()) { continue }
                 if kind == terminal.MOUSE_PRESS && button == 0 {
                     if v.editing == .Answer {
                         let _ = question_click(mut v, data, hits, col.to_u64(), row.to_u64())
@@ -93,7 +92,7 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
                     continue
                 }
                 if v.reader.selection.active && (code == 'y' || code == 3 || (mods == terminal.MOD_CTRL && code == 'c')) {
-                    let text = selected_text(screen.grid, v.reader.selection)
+                    let text = selected_text(body, v.reader.selection)
                     let output = std.bytes.Bytes.with_capacity(text.len())
                     if !text.is_empty() && terminal.write_clipboard_target(mut output, .Clipboard, text, screen.caps.mux) &&
                         host.write(output.view_of()) { v.message = "Sent selection to terminal clipboard" }
@@ -131,8 +130,11 @@ priv fn check_demo(base: str, data: Snapshot) -> u8 needs { std.sys.Stdio } {
     if !data.demo || data.cards.is_empty() || data.hosts.is_empty() { return 1 }
     let v = View {}
     let grid = terminal.new_grid(140, 36)
-    draw(mut grid, data, v, visible(data, v), base, false)
-    if terminal.cell_text(grid, 1, 0) != "π" || terminal.cell_text(grid, 3, 0) != "T" { return 1 }
+    let body = terminal.new_grid(0, 0)
+    let hits: Vec<Hit> = []
+    let rows = visible(data, v)
+    let _ = draw_terminal(mut grid, mut body, data, mut v, rows, base, false, mut hits)
+    if terminal.cell_text(grid, 3, 1) != "π" || terminal.cell_text(grid, 5, 1) != "T" { return 1 }
     std.sys.Stdio.eprintln("Tuneiform demo OK")
     0
 }

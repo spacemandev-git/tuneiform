@@ -199,7 +199,7 @@ priv fn composer(mut v: ui.View<Event>, s: Desktop) {
     v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
 }
 
-priv fn thread_view(mut v: ui.View<Event>, s: Desktop, width: f32) {
+priv fn thread_view(mut v: ui.View<Event>, s: Desktop) {
     let r = s.view.reader
     let dim = type_style(mut v, 0xa7bad4, 14.0)
     let .Some(t) = card_by_id(s.data, r.id) else {
@@ -227,13 +227,14 @@ priv fn thread_view(mut v: ui.View<Event>, s: Desktop, width: f32) {
             control(mut v, "open", label, 'm', true)
         }
     }
-    let body_width = width - (if width < 940.0 { 24.0 } else { 40.0 }) - 48.0
+    let width = content_width(v.width())
+    let body_width = width - 48.0
     v.col("timeline", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
         history_control(mut v, s, .Top)
         v.scroll(history_key(s.view), ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
             if history_bottom(s.view) && !r.page.items.is_empty() { v.spacer("lead", .Fill, .Fill) }
             if s.image is .Some(id) && s.view.preview is .Some(img) {
-                let w = std.num.min(img.w.to_f32(), width - 65.0)
+                let w = std.num.min(img.w.to_f32(), width - 25.0)
                 v.image("preview", ui.Size { w, h: w * img.h.to_f32() / img.w.to_f32() }, id)
             }
             if r.summary { summary_panel(mut v, target, r, body_width, s.selection) }

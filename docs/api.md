@@ -22,6 +22,7 @@ An entry with `scratch: true` represents **No project** on its machine. Its `nam
 | Card field | Meaning |
 | --- | --- |
 | `machine` | Host ID, or an empty string for unassigned work |
+| `source` | Optional origin of an incoming task. `label` names the sender. For T3 submissions, `environmentId` and `threadId` identify the idle source thread. Board MCP submissions leave these two IDs empty. |
 | `project` | Project key matching `projects[].name`. Use `group` as a display label. |
 | `modelSelection` | Optional provider `instanceId` and `model` saved with a local launch request |
 | `kind` | `thread`, `local` or `external` |
@@ -29,7 +30,7 @@ An entry with `scratch: true` represents **No project** on its machine. Its `nam
 | `parent` | Parent card ID for a child thread, including its environment |
 | `parentTitle` · `forked` | Label for the parent and whether this relationship is a fork. A thread with a parent that is not a fork is a subagent. |
 | `children` · `activeChildren` | Total visible subagents and those still working or waiting |
-| `covered` | The board shows the linked direct task as the work card. Keep the T3 row for thread actions and relationships. |
+| `covered` | The board displays a local task for a direct launch or incoming submission. Keep the T3 row for thread actions and relationships, and skip it when listing work. |
 | `linked` | T3 thread card ID for a dispatched local task |
 | `canRename` | Whether the thread supports a title change through T3 or the in-memory demo |
 | `dependsOn` · `attempt` | IDs of required local tasks and the reservation number of the latest dispatch. The task ID stays stable. |
@@ -93,9 +94,12 @@ if (item) {
 ```
 
 - `connect` takes the T3 MCP `url` and optional `registerBoard` boolean. Only set this to true after the operator confirms access for agents in all projects on the same machine. To request setup on an existing connection use `{"type":"registerBoard"}`. Check `overview.boardTools` for the result. Setup runs asynchronously.
+- Set `shareFleet: true` on `connect` or `registerBoard` to opt in to the [fleet MCP endpoint](configuration.md#fleet-access). Omission preserves the existing choice when reconnecting to the same T3 URL. Use `{"type":"shareFleet","enabled":true}` on an existing connection to configure only linked computers. Pass `false` to revoke access, even during an upstream outage. The command acknowledges the saved preference. Provisioning and cleanup run in the background.
+- Read `fleetSharing`, `fleetStatus`, `fleetUrl` and each host’s `access` and `boardAccess` on the overview. An empty `boardAccess` is normal on the primary. `Enabled` means T3 returned a matching configuration. Reachability from the remote computer depends on its network. The separate Streamable HTTP listener accepts authenticated MCP POST requests at `/mcp` only. It serves the six board tools and has no operator API.
 - `{"type":"boardConfig"}` returns the local board's `name`, `transport` and `server` with its executable path, arguments and port. Request it on demand for manual setup. It works before sign-in, is disabled in demo mode and leaves T3 settings unchanged.
 - `{"type":"settings"}` returns `t3Url` for the local settings panel. The URL is empty before setup and in demo mode. Keep it out of public views and logs.
 - `{"type":"retention","days":30}` sets `overview.doneDays` to 7, 30, 90 or 0 (off). The default is 30. A filtered Done card has an empty `inbox` and stays on the board. This setting is reversible and applies to all clients.
+- `intake` accepts `title`, `brief` and optional `project` and `requestId` while connected to T3. The response contains the local `id` and `lane`. Only unassigned Backlog tasks can be submitted. Extra fields such as `target`, `agent` and `source` are rejected. See [sending work to Backlog](configuration.md#sending-work-to-backlog).
 - `claim` takes the current local Backlog card's `id`, `version` and an `agent` display name. A successful claim moves it to Running. Concurrent or stale claims return 409.
 - `create` optionally accepts `dependsOn`. Use `{"type":"dependencies","id":"…","version":"…","dependsOn":["…"]}` to replace the list on an unstarted local task. Pass an empty list to clear it. The server rejects cycles, duplicates, unknown tasks and more than 64 direct edges. An unresolved prerequisite blocks dispatch, claim and work updates.
 - `acknowledge` takes `items`, an array of 1–100 unique `{id, version}` pairs from open **Done** notifications. A stale or ineligible selection rejects the entire batch. Success marks the selected runs Handled locally without sending a T3 settlement.

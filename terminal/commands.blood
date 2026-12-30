@@ -3,7 +3,10 @@ namespace tuneiform
 @derive(std.Json)
 priv struct Swarm { type: str = "swarm", enabled: bool }
 @derive(std.Json)
-priv struct Connect { type: str = "connect", url: str, registerBoard: bool = false }
+priv struct Connect {
+    type: str = "connect", url: str, registerBoard: bool = false,
+    @std.Json(omit_empty) shareFleet: Option<bool> = .None
+}
 @derive(std.Json)
 priv struct Guide { type: str = "guide", text: str }
 @derive(std.Json)
@@ -85,7 +88,7 @@ priv fn editor_title(s: Snapshot, v: View) -> str {
     match v.editing {
         .Search => "Search",
         .Connect => "T3 Code MCP URL · Settings → Sharing & access",
-        .BoardTools => "Allow agents in all T3 projects to read and update the board? Enable only if T3 runs on this machine.",
+        .BoardTools => "Allow all local T3 projects to read, submit and update tasks?",
         .Disconnect => "Type disconnect to clear the saved T3 sign-in",
         .Guide => "Agent instructions · Ctrl+U clears",
         .Decision => "Record decision for $scope",
@@ -377,17 +380,20 @@ priv fn edit(mut v: View, s: Snapshot, code: u32) {
     if v.editing == .Answer { question_key(mut v, s, code); return }
     if v.editing == .BoardTools {
         if code == terminal.KEY_ESCAPE { finish_edit(mut v); return }
-        if code != 'y' && code != 'n' && code != terminal.KEY_ENTER { return }
+        if code != 'y' && code != 'f' && code != 'n' && code != terminal.KEY_ENTER { return }
+        let fleet = code == 'f'
         if v.title.is_empty() {
             finish_edit(mut v)
-            if code == 'y' {
-                v.request = "{\"type\":\"registerBoard\"}"
+            if code == 'y' || fleet {
+                v.request = if fleet { r#"{"type":"registerBoard","shareFleet":true}"# }
+                    else { r#"{"type":"registerBoard"}"# }
                 v.message = "Registering board tools…"
             }
         } else {
             v.editing = .Connect
             v.draft = v.title.clone()
-            v.request = std.json.encode(Connect { url: v.title.clone(), registerBoard: code == 'y' })
+            v.request = std.json.encode(Connect { url: v.title.clone(), registerBoard: code == 'y' || fleet,
+                shareFleet: if fleet { .Some(true) } else { .None } })
             v.message = "Connecting to T3…    Esc hide"
         }
         return

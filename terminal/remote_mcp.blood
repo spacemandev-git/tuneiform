@@ -1,0 +1,62 @@
+namespace tuneiform
+
+// A missing field is distinct from an empty, malformed or repeated one. In
+// particular an unreadable Origin must never count as a non-browser request.
+priv fn mcp_header(req: http.Request, name: str) -> Option<str> {
+    let raw = req.rx.view_of()
+    let .Ok(value) = try http.header(raw, req.head, name) else { return .Some("") }
+    if value.len == 0 { return .None }
+    let start = value.off + value.len
+    let rest = std.bytes.Span { off: start, len: (req.head.headers.off + req.head.headers.len) - start }
+    if (try http.header_in(raw, rest, name)).is_ok() { return .None }
+    req.header(name)
+}
+
+priv fn mcp_post(base: str, req: http.Request) -> http.Response needs { http.Client } {
+    let content_type = mcp_header(req, "content-type") ?? ""
+    if !content_type.split(";")[0].trim().eq_ignore_ascii_case("application/json") {
+        return http.Response.status(415)
+    }
+    let .Some(protocol) = mcp_header(req, "mcp-protocol-version") else { return http.Response.status(400) }
+    if !protocol.is_empty() && !board_protocol(protocol) { return http.Response.status(400) }
+    let reply = board_rpc(base, req.body_bytes())
+    if reply.body.is_empty() { return http.Response.empty(reply.status) }
+    json_reply(reply.status, reply.body)
+}
+
+// Stateless Streamable HTTP. Only POST is routed. GET (optional SSE) and
+// DELETE (session termination) receive 405 with Allow: POST.
+priv layer SharedBoard(store: view std.sync.Mutex<Engine>): http.App needs { http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/mcp", 1)?
+        b.add(.Post, "/mcp/", 2)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status == 404 { return http.Response.status(404) }
+        let .Some(origin) = mcp_header(req, "origin") else { return http.Response.status(403) }
+        let auth = mcp_header(req, "authorization") ?? ""
+        // Release the board mutex before calling the local API, which needs it too.
+        let port = store.with { mut e => if shared_authorized(e, auth, origin) { e.port } else { 0 } }
+        if port == 0 {
+            if !origin.is_empty() { return http.Response.status(403) }
+            return http.Response.status(401).with_header("WWW-Authenticate", "Bearer realm=\"Tuneiform\"")
+        }
+        if http.unmatched_response(req) is .Some(reply) { return reply }
+        mcp_post("http://127.0.0.1:$port", req)
+    }
+}
+
+// The private HTTPS proxy points here, never at the UI or OAuth listener.
+priv fn serve_shared_mcp(store: std.sync.Mutex<Engine>, port: u16, stopping: std.sync.Atomic<bool>)
+needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer { store.with { mut e => shared_listener(mut e, false) } }
+    let .Ok(listener) = try bind_local(port) else { return }
+    defer { let _ = try std.sys.Net.close(move listener) }
+    store.with { mut e => shared_listener(mut e, true) }
+    provide { SharedBoard(store) } {
+        let _result: Option<()> = try http.serve_on(listener, http.ServeOptions { config: http.Config { max_body: 64000 }, tick_ms: .Some(100) }, { _now =>
+            if stopping.load(.Acquire) || !store.with({ mut e => shared_wanted(e, port) }) { return http.TickAction.Stop }
+            http.TickAction.Continue
+        })
+    }
+}

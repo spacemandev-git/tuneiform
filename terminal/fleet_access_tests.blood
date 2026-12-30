@@ -1,0 +1,54 @@
+namespace tuneiform
+
+test "fleet bearer is bound to the saved opt-in and a currently linked full-access environment" {
+    let e = Engine { demo: false, port: 7400, data: demo_snapshot(2_000_000_000) }
+    let endpoint = "https://example.test/t3"
+    let url = "https://board.example:17401/mcp"
+    let auth = "Bearer abcdefghijklmnopqrstuvwxyz01234567890123456"
+    let id = "other"
+    e.data.demo = false
+    e.data.connection = "connected"
+    e.data.hosts[0].id = id.clone()
+    e.data.hosts[0].access = "full-access"
+    e.data.hosts[0].status = "live"
+    e.t3.primary = "home"
+    e.t3.login = Login { endpoint, fleetGrant: "first" }
+    e.fleet.ready = true
+    e.fleet.url = url.clone()
+    e.fleet.file = FleetFile { primary: "home", endpoint: e.t3.login.endpoint.clone(), grant: "first",
+        peers: [FleetPeer { machine: id.clone(), url, digest: fleet_digest(auth), grant: "first" }] }
+    assert !shared_authorized(e, auth, "")
+    fleet_check(mut e, id, "Enabled", 0)
+    assert shared_authorized(e, auth, "")
+    assert shared_authorized(e, auth, "https://board.example:17401")
+    assert !shared_authorized(e, auth, "https://board.example")
+    assert !shared_authorized(e, auth.replace("a", "b"), "")
+    e.data.hosts[0].access = "auto"
+    assert !shared_authorized(e, auth, "")
+    e.data.hosts[0].access = "full-access"
+    e.data.hosts[0].status = "down"
+    assert !shared_authorized(e, auth, "")
+    e.data.hosts[0].status = "live"
+    e.t3.primary = "changed"
+    assert !shared_authorized(e, auth, "")
+    e.t3.primary = "home"
+    assert shared_authorized(e, auth, "")
+    e.t3.login.fleetGrant = "second"
+    assert !shared_authorized(e, auth, "")
+    e.t3.login.fleetGrant = ""
+    assert !shared_wanted(e, 17401) && !shared_authorized(e, auth, "")
+}
+
+test "fleet ownership never extends to changed or disabled entries" {
+    let auth = "Bearer fixture"
+    let expected = FleetPeer { machine: "east", url: "https://board.example/mcp", digest: fleet_digest(auth), grant: "g" }
+    let raw = r#"{"tuneiform":{"url":"https://board.example/mcp","enabled":true,"headers":{"Authorization":"Bearer fixture"}}}"#
+    assert peer_entry(std.json.Value.parse(raw)?, .Some(expected.clone())) == "Enabled"
+    assert peer_entry(std.json.Value.parse(raw)?, .None) == "Conflict"
+    assert peer_entry(std.json.Value.parse(raw.replace("true", "false"))?, .Some(expected.clone())) == "Disabled"
+    for changed in [raw.replace("fixture", "other"), raw.replace("board.", "another."),
+        raw.replace("true", r#"true,"oauth":{}"#), raw.replace("true", r#"true,"args":[]"#),
+        raw.replace("{\"Authorization\"", "{\"other\":\"value\",\"Authorization\"")] {
+        assert peer_entry(std.json.Value.parse(changed)?, .Some(expected.clone())) == "Conflict"
+    }
+}

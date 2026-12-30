@@ -33,8 +33,13 @@ priv fn draw_settings(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: 
     }
     x = 1
     action(mut g, mut hits, mut x, board, 'M', "M Board MCP")
-    label(mut g, x + 1, board, w - x - 2, "Local only · stdio", muted())
+    action(mut g, mut hits, mut x, board, 'f', fleet_button(s), s.fleetSharing)
+    if w > x + 10 { label(mut g, x + 1, board, w - x - 2, s.fleetStatus, muted()) }
     let controls = board + 1 + gap
+    if gap > 0 && w >= 51 {
+        let hint = if w >= 96 { BACKLOG_HINT } else { "Empty T3 thread “Tuneiform: <task>” → Backlog" }
+        label(mut g, 2, board + 1, w - 4, hint, muted())
+    }
     let show = !v.panelBusy && v.settings.error.is_empty() && !v.settings.url.is_empty()
     x = 1
     action(mut g, mut hits, mut x, controls, 'c', if wide { "c Connect T3" } else { "c Connect" })

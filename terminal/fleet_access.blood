@@ -1,0 +1,168 @@
+namespace tuneiform
+
+// The login's grant identifies an opt-in. Keep only fingerprints of remote
+// credentials here, separate from the public ledger.
+@derive(std.Json)
+priv struct FleetPeer { machine: str, url: str, digest: str, grant: str, pending: bool = false }
+
+@derive(std.Json)
+priv struct FleetFile {
+    managed: u16 = 0, grant: str = "", endpoint: str = "", primary: str = "", peers: Vec<FleetPeer> = []
+}
+
+priv struct FleetShare {
+    port: u16 = 17401, custom: str = "", invalid: str = "", file: FleetFile = FleetFile {},
+    ready: bool = false, url: str = "", problem: str = "", retry: u64 = 0,
+    checks: Vec<FleetCheck> = []
+}
+
+priv struct FleetCheck { id: str, state: str, retry: u64 }
+
+priv fn load_fleet(mut e: Engine, config: std.json.Value) needs { std.sys.Fs } {
+    let path = std.path.join(e.home, "fleet.json")
+    if std.sys.Fs.exists(path) ?? false {
+        let raw = std.sys.Fs.read_text(path) ?? ""
+        let .Ok(file) = try std.json.decode<FleetFile>(raw) else {
+            e.fleet.invalid = "Cannot read fleet.json. Sharing is suspended."
+            return
+        }
+        e.fleet.file = file
+    }
+    if config.is_null() { return }
+    if !config.is_object() { e.fleet.invalid = "Check the fleet configuration."; return }
+    if config.get_view("port").is_some() {
+        let port = uint_field(config, "port")
+        if port < 1024 || port > 65535 { e.fleet.invalid = "Choose a fleet port from 1024 to 65535."; return }
+        e.fleet.port = port.to_u16()
+    }
+    if config.get_view("url").is_some() {
+        let url = str_field(config, "url")
+        if !url.starts_with("https://") || url.contains("@") || url.contains("?") || url.contains("#") ||
+            url.contains("\\") || url_root(url).is_empty() || url != "${url_root(url)}/mcp" {
+            e.fleet.invalid = "Use a private fleet URL such as https://board.example/mcp."
+            return
+        }
+        e.fleet.custom = url
+    }
+}
+
+priv fn save_fleet(mut e: Engine, move file: FleetFile) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(e.home, "fleet.json")
+    if (try std.sys.Fs.write_atomic(path, bytes_of(std.json.encode(file)))).is_err() {
+        e.fleet.problem = "Cannot save fleet.json. Check the board folder."
+        return false
+    }
+    e.fleet.file = move file
+    true
+}
+
+priv fn fleet_reset(mut e: Engine) {
+    e.fleet.checks.clear()
+    e.fleet.url = ""
+    e.fleet.problem = ""
+    e.fleet.retry = 0
+}
+
+priv fn toggle_fleet(mut e: Engine, enabled: bool) -> http.Response needs { std.sys.Fs, std.sys.Random } {
+    if e.demo || e.t3.login.endpoint.is_empty() || (enabled && e.data.connection != "connected") {
+        return error_reply("Connect T3 first.")
+    }
+    if enabled && !e.fleet.invalid.is_empty() { return error_reply(e.fleet.invalid) }
+    let old = e.t3.login.fleetGrant.clone()
+    if enabled && old.is_empty() {
+        let grant = random_key()
+        if grant.is_empty() { return error_reply("Could not create a fleet grant.") }
+        e.t3.login.fleetGrant = grant
+    } else if !enabled { e.t3.login.fleetGrant = "" }
+    if !save_login(e) {
+        e.t3.login.fleetGrant = old
+        return error_reply("Cannot save fleet access.")
+    }
+    fleet_reset(mut e)
+    json_reply(200, "{}")
+}
+
+priv fn fleet_live(e: Engine) -> bool {
+    !e.demo && !e.t3.login.fleetGrant.is_empty() && e.data.connection == "connected" &&
+        !e.t3.primary.is_empty() && !e.data.hosts.is_empty() && e.fleet.invalid.is_empty() && e.fleet.port != e.port
+}
+
+priv fn shared_wanted(e: Engine, port: u16) -> bool {
+    fleet_live(e) && e.fleet.port == port
+}
+
+priv fn shared_listener(mut e: Engine, ready: bool) {
+    e.fleet.ready = ready
+    if !ready && fleet_live(e) { e.fleet.problem = "Check local MCP port ${e.fleet.port}. Retrying…" }
+    if ready && e.fleet.retry == 0 { e.fleet.problem = "" }
+}
+
+priv fn fleet_eligible(h: Node, primary: str) -> bool {
+    !primary.is_empty() && !h.id.is_empty() && h.id != primary && h.status == "live" &&
+        !h.readonly && h.access == "full-access"
+}
+
+priv fn fleet_digest(authorization: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes_of(authorization)))
+}
+
+priv fn shared_authorized(e: Engine, authorization: str, origin: str) -> bool {
+    if !fleet_live(e) || !e.fleet.ready || e.fleet.url.is_empty() ||
+        (!origin.is_empty() && origin != url_root(e.fleet.url)) ||
+        !authorization.starts_with("Bearer ") || authorization.len() != 50 { return false }
+    if e.fleet.file.primary != e.t3.primary || e.fleet.file.endpoint != e.t3.login.endpoint { return false }
+    let digest = fleet_digest(authorization)
+    for peer in e.fleet.file.peers {
+        if peer.grant != e.t3.login.fleetGrant || peer.url != e.fleet.url || peer.digest != digest { continue }
+        for host in e.data.hosts {
+            if host.id == peer.machine && fleet_eligible(host, e.t3.primary) {
+                for check in e.fleet.checks {
+                    if check.id == peer.machine { return check.state == "Enabled" || check.state == "Registering" }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn fleet_listener(store: std.sync.Mutex<Engine>, stopping: std.sync.Atomic<bool>)
+needs { std.tasks.Tasks, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if store.with({ mut e => e.demo }) { return }
+    while !stopping.load(.Acquire) && !std.tasks.scope_cancelled() {
+        let port = store.with { mut e => if fleet_live(e) { e.fleet.port } else { 0 } }
+        if port != 0 { serve_shared_mcp(store, port, stopping) }
+        let delay: i64 = if port == 0 { 250_000_000 } else { 2_000_000_000 }
+        if (try std.tasks.sleep(std.time.Duration { ns: delay })).is_err() { break }
+    }
+}
+
+priv fn fleet_snapshot(e: Engine, mut data: Snapshot) {
+    if e.demo { return }
+    let sharing = !e.t3.login.fleetGrant.is_empty()
+    data.fleetSharing = sharing
+    if !sharing {
+        data.fleetStatus = if !e.fleet.problem.is_empty() { e.fleet.problem.clone() } else { "Fleet sharing is off." }
+        return
+    }
+    let total: u64 = 0
+    let active: u64 = 0
+    for h in mut data.hosts {
+        if h.id == e.t3.primary { continue }
+        h.boardAccess = if h.status != "live" { "Offline" } else if h.readonly { "Read only" }
+            else if !fleet_eligible(h, e.t3.primary) { "Restricted" } else { "Pending" }
+        if h.boardAccess != "Pending" { continue }
+        total += 1
+        for check in e.fleet.checks {
+            if check.id == h.id { h.boardAccess = check.state.clone(); break }
+        }
+        if h.boardAccess == "Enabled" { active += 1 }
+    }
+    data.fleetUrl = e.fleet.url.clone()
+    data.fleetStatus = if !e.fleet.invalid.is_empty() { e.fleet.invalid.clone() }
+        else if e.port == e.fleet.port { "Use different ports for the board and fleet." }
+        else if !fleet_live(e) { "Waiting for T3 discovery…" }
+        else if !e.fleet.problem.is_empty() { e.fleet.problem.clone() }
+        else if e.fleet.url.is_empty() || !e.fleet.ready { "Preparing private MCP access…" }
+        else if total == 0 { "Waiting for full-access T3 links." }
+        else { "$active of $total eligible computers registered." }
+}

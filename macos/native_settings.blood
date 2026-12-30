@@ -12,6 +12,7 @@ priv fn settings_shortcuts(mut v: ui.View<Event>, s: Desktop) {
     }
     if s.data.demo { return }
     v.key(.Char { ch: 'm' }, ui.Mods { shift: true }, .Key { code: 'M' })
+    v.key(.Char { ch: 'f' }, ui.Mods {}, .Key { code: 'f' })
     v.key(.Char { ch: 'y' }, ui.Mods {}, .Key { code: 'y' })
     v.key(.Char { ch: 'c' }, ui.Mods {}, .Key { code: 'c' })
     v.key(.Char { ch: 'u' }, ui.Mods {}, .Key { code: 'u' })
@@ -48,18 +49,21 @@ priv fn settings_connection(mut v: ui.View<Event>, s: Desktop, tile: ui.StyleId)
                 panel_button(mut v, "disconnect", "Disconnect", .Key { code: 'u' })
             }
         }
+        v.text_box("intake", BACKLOG_HINT, .Fill, .Hug, dim)
     }
     v.row("board", ui.Box { style: tile, gap: 10.0, align: .Center }) { mut v =>
         v.col("summary", ui.Box { gap: 5.0 }) { mut v =>
             v.text("title", "Board MCP", label)
-            v.text_box("description", "Share the board with a local client over stdio.", .Fill, .Hug, dim)
+            v.text_box("description", "Configure local tools or linked computers.", .Fill, .Hug, dim)
         }
-        panel_button(mut v, "mcp", "View configuration   ›", .Key { code: 'M' }, true)
+        panel_button(mut v, "mcp", "Local setup   ›", .Key { code: 'M' }, true)
+        let fleet = if s.data.fleetSharing { "Fleet access · On   ›" } else { "Fleet access · Off   ›" }
+        panel_button(mut v, "fleet", fleet, .Key { code: 'f' }, s.data.fleetSharing)
     }
 }
 
 priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
-    let width = std.num.min(640.0, v.width() - 40.0)
+    let width = std.num.min(640.0, content_width(v.width()))
     let panel = v.style(ui.Style { bg: rgb(0x19191c), border: rgb(0x39393e), border_w: 1.0,
         radius: 14.0, pad: ui.Insets.all(16.0) })
     let tile = v.style(ui.Style { bg: rgb(0x212125), radius: 9.0, pad: ui.Insets.xy(12.0, 11.0) })

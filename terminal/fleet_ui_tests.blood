@@ -1,0 +1,100 @@
+namespace tuneiform
+
+test "fleet sharing only changes with explicit setup consent" {
+    provide { std.sys.Host } {
+        for sharing in [false, true] {
+            let s = Snapshot { connection: "connected", fleetSharing: sharing }
+            for code in [terminal.KEY_ENTER, 'n', 'y', 'f'] {
+                let v = View { editing: .Connect, draft: "https://example.test/mcp" }
+                edit(mut v, s, terminal.KEY_ENTER)
+                assert v.editing == .BoardTools && v.request.is_empty()
+                edit(mut v, s, code)
+                let cmd = std.json.Value.parse(v.request) ?? .Null
+                assert str_field(cmd, "type") == "connect"
+                assert bool_field(cmd, "registerBoard") == (code == 'y' || code == 'f')
+                assert bool_field(cmd, "shareFleet") == (code == 'f')
+                if code != 'f' { assert (try cmd.get("shareFleet")).is_err() }
+            }
+            let v = View { page: .Services }
+            input(mut v, s, [], 'r')
+            assert v.editing == .BoardTools && v.request.is_empty()
+            input(mut v, s, [], 'f')
+            assert v.request == r#"{"type":"registerBoard","shareFleet":true}"#
+        }
+    }
+}
+
+test "fleet sharing setup and controls fit compact terminals and keep live outcomes scrollable" {
+    provide { std.sys.Host } {
+        for w in [40u64, 52, 92, 93, 128] {
+            let g = terminal.new_grid(w, 12)
+            let hits: Vec<Hit> = []
+            let s = demo_snapshot(2_000_000_000)
+            s.demo = false
+            s.connection = "connected"
+            let v = View { editing: .BoardTools, title: "https://example.test/mcp" }
+            render(mut g, s, mut v, [], "", false, mut hits)
+            let all = ""
+            for y in 0..g.rows { all.push(role_row(g, y)) }
+            assert all.contains("future") && all.contains("y enable") && all.contains("f here + fleet") && all.contains("n connect only")
+            input(mut v, s, [], terminal.KEY_ESCAPE)
+            input(mut v, s, [], ',')
+            render(mut g, s, mut v, [], "", false, mut hits)
+            assert role_row(g, 5).contains("Fleet access · Off")
+            for hit in hits { if hit.code == 'f' { panel_click(mut v, s, hits, hit.x, hit.y) } }
+            assert v.settings.open && v.mcp.fleet && !v.panelBusy && v.request.is_empty()
+            render(mut g, s, mut v, [], "", false, mut hits)
+            assert role_row(g, 10).contains("e Share with fleet")
+            for hit in hits { if hit.code == 'e' { panel_click(mut v, s, hits, hit.x, hit.y) } }
+            assert v.request == r#"{"type":"shareFleet","enabled":true}"#
+            submitted(mut v, "Saved")
+            s.fleetSharing = true
+            s.fleetStatus = "Ready"
+            s.fleetUrl = "https://example.test/${std.text.repeat("path/", 130)}mcp"
+            s.hosts[1].boardAccess = "Enabled"
+            s.hosts[2].boardAccess = "Read only"
+            s.connection = "disconnected"
+            panel_key(mut v, s, 'e')
+            assert v.request.is_empty()
+            render(mut g, s, mut v, [], "", false, mut hits)
+            assert role_row(g, 10).contains("Stop sharing") && role_row(g, 10).contains("Copy URL")
+            panel_key(mut v, s, 'y')
+            assert v.mcp.copy == s.fleetUrl
+            panel_key(mut v, s, terminal.KEY_END)
+            render(mut g, s, mut v, [], "", false, mut hits)
+            assert v.mcp.scroll > 0 && role_row(g, 8).contains("forge-01") && role_row(g, 8).contains("Enabled")
+            assert role_row(g, 9).contains("nova") && role_row(g, 9).contains("Read only")
+            for hit in hits { if hit.code == 'd' { panel_click(mut v, s, hits, hit.x, hit.y) } }
+            assert v.request == r#"{"type":"shareFleet","enabled":false}"#
+            submitted(mut v, "Saved")
+            s.fleetSharing = false
+            s.fleetUrl = "https://example.test/mcp?key=private"
+            v.mcp.copy = ""
+            panel_key(mut v, s, 'y')
+            panel_key(mut v, s, 'e')
+            panel_key(mut v, s, 'd')
+            assert v.mcp.copy.is_empty() && v.request.is_empty()
+            panel_key(mut v, s, terminal.KEY_ESCAPE)
+            assert v.settings.open && !v.mcp.open
+        }
+    }
+}
+
+test "fleet sharing via Services displays current status without editing local registration" {
+    provide { std.sys.Host } {
+        let s = Snapshot { fleetSharing: true, fleetStatus: "Waiting for full-access T3 links." }
+        let v = View { page: .Services, mcp: BoardMcp { open: true, command: "/test", port: "7400" } }
+        let g = terminal.new_grid(40, 12)
+        let hits: Vec<Hit> = []
+        render(mut g, s, mut v, [], "", false, mut hits)
+        assert role_row(g, 9).contains("Fleet access · On")
+        for hit in hits { if hit.code == 'f' { panel_click(mut v, s, hits, hit.x, hit.y) } }
+        assert v.mcp.fleet && v.request.is_empty() && v.mcp.command.is_empty()
+        render(mut g, s, mut v, [], "", false, mut hits)
+        let found = false
+        for y in 0..g.rows { if role_row(g, y).contains(s.fleetStatus) { found = true } }
+        assert found
+        panel_key(mut v, s, terminal.KEY_ESCAPE)
+        assert v.page == .Services && !panel_open(v) && v.request.is_empty()
+    }
+}

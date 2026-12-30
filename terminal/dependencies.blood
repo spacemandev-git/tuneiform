@@ -73,7 +73,10 @@ priv fn explain_wait(mut t: Card, e: Engine, now: u64) {
         t.dispatch = false
         return
     }
-    if t.target.is_empty() { t.waitReason = "Awaiting pickup"; return }
+    if t.target.is_empty() {
+        t.waitReason = if t.source is .Some(origin) { "From ${origin.label}" } else { "Awaiting pickup" }
+        return
+    }
     if e.data.connection != "connected" { t.waitReason = "T3 unavailable"; return }
     if !e.ledger.enabled { t.waitReason = "Dispatch paused"; t.waitTarget = "workspace"; return }
     if t.orchestrated && project_thread(e.ledger, t) is .Some(root) && (root.threadId.is_empty() || t.modelSelection.is_some()) {
