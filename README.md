@@ -205,7 +205,7 @@ For approvals and private requests, choose **Open in T3**. Paste secrets only in
 
 Kanban and Live show the same free percentages in a compact form. If T3 reports only free disk space, the board shows free GB and Fleet marks the missing total and percentage with a dash. See [disk totals](docs/configuration.md#fleet-capacity) for older T3 servers.
 
-To expose GPU utilization, VRAM, temperature, power and active GPU processes from Linux, macOS or Windows machines, run `tuneiform --probe` on each host. The lightweight read-only HTTP probe serves cached readings at `GET /v1/gpu` (default port `17403`), binds to loopback and Tailscale IPv4 or an explicit private interface (`--listen`), restricts callers to loopback plus `--allow`, and supports `--no-processes` to omit process names. See [GPU probe](docs/configuration.md#gpu-probe) for flags, sources and service examples.
+To expose GPU metrics (utilization, VRAM, temperature, power and active GPU processes) and disk volume capacities (total, used and free space) from Linux, macOS or Windows machines, run `tuneiform --probe` on each host. The lightweight read-only HTTP probe serves cached readings at `GET /v1/probe` (default port `17403`), binds to loopback and Tailscale IPv4 or an explicit private interface (`--listen`), restricts callers to loopback plus `--allow`, and supports `--no-processes`, `--no-disk-paths`, `--no-disks` and `--disk-network`. See [Machine probe](docs/configuration.md#machine-probe) for flags, sources and service examples.
 
 ![Native Fleet showing free and total capacity for the pool and each machine](docs/mac-fleet.png)
 

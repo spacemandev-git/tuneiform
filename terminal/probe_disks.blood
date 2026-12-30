@@ -1,0 +1,670 @@
+namespace tuneiform
+
+priv const PROBE_MAX_DISKS: u64 = 32
+priv const PROBE_MIN_DISK_BYTES: f64 = 1_000_000_000.0
+priv const PROBE_NET_DISK_TIMEOUT_NS: u64 = 2_000_000_000
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct ProbeDisk {
+    mount: str = "",
+    fsType: str = "",
+    totalGb: f64 = -1.0,
+    usedGb: f64 = -1.0,
+    freeGb: f64 = -1.0,
+    readOnly: bool = false,
+    network: bool = false
+}
+
+@derive(std.Eq, std.Show)
+priv struct ProbeDiskSnapshot {
+    diskSource: str = "none",
+    diskError: str = "",
+    diskSampledAt: str = "",
+    disks: Vec<ProbeDisk> = []
+}
+
+@derive(std.Eq, std.Show)
+priv struct ProbeMountEntry {
+    mount: str = "",
+    fsType: str = "",
+    source: str = "",
+    readOnly: bool = false,
+    network: bool = false
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv struct ProbeStatvfsResult {
+    ok: bool = false,
+    totalBytes: f64 = 0.0,
+    usedBytes: f64 = 0.0,
+    freeBytes: f64 = 0.0,
+    readOnly: bool = false
+}
+
+// 64-bit Linux (x86_64 and aarch64) POSIX struct statvfs layout (112 bytes; padded to 128).
+@repr(C)
+priv struct ProbeLinuxStatvfs {
+    f_bsize: u64 = 0,
+    f_frsize: u64 = 0,
+    f_blocks: u64 = 0,
+    f_bfree: u64 = 0,
+    f_bavail: u64 = 0,
+    f_files: u64 = 0,
+    f_ffree: u64 = 0,
+    f_favail: u64 = 0,
+    f_fsid: u64 = 0,
+    f_flag: u64 = 0,
+    f_namemax: u64 = 0,
+    spare: [u64; 5] = [0u64; 5]
+}
+
+priv shareable extern service ProbeStatvfsSys {
+    @target(os: "linux")
+    fn statvfs(path: std.ffi.CStr, mut buf: ProbeLinuxStatvfs) -> i32 fails { std.os.Errno } = "statvfs";
+}
+
+priv fn probe_bytes_to_gb(bytes: f64) -> f64 {
+    if bytes != bytes || bytes < 0.0 { return -1.0 }
+    probe_round_tenths(bytes / 1.0e9)
+}
+
+priv fn probe_is_root_mount(mount: str) -> bool {
+    mount == "/" || std.text.upper(mount) == "C:"
+}
+
+priv fn probe_finalize_disks(move raw: Vec<ProbeDisk>, include_paths: bool) -> Vec<ProbeDisk> {
+    raw.sort_by { a, b =>
+        let ar = probe_is_root_mount(a.mount)
+        let br = probe_is_root_mount(b.mount)
+        if ar && !br { .Less }
+        else if !ar && br { .Greater }
+        else if a.mount < b.mount { .Less }
+        else if a.mount > b.mount { .Greater }
+        else { .Equal }
+    }
+    let out = if raw.len() > PROBE_MAX_DISKS {
+        raw.slice(0, PROBE_MAX_DISKS)
+    } else {
+        move raw
+    }
+    if !include_paths {
+        for i in 0..out.len() {
+            let num = i + 1
+            out[i].mount = "disk$num"
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Linux /proc/self/mountinfo parser and statvfs/network query
+// ---------------------------------------------------------------------------
+
+priv fn probe_octal_digit(b: u8) -> i64 {
+    if b >= 48u8 && b <= 55u8 { (b - 48u8).to_i64() } else { -1 }
+}
+
+// Unescape Linux mountinfo octal escapes (\040 space, \011 tab, \012 LF, \134 backslash).
+priv fn probe_unescape_mountinfo(raw: str) -> str {
+    if !raw.contains("\\") { return raw.clone() }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 92u8 && i + 3 < raw.len() {
+            let d0 = probe_octal_digit(raw.byte(i + 1))
+            let d1 = probe_octal_digit(raw.byte(i + 2))
+            let d2 = probe_octal_digit(raw.byte(i + 3))
+            if d0 >= 0 && d1 >= 0 && d2 >= 0 {
+                let code = (d0 * 64) + (d1 * 8) + d2
+                if code >= 0 && code <= 255 {
+                    out.push_byte(code.to_u8())
+                    i += 4
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn probe_opts_has_ro(opts: str) -> bool {
+    for tok in opts.split(",") {
+        if tok.trim() == "ro" { return true }
+    }
+    false
+}
+
+priv fn probe_linux_is_local_fs(fs_type: str) -> bool {
+    let f = std.text.lower(fs_type.trim())
+    f == "ext2" || f == "ext3" || f == "ext4" || f == "xfs" || f == "btrfs" ||
+        f == "f2fs" || f == "zfs" || f == "bcachefs" || f == "jfs" ||
+        f == "ntfs" || f == "ntfs3" || f == "fuseblk" || f == "exfat" || f == "vfat"
+}
+
+priv fn probe_linux_is_network_fs(fs_type: str) -> bool {
+    let f = std.text.lower(fs_type.trim())
+    f == "cifs" || f == "smb3" || f == "nfs" || f == "nfs4" ||
+        f == "fuse.sshfs" || f == "fuse.rclone" || f == "9p"
+}
+
+priv fn probe_mount_better(candidate: str, existing: str) -> bool {
+    if candidate == "/" && existing != "/" { return true }
+    if existing == "/" && candidate != "/" { return false }
+    if candidate.len() != existing.len() { return candidate.len() < existing.len() }
+    candidate < existing
+}
+
+priv fn probe_parse_mountinfo(text: str, include_network: bool) -> Vec<ProbeMountEntry> {
+    let raw: Vec<ProbeMountEntry> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let fields = trimmed.split(" ")
+        if fields.len() < 10 { continue }
+        let sep_idx: i64 = -1
+        for i in 6..fields.len() {
+            if fields[i] == "-" { sep_idx = i.to_i64(); break }
+        }
+        if sep_idx < 0 { continue }
+        let s = sep_idx.to_u64()
+        if s + 2 >= fields.len() { continue }
+        let mount = probe_unescape_mountinfo(fields[4])
+        if mount.is_empty() { continue }
+        let mnt_opts = fields[5]
+        let fs_type = std.text.lower(fields[s + 1].trim())
+        let source = probe_unescape_mountinfo(fields[s + 2])
+        let sb_opts = if s + 3 < fields.len() { fields[s + 3] } else { "" }
+
+        let is_local = probe_linux_is_local_fs(fs_type)
+        let is_net = probe_linux_is_network_fs(fs_type)
+        if !is_local && !(include_network && is_net) { continue }
+        let read_only = probe_opts_has_ro(mnt_opts) || probe_opts_has_ro(sb_opts)
+        raw.push(ProbeMountEntry {
+            mount,
+            fsType: fs_type,
+            source,
+            readOnly: read_only,
+            network: is_net
+        })
+    }
+
+    // Deduplicate by mount source device, keeping the shortest mount path (preferring "/").
+    let dedup: Vec<ProbeMountEntry> = []
+    for entry in raw {
+        let key = if entry.network { "${entry.fsType}|${entry.source}" } else { entry.source.clone() }
+        let replaced = for i in 0..dedup.len() {
+            let cur_key = if dedup[i].network { "${dedup[i].fsType}|${dedup[i].source}" } else { dedup[i].source.clone() }
+            if cur_key == key && !key.is_empty() {
+                if probe_mount_better(entry.mount, dedup[i].mount) {
+                    dedup[i] = entry.clone()
+                }
+                break true
+            }
+        } else { false }
+        if !replaced { dedup.push(entry.clone()) }
+    }
+    dedup
+}
+
+priv fn probe_statvfs_convert(st: ProbeLinuxStatvfs) -> ProbeStatvfsResult {
+    let frsize = if st.f_frsize > 0u64 { st.f_frsize } else { st.f_bsize }
+    if frsize == 0u64 || st.f_blocks == 0u64 {
+        return ProbeStatvfsResult { ok: false }
+    }
+    let fr = frsize.to_f64()
+    let total = st.f_blocks.to_f64() * fr
+    let used_blocks = if st.f_blocks >= st.f_bfree { st.f_blocks - st.f_bfree } else { 0u64 }
+    let used = used_blocks.to_f64() * fr
+    let free = st.f_bavail.to_f64() * fr
+    let ro = (st.f_flag & 1u64) != 0u64
+    ProbeStatvfsResult {
+        ok: true,
+        totalBytes: total,
+        usedBytes: used,
+        freeBytes: free,
+        readOnly: ro
+    }
+}
+
+priv fn probe_statvfs_linux(mount: str) -> ProbeStatvfsResult needs { ProbeStatvfsSys } {
+    if !(std.os.target() is .Linux) { return ProbeStatvfsResult { ok: false } }
+    let st = ProbeLinuxStatvfs {}
+    let ok = provide { std.mem.Arena } {
+        let cpath_opt: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(mount)
+        if cpath_opt is .Some(cpath) {
+            try {
+                let rc = ProbeStatvfsSys.statvfs(cpath, mut st)?
+                rc == 0
+            } catch {
+                std.os.Errno { .. } => false
+            }
+        } else {
+            false
+        }
+    }
+    if !ok { return ProbeStatvfsResult { ok: false } }
+    probe_statvfs_convert(st)
+}
+
+// Parse a single POSIX `df -k -P` data line:
+// <filesystem...> <1024-blocks> <used> <available> <capacity%> <mount...>
+priv struct ProbeDfRow {
+    filesystem: str = "",
+    totalBytes: f64 = 0.0,
+    usedBytes: f64 = 0.0,
+    freeBytes: f64 = 0.0,
+    mount: str = ""
+}
+
+priv fn probe_is_uint_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+priv fn probe_parse_df_line(line: str) -> Option<ProbeDfRow> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    // Collect non-whitespace tokens with their byte start/end spans so spaces in
+    // Filesystem or Mounted-on paths are preserved verbatim.
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let i: u64 = 0
+    let n = trimmed.len()
+    while i < n {
+        while i < n && (trimmed.byte(i) == 32u8 || trimmed.byte(i) == 9u8) { i += 1 }
+        if i >= n { break }
+        let st = i
+        while i < n && trimmed.byte(i) != 32u8 && trimmed.byte(i) != 9u8 { i += 1 }
+        starts.push(st)
+        ends.push(i)
+    }
+    if starts.len() < 6 { return .None }
+    // Find the first triple of unsigned integers followed by a '%' capacity token.
+    let num_idx: i64 = -1
+    for k in 1..starts.len() - 4 {
+        let t0 = trimmed[starts[k]..ends[k]].clone()
+        let t1 = trimmed[starts[k + 1]..ends[k + 1]].clone()
+        let t2 = trimmed[starts[k + 2]..ends[k + 2]].clone()
+        let t3 = trimmed[starts[k + 3]..ends[k + 3]].clone()
+        if probe_is_uint_token(t0) && probe_is_uint_token(t1) && probe_is_uint_token(t2) && t3.ends_with("%") {
+            num_idx = k.to_i64()
+            break
+        }
+    }
+    if num_idx < 1 { return .None }
+    let idx = num_idx.to_u64()
+    let fs_end = ends[idx - 1]
+    let mnt_start = starts[idx + 4]
+    let filesystem = trimmed[0..fs_end].trim()
+    let mount = trimmed[mnt_start..n].trim()
+    if filesystem.is_empty() || mount.is_empty() { return .None }
+
+    let b_opt: Option<u64> = try std.num.parse_u64(trimmed[starts[idx]..ends[idx]].clone())
+    let u_opt: Option<u64> = try std.num.parse_u64(trimmed[starts[idx + 1]..ends[idx + 1]].clone())
+    let a_opt: Option<u64> = try std.num.parse_u64(trimmed[starts[idx + 2]..ends[idx + 2]].clone())
+    let .Some(blocks_kib) = b_opt else { return .None }
+    let .Some(used_kib) = u_opt else { return .None }
+    let .Some(avail_kib) = a_opt else { return .None }
+
+    .Some(ProbeDfRow {
+        filesystem,
+        totalBytes: blocks_kib.to_f64() * 1024.0,
+        usedBytes: used_kib.to_f64() * 1024.0,
+        freeBytes: avail_kib.to_f64() * 1024.0,
+        mount
+    })
+}
+
+priv fn probe_parse_single_df_k(stdout: str) -> Option<ProbeStatvfsResult> {
+    let lines = stdout.lines()
+    for i in 1..lines.len() {
+        if probe_parse_df_line(lines[i]) is .Some(row) {
+            return .Some(ProbeStatvfsResult {
+                ok: row.totalBytes > 0.0,
+                totalBytes: row.totalBytes,
+                usedBytes: row.usedBytes,
+                freeBytes: row.freeBytes,
+                readOnly: false
+            })
+        }
+    }
+    .None
+}
+
+priv fn probe_run_cmd_timeout(program: str, move args: Vec<str>, timeout_ns: u64) -> ProbeCmdResult
+needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.timeout_ns = timeout_ns
+    try {
+        let output = std.sys.Process.run(cmd)?
+        ProbeCmdResult.Ok { stdout: move output.stdout }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { ProbeCmdResult.NotFound }
+            else if kind is .TimedOut { ProbeCmdResult.Failed { message: "$program timed out" } }
+            else { ProbeCmdResult.Failed { message: "$program failed to execute" } }
+        },
+        std.sys.Nonzero { output } => {
+            if output.timed_out { ProbeCmdResult.Failed { message: "$program timed out" } }
+            else { ProbeCmdResult.Failed { message: "$program exited nonzero" } }
+        }
+    }
+}
+
+priv fn probe_query_linux_network_mount(mount: str, timeout_ns: u64 = PROBE_NET_DISK_TIMEOUT_NS) -> Option<ProbeStatvfsResult>
+needs { std.sys.Process } {
+    match probe_run_cmd_timeout("df", ["-P", "-k", "--", mount.clone()], timeout_ns) {
+        .Ok { stdout } => probe_parse_single_df_k(stdout),
+        .NotFound => .None,
+        .Failed { .. } => .None
+    }
+}
+
+priv fn probe_build_linux_disk(entry: ProbeMountEntry, stat: Option<ProbeStatvfsResult>) -> Option<ProbeDisk> {
+    match stat {
+        .Some(st) => {
+            if !st.ok {
+                if entry.network {
+                    return .Some(ProbeDisk {
+                        mount: entry.mount.clone(),
+                        fsType: entry.fsType.clone(),
+                        totalGb: -1.0,
+                        usedGb: -1.0,
+                        freeGb: -1.0,
+                        readOnly: entry.readOnly,
+                        network: true
+                    })
+                }
+                return .None
+            }
+            if st.totalBytes < PROBE_MIN_DISK_BYTES { return .None }
+            .Some(ProbeDisk {
+                mount: entry.mount.clone(),
+                fsType: entry.fsType.clone(),
+                totalGb: probe_bytes_to_gb(st.totalBytes),
+                usedGb: probe_bytes_to_gb(st.usedBytes),
+                freeGb: probe_bytes_to_gb(st.freeBytes),
+                readOnly: entry.readOnly || st.readOnly,
+                network: entry.network
+            })
+        },
+        .None => {
+            if entry.network {
+                .Some(ProbeDisk {
+                    mount: entry.mount.clone(),
+                    fsType: entry.fsType.clone(),
+                    totalGb: -1.0,
+                    usedGb: -1.0,
+                    freeGb: -1.0,
+                    readOnly: entry.readOnly,
+                    network: true
+                })
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn probe_sample_linux_disks(include_network: bool, include_paths: bool) -> ProbeDiskSnapshot
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ProbeStatvfsSys } {
+    let sampled_at = probe_now_rfc3339()
+    let mountinfo_opt: Option<str> = try std.sys.Fs.read_text("/proc/self/mountinfo")
+    let .Some(mountinfo) = mountinfo_opt else {
+        return ProbeDiskSnapshot {
+            diskSource: "statvfs",
+            diskError: "Could not read /proc/self/mountinfo",
+            diskSampledAt: sampled_at,
+            disks: []
+        }
+    }
+    let entries = probe_parse_mountinfo(mountinfo, include_network)
+    let disks: Vec<ProbeDisk> = []
+    for entry in entries {
+        let st: Option<ProbeStatvfsResult> = if entry.network {
+            probe_query_linux_network_mount(entry.mount, PROBE_NET_DISK_TIMEOUT_NS)
+        } else {
+            .Some(probe_statvfs_linux(entry.mount))
+        }
+        if probe_build_linux_disk(entry, st) is .Some(disk) {
+            disks.push(move disk)
+        }
+    }
+    ProbeDiskSnapshot {
+        diskSource: "statvfs",
+        diskError: "",
+        diskSampledAt: sampled_at,
+        disks: probe_finalize_disks(move disks, include_paths)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// macOS df -k -P [-l] parser
+// ---------------------------------------------------------------------------
+
+priv fn probe_macos_fs_info(filesystem: str, orig_mount: str) -> (str, bool) {
+    let fs = filesystem.trim()
+    let low = std.text.lower(fs)
+    if fs.starts_with("//") { return ("smbfs", true) }
+    if low.starts_with("afp_") || low.starts_with("afp://") { return ("afpfs", true) }
+    if !fs.starts_with("/") && fs.contains(":/") { return ("nfs", true) }
+    if orig_mount == "/System/Volumes/Data" { return ("apfs", false) }
+    ("", false)
+}
+
+priv fn probe_parse_macos_df(stdout: str, include_network: bool, include_paths: bool) -> Vec<ProbeDisk> {
+    let rows: Vec<ProbeDfRow> = []
+    let has_data_volume = false
+    for line in stdout.lines() {
+        let .Some(row) = probe_parse_df_line(line) else { continue }
+        if row.mount == "/System/Volumes/Data" { has_data_volume = true }
+        rows.push(move row)
+    }
+
+    let disks: Vec<ProbeDisk> = []
+    for row in rows {
+        let low_fs = std.text.lower(row.filesystem)
+        if low_fs == "devfs" || low_fs.starts_with("map ") { continue }
+        if row.mount == "/dev" { continue }
+        if has_data_volume && row.mount == "/" { continue }
+        let mapped_mount = if row.mount == "/System/Volumes/Data" {
+            "/"
+        } else if row.mount.starts_with("/System/Volumes/") {
+            continue
+        } else {
+            row.mount.clone()
+        }
+        let (fs_type, is_net) = probe_macos_fs_info(row.filesystem, row.mount)
+        if is_net && !include_network { continue }
+        if row.totalBytes < PROBE_MIN_DISK_BYTES { continue }
+
+        disks.push(ProbeDisk {
+            mount: mapped_mount,
+            fsType: fs_type,
+            totalGb: probe_bytes_to_gb(row.totalBytes),
+            usedGb: probe_bytes_to_gb(row.usedBytes),
+            freeGb: probe_bytes_to_gb(row.freeBytes),
+            readOnly: false,
+            network: is_net
+        })
+    }
+    probe_finalize_disks(move disks, include_paths)
+}
+
+priv fn probe_sample_macos_disks(include_network: bool, include_paths: bool) -> ProbeDiskSnapshot
+needs { std.sys.Process, std.sys.Clock } {
+    let sampled_at = probe_now_rfc3339()
+    let args: Vec<str> = if include_network { ["-k", "-P"] } else { ["-k", "-P", "-l"] }
+    let timeout = if include_network { PROBE_NET_DISK_TIMEOUT_NS } else { PROBE_CMD_TIMEOUT_NS }
+    match probe_run_cmd_timeout("df", move args, timeout) {
+        .Ok { stdout } => {
+            ProbeDiskSnapshot {
+                diskSource: "macos-df",
+                diskError: "",
+                diskSampledAt: sampled_at,
+                disks: probe_parse_macos_df(stdout, include_network, include_paths)
+            }
+        },
+        .NotFound => {
+            ProbeDiskSnapshot {
+                diskSource: "none",
+                diskError: "",
+                diskSampledAt: sampled_at,
+                disks: []
+            }
+        },
+        .Failed { message } => {
+            if include_network {
+                // Fall back to local volumes if a hung network mount timed out df.
+                if probe_run_cmd_timeout("df", ["-k", "-P", "-l"], PROBE_CMD_TIMEOUT_NS) is .Ok { stdout } {
+                    return ProbeDiskSnapshot {
+                        diskSource: "macos-df",
+                        diskError: message,
+                        diskSampledAt: sampled_at,
+                        disks: probe_parse_macos_df(stdout, false, include_paths)
+                    }
+                }
+            }
+            ProbeDiskSnapshot {
+                diskSource: "macos-df",
+                diskError: message,
+                diskSampledAt: sampled_at,
+                disks: []
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows logical disk parser + long-lived helper
+// ---------------------------------------------------------------------------
+
+priv fn probe_parse_windows_cim_disks(stdout: str, include_network: bool, include_paths: bool) -> Vec<ProbeDisk> {
+    let disks: Vec<ProbeDisk> = []
+    for line in stdout.lines() {
+        let trimmed = line.trim()
+        if !trimmed.starts_with("DISK|") { continue }
+        let parts = trimmed.split("|")
+        if parts.len() < 6 { continue }
+        let mount = parts[1].trim()
+        if mount.is_empty() { continue }
+        let fs_type = std.text.lower(parts[2].trim())
+        let size_raw = parts[3].trim()
+        let free_raw = parts[4].trim()
+        let dt_opt: Option<u64> = try std.num.parse_u64(parts[5].trim())
+        let drive_type = dt_opt ?? 0u64
+        if drive_type != 3u64 && drive_type != 4u64 { continue }
+        let is_net = drive_type == 4u64
+        if is_net && !include_network { continue }
+
+        let size_opt: Option<u64> = try std.num.parse_u64(size_raw)
+        let free_opt: Option<u64> = try std.num.parse_u64(free_raw)
+        match (size_opt, free_opt) {
+            (.Some(total_b), .Some(free_b)) => {
+                let total_f = total_b.to_f64()
+                if total_f < PROBE_MIN_DISK_BYTES { continue }
+                let used_b = if total_b >= free_b { total_b - free_b } else { 0u64 }
+                disks.push(ProbeDisk {
+                    mount,
+                    fsType: fs_type,
+                    totalGb: probe_bytes_to_gb(total_f),
+                    usedGb: probe_bytes_to_gb(used_b.to_f64()),
+                    freeGb: probe_bytes_to_gb(free_b.to_f64()),
+                    readOnly: false,
+                    network: is_net
+                })
+            },
+            _ => {
+                if is_net {
+                    disks.push(ProbeDisk {
+                        mount,
+                        fsType: fs_type,
+                        totalGb: -1.0,
+                        usedGb: -1.0,
+                        freeGb: -1.0,
+                        readOnly: false,
+                        network: true
+                    })
+                }
+            }
+        }
+    }
+    probe_finalize_disks(move disks, include_paths)
+}
+
+// Long-lived PowerShell helper started once on Windows to avoid per-interval
+// PowerShell process startup. Uses in-process .NET DriveInfo (and a 2s Task timeout
+// for DriveType 4 network drives when --disk-network is enabled).
+priv fn probe_windows_disk_stream_script(interval_seconds: u64, include_network: bool) -> str {
+    let net_flag = if include_network { r"$true" } else { r"$false" }
+    let body = r#"
+$ErrorActionPreference='SilentlyContinue'
+$incNet = __NET_FLAG__
+while ($true) {
+    foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
+        $dt = 0
+        if ($d.DriveType -eq [System.IO.DriveType]::Fixed) { $dt = 3 }
+        elseif ($incNet -and $d.DriveType -eq [System.IO.DriveType]::Network) { $dt = 4 }
+        if ($dt -eq 0) { continue }
+        $id = $d.Name.TrimEnd('\')
+        if ($dt -eq 3) {
+            try {
+                if ($d.IsReady) {
+                    [Console]::Out.WriteLine('DISK|' + $id + '|' + $d.DriveFormat + '|' + $d.TotalSize + '|' + $d.AvailableFreeSpace + '|3')
+                }
+            } catch {}
+        } else {
+            $t = [System.Threading.Tasks.Task[string]]::Run([Func[string]]{
+                try {
+                    if ($d.IsReady) { return 'DISK|' + $id + '|' + $d.DriveFormat + '|' + $d.TotalSize + '|' + $d.AvailableFreeSpace + '|4' }
+                    return 'DISK|' + $id + '||||4'
+                } catch { return 'DISK|' + $id + '||||4' }
+            })
+            if ($t.Wait(2000)) { [Console]::Out.WriteLine($t.Result) }
+            else { [Console]::Out.WriteLine('DISK|' + $id + '||||4') }
+        }
+    }
+    [Console]::Out.WriteLine('FRAME_END')
+    [Console]::Out.Flush()
+    Start-Sleep -Seconds __INTERVAL__
+}
+"#
+    body.replace("__NET_FLAG__", net_flag).replace("__INTERVAL__", "$interval_seconds")
+}
+
+priv fn probe_sample_disks_once(include_disks: bool, include_network: bool, include_paths: bool) -> ProbeDiskSnapshot
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ProbeStatvfsSys } {
+    if !include_disks {
+        return ProbeDiskSnapshot {
+            diskSource: "none",
+            diskError: "",
+            diskSampledAt: probe_now_rfc3339(),
+            disks: []
+        }
+    }
+    match std.os.target() {
+        .Linux => probe_sample_linux_disks(include_network, include_paths),
+        .MacOs => probe_sample_macos_disks(include_network, include_paths),
+        .Windows => ProbeDiskSnapshot {
+            // Streamed by the long-lived Windows disk helper (probe_windows_disk_stream_loop).
+            diskSource: "windows-cim",
+            diskError: "",
+            diskSampledAt: probe_now_rfc3339(),
+            disks: []
+        },
+        .Wasm => ProbeDiskSnapshot {
+            diskSource: "none",
+            diskError: "",
+            diskSampledAt: probe_now_rfc3339(),
+            disks: []
+        }
+    }
+}

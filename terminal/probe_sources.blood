@@ -33,7 +33,11 @@ priv struct ProbeSample {
     intervalSeconds: u64 = 10,
     source: str = "none",
     error: str = "",
-    gpus: Vec<ProbeGpu> = []
+    gpus: Vec<ProbeGpu> = [],
+    diskSource: str = "none",
+    diskError: str = "",
+    diskSampledAt: str = "",
+    disks: Vec<ProbeDisk> = []
 }
 
 priv struct ProbeStaticInfo {
@@ -111,32 +115,36 @@ priv fn probe_round_thousandths(v: f64) -> f64 {
     ((v * 1000.0) + 0.5).to_i64().to_f64() / 1000.0
 }
 
-// Strip directory components and command arguments, keeping only the base name.
+// Strip directory components on `/` and `\`, keeping spaces in the base name.
+// If a trailing CLI flag (like ` --train` or ` -m ...`) is present, drop it
+// without cutting ordinary spaced executable names like `T3 Code (Beta).exe`.
+priv fn probe_strip_cli_flags(s: str) -> str {
+    let i: u64 = 0
+    while i + 2 < s.len() {
+        if s.byte(i) == 32u8 && s.byte(i + 1) == 45u8 {
+            let next = s.byte(i + 2)
+            let is_flag_start = next == 45u8 ||
+                (next >= 65u8 && next <= 90u8) ||
+                (next >= 97u8 && next <= 122u8)
+            if is_flag_start {
+                return s[0..i].trim()
+            }
+        }
+        i += 1
+    }
+    s.clone()
+}
+
 priv fn probe_base_name(raw: str) -> str {
     let s = raw.trim()
     if s.is_empty() || probe_is_na(s) { return "" }
-    if s.starts_with("\"") && s.len() >= 2 {
-        let rest = s[1..s.len()].clone()
-        let end = rest.find("\"") ?? rest.len()
-        s = rest[0..end].trim()
-    } else if s.starts_with("'") && s.len() >= 2 {
-        let rest = s[1..s.len()].clone()
-        let end = rest.find("'") ?? rest.len()
-        s = rest[0..end].trim()
+    if s.starts_with("\"") && s.ends_with("\"") && s.len() >= 2 {
+        s = s[1..s.len() - 1].trim()
+    } else if s.starts_with("'") && s.ends_with("'") && s.len() >= 2 {
+        s = s[1..s.len() - 1].trim()
     }
-    if s.is_empty() { return "" }
-    let lower = std.text.lower(s)
-    if (try lower.find(".exe ")) is .Ok(pos) {
-        s = s[0..pos + 4].clone()
-    } else if (try lower.find(".exe\t")) is .Ok(pos) {
-        s = s[0..pos + 4].clone()
-    } else {
-        let cut = s.len()
-        for pat in [" -", " /", " \\", " ~", "\t"] {
-            if (try s.find(pat)) is .Ok(pos) && pos < cut { cut = pos }
-        }
-        if cut < s.len() { s = s[0..cut].trim() }
-    }
+    if s.is_empty() || probe_is_na(s) { return "" }
+    s = probe_strip_cli_flags(s)
     let last_sep: i64 = -1
     for i in 0..s.len() {
         let b = s.byte(i)
@@ -147,11 +155,7 @@ priv fn probe_base_name(raw: str) -> str {
         if start >= s.len() { return "" }
         s = s[start..s.len()].trim()
     }
-    let sp = s.find(" ") ?? s.len()
-    if sp < s.len() { s = s[0..sp].trim() }
-    let tab = s.find("\t") ?? s.len()
-    if tab < s.len() { s = s[0..tab].trim() }
-    s
+    if probe_is_na(s) { "" } else { s }
 }
 
 priv fn probe_normalize_processes(move raw: Vec<ProbeProcess>) -> Vec<ProbeProcess> {
@@ -268,9 +272,94 @@ priv fn probe_parse_nvidia_smi(gpu_csv: str, apps_csv: str, include_processes: b
     .Ok(move gpus)
 }
 
-// ---------------------------------------------------------------------------
-// Source 2: AMD / Intel on Linux (/sys/class/drm)
-// ---------------------------------------------------------------------------
+priv fn probe_parse_nvidia_mem_with_unit(raw: str) -> i64 {
+    let s = raw.trim()
+    if s.is_empty() || probe_is_na(s) { return -1 }
+    let low = std.text.lower(s)
+    if low.starts_with("not available") { return -1 }
+    if low.ends_with(" mib") {
+        return probe_parse_i64_mb(s[0..s.len() - 4].trim())
+    }
+    if low.ends_with(" mb") {
+        return probe_parse_i64_mb(s[0..s.len() - 3].trim())
+    }
+    if low.ends_with(" gib") {
+        let num = probe_parse_f64_opt(s[0..s.len() - 4].trim()) ?? -1.0
+        return if num < 0.0 { -1 } else { (num * 1024.0 + 0.5).to_i64() }
+    }
+    probe_parse_i64_mb(s)
+}
+
+priv fn probe_split_colon_kv(line: str) -> Option<(str, str)> {
+    let trimmed = line.trim()
+    let .Ok(pos) = try trimmed.find(":") else { return .None }
+    let key = trimmed[0..pos].trim()
+    let val = trimmed[pos + 1..trimmed.len()].trim()
+    .Some((key, val))
+}
+
+priv fn probe_flush_wddm_proc(
+    mut gpus: Vec<ProbeGpu>,
+    gpu_idx: i64,
+    pid: i64,
+    proc_type: str,
+    proc_name: str,
+    mem_mb: i64
+) {
+    if gpu_idx < 0 || gpu_idx.to_u64() >= gpus.len() { return }
+    if pid <= 0 { return }
+    // Under Windows WDDM, keep only pure compute ("C"); drop desktop/GUI ("G", "C+G").
+    if std.text.upper(proc_type.trim()) != "C" { return }
+    let base = probe_base_name(proc_name)
+    if base.is_empty() { return }
+    gpus[gpu_idx.to_u64()].processes.push(ProbeProcess { pid, name: base, memMb: mem_mb })
+}
+
+// Windows WDDM parser: uses `nvidia-smi -q -d PIDS` to keep only Type "C" processes.
+priv fn probe_parse_nvidia_wddm_pids(gpu_csv: str, pids_text: str, include_processes: bool) -> Result<Vec<ProbeGpu>, str> {
+    let gpus = probe_parse_nvidia_smi(gpu_csv, "", false)?
+    if !include_processes || pids_text.trim().is_empty() {
+        return .Ok(move gpus)
+    }
+    let gpu_idx: i64 = -1
+    let cur_pid: i64 = 0
+    let cur_type = ""
+    let cur_name = ""
+    let cur_mem: i64 = -1
+
+    for line in pids_text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        if !line.starts_with(" ") && !line.starts_with("\t") && trimmed.starts_with("GPU ") {
+            probe_flush_wddm_proc(mut gpus, gpu_idx, cur_pid, cur_type, cur_name, cur_mem)
+            cur_pid = 0; cur_type = ""; cur_name = ""; cur_mem = -1
+            gpu_idx += 1
+            continue
+        }
+        let .Some((key, val)) = probe_split_colon_kv(line) else { continue }
+        if key == "Process ID" {
+            probe_flush_wddm_proc(mut gpus, gpu_idx, cur_pid, cur_type, cur_name, cur_mem)
+            let p_opt: Option<i64> = try std.num.parse_i64(val)
+            cur_pid = p_opt ?? 0
+            cur_type = ""
+            cur_name = ""
+            cur_mem = -1
+        } else if key == "Type" {
+            cur_type = val
+        } else if key == "Name" {
+            cur_name = val
+        } else if key == "Used GPU Memory" {
+            cur_mem = probe_parse_nvidia_mem_with_unit(val)
+        }
+    }
+    probe_flush_wddm_proc(mut gpus, gpu_idx, cur_pid, cur_type, cur_name, cur_mem)
+
+    for i in 0..gpus.len() {
+        let raw_procs = std.mem.take(mut gpus[i].processes)
+        gpus[i].processes = probe_normalize_processes(move raw_procs)
+    }
+    .Ok(move gpus)
+}
 
 priv fn probe_parse_card_index(name: str) -> Option<u32> {
     if !name.starts_with("card") || name.len() <= 4 { return .None }
@@ -399,11 +488,11 @@ priv fn probe_scan_sysfs_dir(drm_root: str) -> (str, Vec<ProbeGpu>) needs { std.
 // Source 3: Windows performance counters (non-NVIDIA, e.g. AMD / Intel)
 // ---------------------------------------------------------------------------
 
-priv fn probe_win_vendor(pnp_id: str, name: str) -> str {
-    let up_id = std.text.upper(pnp_id)
-    if up_id.contains("VEN_1002") { return "amd" }
-    if up_id.contains("VEN_8086") { return "intel" }
-    if up_id.contains("VEN_10DE") { return "nvidia" }
+priv fn probe_win_vendor(vendor_or_pnp: str, name: str) -> str {
+    let up_id = std.text.upper(vendor_or_pnp.trim())
+    if up_id == "0X1002" || up_id == "1002" || up_id.contains("VEN_1002") { return "amd" }
+    if up_id == "0X8086" || up_id == "8086" || up_id.contains("VEN_8086") { return "intel" }
+    if up_id == "0X10DE" || up_id == "10DE" || up_id.contains("VEN_10DE") { return "nvidia" }
     let low_name = std.text.lower(name)
     if low_name.contains("amd") || low_name.contains("radeon") { return "amd" }
     if low_name.contains("intel") { return "intel" }
@@ -411,15 +500,18 @@ priv fn probe_win_vendor(pnp_id: str, name: str) -> str {
     "unknown"
 }
 
-priv fn probe_win_is_virtual_adapter(pnp_id: str, name: str) -> bool {
-    let up_id = std.text.upper(pnp_id)
-    if up_id.contains("VEN_1414") { return true }
+priv fn probe_win_is_virtual_adapter(vendor_or_pnp: str, name: str, flags: u64 = 0u64) -> bool {
+    // DXGI_ADAPTER_FLAG_SOFTWARE = 2
+    if (flags & 2u64) != 0u64 { return true }
+    let up_id = std.text.upper(vendor_or_pnp.trim())
+    if up_id == "0X1414" || up_id == "1414" || up_id.contains("VEN_1414") { return true }
     let low = std.text.lower(name)
-    low.contains("microsoft basic display") || low.contains("microsoft remote display")
+    low.contains("microsoft basic render") || low.contains("microsoft basic display") ||
+        low.contains("microsoft remote display")
 }
 
 priv fn probe_extract_luid(instance: str) -> str {
-    let lower = std.text.lower(instance)
+    let lower = std.text.lower(instance.trim())
     let .Ok(start) = try lower.find("luid_") else { return "" }
     let rest = lower[start..lower.len()].clone()
     let parts = rest.split("_")
@@ -430,17 +522,26 @@ priv fn probe_extract_luid(instance: str) -> str {
 }
 
 priv struct ProbeWinAdapter {
+    luid: str,
     name: str,
     vendor: str,
     memTotalMb: i64
 }
 
+// Parse DXGI LUID-keyed adapter rows paired with PDH GPU Engine and Adapter Memory counters.
+// Format:
+//   ADAPTER|<luid>|<name>|<vendor_id_or_pnp>|<dedicated_vram_bytes>|<dxgi_flags>
+//   ENGINE|<pdh_instance_name>|<cooked_value>
+//   MEM|<pdh_instance_name>|<cooked_value>
+// Counters are matched strictly by AdapterLuid (never zipped by index), and software
+// adapters (DXGI_ADAPTER_FLAG_SOFTWARE = 2 or Microsoft Basic Render Driver) are dropped.
 priv fn probe_parse_windows_counters(text: str) -> Result<Vec<ProbeGpu>, str> {
     let adapters: Vec<ProbeWinAdapter> = []
     let luid_keys: Vec<str> = []
     let luid_util: Vec<f64> = []
     let luid_util_seen: Vec<bool> = []
     let luid_mem_used: Vec<i64> = []
+    let any_engine_seen = false
 
     for line in text.lines() {
         let trimmed = line.trim()
@@ -448,18 +549,35 @@ priv fn probe_parse_windows_counters(text: str) -> Result<Vec<ProbeGpu>, str> {
         let parts = trimmed.split("|")
         if parts.len() < 3 { continue }
         let tag = parts[0].trim()
-        if tag == "ADAPTER" && parts.len() >= 4 {
-            let name = parts[1].trim()
-            let pnp = parts[2].trim()
-            let mem_total = probe_bytes_to_mib(parts[3].trim())
-            if name.is_empty() || probe_win_is_virtual_adapter(pnp, name) { continue }
-            let vendor = probe_win_vendor(pnp, name)
-            adapters.push(ProbeWinAdapter { name, vendor, memTotalMb: mem_total })
+        if tag == "ADAPTER" && parts.len() >= 5 {
+            let luid = probe_extract_luid(parts[1])
+            let name = parts[2].trim()
+            let vendor_raw = parts[3].trim()
+            let vram_raw = parts[4].trim()
+            let flags: u64 = if parts.len() >= 6 {
+                let f_opt: Option<u64> = try std.num.parse_u64(parts[5].trim())
+                f_opt ?? 0u64
+            } else { 0u64 }
+            if luid.is_empty() || name.is_empty() || probe_win_is_virtual_adapter(vendor_raw, name, flags) {
+                continue
+            }
+            let mem_total = probe_bytes_to_mib(vram_raw)
+            let total_clean = if mem_total <= 0 { -1 } else { mem_total }
+            let vendor = probe_win_vendor(vendor_raw, name)
+            let updated = for i in 0..adapters.len() {
+                if adapters[i].luid == luid {
+                    adapters[i] = ProbeWinAdapter { luid: luid.clone(), name: name.clone(), vendor: vendor.clone(), memTotalMb: total_clean }
+                    break true
+                }
+            } else { false }
+            if !updated {
+                adapters.push(ProbeWinAdapter { luid, name, vendor, memTotalMb: total_clean })
+            }
         } else if tag == "ENGINE" {
-            let inst = parts[1].trim()
-            let luid = probe_extract_luid(inst)
+            let luid = probe_extract_luid(parts[1])
             if luid.is_empty() { continue }
             let .Some(val) = probe_parse_f64_opt(parts[2].trim().replace(",", ".")) else { continue }
+            any_engine_seen = true
             let slot: i64 = -1
             for i in 0..luid_keys.len() {
                 if luid_keys[i] == luid { slot = i.to_i64(); break }
@@ -475,8 +593,7 @@ priv fn probe_parse_windows_counters(text: str) -> Result<Vec<ProbeGpu>, str> {
                 luid_util_seen[idx] = true
             }
         } else if tag == "MEM" {
-            let inst = parts[1].trim()
-            let luid = probe_extract_luid(inst)
+            let luid = probe_extract_luid(parts[1])
             if luid.is_empty() { continue }
             let used = probe_bytes_to_mib(parts[2].trim().replace(",", "."))
             if used < 0 { continue }
@@ -496,27 +613,33 @@ priv fn probe_parse_windows_counters(text: str) -> Result<Vec<ProbeGpu>, str> {
         }
     }
 
-    if adapters.is_empty() && luid_keys.is_empty() {
+    if adapters.is_empty() {
         return .Ok([])
     }
-    let count = if !adapters.is_empty() { adapters.len() } else { luid_keys.len() }
     let gpus: Vec<ProbeGpu> = []
-    for i in 0..count {
-        let name = if i < adapters.len() { adapters[i].name.clone() } else { "Windows GPU" }
-        let vendor = if i < adapters.len() { adapters[i].vendor.clone() } else { "unknown" }
-        let mem_total = if i < adapters.len() { adapters[i].memTotalMb } else { -1 }
-        let util = if i < luid_keys.len() && luid_util_seen[i] {
-            let capped = if luid_util[i] > 100.0 { 100.0 } else { luid_util[i] }
+    for i in 0..adapters.len() {
+        let a = adapters[i]
+        let slot: i64 = -1
+        for j in 0..luid_keys.len() {
+            if luid_keys[j] == a.luid { slot = j.to_i64(); break }
+        }
+        let util: f64 = if slot >= 0 && luid_util_seen[slot.to_u64()] {
+            let raw_u = luid_util[slot.to_u64()]
+            let capped = if raw_u > 100.0 { 100.0 } else { raw_u }
             probe_round_tenths(capped)
-        } else { -1.0 }
-        let mem_used = if i < luid_keys.len() { luid_mem_used[i] } else { -1 }
+        } else if any_engine_seen {
+            0.0
+        } else {
+            -1.0
+        }
+        let mem_used: i64 = if slot >= 0 { luid_mem_used[slot.to_u64()] } else { -1 }
         gpus.push(ProbeGpu {
             index: i.to_u32(),
-            vendor,
-            name,
+            vendor: a.vendor.clone(),
+            name: a.name.clone(),
             utilPercent: util,
             memUsedMb: mem_used,
-            memTotalMb: mem_total,
+            memTotalMb: a.memTotalMb,
             unifiedMemory: false,
             tempC: -1.0,
             powerW: -1.0,
@@ -526,9 +649,111 @@ priv fn probe_parse_windows_counters(text: str) -> Result<Vec<ProbeGpu>, str> {
     .Ok(move gpus)
 }
 
-// Single PowerShell script querying Win32_VideoController + 64-bit registry VRAM
-// and GPU Engine / Adapter Memory performance counters.
-priv const PROBE_WINDOWS_PS_SCRIPT: str = r"$ic=[System.Globalization.CultureInfo]::InvariantCulture;$reg=@{};Get-ItemProperty -Path 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue | ForEach-Object {$d=$_.DriverDesc;$q=$_.'HardwareInformation.qwMemorySize';if($d -and $q){$reg[$d]=[uint64]$q}};Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object {$n=$_.Name;$p=$_.PNPDeviceID;$m=0;if($n -and $reg.ContainsKey($n)){$m=$reg[$n]}elseif($_.AdapterRAM){$m=[uint64]$_.AdapterRAM};Write-Output ('ADAPTER|'+$n+'|'+$p+'|'+$m)};try{(Get-Counter '\GPU Engine(*engtype_3D)\Utilization Percentage' -ErrorAction Stop).CounterSamples | ForEach-Object {Write-Output ('ENGINE|'+$_.InstanceName+'|'+$_.CookedValue.ToString($ic))}}catch{};try{(Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage' -ErrorAction Stop).CounterSamples | ForEach-Object {Write-Output ('MEM|'+$_.InstanceName+'|'+$_.CookedValue.ToString($ic))}}catch{}"
+// Long-lived PowerShell helper started once on Windows (non-NVIDIA): enumerates
+// hardware adapters via DXGI IDXGIFactory1::EnumAdapters1 (refreshed hourly) and
+// streams PDH counters via `Get-Counter -Continuous -SampleInterval N`, avoiding
+// per-sample PowerShell startup cost.
+priv fn probe_windows_gpu_stream_script(interval_seconds: u64) -> str {
+    let body = r#"
+$ErrorActionPreference='SilentlyContinue'
+$ic=[System.Globalization.CultureInfo]::InvariantCulture
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class TuneiformDxgi {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct DXGI_ADAPTER_DESC1 {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Description;
+        public uint VendorId;
+        public uint DeviceId;
+        public uint SubSysId;
+        public uint Revision;
+        public UIntPtr DedicatedVideoMemory;
+        public UIntPtr DedicatedSystemMemory;
+        public UIntPtr SharedSystemMemory;
+        public uint AdapterLuidLow;
+        public int AdapterLuidHigh;
+        public uint Flags;
+    }
+    [ComImport, Guid("770aae78-f26f-4dba-a829-253c83d1b387"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDXGIFactory1 {
+        void SetPrivateData(); void SetPrivateDataInterface(); void GetPrivateData(); void GetParent();
+        void EnumAdapters(); void MakeWindowAssociation(); void GetWindowAssociation(); void CreateSwapChain(); void CreateSoftwareAdapter();
+        [PreserveSig] int EnumAdapters1(uint adapter, out IDXGIAdapter1 ppAdapter);
+    }
+    [ComImport, Guid("29038f61-3839-4626-91fd-086879011a05"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDXGIAdapter1 {
+        void SetPrivateData(); void SetPrivateDataInterface(); void GetPrivateData(); void GetParent();
+        void EnumOutputs(); void GetDesc(); void CheckInterfaceSupport();
+        [PreserveSig] int GetDesc1(out DXGI_ADAPTER_DESC1 pDesc);
+    }
+    [DllImport("dxgi.dll")] static extern int CreateDXGIFactory1(ref Guid riid, out IDXGIFactory1 ppFactory);
+    public static string[] ListAdapters() {
+        var list = new List<string>();
+        var iid = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
+        IDXGIFactory1 factory;
+        if (CreateDXGIFactory1(ref iid, out factory) != 0 || factory == null) return list.ToArray();
+        try {
+            for (uint i = 0; i < 32; i++) {
+                IDXGIAdapter1 adapter;
+                if (factory.EnumAdapters1(i, out adapter) != 0 || adapter == null) break;
+                try {
+                    DXGI_ADAPTER_DESC1 desc;
+                    if (adapter.GetDesc1(out desc) == 0) {
+                        uint hi = unchecked((uint)desc.AdapterLuidHigh);
+                        string luid = string.Format("luid_0x{0:x8}_0x{1:x8}", hi, desc.AdapterLuidLow);
+                        string name = (desc.Description ?? "").Replace("|", " ").Trim();
+                        ulong vram = desc.DedicatedVideoMemory.ToUInt64();
+                        list.Add(string.Format("ADAPTER|{0}|{1}|0x{2:x4}|{3}|{4}", luid, name, desc.VendorId, vram, desc.Flags));
+                    }
+                } finally { Marshal.ReleaseComObject(adapter); }
+            }
+        } finally { Marshal.ReleaseComObject(factory); }
+        return list.ToArray();
+    }
+}
+'@
+$adapters = [TuneiformDxgi]::ListAdapters()
+$lastRefresh = [DateTime]::UtcNow
+$paths = @('\GPU Engine(*engtype_3D)\Utilization Percentage','\GPU Adapter Memory(*)\Dedicated Usage')
+Get-Counter -Counter $paths -Continuous -SampleInterval __INTERVAL__ | ForEach-Object {
+    if (([DateTime]::UtcNow - $lastRefresh).TotalSeconds -ge 3600) {
+        $fresh = [TuneiformDxgi]::ListAdapters()
+        if ($fresh.Length -gt 0) { $adapters = $fresh }
+        $lastRefresh = [DateTime]::UtcNow
+    }
+    foreach ($a in $adapters) { [Console]::Out.WriteLine($a) }
+    foreach ($s in $_.CounterSamples) {
+        $p = $s.Path.ToLowerInvariant()
+        if ($p.EndsWith('\utilization percentage')) {
+            [Console]::Out.WriteLine('ENGINE|' + $s.InstanceName + '|' + $s.CookedValue.ToString($ic))
+        } elseif ($p.EndsWith('\dedicated usage')) {
+            [Console]::Out.WriteLine('MEM|' + $s.InstanceName + '|' + $s.CookedValue.ToString($ic))
+        }
+    }
+    [Console]::Out.WriteLine('FRAME_END')
+    [Console]::Out.Flush()
+}
+"#
+    body.replace("__INTERVAL__", "$interval_seconds")
+}
+
+// Extract one complete `FRAME_END`-delimited frame from a streaming stdout buffer.
+priv fn probe_take_stream_frame(mut buf: std.bytes.Bytes) -> Option<str> {
+    let text = std.text.from_utf8_lossy(buf.view_of())
+    let marker = "FRAME_END"
+    let .Ok(pos) = try text.find(marker) else { return .None }
+    let frame = text[0..pos].clone()
+    let after = pos + marker.len()
+    while after < text.len() && (text.byte(after) == 13u8 || text.byte(after) == 10u8) {
+        after += 1
+    }
+    let rem = text[after..text.len()].clone()
+    buf.clear()
+    buf.push_str(rem)
+    .Some(move frame)
+}
 
 // ---------------------------------------------------------------------------
 // Source 4: macOS Apple Silicon (ioreg IOAccelerator)
@@ -710,6 +935,15 @@ needs { std.sys.Process, std.sys.Fs } {
         .NotFound => return (false, .Ok([])),
         .Failed { message } => return (true, .Err(message))
     }
+    if std.os.target() is .Windows {
+        let pids_text = ""
+        if include_processes {
+            if probe_run_cmd(prog, ["-q", "-d", "PIDS"]) is .Ok { stdout } {
+                pids_text = stdout
+            }
+        }
+        return (true, probe_parse_nvidia_wddm_pids(gpu_csv, pids_text, include_processes))
+    }
     let apps_csv = ""
     if include_processes {
         let app_args: Vec<str> = [
@@ -723,13 +957,10 @@ needs { std.sys.Process, std.sys.Fs } {
     (true, probe_parse_nvidia_smi(gpu_csv, apps_csv, include_processes))
 }
 
-priv fn probe_try_windows_counters() -> (bool, Result<Vec<ProbeGpu>, str>) needs { std.sys.Process } {
-    let args: Vec<str> = ["-NoProfile", "-NonInteractive", "-Command", PROBE_WINDOWS_PS_SCRIPT]
-    match probe_run_cmd("powershell", move args) {
-        .Ok { stdout } => (true, probe_parse_windows_counters(stdout)),
-        .NotFound => (false, .Ok([])),
-        .Failed { message } => (true, .Err(message))
-    }
+priv fn probe_has_windows_nvidia() -> bool needs { std.sys.Process, std.sys.Fs } {
+    if !(std.os.target() is .Windows) { return false }
+    let (found, _) = probe_try_nvidia(false)
+    found
 }
 
 priv fn probe_try_macos_ioreg(info: ProbeStaticInfo) -> (bool, Result<Vec<ProbeGpu>, str>) needs { std.sys.Process } {
@@ -808,24 +1039,11 @@ needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
                     },
                     .Err(msg) => { failed_source = "nvidia-smi"; failed_error = msg }
                 }
-            }
-            let (wfound, wres) = probe_try_windows_counters()
-            if wfound {
-                match wres {
-                    .Ok(gpus) => {
-                        if !gpus.is_empty() {
-                            sample.source = "windows-counters"
-                            sample.gpus = move gpus
-                            return sample
-                        }
-                    },
-                    .Err(msg) => {
-                        if failed_source.is_empty() {
-                            failed_source = "windows-counters"
-                            failed_error = msg
-                        }
-                    }
-                }
+            } else {
+                // Non-NVIDIA Windows GPUs are streamed by the long-lived DXGI + PDH helper
+                // (probe_windows_gpu_stream_loop) so PowerShell is never spawned per sample.
+                sample.source = "windows-counters"
+                return sample
             }
         },
         .MacOs => {

@@ -181,7 +181,7 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
 }
 
 pub fn main() -> u8 {
-    provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup,
+    provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Host, std.tasks.PoolTasks, ProbeStatvfsSys, http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         let args = std.os.args()
         if is_probe_mode(args) {

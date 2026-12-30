@@ -6,9 +6,9 @@ test "NVIDIA nvidia-smi parser handles standard GPUs, processes, base names and 
         1, GPU-bbbb-2222, NVIDIA GeForce RTX 4070, [N/A], [Not Supported], 12282, 42, [N/A]
         """
     let apps_csv = """
-        GPU-aaaa-1111, 1001, /usr/bin/python3 -m train --epochs 5, 4096
-        GPU-aaaa-1111, 1002, /opt/inference/llama-server /var/models/model.gguf, 8192
-        GPU-aaaa-1111, 1003, C:\\Program Files\\Studio\\render.exe --gpu 0, 2048
+        GPU-aaaa-1111, 1001, /usr/bin/python3, 4096
+        GPU-aaaa-1111, 1002, /opt/inference/llama-server, 8192
+        GPU-aaaa-1111, 1003, C:\\Program Files\\Studio\\Render Tool (Beta).exe, 2048
         GPU-aaaa-1111, 1004, /usr/local/bin/worker-a, 1024
         GPU-aaaa-1111, 1005, /usr/local/bin/worker-b, 512
         GPU-aaaa-1111, 1006, /usr/local/bin/worker-c, 256
@@ -36,7 +36,7 @@ test "NVIDIA nvidia-smi parser handles standard GPUs, processes, base names and 
     // Highest memory first; PID 1001 merged (4096 + 100 = 4196); worker-f (32 MiB) truncated.
     assert g0.processes[0].pid == 1002 && g0.processes[0].name == "llama-server" && g0.processes[0].memMb == 8192
     assert g0.processes[1].pid == 1001 && g0.processes[1].name == "python3" && g0.processes[1].memMb == 4196
-    assert g0.processes[2].pid == 1003 && g0.processes[2].name == "render.exe" && g0.processes[2].memMb == 2048
+    assert g0.processes[2].pid == 1003 && g0.processes[2].name == "Render Tool (Beta).exe" && g0.processes[2].memMb == 2048
     assert g0.processes[7].pid == 1008 && g0.processes[7].name == "worker-e" && g0.processes[7].memMb == 64
 
     let g1 = gpus[1]
@@ -174,19 +174,28 @@ test "macOS ioreg IOAccelerator parser reads Apple Silicon GPU stats and falls b
     assert fallback[0].name == "Apple M4 Pro"
 }
 
-test "Windows performance counter parser sums 3D engine utilization, caps at 100 and reads 64-bit VRAM" {
+test "Windows DXGI LUID parser pairs 3 counter LUIDs to 2 real adapters, drops software adapter and caps 3D utilization at 100" {
+    // 3 counter LUIDs (c29b = Microsoft Basic Render Driver software adapter,
+    // df0b = integrated GPU, c308 = discrete RX 6600M) vs 2 hardware adapters.
     let dump = """
-        ADAPTER|Microsoft Basic Display Adapter|PCI\\VEN_1414&DEV_008C|0
-        ADAPTER|AMD Radeon RX 6600M|PCI\\VEN_1002&DEV_73FF&SUBSYS_0000|8589934592
-        ENGINE|pid_1200_luid_0x00000000_0x00010a2b_phys_0_eng_0_engtype_3D|62.4
-        ENGINE|pid_2400_luid_0x00000000_0x00010a2b_phys_0_eng_1_engtype_3D|51.8
-        MEM|luid_0x00000000_0x00010a2b_phys_0|3221225472
+        ADAPTER|luid_0x00000000_0x0000c308|AMD Radeon RX 6600M|0x1002|8589934592|0
+        ADAPTER|luid_0x00000000_0x0000df0b|AMD Radeon(TM) Graphics|0x1002|536870912|0
+        ADAPTER|luid_0x00000000_0x0000c29b|Microsoft Basic Render Driver|0x1414|0|2
+        ENGINE|pid_100_luid_0x00000000_0x0000c29b_phys_0_eng_0_engtype_3D|0.0
+        ENGINE|pid_200_luid_0x00000000_0x0000df0b_phys_0_eng_0_engtype_3D|8.5
+        ENGINE|pid_300_luid_0x00000000_0x0000c308_phys_0_eng_0_engtype_3D|62.4
+        ENGINE|pid_400_luid_0x00000000_0x0000c308_phys_0_eng_1_engtype_3D|51.8
+        MEM|luid_0x00000000_0x0000c29b_phys_0|0
+        MEM|luid_0x00000000_0x0000df0b_phys_0|268435456
+        MEM|luid_0x00000000_0x0000c308_phys_0|3221225472
         """
     let gpus: Vec<ProbeGpu> = match probe_parse_windows_counters(dump) {
         .Ok(v) => v,
         .Err(_) => { assert false; [] }
     }
-    assert gpus.len() == 1
+    assert gpus.len() == 2
+
+    // Discrete RX 6600M paired strictly with c308 (NOT shifted onto software LUID c29b).
     assert gpus[0].index == 0
     assert gpus[0].vendor == "amd"
     assert gpus[0].name == "AMD Radeon RX 6600M"
@@ -197,9 +206,26 @@ test "Windows performance counter parser sums 3D engine utilization, caps at 100
     assert gpus[0].tempC == -1.0
     assert gpus[0].powerW == -1.0
     assert gpus[0].processes.is_empty()
+
+    // Integrated GPU paired strictly with df0b.
+    assert gpus[1].index == 1
+    assert gpus[1].vendor == "amd"
+    assert gpus[1].name == "AMD Radeon(TM) Graphics"
+    assert gpus[1].utilPercent == 8.5
+    assert gpus[1].memUsedMb == 256
+    assert gpus[1].memTotalMb == 512
+
+    // Verify stream frame splitting extracts complete frames cleanly.
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(dump)
+    buf.push_str("FRAME_END\nADAPTER|partial")
+    let f1 = probe_take_stream_frame(mut buf)
+    assert f1 is .Some(frame) && frame.contains("AMD Radeon RX 6600M")
+    assert probe_take_stream_frame(mut buf).is_none()
+    assert (buf.to_str() ?? "") == "ADAPTER|partial"
 }
 
-test "JSON encoding matches the exact v1 GPU probe contract" {
+test "JSON encoding matches the exact v1 machine probe contract" {
     let sample = ProbeSample {
         version: 1,
         host: "workstation",
@@ -223,6 +249,20 @@ test "JSON encoding matches the exact v1 GPU probe contract" {
                     ProbeProcess { pid: 4242, name: "python3", memMb: 9800 }
                 ]
             }
+        ],
+        diskSource: "statvfs",
+        diskError: "",
+        diskSampledAt: "2026-12-30T20:31:00Z",
+        disks: [
+            ProbeDisk {
+                mount: "/",
+                fsType: "ext4",
+                totalGb: 3725.3,
+                usedGb: 503.1,
+                freeGb: 3031.0,
+                readOnly: false,
+                network: false
+            }
         ]
     }
     let raw = std.json.encode(sample)
@@ -234,6 +274,9 @@ test "JSON encoding matches the exact v1 GPU probe contract" {
     assert uint_field(v, "intervalSeconds") == 10
     assert str_field(v, "source") == "nvidia-smi"
     assert str_field(v, "error") == ""
+    assert str_field(v, "diskSource") == "statvfs"
+    assert str_field(v, "diskError") == ""
+    assert str_field(v, "diskSampledAt") == "2026-12-30T20:31:00Z"
 
     let gpus = list_field(v, "gpus")
     assert gpus.len() == 1
@@ -253,9 +296,20 @@ test "JSON encoding matches the exact v1 GPU probe contract" {
     assert (field(procs[0], "pid").as_i64() ?? 0) == 4242
     assert str_field(procs[0], "name") == "python3"
     assert (field(procs[0], "memMb").as_i64() ?? -99) == 9800
+
+    let disks = list_field(v, "disks")
+    assert disks.len() == 1
+    let d = disks[0]
+    assert str_field(d, "mount") == "/"
+    assert str_field(d, "fsType") == "ext4"
+    assert (field(d, "totalGb").as_f64() ?? -99.0) == 3725.3
+    assert (field(d, "usedGb").as_f64() ?? -99.0) == 503.1
+    assert (field(d, "freeGb").as_f64() ?? -99.0) == 3031.0
+    assert !bool_field(d, "readOnly")
+    assert !bool_field(d, "network")
 }
 
-test "Probe CLI and env parsing enforces defaults, clamps interval, rejects 0.0.0.0 and supports --no-processes" {
+test "Probe CLI and env parsing enforces defaults, clamps intervals, rejects 0.0.0.0 and supports disk and privacy flags" {
     let def_cfg = match probe_parse_config(["--probe"], ProbeEnv {}) {
         .Ok(c) => c,
         .Err(_) => { assert false; ProbeConfig {} }
@@ -266,8 +320,12 @@ test "Probe CLI and env parsing enforces defaults, clamps interval, rejects 0.0.
     assert def_cfg.allowIps.is_empty()
     assert def_cfg.intervalSeconds == 10
     assert def_cfg.includeProcesses
+    assert def_cfg.diskIntervalSeconds == 60
+    assert def_cfg.includeDisks
+    assert !def_cfg.includeDiskNetwork
+    assert def_cfg.includeDiskPaths
 
-    // Env defaults + interval clamping + TUNEIFORM_PROBE_PROCESSES=0.
+    // Env defaults + interval clamping + privacy/disk env switches.
     let env_cfg = match probe_parse_config(
         ["--probe"],
         ProbeEnv {
@@ -275,7 +333,11 @@ test "Probe CLI and env parsing enforces defaults, clamps interval, rejects 0.0.
             listen: "127.0.0.1,192.0.2.10",
             allow: "100.64.0.10,192.0.2.20",
             interval: "1",
-            processes: "0"
+            processes: "0",
+            diskInterval: "3",
+            disks: "0",
+            diskNetwork: "1",
+            diskPaths: "0"
         }
     ) {
         .Ok(c) => c,
@@ -287,16 +349,24 @@ test "Probe CLI and env parsing enforces defaults, clamps interval, rejects 0.0.
     assert env_cfg.allowIps.len() == 2
     assert env_cfg.intervalSeconds == 2
     assert !env_cfg.includeProcesses
+    assert env_cfg.diskIntervalSeconds == 10
+    assert !env_cfg.includeDisks
+    assert env_cfg.includeDiskNetwork
+    assert !env_cfg.includeDiskPaths
 
-    // CLI overrides env; interval upper clamp; --no-processes.
+    // CLI overrides env; upper clamps; disk and privacy flags.
     let cli_cfg = match probe_parse_config(
-        ["--probe", "--port", "17450", "--listen", "127.0.0.1", "--allow=100.64.0.25", "--interval", "999", "--no-processes"],
+        ["--probe", "--port", "17450", "--listen", "127.0.0.1", "--allow=100.64.0.25", "--interval", "999", "--no-processes", "--disk-interval", "99999", "--no-disks", "--disk-network", "--no-disk-paths"],
         ProbeEnv {
             port: "18000",
             listen: "192.0.2.10",
             allow: "192.0.2.20",
             interval: "5",
-            processes: "1"
+            processes: "1",
+            diskInterval: "30",
+            disks: "1",
+            diskNetwork: "0",
+            diskPaths: "1"
         }
     ) {
         .Ok(c) => c,
@@ -309,6 +379,10 @@ test "Probe CLI and env parsing enforces defaults, clamps interval, rejects 0.0.
     assert probe_format_ipv4(cli_cfg.allowIps[0]) == "100.64.0.25"
     assert cli_cfg.intervalSeconds == 300
     assert !cli_cfg.includeProcesses
+    assert cli_cfg.diskIntervalSeconds == 3600
+    assert !cli_cfg.includeDisks
+    assert cli_cfg.includeDiskNetwork
+    assert !cli_cfg.includeDiskPaths
 
     // 0.0.0.0 is strictly rejected in both --listen and --allow.
     assert probe_parse_config(["--probe", "--listen", "0.0.0.0"], ProbeEnv {}).is_err()
@@ -335,7 +409,7 @@ test "Probe access control and HTTP routing enforce 403 empty body, 404, 405 and
     let cached = "{\"version\":1,\"gpus\":[]}"
 
     // Disallowed peer ALWAYS gets 403 with empty body.
-    let req_get = "GET /v1/gpu HTTP/1.1\r\nHost: 127.0.0.1:17403\r\n\r\n"
+    let req_get = "GET /v1/probe HTTP/1.1\r\nHost: 127.0.0.1:17403\r\n\r\n"
     let r403 = probe_route_request(false, bytes_of(req_get).view_of(), req_get.len(), cached)
     assert r403.status == 403
     let wire403 = probe_encode_http_response(move r403).to_str() ?? ""
@@ -343,7 +417,7 @@ test "Probe access control and HTTP routing enforce 403 empty body, 404, 405 and
     assert wire403.contains("Content-Length: 0\r\n")
     assert wire403.ends_with("\r\n\r\n")
 
-    // Allowed peer GET /v1/gpu -> 200 application/json.
+    // Allowed peer GET /v1/probe -> 200 application/json.
     let r200 = probe_route_request(true, bytes_of(req_get).view_of(), req_get.len(), cached)
     assert r200.status == 200
     assert r200.content_type == "application/json"
@@ -352,13 +426,15 @@ test "Probe access control and HTTP routing enforce 403 empty body, 404, 405 and
     assert wire200.contains("Content-Type: application/json\r\n")
     assert wire200.ends_with(cached)
 
-    // Allowed peer wrong path -> 404.
+    // Old /v1/gpu path and other paths -> 404 (no alias).
+    let req_old = "GET /v1/gpu HTTP/1.1\r\nHost: 127.0.0.1:17403\r\n\r\n"
+    assert probe_route_request(true, bytes_of(req_old).view_of(), req_old.len(), cached).status == 404
     let req_404 = "GET /other HTTP/1.1\r\nHost: 127.0.0.1:17403\r\n\r\n"
     let r404 = probe_route_request(true, bytes_of(req_404).view_of(), req_404.len(), cached)
     assert r404.status == 404
 
-    // Allowed peer wrong method on /v1/gpu -> 405 with Allow: GET.
-    let req_405 = "POST /v1/gpu HTTP/1.1\r\nHost: 127.0.0.1:17403\r\nContent-Length: 5\r\n\r\n"
+    // Allowed peer wrong method on /v1/probe -> 405 with Allow: GET.
+    let req_405 = "POST /v1/probe HTTP/1.1\r\nHost: 127.0.0.1:17403\r\nContent-Length: 5\r\n\r\n"
     let r405 = probe_route_request(true, bytes_of(req_405).view_of(), req_405.len(), cached)
     assert r405.status == 405
     let wire405 = probe_encode_http_response(move r405).to_str() ?? ""
@@ -366,20 +442,79 @@ test "Probe access control and HTTP routing enforce 403 empty body, 404, 405 and
     assert wire405.contains("Allow: GET\r\n")
     assert wire405.contains("Content-Length: 0\r\n")
 
-    // HEAD /v1/gpu -> 405 (only GET is permitted).
-    let req_head = "HEAD /v1/gpu HTTP/1.1\r\nHost: 127.0.0.1:17403\r\n\r\n"
+    // HEAD /v1/probe -> 405 (only GET is permitted).
+    let req_head = "HEAD /v1/probe HTTP/1.1\r\nHost: 127.0.0.1:17403\r\n\r\n"
     assert probe_route_request(true, bytes_of(req_head).view_of(), req_head.len(), cached).status == 405
 
     // Oversized head -> 431 for allowed peer, 403 for disallowed peer.
     assert probe_route_request(true, bytes_of(req_get).view_of(), PROBE_MAX_HEAD + 1, cached).status == 431
     assert probe_route_request(false, bytes_of(req_get).view_of(), PROBE_MAX_HEAD + 1, cached).status == 403
 
-    // Helper checks: short hostname, base name stripping, malformed nvidia-smi error.
+    // Helper checks: short hostname, base name splitting only on path separators (preserving spaces), malformed nvidia-smi error.
     assert probe_short_hostname("gpu-host.example.ts.net") == "gpu-host"
     assert probe_short_hostname("  ") == "unknown"
-    assert probe_base_name("\"/opt/app dir/worker\" --flag") == "worker"
+    assert probe_base_name("C:\\Program Files\\T3 Code\\T3 Code (Beta).exe") == "T3 Code (Beta).exe"
+    assert probe_base_name("/opt/My Suite/Demo Worker (v2)") == "Demo Worker (v2)"
+    assert probe_base_name("\"/opt/app dir/My Worker\"") == "My Worker"
     assert probe_base_name("[Not Found]") == ""
     assert probe_parse_nvidia_smi("bad,row\n", "", true).is_err()
+}
+
+test "Windows WDDM nvidia-smi PIDS parser keeps only Type C compute processes and drops G and C+G" {
+    let gpu_csv = "0, GPU-aaaa-1111, NVIDIA GeForce RTX 4090, 12, 8400, 24564, 55, 95.0\n"
+    let pids_dump = """
+        ==============NVSMI LOG==============
+
+        Timestamp                                 : Tue Dec 30 20:55:00 2026
+        Driver Version                            : 566.14
+        CUDA Version                              : 12.7
+
+        Attached GPUs                             : 1
+        GPU 00000000:01:00.0
+            Processes
+                GPU instance ID                   : N/A
+                Compute instance ID               : N/A
+                Process ID                        : 1001
+                    Type                          : G
+                    Name                          : C:\\Windows\\explorer.exe
+                    Used GPU Memory               : N/A
+                GPU instance ID                   : N/A
+                Compute instance ID               : N/A
+                Process ID                        : 1002
+                    Type                          : C+G
+                    Name                          : C:\\Program Files\\T3 Code\\T3 Code (Beta).exe
+                    Used GPU Memory               : N/A
+                GPU instance ID                   : N/A
+                Compute instance ID               : N/A
+                Process ID                        : 4242
+                    Type                          : C
+                    Name                          : C:\\Program Files\\Python 3\\python worker.exe
+                    Used GPU Memory               : 8192 MiB
+                GPU instance ID                   : N/A
+                Compute instance ID               : N/A
+                Process ID                        : 4243
+                    Type                          : C
+                    Name                          : C:\\Program Files\\Inference\\llama-server.exe
+                    Used GPU Memory               : Not Available in WDDM mode
+        """
+    let gpus: Vec<ProbeGpu> = match probe_parse_nvidia_wddm_pids(gpu_csv, pids_dump, true) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; [] }
+    }
+    assert gpus.len() == 1
+    assert gpus[0].processes.len() == 2
+    assert gpus[0].processes[0].pid == 4242
+    assert gpus[0].processes[0].name == "python worker.exe"
+    assert gpus[0].processes[0].memMb == 8192
+    assert gpus[0].processes[1].pid == 4243
+    assert gpus[0].processes[1].name == "llama-server.exe"
+    assert gpus[0].processes[1].memMb == -1
+
+    let no_procs: Vec<ProbeGpu> = match probe_parse_nvidia_wddm_pids(gpu_csv, pids_dump, false) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; [] }
+    }
+    assert no_procs[0].processes.is_empty()
 }
 
 priv fn probe_test_roundtrip(port: u16, raw_request: str) -> str needs { std.sys.Net } {
@@ -418,20 +553,20 @@ test "Live probe listener serves 200 JSON, 404, 405 and enforces 403 empty body 
             let allow_empty: Vec<u32> = []
             let _ = probe_serve_loop(mut listeners1, allow_empty.view_of(), cache1, stop1, "", false, port1, move .None, false)
         }
-        let ok_wire = probe_test_roundtrip(port1, "GET /v1/gpu HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        let ok_wire = probe_test_roundtrip(port1, "GET /v1/probe HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         assert ok_wire.starts_with("HTTP/1.1 200 OK\r\n")
         assert ok_wire.contains("Content-Type: application/json\r\n")
         assert ok_wire.ends_with(cached)
 
-        let nf_wire = probe_test_roundtrip(port1, "GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        let nf_wire = probe_test_roundtrip(port1, "GET /v1/gpu HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         assert nf_wire.starts_with("HTTP/1.1 404 Not Found\r\n")
 
-        let na_wire = probe_test_roundtrip(port1, "POST /v1/gpu HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        let na_wire = probe_test_roundtrip(port1, "POST /v1/probe HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         assert na_wire.starts_with("HTTP/1.1 405 Method Not Allowed\r\n")
         assert na_wire.contains("Allow: GET\r\n")
 
         stop1.store(true, .Release)
-        let _ = probe_test_roundtrip(port1, "GET /v1/gpu HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        let _ = probe_test_roundtrip(port1, "GET /v1/probe HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         std.tasks.Task.cancel(move srv)
     }
 
@@ -454,14 +589,191 @@ test "Live probe listener serves 200 JSON, 404, 405 and enforces 403 empty body 
             let allow_empty: Vec<u32> = []
             let _ = probe_serve_loop(mut listeners2, allow_empty.view_of(), cache2, stop2, "", false, port2, move .None, true)
         }
-        let f403 = probe_test_roundtrip(port2, "GET /v1/gpu HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        let f403 = probe_test_roundtrip(port2, "GET /v1/probe HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         assert f403.starts_with("HTTP/1.1 403 Forbidden\r\n")
         assert f403.contains("Content-Length: 0\r\n")
         assert f403.ends_with("\r\n\r\n")
 
         stop2.store(true, .Release)
-        let _ = probe_test_roundtrip(port2, "GET /v1/gpu HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        let _ = probe_test_roundtrip(port2, "GET /v1/probe HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         std.tasks.Task.cancel(move srv)
     }
     }
+}
+
+test "Linux mountinfo parser filters Ubuntu mounts, deduplicates bind mounts and excludes CIFS by default" {
+    let mountinfo = """
+        35 49 0:30 / /run rw,nosuid,nodev shared:13 - tmpfs tmpfs rw,size=8192k
+        49 1 252:0 / / rw,relatime shared:1 - ext4 /dev/mapper/vg0-root rw
+        42 49 0:9 / /dev rw,nosuid shared:2 - devtmpfs devtmpfs rw
+        45 49 0:27 / /sys rw,nosuid,nodev,noexec shared:5 - sysfs sysfs rw
+        48 45 0:31 / /sys/fs/cgroup rw,nosuid,nodev shared:7 - cgroup2 cgroup2 rw
+        51 45 0:33 / /sys/firmware/efi/efivars rw,nosuid shared:9 - efivarfs efivarfs rw
+        54 49 0:26 / /proc rw,nosuid,nodev shared:12 - proc proc rw
+        70 49 7:0 / /snap/core/1 ro,nodev shared:18 - squashfs /dev/loop0 ro
+        75 49 0:42 / /run/user/1000/gvfs rw,nosuid shared:19 - fuse.gvfsd-fuse gvfsd-fuse rw
+        112 49 0:43 / /mnt/archive rw,relatime shared:21 - autofs systemd-1 rw
+        113 49 0:44 / /mnt/unmounted-share rw,relatime shared:22 - autofs systemd-1 rw
+        41 49 259:2 / /boot rw,relatime shared:91 - ext4 /dev/nvme0n1p2 rw
+        58 41 259:1 / /boot/efi rw,relatime shared:94 - vfat /dev/nvme0n1p1 rw
+        61 49 252:2 / /var/lib/data rw,noatime shared:97 - xfs /dev/mapper/vg0-data rw
+        68 49 252:3 / /mnt/media\\040drive ro,noatime shared:104 - ext4 /dev/sdb1 ro
+        252 61 252:2 /sub /var/lib/data/bind/sub rw,noatime shared:97 - xfs /dev/mapper/vg0-data rw
+        251 112 0:57 / /mnt/archive rw,nosuid,nodev shared:317 - cifs //192.0.2.50/archive rw,vers=3.1.1
+        """
+
+    // Default (include_network = false): keeps ext4, xfs, vfat; skips virtuals, autofs, bind duplicate and CIFS.
+    let local = probe_parse_mountinfo(mountinfo, false)
+    assert local.len() == 5
+    assert local[0].mount == "/" && local[0].fsType == "ext4" && !local[0].readOnly && !local[0].network
+    assert local[1].mount == "/boot" && local[1].fsType == "ext4"
+    assert local[2].mount == "/boot/efi" && local[2].fsType == "vfat"
+    assert local[3].mount == "/var/lib/data" && local[3].fsType == "xfs"
+    assert local[4].mount == "/mnt/media drive" && local[4].fsType == "ext4" && local[4].readOnly
+
+    // With --disk-network: adds mounted CIFS share with network:true, still skips unmounted autofs.
+    let with_net = probe_parse_mountinfo(mountinfo, true)
+    assert with_net.len() == 6
+    assert with_net[5].mount == "/mnt/archive"
+    assert with_net[5].fsType == "cifs"
+    assert with_net[5].network
+}
+
+test "Linux mountinfo parser deduplicates immutable btrfs subvolume layout to root" {
+    let btrfs_layout = """
+        29 1 0:25 /root /sysroot ro,relatime shared:1 - btrfs /dev/nvme0n1p3 rw,subvol=/root
+        30 29 0:25 /root / rw,relatime shared:1 - btrfs /dev/nvme0n1p3 rw,subvol=/root
+        31 30 0:25 /var /var rw,relatime shared:2 - btrfs /dev/nvme0n1p3 rw,subvol=/var
+        32 30 0:25 /home /home rw,relatime shared:3 - btrfs /dev/nvme0n1p3 rw,subvol=/home
+        33 30 0:29 / /etc rw,relatime shared:4 - overlay overlay rw
+        """
+    let entries = probe_parse_mountinfo(btrfs_layout, false)
+    assert entries.len() == 1
+    assert entries[0].mount == "/"
+    assert entries[0].fsType == "btrfs"
+    assert !entries[0].readOnly
+}
+
+test "Network mount timeout produces -1 disk metrics and live command timeout returns promptly" {
+    provide { std.sys.Host } {
+    let net_entry = ProbeMountEntry {
+        mount: "/mnt/archive",
+        fsType: "cifs",
+        source: "//192.0.2.50/archive",
+        readOnly: false,
+        network: true
+    }
+    let timed_out = probe_build_linux_disk(net_entry, .None)
+    assert timed_out is .Some(d) && d.mount == "/mnt/archive" && d.fsType == "cifs" &&
+        d.totalGb == -1.0 && d.usedGb == -1.0 && d.freeGb == -1.0 && d.network
+
+    let local_entry = ProbeMountEntry {
+        mount: "/mnt/small",
+        fsType: "vfat",
+        source: "/dev/sdc1",
+        readOnly: false,
+        network: false
+    }
+    // Volumes under 1 GB are skipped.
+    let small_stat = ProbeStatvfsResult {
+        ok: true,
+        totalBytes: 512_000_000.0,
+        usedBytes: 100_000_000.0,
+        freeBytes: 412_000_000.0,
+        readOnly: false
+    }
+    assert probe_build_linux_disk(local_entry, .Some(small_stat)).is_none()
+
+    // Verify bounded command timeout never hangs.
+    let cmd_res = probe_run_cmd_timeout("sleep", ["5"], 150_000_000)
+    assert cmd_res is .Failed { .. }
+    }
+}
+
+test "Linux statvfs FFI reads root volume without subprocess" {
+    provide { std.sys.Host, ProbeStatvfsSys } {
+    if std.os.target() is .Linux {
+        let st = probe_statvfs_linux("/")
+        assert st.ok
+        assert st.totalBytes >= 1_000_000_000.0
+        assert st.usedBytes >= 0.0
+        assert st.freeBytes >= 0.0
+    }
+    // --no-disks returns diskSource "none" and empty disks list.
+    let disabled = probe_sample_disks_once(false, false, true)
+    assert disabled.diskSource == "none"
+    assert disabled.diskError.is_empty()
+    assert disabled.disks.is_empty()
+    assert !disabled.diskSampledAt.is_empty()
+    }
+}
+
+test "macOS df parser maps APFS Data volume to root, skips system volumes and handles network shares and --no-disk-paths" {
+    let mac_df = """
+        Filesystem              1024-blocks       Used  Available Capacity  Mounted on
+        /dev/disk3s1s1            971350180   11023456  542100000     2%    /
+        devfs                           203        203          0   100%    /dev
+        /dev/disk3s6              971350180         20  542100000     1%    /System/Volumes/VM
+        /dev/disk3s2              971350180    6200000  542100000     2%    /System/Volumes/Preboot
+        /dev/disk3s4              971350180       4000  542100000     1%    /System/Volumes/Update
+        /dev/disk1s2                 512000       6200     490000     2%    /System/Volumes/xarts
+        /dev/disk3s5              971350180  412000000  542100000    44%    /System/Volumes/Data
+        map auto_home                     0          0          0   100%    /System/Volumes/Data/home
+        /dev/disk4s1             1953125000  300000000 1653125000    16%    /Volumes/External SSD
+        //user@nas.local/Media   3906250000 1200000000 2706250000    31%    /Volumes/Media
+        nas.local:/exports/data  3906250000 1000000000 2906250000    26%    /Volumes/DataShare
+        """
+
+    let local = probe_parse_macos_df(mac_df, false, true)
+    assert local.len() == 2
+    assert local[0].mount == "/"
+    assert local[0].fsType == "apfs"
+    assert local[0].totalGb == 994.7
+    assert local[0].usedGb == 421.9
+    assert local[0].freeGb == 555.1
+    assert !local[0].network
+    assert local[1].mount == "/Volumes/External SSD"
+    assert local[1].totalGb == 2000.0
+    assert !local[1].network
+
+    let with_net = probe_parse_macos_df(mac_df, true, true)
+    assert with_net.len() == 4
+    assert with_net[0].mount == "/"
+    assert with_net[1].mount == "/Volumes/DataShare" && with_net[1].fsType == "nfs" && with_net[1].network
+    assert with_net[2].mount == "/Volumes/External SSD" && !with_net[2].network
+    assert with_net[3].mount == "/Volumes/Media" && with_net[3].fsType == "smbfs" && with_net[3].network
+
+    // --no-disk-paths anonymizes mounts in sorted order: disk1, disk2, ...
+    let anon = probe_parse_macos_df(mac_df, false, false)
+    assert anon.len() == 2
+    assert anon[0].mount == "disk1"
+    assert anon[1].mount == "disk2"
+}
+
+test "Windows CIM parser reads fixed drives, sorts C: first, filters network drives and handles --no-disk-paths" {
+    let win_cim = """
+        DISK|D:|NTFS|2000000000000|1500000000000|3
+        DISK|C:|NTFS|1000000000000|400000000000|3
+        DISK|E:|FAT32|500000000|250000000|3
+        DISK|Z:|NTFS|4000000000000|3000000000000|4
+        DISK|Y:||||4
+        """
+
+    let local = probe_parse_windows_cim_disks(win_cim, false, true)
+    assert local.len() == 2
+    assert local[0].mount == "C:" && local[0].fsType == "ntfs" && local[0].totalGb == 1000.0 &&
+        local[0].usedGb == 600.0 && local[0].freeGb == 400.0 && !local[0].network
+    assert local[1].mount == "D:" && local[1].totalGb == 2000.0 && local[1].usedGb == 500.0 && local[1].freeGb == 1500.0
+
+    let with_net = probe_parse_windows_cim_disks(win_cim, true, true)
+    assert with_net.len() == 4
+    assert with_net[0].mount == "C:"
+    assert with_net[1].mount == "D:"
+    assert with_net[2].mount == "Y:" && with_net[2].network && with_net[2].totalGb == -1.0 && with_net[2].freeGb == -1.0
+    assert with_net[3].mount == "Z:" && with_net[3].network && with_net[3].totalGb == 4000.0 && with_net[3].usedGb == 1000.0
+
+    let anon = probe_parse_windows_cim_disks(win_cim, false, false)
+    assert anon.len() == 2
+    assert anon[0].mount == "disk1" && anon[0].totalGb == 1000.0
+    assert anon[1].mount == "disk2" && anon[1].totalGb == 2000.0
 }

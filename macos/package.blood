@@ -8,7 +8,7 @@ Package {
             "blood_mac_nswindow", "styleMask", "setStyleMask:", "setTitlebarAppearsTransparent:",
             "setTitleVisibility:", "standardWindowButton:", "superview", "NSClickGestureRecognizer",
             "alloc", "sel_registerName", "initWithTarget:action:", "setNumberOfClicksRequired:",
-            "addGestureRecognizer:", "release"
+            "addGestureRecognizer:", "release", "statvfs"
         ]
         macos: Link { frameworks: ["AppKit"] }
     }

@@ -4,6 +4,9 @@ priv const PROBE_DEFAULT_PORT: u16 = 17403
 priv const PROBE_DEFAULT_INTERVAL: u64 = 10
 priv const PROBE_MIN_INTERVAL: u64 = 2
 priv const PROBE_MAX_INTERVAL: u64 = 300
+priv const PROBE_DEFAULT_DISK_INTERVAL: u64 = 60
+priv const PROBE_MIN_DISK_INTERVAL: u64 = 10
+priv const PROBE_MAX_DISK_INTERVAL: u64 = 3600
 priv const PROBE_TAILSCALE_RETRY_MS: u64 = 30_000
 priv const PROBE_MAX_HEAD: u64 = 4096
 priv const PROBE_MAX_HEADERS: u64 = 32
@@ -22,6 +25,10 @@ priv struct ProbeConfig {
     allowIps: Vec<u32> = [],
     intervalSeconds: u64 = PROBE_DEFAULT_INTERVAL,
     includeProcesses: bool = true,
+    diskIntervalSeconds: u64 = PROBE_DEFAULT_DISK_INTERVAL,
+    includeDisks: bool = true,
+    includeDiskNetwork: bool = false,
+    includeDiskPaths: bool = true,
     showHelp: bool = false
 }
 
@@ -91,13 +98,13 @@ priv fn probe_parse_port(raw: str, label: str) -> Result<u16, str> {
     .Ok(p.to_u16())
 }
 
-priv fn probe_parse_interval(raw: str, label: str) -> Result<u64, str> {
+priv fn probe_parse_interval_range(raw: str, label: str, lo: u64, hi: u64) -> Result<u64, str> {
     let s = raw.trim()
     let parsed: Option<u64> = try std.num.parse_u64(s)
     let .Some(v) = parsed else {
-        return .Err("Invalid $label '$s' (use integer seconds, clamped to 2-300).")
+        return .Err("Invalid $label '$s' (use integer seconds, clamped to $lo-$hi).")
     }
-    .Ok(std.num.clamp(v, PROBE_MIN_INTERVAL, PROBE_MAX_INTERVAL))
+    .Ok(std.num.clamp(v, lo, hi))
 }
 
 @derive(std.Eq, std.Show)
@@ -106,7 +113,11 @@ priv struct ProbeEnv {
     listen: str = "",
     allow: str = "",
     interval: str = "",
-    processes: str = ""
+    processes: str = "",
+    diskInterval: str = "",
+    disks: str = "",
+    diskNetwork: str = "",
+    diskPaths: str = ""
 }
 
 priv fn probe_parse_config(args: Vec<str>, env: ProbeEnv) -> Result<ProbeConfig, str> {
@@ -122,13 +133,34 @@ priv fn probe_parse_config(args: Vec<str>, env: ProbeEnv) -> Result<ProbeConfig,
         cfg.allowIps = probe_parse_ip_list(env.allow, "TUNEIFORM_PROBE_ALLOW")?
     }
     if !env.interval.trim().is_empty() {
-        cfg.intervalSeconds = probe_parse_interval(env.interval, "TUNEIFORM_PROBE_INTERVAL")?
+        cfg.intervalSeconds = probe_parse_interval_range(env.interval, "TUNEIFORM_PROBE_INTERVAL", PROBE_MIN_INTERVAL, PROBE_MAX_INTERVAL)?
     }
     if !env.processes.trim().is_empty() {
         let .Some(enabled) = probe_parse_bool_env(env.processes) else {
             return .Err("Invalid TUNEIFORM_PROBE_PROCESSES '${env.processes.trim()}' (use 0 or 1).")
         }
         cfg.includeProcesses = enabled
+    }
+    if !env.diskInterval.trim().is_empty() {
+        cfg.diskIntervalSeconds = probe_parse_interval_range(env.diskInterval, "TUNEIFORM_PROBE_DISK_INTERVAL", PROBE_MIN_DISK_INTERVAL, PROBE_MAX_DISK_INTERVAL)?
+    }
+    if !env.disks.trim().is_empty() {
+        let .Some(enabled) = probe_parse_bool_env(env.disks) else {
+            return .Err("Invalid TUNEIFORM_PROBE_DISKS '${env.disks.trim()}' (use 0 or 1).")
+        }
+        cfg.includeDisks = enabled
+    }
+    if !env.diskNetwork.trim().is_empty() {
+        let .Some(enabled) = probe_parse_bool_env(env.diskNetwork) else {
+            return .Err("Invalid TUNEIFORM_PROBE_DISK_NETWORK '${env.diskNetwork.trim()}' (use 0 or 1).")
+        }
+        cfg.includeDiskNetwork = enabled
+    }
+    if !env.diskPaths.trim().is_empty() {
+        let .Some(enabled) = probe_parse_bool_env(env.diskPaths) else {
+            return .Err("Invalid TUNEIFORM_PROBE_DISK_PATHS '${env.diskPaths.trim()}' (use 0 or 1).")
+        }
+        cfg.includeDiskPaths = enabled
     }
 
     let cli_listen: Vec<u32> = []
@@ -141,6 +173,9 @@ priv fn probe_parse_config(args: Vec<str>, env: ProbeEnv) -> Result<ProbeConfig,
         if arg == "--probe" { }
         else if arg == "--help" || arg == "-h" { cfg.showHelp = true }
         else if arg == "--no-processes" { cfg.includeProcesses = false }
+        else if arg == "--no-disks" { cfg.includeDisks = false }
+        else if arg == "--disk-network" { cfg.includeDiskNetwork = true }
+        else if arg == "--no-disk-paths" { cfg.includeDiskPaths = false }
         else {
             let matched = false
             match flag_value(args, mut i, "--port") {
@@ -176,7 +211,17 @@ priv fn probe_parse_config(args: Vec<str>, env: ProbeEnv) -> Result<ProbeConfig,
             if !matched {
                 match flag_value(args, mut i, "--interval") {
                     .Ok(.Some(v)) => {
-                        cfg.intervalSeconds = probe_parse_interval(v, "--interval")?
+                        cfg.intervalSeconds = probe_parse_interval_range(v, "--interval", PROBE_MIN_INTERVAL, PROBE_MAX_INTERVAL)?
+                        matched = true
+                    },
+                    .Ok(.None) => {},
+                    .Err(msg) => return .Err(msg)
+                }
+            }
+            if !matched {
+                match flag_value(args, mut i, "--disk-interval") {
+                    .Ok(.Some(v)) => {
+                        cfg.diskIntervalSeconds = probe_parse_interval_range(v, "--disk-interval", PROBE_MIN_DISK_INTERVAL, PROBE_MAX_DISK_INTERVAL)?
                         matched = true
                     },
                     .Ok(.None) => {},
@@ -250,7 +295,7 @@ priv fn probe_route_request(peer_allowed: bool, rx: [u8], head_end: u64, cached_
         return http.Response.empty(400)
     }
     let path = std.text.from_utf8_slice(rx[path_start..path_end]) ?? ""
-    if path != "/v1/gpu" {
+    if path != "/v1/probe" {
         return http.Response.empty(404)
     }
     if !(head.method is .Get) {
@@ -525,19 +570,227 @@ priv fn probe_accept_listener(
     let _ = std.os.into_raw(move lfd)
 }
 
-priv fn probe_sampler_loop(
+priv struct ProbeCacheState {
+    sample: ProbeSample = ProbeSample {},
+    encoded: str = ""
+}
+
+priv fn probe_apply_disk_snapshot(mut sample: ProbeSample, move disk: ProbeDiskSnapshot) {
+    sample.diskSource = move disk.diskSource
+    sample.diskError = move disk.diskError
+    sample.diskSampledAt = move disk.diskSampledAt
+    sample.disks = move disk.disks
+}
+
+priv fn probe_apply_gpu_sample(mut dst: ProbeSample, move fresh: ProbeSample) {
+    dst.sampledAt = move fresh.sampledAt
+    dst.source = move fresh.source
+    dst.error = move fresh.error
+    dst.gpus = move fresh.gpus
+}
+
+priv fn probe_spawn_ps_helper(script: str) -> Result<std.sys.IoChild, std.sys.IoError>
+needs { std.sys.Process } {
+    let cmd = std.sys.command("powershell.exe")
+    cmd.args = ["-NoProfile", "-NonInteractive", "-Command", script.clone()]
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+        })?
+        .Ok(move child)
+    } catch {
+        err => .Err(err)
+    }
+}
+
+priv fn probe_windows_gpu_stream_loop(
+    state: std.sync.Mutex<ProbeCacheState>,
+    cache: std.sync.Mutex<str>,
+    stopping: std.sync.Atomic<bool>,
+    info: ProbeStaticInfo,
+    interval_seconds: u64
+) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let script = probe_windows_gpu_stream_script(interval_seconds)
+    let retry_dur = std.time.seconds(interval_seconds.to_i64())
+    while !stopping.load(.Acquire) && !std.tasks.scope_cancelled() {
+        let .Ok(child) = probe_spawn_ps_helper(script) else {
+            let encoded = state.with { mut st =>
+                st.sample.sampledAt = probe_now_rfc3339()
+                st.sample.source = "windows-counters"
+                st.sample.error = "Could not start Windows GPU counter helper"
+                st.sample.gpus = []
+                st.encoded = std.json.encode(st.sample)
+                st.encoded.clone()
+            }
+            cache.with { mut s => s = move encoded }
+            if (try std.tasks.sleep(retry_dur)).is_err() { break }
+            continue
+        }
+        let buf = std.bytes.Bytes.with_capacity(4096)
+        while !stopping.load(.Acquire) && !std.tasks.scope_cancelled() {
+            let got: Result<u64, bool> = try {
+                let n = child.read_stdout_within(mut buf, 500_000_000)?
+                .Ok(n)
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind is .TimedOut || kind is .WouldBlock { .Err(true) } else { .Err(false) }
+                }
+            }
+            match got {
+                .Ok(n) => {
+                    if n == 0 { break }
+                    while probe_take_stream_frame(mut buf) is .Some(frame) {
+                        let parsed = probe_parse_windows_counters(frame)
+                        let fresh = ProbeSample {
+                            version: 1,
+                            host: info.host.clone(),
+                            os: info.os.clone(),
+                            sampledAt: probe_now_rfc3339(),
+                            intervalSeconds: interval_seconds,
+                            source: "windows-counters",
+                            error: "",
+                            gpus: []
+                        }
+                        match parsed {
+                            .Ok(gpus) => { fresh.gpus = move gpus },
+                            .Err(msg) => { fresh.error = msg }
+                        }
+                        let encoded = state.with { mut st =>
+                            probe_apply_gpu_sample(mut st.sample, move fresh)
+                            st.encoded = std.json.encode(st.sample)
+                            st.encoded.clone()
+                        }
+                        cache.with { mut s => s = move encoded }
+                    }
+                    if buf.len() > 262144 { buf.clear() }
+                },
+                .Err(timed_out) => {
+                    if !timed_out { break }
+                }
+            }
+        }
+        std.sys.IoChild.abort(move child)
+        if stopping.load(.Acquire) || std.tasks.scope_cancelled() { break }
+        if (try std.tasks.sleep(retry_dur)).is_err() { break }
+    }
+}
+
+priv fn probe_windows_disk_stream_loop(
+    state: std.sync.Mutex<ProbeCacheState>,
+    cache: std.sync.Mutex<str>,
+    stopping: std.sync.Atomic<bool>,
+    disk_interval_seconds: u64,
+    include_network: bool,
+    include_paths: bool
+) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let script = probe_windows_disk_stream_script(disk_interval_seconds, include_network)
+    let retry_dur = std.time.seconds(disk_interval_seconds.to_i64())
+    while !stopping.load(.Acquire) && !std.tasks.scope_cancelled() {
+        let .Ok(child) = probe_spawn_ps_helper(script) else {
+            let encoded = state.with { mut st =>
+                probe_apply_disk_snapshot(mut st.sample, ProbeDiskSnapshot {
+                    diskSource: "windows-cim",
+                    diskError: "Could not start Windows disk helper",
+                    diskSampledAt: probe_now_rfc3339(),
+                    disks: []
+                })
+                st.encoded = std.json.encode(st.sample)
+                st.encoded.clone()
+            }
+            cache.with { mut s => s = move encoded }
+            if (try std.tasks.sleep(retry_dur)).is_err() { break }
+            continue
+        }
+        let buf = std.bytes.Bytes.with_capacity(4096)
+        while !stopping.load(.Acquire) && !std.tasks.scope_cancelled() {
+            let got: Result<u64, bool> = try {
+                let n = child.read_stdout_within(mut buf, 500_000_000)?
+                .Ok(n)
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind is .TimedOut || kind is .WouldBlock { .Err(true) } else { .Err(false) }
+                }
+            }
+            match got {
+                .Ok(n) => {
+                    if n == 0 { break }
+                    while probe_take_stream_frame(mut buf) is .Some(frame) {
+                        let snap = ProbeDiskSnapshot {
+                            diskSource: "windows-cim",
+                            diskError: "",
+                            diskSampledAt: probe_now_rfc3339(),
+                            disks: probe_parse_windows_cim_disks(frame, include_network, include_paths)
+                        }
+                        let encoded = state.with { mut st =>
+                            probe_apply_disk_snapshot(mut st.sample, move snap)
+                            st.encoded = std.json.encode(st.sample)
+                            st.encoded.clone()
+                        }
+                        cache.with { mut s => s = move encoded }
+                    }
+                    if buf.len() > 262144 { buf.clear() }
+                },
+                .Err(timed_out) => {
+                    if !timed_out { break }
+                }
+            }
+        }
+        std.sys.IoChild.abort(move child)
+        if stopping.load(.Acquire) || std.tasks.scope_cancelled() { break }
+        if (try std.tasks.sleep(retry_dur)).is_err() { break }
+    }
+}
+
+priv fn probe_gpu_sampler_loop(
+    state: std.sync.Mutex<ProbeCacheState>,
     cache: std.sync.Mutex<str>,
     stopping: std.sync.Atomic<bool>,
     info: ProbeStaticInfo,
     interval_seconds: u64,
     include_processes: bool
 ) needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    if std.os.target() is .Windows && !probe_has_windows_nvidia() {
+        probe_windows_gpu_stream_loop(state, cache, stopping, info, interval_seconds)
+        return
+    }
     let wait_dur = std.time.seconds(interval_seconds.to_i64())
     while !stopping.load(.Acquire) && !std.tasks.scope_cancelled() {
         if (try std.tasks.sleep(wait_dur)).is_err() { break }
         if stopping.load(.Acquire) || std.tasks.scope_cancelled() { break }
-        let sample = probe_sample_once(info, interval_seconds, include_processes)
-        let encoded = std.json.encode(sample)
+        let fresh = probe_sample_once(info, interval_seconds, include_processes)
+        let encoded = state.with { mut st =>
+            probe_apply_gpu_sample(mut st.sample, move fresh)
+            st.encoded = std.json.encode(st.sample)
+            st.encoded.clone()
+        }
+        cache.with { mut s => s = move encoded }
+    }
+}
+
+priv fn probe_disk_sampler_loop(
+    state: std.sync.Mutex<ProbeCacheState>,
+    cache: std.sync.Mutex<str>,
+    stopping: std.sync.Atomic<bool>,
+    disk_interval_seconds: u64,
+    include_disks: bool,
+    include_network: bool,
+    include_paths: bool
+) needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.tasks.Tasks, ProbeStatvfsSys } {
+    if !include_disks { return }
+    if std.os.target() is .Windows {
+        probe_windows_disk_stream_loop(state, cache, stopping, disk_interval_seconds, include_network, include_paths)
+        return
+    }
+    let wait_dur = std.time.seconds(disk_interval_seconds.to_i64())
+    while !stopping.load(.Acquire) && !std.tasks.scope_cancelled() {
+        if (try std.tasks.sleep(wait_dur)).is_err() { break }
+        if stopping.load(.Acquire) || std.tasks.scope_cancelled() { break }
+        let disk = probe_sample_disks_once(include_disks, include_network, include_paths)
+        let encoded = state.with { mut st =>
+            probe_apply_disk_snapshot(mut st.sample, move disk)
+            st.encoded = std.json.encode(st.sample)
+            st.encoded.clone()
+        }
         cache.with { mut s => s = move encoded }
     }
 }
@@ -685,12 +938,12 @@ priv fn probe_serve_loop(
 }
 
 priv fn probe_usage() needs { std.sys.Stdio } {
-    out("tuneiform --probe [--port N] [--listen ADDR[,ADDR]] [--allow IP[,IP]] [--interval SECONDS] [--no-processes]")
-    out("Env: TUNEIFORM_PROBE_PORT, TUNEIFORM_PROBE_LISTEN, TUNEIFORM_PROBE_ALLOW, TUNEIFORM_PROBE_INTERVAL, TUNEIFORM_PROBE_PROCESSES")
+    out("tuneiform --probe [--port N] [--listen ADDR[,ADDR]] [--allow IP[,IP]] [--interval SECONDS] [--no-processes] [--disk-interval SECONDS] [--no-disks] [--disk-network] [--no-disk-paths]")
+    out("Env: TUNEIFORM_PROBE_PORT, TUNEIFORM_PROBE_LISTEN, TUNEIFORM_PROBE_ALLOW, TUNEIFORM_PROBE_INTERVAL, TUNEIFORM_PROBE_PROCESSES, TUNEIFORM_PROBE_DISK_INTERVAL, TUNEIFORM_PROBE_DISKS, TUNEIFORM_PROBE_DISK_NETWORK, TUNEIFORM_PROBE_DISK_PATHS")
 }
 
 priv fn run_probe(args: Vec<str>) -> u8
-needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.os.Libc } {
+needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.os.Libc, ProbeStatvfsSys } {
     let cfg = match probe_parse_config(
         args,
         ProbeEnv {
@@ -698,7 +951,11 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs, 
             listen: std.sys.Env.var("TUNEIFORM_PROBE_LISTEN") ?? "",
             allow: std.sys.Env.var("TUNEIFORM_PROBE_ALLOW") ?? "",
             interval: std.sys.Env.var("TUNEIFORM_PROBE_INTERVAL") ?? "",
-            processes: std.sys.Env.var("TUNEIFORM_PROBE_PROCESSES") ?? ""
+            processes: std.sys.Env.var("TUNEIFORM_PROBE_PROCESSES") ?? "",
+            diskInterval: std.sys.Env.var("TUNEIFORM_PROBE_DISK_INTERVAL") ?? "",
+            disks: std.sys.Env.var("TUNEIFORM_PROBE_DISKS") ?? "",
+            diskNetwork: std.sys.Env.var("TUNEIFORM_PROBE_DISK_NETWORK") ?? "",
+            diskPaths: std.sys.Env.var("TUNEIFORM_PROBE_DISK_PATHS") ?? ""
         }
     ) {
         .Ok(c) => c,
@@ -753,7 +1010,10 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs, 
 
     let info = probe_collect_static_info()
     let initial_sample = probe_sample_once(info, cfg.intervalSeconds, cfg.includeProcesses)
+    let initial_disk = probe_sample_disks_once(cfg.includeDisks, cfg.includeDiskNetwork, cfg.includeDiskPaths)
+    probe_apply_disk_snapshot(mut initial_sample, move initial_disk)
     let initial_source = initial_sample.source.clone()
+    let initial_disk_source = initial_sample.diskSource.clone()
     let initial_json = std.json.encode(initial_sample)
 
     let bound_labels: Vec<str> = []
@@ -761,17 +1021,23 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs, 
         bound_labels.push("${probe_format_ipv4(l.addr)}:${cfg.port}")
     }
     let tail_note = if want_ts_retry { "; Tailscale bind pending (retrying every 30s)" } else { "" }
-    std.sys.Stdio.eprintln("Tuneiform GPU probe listening on ${std.text.join(bound_labels, ", ")} (interval ${cfg.intervalSeconds}s, source $initial_source$tail_note)")
+    let disk_note = if cfg.includeDisks { "disk ${cfg.diskIntervalSeconds}s [$initial_disk_source]" } else { "disks off" }
+    std.sys.Stdio.eprintln("Tuneiform probe listening on ${std.text.join(bound_labels, ", ")} (gpu ${cfg.intervalSeconds}s [$initial_source], $disk_note$tail_note)")
 
-    let cache = std.sync.Mutex.new<str>(move initial_json)
+    let cache = std.sync.Mutex.new<str>(initial_json.clone())
     defer { let _ = cache.into_inner() }
+    let state = std.sync.Mutex.new<ProbeCacheState>(ProbeCacheState { sample: move initial_sample, encoded: move initial_json })
+    defer { let _ = state.into_inner() }
     let stopping = std.sync.Atomic.new(false)
     defer { let _ = stopping.into_inner() }
 
     let exit_code: u8 = 0
     scope {
-        let sampler = fork {
-            probe_sampler_loop(cache, stopping, info, cfg.intervalSeconds, cfg.includeProcesses)
+        let gpu_sampler = fork {
+            probe_gpu_sampler_loop(state, cache, stopping, info, cfg.intervalSeconds, cfg.includeProcesses)
+        }
+        let disk_sampler = fork {
+            probe_disk_sampler_loop(state, cache, stopping, cfg.diskIntervalSeconds, cfg.includeDisks, cfg.includeDiskNetwork, cfg.includeDiskPaths)
         }
         exit_code = probe_serve_loop(
             mut listeners,
@@ -784,7 +1050,8 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs, 
             move sig_watcher
         )
         stopping.store(true, .Release)
-        std.tasks.Task.cancel(move sampler)
+        std.tasks.Task.cancel(move disk_sampler)
+        std.tasks.Task.cancel(move gpu_sampler)
     }
     exit_code
 }
