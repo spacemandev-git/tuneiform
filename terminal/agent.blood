@@ -10,7 +10,7 @@ priv fn tool_result(text: str, error: bool = false) -> str {
 priv fn tool_catalog() -> str {
     let catalog: Vec<str> = [
         r#"{"name":"board_overview","description":"List visible local, T3 and external cards without transcripts. Filter by project key and lane. Pass nextOffset as offset for the next page.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"project":{"type":"string"},"lane":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":100,"default":50}}}}"#,
-        r#"{"name":"fleet_status","description":"List fleet machines with CPU, memory, disk, open slots and GPU probe status so agents can pick an available machine.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{}}}"#,
+        r#"{"name":"fleet_status","description":"List fleet machines with CPU, memory, disk, open slots, GPU and disk volume probe status so agents can pick an available machine.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{}}}"#,
         r#"{"name":"tasks_list","description":"List local Tuneiform tasks, lanes, versions and assigned agents.","inputSchema":{"type":"object","properties":{"project":{"type":"string"}}}}"#,
         r#"{"name":"task_create","description":"Submit an unassigned task to this connected board's Backlog for pickup. Never launches T3 work. Use a stable requestId to retry the same submission.","inputSchema":{"type":"object","additionalProperties":false,"required":["title","brief"],"properties":{"title":{"type":"string","minLength":1,"description":"Single line, up to 160 bytes."},"brief":{"type":"string","minLength":1,"description":"Work to be done, up to 8000 bytes."},"project":{"type":"string","minLength":1,"description":"Exact board project key from board_overview. Defaults to Workspace."},"requestId":{"type":"string","minLength":1,"description":"Unique single-line submission ID, up to 256 bytes."}}}}"#,
         r#"{"name":"task_show","description":"Read a task, history, instructions and decisions before work or handoff.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}"#,
@@ -80,7 +80,8 @@ priv struct FleetMachine {
     memoryTotalGb: f64,
     diskFreeGb: f64,
     openSlots: u64,
-    @std.Json(omit_empty) gpu: Option<GpuHost> = .None
+    @std.Json(omit_empty) gpu: Option<GpuHost> = .None,
+    @std.Json(omit_empty) disks: Option<DiskHost> = .None
 }
 
 @derive(std.Json)
@@ -93,7 +94,7 @@ priv fn fleet_round1(v: f64) -> f64 {
     std.f64.round(v * 10.0) / 10.0
 }
 
-priv fn fleet_machine(h: Node) -> FleetMachine {
+priv fn fleet_status_machine(h: Node) -> FleetMachine {
     let online = h.status == "live"
     let access = if !h.access.is_empty() { h.access.clone() }
         else if h.readonly { "read-only" } else { "local" }
@@ -101,7 +102,7 @@ priv fn fleet_machine(h: Node) -> FleetMachine {
         return FleetMachine {
             id: h.id.clone(), name: h.name.clone(), online: false, access,
             cpuUsedPercent: -1.0, memoryAvailableGb: -1.0, memoryTotalGb: -1.0,
-            diskFreeGb: -1.0, openSlots: 0, gpu: .None
+            diskFreeGb: -1.0, openSlots: 0, gpu: .None, disks: .None
         }
     }
     let cpu = -1.0
@@ -126,13 +127,13 @@ priv fn fleet_machine(h: Node) -> FleetMachine {
     FleetMachine {
         id: h.id.clone(), name: h.name.clone(), online: true, access,
         cpuUsedPercent: cpu, memoryAvailableGb: mem_avail, memoryTotalGb: mem_total,
-        diskFreeGb: disk_free, openSlots: h.slots, gpu: h.gpu.clone()
+        diskFreeGb: disk_free, openSlots: h.slots, gpu: h.gpu.clone(), disks: h.disks.clone()
     }
 }
 
 priv fn fleet_status(data: Snapshot) -> str {
     let reply = FleetStatusReply {}
-    for h in data.hosts { reply.machines.push(fleet_machine(h)) }
+    for h in data.hosts { reply.machines.push(fleet_status_machine(h)) }
     tool_result(std.json.encode(reply))
 }
 

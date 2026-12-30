@@ -53,11 +53,11 @@ For machines that omit the total, you can supply the volume size in decimal GB u
 }
 ```
 
-T3 readings take precedence, followed by configured sizes and then the local volume check. Tuneiform ignores totals smaller than the reported free space. If any online machine lacks a disk total, Fleet still shows the combined free GB when available and leaves the pool’s disk total and percentage blank with a dash.
+T3 readings take precedence, followed by configured sizes (`t3.diskTotalGbByEnvironment`), probe disk volume totals (matching the volume whose `freeGb` agrees with T3's `diskFreeGb` within 1 GB or 1%, otherwise falling back to the root volume), and finally the local volume check. Tuneiform ignores totals smaller than the reported free space. If any online machine lacks a disk total, Fleet still shows the combined free GB when available and leaves the pool’s disk total and percentage blank with a dash.
 
-### GPU probe polling
+### Probe polling
 
-Tuneiform can poll lightweight [GPU probe](#gpu-probe) endpoints (`GET /v1/gpu`, default port `17403`) on a background worker without blocking board refreshes or the UI. Configure polling under `probes` in `~/.tuneiform/config.json`:
+Tuneiform can poll lightweight [probe](#machine-probe) endpoints (`GET /v1/probe`, default port `17403`) for GPU and disk readings on a background worker without blocking board refreshes or the UI. Configure polling under `probes` in `~/.tuneiform/config.json`:
 
 ```json
 {
@@ -72,7 +72,7 @@ Tuneiform can poll lightweight [GPU probe](#gpu-probe) endpoints (`GET /v1/gpu`,
 }
 ```
 
-When `urlByEnvironment` does not list a host, the local machine uses `http://127.0.0.1:<port>` and linked machines resolve through their Tailscale address as known from T3 links, Tailscale peer status, or service URLs (for example `gpu-host.example.ts.net`). Requests use a two-second timeout with at most one request in flight per host. Tuneiform retains the last valid reading, marks it stale after three intervals without a fresh sample, omits GPU data for offline hosts, and skips the probe worker entirely when `probes.disabled` is `true`.
+When `urlByEnvironment` does not list a host, the local machine uses `http://127.0.0.1:<port>` and linked machines resolve through their Tailscale address as known from T3 links, Tailscale peer status, or service URLs (for example `gpu-host.example.ts.net`). Requests use a two-second timeout with at most one request in flight per host. Tuneiform retains the last valid reading, marks GPU data stale after three polling intervals and disk data stale after three disk intervals or three minutes (whichever is larger), omits probe data for offline hosts, and skips the probe worker entirely when `probes.disabled` is `true`.
 
 ## Service URLs
 
@@ -187,7 +187,7 @@ You can also run `./tuneiform --mcp-config` or `.\tuneiform.exe --mcp-config` fr
 On Windows set `command` to the absolute path of `tuneiform.exe` and keep the same arguments. The stdio server connects to Tuneiform on loopback. A remote environment needs its own authorized path to the same board. Keep the local HTTP API off the public network.
 
 - `board_overview` lists local, imported and T3 cards. Optional `project` and `lane` filters use exact keys. Results include up to 50 cards by default. Pass `nextOffset` as `offset` to continue. The maximum `limit` is 100.
-- `fleet_status` lists each machine's `id`, `name`, `online`, `access`, `cpuUsedPercent`, `memoryAvailableGb`, `memoryTotalGb`, `diskFreeGb`, `openSlots`, and optional `gpu` probe readings (with `ageSeconds`, `stale`, `source`, `error` and per-GPU metrics and compute processes). Read-only; available on both local `--mcp` and the fleet HTTP MCP listener.
+- `fleet_status` lists each machine's `id`, `name`, `online`, `access`, `cpuUsedPercent`, `memoryAvailableGb`, `memoryTotalGb`, `diskFreeGb`, `openSlots`, and optional `gpu` and `disks` probe readings (with `ageSeconds`, `stale`, `source`, `error`, per-GPU metrics/processes and per-volume usage). Read-only; available on both local `--mcp` and the fleet HTTP MCP listener.
 - `tasks_list` lists local tasks, agents, stages and versions.
 - `task_create` accepts a single-line `title` up to 160 bytes, a `brief` up to 8,000 bytes and an optional exact `project` key. The default is `Workspace`. Supply a unique `requestId` up to 256 bytes to retry safely. An identical retry returns the original ID and current lane, including after pickup or restart. A different payload with that ID is rejected. Without an ID every submission creates a new task.
 - `task_claim` takes an `id` and an `agent` name. It moves an open local Backlog task to Running for an existing agent. The first claim wins and does not launch additional T3 work. If a claim fails, refresh before choosing another task.

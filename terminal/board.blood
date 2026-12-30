@@ -121,8 +121,8 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
         for h in mut s.hosts { h.canSelectModel = false }
     }
     s.boardTools = e.boardTools.clone()
-    disk_capacities(e, mut s)
     gpu_snapshot(e, mut s, now)
+    disk_capacities(e, mut s)
     fleet_snapshot(e, mut s)
     remote_snapshot(e, mut s)
     local_service_urls(e, mut s)

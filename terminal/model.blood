@@ -20,7 +20,8 @@ priv struct Node {
     diskTotal: i64 = -1, history: Vec<Vec<i64>> = [], slots: u64 = 0, pressure: str = "", at: u64 = 0, readonly: bool = false,
     telemetry: Option<Telemetry> = .None, canSelectModel: bool = false, access: str = "", boardAccess: str = "",
     canAddProject: bool = false, windows: bool = false,
-    @std.Json(omit_empty) gpu: Option<GpuHost> = .None
+    @std.Json(omit_empty) gpu: Option<GpuHost> = .None,
+    @std.Json(omit_empty) disks: Option<DiskHost> = .None
 }
 
 @derive(std.Json)

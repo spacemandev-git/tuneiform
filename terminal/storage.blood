@@ -34,7 +34,13 @@ priv fn disk_capacities(e: Engine, mut s: Snapshot) {
         let .Some(sample) = host.telemetry else { continue }
         if sample.diskTotalGb > 0.0 { continue }
         let fallback = if host.id == e.localT3 { e.storage.detected } else { -1.0 }
-        let total = e.storage.totals.get(host.id) ?? fallback
+        let configured = e.storage.totals.get(host.id) ?? -1.0
+        let total = if configured > 0.0 {
+            configured
+        } else {
+            let probed = disk_probe_total(host.disks, sample.diskFreeGb)
+            if probed > 0.0 { probed } else { fallback }
+        }
         if !valid_disk_total(total, sample.diskFreeGb) { continue }
         host.diskTotal = std.f64.round(total).to_i64()
         let measured = sample

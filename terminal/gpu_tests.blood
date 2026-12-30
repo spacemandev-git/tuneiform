@@ -74,17 +74,17 @@ test "GPU probe config and URL resolution follow explicit overrides, loopback, T
         Endpoint { id: "env-svc/docs", host: "svc-box", machine: "env-svc", name: "docs", transport: "HTTP", enabled: true, tailscaleUrl: "https://svc-box.example.ts.net/docs/mcp" }
     ]
 
-    assert gpu_host_url(e, gpu_test_node("env-explicit", "box", "live")) == .Some("http://100.64.0.10:17403/v1/gpu")
-    assert gpu_host_url(e, gpu_test_node("env-local", "local", "live")) == .Some("http://127.0.0.1:17409/v1/gpu")
-    assert gpu_host_url(e, gpu_test_node("env-link", "linked", "live")) == .Some("http://gpu-host.example.ts.net:17409/v1/gpu")
-    assert gpu_host_url(e, gpu_test_node("env-peer-a", "worker-a", "live")) == .Some("http://100.64.0.21:17409/v1/gpu")
-    assert gpu_host_url(e, gpu_test_node("env-peer-b", "worker-b", "live")) == .Some("http://worker-b.example.ts.net:17409/v1/gpu")
-    assert gpu_host_url(e, gpu_test_node("env-svc", "svc-box", "live")) == .Some("http://svc-box.example.ts.net:17409/v1/gpu")
+    assert gpu_host_url(e, gpu_test_node("env-explicit", "box", "live")) == .Some("http://100.64.0.10:17403/v1/probe")
+    assert gpu_host_url(e, gpu_test_node("env-local", "local", "live")) == .Some("http://127.0.0.1:17409/v1/probe")
+    assert gpu_host_url(e, gpu_test_node("env-link", "linked", "live")) == .Some("http://gpu-host.example.ts.net:17409/v1/probe")
+    assert gpu_host_url(e, gpu_test_node("env-peer-a", "worker-a", "live")) == .Some("http://100.64.0.21:17409/v1/probe")
+    assert gpu_host_url(e, gpu_test_node("env-peer-b", "worker-b", "live")) == .Some("http://worker-b.example.ts.net:17409/v1/probe")
+    assert gpu_host_url(e, gpu_test_node("env-svc", "svc-box", "live")) == .Some("http://svc-box.example.ts.net:17409/v1/probe")
     assert gpu_host_url(e, gpu_test_node("env-explicit", "box", "down")).is_none()
 }
 
 test "GPU polling retains last good sample across bad responses, marks stale after 3 intervals and omits offline or disabled" {
-    provide { std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}), std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let e = Engine { demo: false, port: 7400, localT3: "env-1" }
         e.t3.primary = "env-1"
         e.data.connection = "connected"
@@ -93,12 +93,15 @@ test "GPU polling retains last good sample across bad responses, marks stale aft
             Node { id: "env-2", name: "offline-box", status: "down", model: "", error: "Unreachable", cpu: -1, memory: -1, ram: 0, cores: 0, free: -1, slots: 0 }
         ]
         e.gpu.config = GpuConfig { port: 17403, intervalSeconds: 10, disabled: false }
-        let url = "http://127.0.0.1:17403/v1/gpu"
-        http.ClientStubCtrl.on(.Get, .Url { url: url.clone() }, 200, SAMPLE_GPU_JSON)
+        let url = "http://127.0.0.1:17403/v1/probe"
         let store = std.sync.Mutex.new(move e)
         defer { let _ = store.into_inner() }
 
-        gpu_poll_once(store, "", 100_000)
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            http.ClientStubCtrl.on(.Get, .Url { url: url.clone() }, 200, SAMPLE_GPU_JSON)
+            gpu_poll_once(store, "", 100_000, false)
+            assert http.ClientStubCtrl.requests().len() == 1
+        }
         let (first_age, first_stale, received_at) = store.with { mut e =>
             let .Some(rec) = e.gpu.samples.get_cloned("env-1") else { assert false; return (0u64, false, 0u64) }
             let s = snapshot(e, rec.receivedAt + 15_000)
@@ -106,32 +109,39 @@ test "GPU polling retains last good sample across bad responses, marks stale aft
             assert s.hosts[1].gpu.is_none()
             (g.ageSeconds, g.stale, rec.receivedAt)
         }
-        assert first_age == 15 && !first_stale
+        assert received_at == 100_000 && first_age == 15 && !first_stale
 
-        // Next poll returns malformed JSON; last good sample must remain intact and become stale after 3 intervals.
-        http.ClientStubCtrl.on(.Get, .Url { url: url.clone() }, 200, "{broken")
-        gpu_poll_once(store, "", 115_000)
+        // Next poll returns malformed JSON; last good sample and its timestamp must remain intact.
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            http.ClientStubCtrl.on(.Get, .Url { url: url.clone() }, 200, "{broken")
+            gpu_poll_once(store, "", 115_000, false)
+            assert http.ClientStubCtrl.requests().len() == 1
+        }
         store.with { mut e =>
-            let at_boundary = snapshot(e, received_at + 30_000)
+            let .Some(kept) = e.gpu.samples.get_cloned("env-1") else { assert false; return }
+            assert kept.receivedAt == 100_000
+
+            let at_boundary = snapshot(e, 130_000)
             let .Some(fresh) = at_boundary.hosts[0].gpu else { assert false; return }
             assert fresh.ageSeconds == 30 && !fresh.stale && fresh.gpus[0].name == "NVIDIA GeForce RTX 4090"
 
-            let past_three = snapshot(e, received_at + 31_000)
+            let past_three = snapshot(e, 131_000)
             let .Some(old) = past_three.hosts[0].gpu else { assert false; return }
             assert old.ageSeconds == 31 && old.stale
 
             // Offline host shows no GPU even if a sample was cached.
             e.data.hosts[0].status = "down"
-            assert snapshot(e, received_at + 5_000).hosts[0].gpu.is_none()
+            assert snapshot(e, 105_000).hosts[0].gpu.is_none()
             e.data.hosts[0].status = "live"
 
             // Disabled probes emit no GPU and make no further requests.
             e.gpu.config.disabled = true
-            assert snapshot(e, received_at + 5_000).hosts[0].gpu.is_none()
+            assert snapshot(e, 105_000).hosts[0].gpu.is_none()
         }
-        let before = http.ClientStubCtrl.requests().len()
-        gpu_poll_once(store, "", 200_000)
-        assert http.ClientStubCtrl.requests().len() == before
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            gpu_poll_once(store, "", 200_000, false)
+            assert http.ClientStubCtrl.requests().is_empty()
+        }
     }
 }
 
