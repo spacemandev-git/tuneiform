@@ -38,11 +38,27 @@ priv fn valid_destination(s: Snapshot, name: str) -> bool {
     false
 }
 
+priv fn start_task(mut v: View, s: Snapshot) {
+    clear_model(mut v)
+    v.orchestrate = true
+    v.prerequisites = DependencyPicker {}
+    v.previousProject = v.project.clone()
+    v.editing = .Brief
+    v.title = ""
+    v.draft = ""
+    v.draftScroll = 0
+    v.message = ""
+    v.revision = if will_queue(s, v) { v.project.clone() } else { "" }
+}
+
 priv fn choose_destination(mut v: View, s: Snapshot, name: str) -> bool {
     // Recheck by stable key in case the list changed while the picker was open.
-    if v.editing != .Destination || !valid_destination(s, name) { return false }
+    if !task_input(v.editing) || !v.request.is_empty() || !valid_destination(s, name) { return false }
     if v.project != name { clear_model(mut v) }
     v.project = name.clone()
+    // Pin the selected route. A refresh must not silently convert a local
+    // draft into paid work, or a T3 draft into a local task.
+    v.revision = if will_queue(s, v) { name.clone() } else { "" }
     v.cursor = 0
     v.message = ""
     true
@@ -64,13 +80,14 @@ test "destination search can find an inactive writable project by machine" {
     assert destination_options(s, "board").is_empty()
     assert destination_options(s, "workspace")[0].name.is_empty()
     assert destination_options(s, "missing").is_empty()
-    let v = View { editing: .Destination, project: "watch", previousProject: "watch", query: "bugs" }
+    let v = View { editing: .Brief, project: "watch", previousProject: "watch", query: "bugs" }
     assert choose_destination(mut v, s, options[0].name) && will_queue(s, v)
     assert v.query == "bugs" && v.draft.is_empty() && v.previousProject == "watch"
+    v.draft = "Inspect the project"
     s.projects[0].target = false
     assert !choose_destination(mut v, s, options[0].name)
     edit(mut v, s, terminal.KEY_ENTER)
-    assert v.editing == .Destination && !v.message.is_empty()
+    assert v.editing == .Brief && !v.message.is_empty()
     assert choose_destination(mut v, s, "") && !will_queue(s, v)
     edit(mut v, s, terminal.KEY_ESCAPE)
     assert v.project == "watch" && v.editing == .None

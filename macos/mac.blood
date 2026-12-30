@@ -23,7 +23,9 @@ priv struct Desktop {
     offline: bool = false,
     compact: bool = false,
     showingPanel: bool = false,
+    pickingTaskOption: bool = false,
     revealAgent: bool = false,
+    revealedTask: str = "",
     projectMenu: bool = false,
     destination: DestinationSearch = DestinationSearch {},
     history: HistoryAnchor = HistoryAnchor {},
@@ -129,12 +131,13 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
         .ScrollDestinations { offset } => state.destination.offset = .Some(offset),
         .Key { code } => {
             if state.projectMenu { state.projectMenu = false; return }
-            if code == 'p' && state.view.reader.id.is_empty() && (state.view.editing == .None || state.view.editing == .Destination) {
+            if code == 'p' && state.view.reader.id.is_empty() && state.view.request.is_empty() &&
+                (state.view.editing == .None || state.view.editing == .Brief) {
                 open_project_menu(mut state, mut cmds)
                 return
             }
-            if state.view.editing == .None || state.view.editing == .Destination || state.view.editing == .BoardTools ||
-                (code == 7 && state.view.editing == .Brief) ||
+            if state.view.editing == .None || state.view.editing == .BoardTools ||
+                ((code == 7 || code == 15 || code == 20) && state.view.editing == .Brief) ||
                 (code == 's' && !state.view.reader.id.is_empty()) ||
                 code == terminal.KEY_ENTER || code == terminal.KEY_ESCAPE {
                 state.actions.push(code)
@@ -337,40 +340,38 @@ priv fn toolbar(mut v: ui.View<Event>, s: Desktop) {
 }
 
 priv fn inspector(mut v: ui.View<Event>, s: Desktop) {
+    if s.view.editing == .None { return }
+    if !s.projectMenu {
+        v.key(.Enter, ui.Mods {}, .Key { code: terminal.KEY_ENTER })
+        v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
+    }
+    if task_input(s.view.editing) {
+        task_editor(mut v, s)
+        return
+    }
     let body = type_style(mut v, 0xeaf1f7, 15.0)
     let cols = ((v.width() - 84.0) / 8.5).to_u64()
     let style = v.style(ui.Style { bg: rgb(0x171719), radius: 9.0, pad: ui.Insets.all(12.0) })
-    if s.view.editing != .None {
-        v.col("editor", ui.Box { style, gap: 10.0 }) { mut v =>
-            if s.view.editing != .Destination { lines_of(mut v, prompt(s.data, s.view), cols, 5, body) }
-            if s.view.editing == .BoardTools {
-                v.row("permissions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    control(mut v, "cancel", "Cancel", terminal.KEY_ESCAPE, false)
-                    v.spacer("gap", .Fill, .Hug)
-                    if !s.view.title.is_empty() { control(mut v, "skip", "Connect only", 'n', false) }
-                    control(mut v, "enable", "Enable board tools", 'y', true)
-                }
-            } else if s.view.editing == .Destination {
-                destination_controls(mut v, s)
-            } else if !s.view.request.is_empty() { control(mut v, "hide", "Hide", terminal.KEY_ESCAPE, false) }
-            else {
-                if s.view.editing == .Brief {
-                    control(mut v, "prerequisites", "Prerequisites   ${s.view.prerequisites.selected.len()}", 7, false)
-                }
-                v.row("input", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                    if multiline_input(s.view.editing) {
-                        growing_input(mut v, s, "draft", "Type here…")
-                    } else {
-                        v.field("draft", "Type here", s.view.draft, ui.FieldSpec {}, { move text => Event.Text { value: move text } })
-                    }
-                    control(mut v, "cancel", "Cancel", terminal.KEY_ESCAPE, false)
-                    control(mut v, "save", if s.view.editing == .Title || s.view.editing == .Connect { "Next" } else { "Submit" }, terminal.KEY_ENTER, true)
-                }
+    v.col("editor", ui.Box { style, gap: 10.0 }) { mut v =>
+        lines_of(mut v, prompt(s.data, s.view), cols, 5, body)
+        if s.view.editing == .BoardTools {
+            v.row("permissions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                control(mut v, "cancel", "Cancel", terminal.KEY_ESCAPE, false)
+                v.spacer("gap", .Fill, .Hug)
+                if !s.view.title.is_empty() { control(mut v, "skip", "Connect only", 'n', false) }
+                control(mut v, "enable", "Enable board tools", 'y', true)
             }
-        }
-        if !s.projectMenu {
-            v.key(.Enter, ui.Mods {}, .Key { code: terminal.KEY_ENTER })
-            v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
+        } else if !s.view.request.is_empty() { control(mut v, "hide", "Hide", terminal.KEY_ESCAPE, false) }
+        else {
+            v.row("input", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                if multiline_input(s.view.editing) {
+                    growing_input(mut v, s, "draft", "Type here…")
+                } else {
+                    v.field("draft", "Type here", s.view.draft, ui.FieldSpec {}, { move text => Event.Text { value: move text } })
+                }
+                control(mut v, "cancel", "Cancel", terminal.KEY_ESCAPE, false)
+                control(mut v, "save", if s.view.editing == .Connect { "Next" } else { "Submit" }, terminal.KEY_ENTER, true)
+            }
         }
     }
 }
@@ -422,6 +423,20 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
             thread_view(mut v, s, width)
             return
         }
+        if task_input(s.view.editing) {
+            let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x080809, 0.76)) })
+            v.stack("body", ui.Box.fill()) { mut v =>
+                v.col("behind", ui.Box { h: .Fill, gap }) { mut v =>
+                    toolbar(mut v, s)
+                    content(mut v, s, width, height)
+                }
+                v.col("content", ui.Box { h: .Fill, justify: .Center, style: shade }) { mut v =>
+                    inspector(mut v, s)
+                }
+                if s.projectMenu { project_menu(mut v, s) }
+            }
+            return
+        }
         if s.projectMenu { v.on_click(.DismissProjects) }
         toolbar(mut v, s)
         v.stack("body", ui.Box.fill()) { mut v =>
@@ -461,12 +476,12 @@ priv fn content(mut v: ui.View<Event>, s: Desktop, width: f32, height: f32) {
             else { "No items in this view." }
         v.text_box("empty", help, .Fill, .Fill, notice)
     } else { list_page(mut v, s, rows) }
-    if s.view.editing != .Destination { inspector(mut v, s) }
+    if task_input(s.view.editing) { return }
+    inspector(mut v, s)
     if !s.view.message.is_empty() && !(s.view.page == .Services && s.view.message.starts_with("Board tools")) {
         v.text_box("notice", s.view.message, .Fill, .Hug, notice)
     }
     else if !s.data.error.is_empty() { v.text("error", s.data.error, notice) }
-    if s.view.editing == .Destination { inspector(mut v, s) }
 }
 
 priv fn desktop_input(mut v: View, data: Snapshot, code: u32) needs { std.sys.Process } {
@@ -483,8 +498,8 @@ priv fn desktop_input(mut v: View, data: Snapshot, code: u32) needs { std.sys.Pr
     input(mut v, data, rows, code)
 }
 
-// Blood draws fading cards over the new scene. Skip the exit fade on the
-// single frame that replaces the board with a full-window panel.
+// Blood draws fading cards over the new scene. Avoid drawing them over a
+// full-window panel or a task editor as it grows or reflows on resize.
 priv fn leave_board(mut r: ui.app.Runner<u64, Event>) -> Option<ui.MotionPref> {
     let .Some(index) = r.find_slot(1) else { return .None }
     let .Some(slot) = r.take_slot(index) else { return .None }
@@ -501,7 +516,10 @@ priv fn desktop_frame(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) -> bool 
     reconcile_composer(mut s)
     let old_zoom = s.zoom
     let panel = panel_open(s.view)
-    let previous: Option<ui.MotionPref> = if panel && !s.showingPanel { leave_board(mut r) } else { .None }
+    let picking = task_input(s.view.editing) && (panel || s.projectMenu)
+    let previous: Option<ui.MotionPref> = if (panel && !s.showingPanel) || task_input(s.view.editing) {
+        leave_board(mut r)
+    } else { .None }
     s.showingPanel = panel
     if !r.next(mut s, window, paint, apply_event) { return false }
     let .Some(index) = r.find_slot(1) else { return true }
@@ -513,10 +531,22 @@ priv fn desktop_frame(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) -> bool 
     let h = slot.session.scene.slab.v.vh
     let input = composer_id(s.view)
     let field = slot.session.scene.rect_of(input)
-    if s.compose.kind != .None && field is .Some(area) && area.w != s.compose.width {
-        s.compose.width = area.w
-        slot.session.invalidate()
+    if s.compose.kind != .None && field is .Some(area) {
+        // The delivery toggle changes the route in place, without opening
+        // a picker. Return focus after either choice, or a rejected save.
+        let chosen = picking || s.pickingTaskOption || s.actions.contains(15)
+        if task_input(s.compose.kind) && !s.projectMenu && !panel_open(s.view) && s.view.request.is_empty() &&
+            (s.compose.width == 0.0 || chosen || (!s.view.message.is_empty() && !s.compose.focused)) {
+            let _ = slot.session.scene.eph.focus_to(input)
+            s.compose.focused = true
+            slot.session.invalidate()
+        }
+        if area.w != s.compose.width {
+            s.compose.width = area.w
+            slot.session.invalidate()
+        }
     }
+    s.pickingTaskOption = picking
     if s.compose.focused && field is .Some(area) && slot.session.scene.focused() == input {
         let cursor = composer_ime(slot.session.scene.slab.v.decl, input, area, s)
         s.composerIme = slot.sh.set_ime_cursor(cursor)
@@ -536,7 +566,7 @@ priv fn desktop_frame(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) -> bool 
     true
 }
 
-priv fn desktop(initial: Snapshot, link: Link, capture: str) -> u8 needs { ui.WindowHost, AppKit, std.sys.Process, std.sys.Env, std.sys.Fs } {
+priv fn desktop(initial: Snapshot, updates: std.sync.Channel<str>, link: Link, capture: str) -> u8 needs { ui.WindowHost, AppKit, std.sys.Process, std.sys.Env, std.sys.Fs } {
     let r = if capture.is_empty() { ui.app.Runner.open<u64, Event>() } else { ui.app.Runner.open_headless<u64, Event>() }
     defer r.close()
     let s = Desktop { data: initial.clone() }
@@ -558,9 +588,10 @@ priv fn desktop(initial: Snapshot, link: Link, capture: str) -> u8 needs { ui.Wi
         if page == "inbox" { s.view.page = .Inbox }
         if page == "fleet" { s.view.page = .Fleet }
         if page == "new" {
-            s.view.editing = .Destination
-            s.projectMenu = true
+            start_task(mut s.view, s.data)
             s.destination.query = std.sys.Env.var("TUNEIFORM_DEMO_SEARCH") ?? ""
+            s.projectMenu = !s.destination.query.is_empty()
+            s.view.draft = "Check the latest deployment logs and summarize any errors by service.\nInclude the time of each failure and how often it happened."
         }
         let card = std.sys.Env.var("TUNEIFORM_DEMO_CARD") ?? ""
         if !card.is_empty() {
@@ -575,6 +606,7 @@ priv fn desktop(initial: Snapshot, link: Link, capture: str) -> u8 needs { ui.Wi
     track_live(mut s)
     let poll = Poll { next: std.perf.now_ns() + overview_interval(s.data) }
     while true {
+        if updates.try_recv() is .Ok(message) { s.view.updateStatus = move message; r.invalidate_all() }
         if poll_board(link, mut poll, mut s.data, mut s.view, std.perf.now_ns()) {
             track_live(mut s)
             s.offline = poll.misses >= 2
@@ -594,6 +626,7 @@ priv fn desktop(initial: Snapshot, link: Link, capture: str) -> u8 needs { ui.Wi
         r.set_idle_wait_ms(if poll.pending || s.view.panelBusy || loading_fleet(s.data) || s.view.reader.query.is_some() { 40 } else { 200 })
         if !desktop_frame(mut r, mut s) { break }
         follow_nav_host(mut r, mut s)
+        follow_task(mut r, mut s)
         follow_agent(mut r, mut s)
         if follow_history(mut r, s.view, mut s.history) && !capture.is_empty() { continue }
         if !titlebar && capture.is_empty() { titlebar = install_titlebar(r.window_handle(1)) }
@@ -651,15 +684,21 @@ needs { ui.WindowHost, AppKit, std.sys.Env, std.sys.Process, http.Client, std.sy
     defer std.sync.Channel.release(move requests)
     let replies = std.sync.Channel.new<Received>(1)
     defer std.sync.Channel.release(move replies)
+    let updatePath = automatic_updates(data.demo)
+    let updates = std.sync.Channel.new<str>(1)
+    if updatePath.is_empty() && !data.demo { let _ = updates.try_send("Tuneiform v$VERSION · Automatic updates off") }
+    defer std.sync.Channel.release(move updates)
     let panelRequests = std.sync.Channel.new<PanelRequest>(1)
     defer std.sync.Channel.release(move panelRequests)
     let panelReplies = std.sync.Channel.new<PanelReply>(1)
     defer std.sync.Channel.release(move panelReplies)
     let status: u8 = 0
     scope {
+        let update = fork { update_monitor(updatePath, updates) }
         let panel = fork { panel_exchange(base, panelRequests, panelReplies) }
         let worker = fork { exchange(base, requests, replies) }
-        status = desktop(data, Link { requests, replies, panelRequests, panelReplies }, std.sys.Env.var("TUNEIFORM_DEMO_SCREENSHOT") ?? "")
+        status = desktop(data, updates, Link { requests, replies, panelRequests, panelReplies }, std.sys.Env.var("TUNEIFORM_DEMO_SCREENSHOT") ?? "")
+        std.tasks.Task.cancel(move update)
         std.tasks.Task.cancel(move panel)
         std.tasks.Task.cancel(move worker)
     }

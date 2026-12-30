@@ -1,6 +1,6 @@
 namespace tuneiform
 
-priv fn run(base: str, initial: Snapshot, link: Link)
+priv fn run(base: str, initial: Snapshot, updates: std.sync.Channel<str>, link: Link)
 needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Fs } {
     let host = terminal.Host.open_options(terminal.HostOptions { mouse: true, probes: false, kitty: false })
     defer { let _ = host.close() }
@@ -18,6 +18,7 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
     let rev: u64 = 0
     let hits: Vec<Hit> = []
     while true {
+        if updates.try_recv() is .Ok(message) { v.updateStatus = move message }
         let _ = poll_board(link, mut poll, mut data, mut v, host.now())
         if !v.mcp.copy.is_empty() {
             let text = std.mem.take(mut v.mcp.copy)
@@ -59,7 +60,7 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
                 if kind == terminal.MOUSE_PRESS && button == 0 {
                     if v.editing == .Answer {
                         let _ = question_click(mut v, data, hits, col.to_u64(), row.to_u64())
-                    } else if v.editing == .Destination {
+                    } else if v.editing == .Brief {
                         picker_click(mut v, data, hits, col.to_u64(), row.to_u64())
                     } else { pointer(mut v, data, hits, col.to_u64(), row.to_u64()) }
                 } else if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
@@ -75,8 +76,7 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
                 else if v.nav.open { nav_paste(mut v, data, text) }
                 else if v.queue.open { queue_paste(mut v, data, text) }
                 else if panel_open(v) { continue }
-                else if v.editing == .Destination {
-                    if !v.picker.open { open_picker(mut v) }
+                else if v.picker.open {
                     for ch in text.chars() { picker_text(mut v.picker, ch) }
                 } else if v.editing == .Answer { question_paste(mut v, data, text) }
                 else { paste_input(mut v, text) }
@@ -86,10 +86,6 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
                 if panel_open(v) {
                     panel_key(mut v, data, if mods == terminal.MOD_CTRL && code == 'u' { 21 }
                         else if v.models.open && mods == terminal.MOD_CTRL && code == 'r' { 18 } else { code })
-                    continue
-                }
-                if v.editing == .Brief && mods == terminal.MOD_CTRL && code == 'g' {
-                    pick_dependencies(mut v, data, "")
                     continue
                 }
                 if v.editing == .None && (code == 11 || (mods == terminal.MOD_CTRL && code == 'k')) {
@@ -104,6 +100,13 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
                     else { v.message = "Unable to copy selection." }
                     continue
                 }
+                if (code == 'q' && v.editing == .None) || code == 3 || (code == 'c' && mods == terminal.MOD_CTRL) { return }
+                let key = if task_input(v.editing) && mods == terminal.MOD_CTRL && code >= 'a' && code <= 'z' {
+                    code - 'a' + 1
+                } else { code }
+                // The project search owns all input, including clear and
+                // newline shortcuts, until a project is chosen or dismissed.
+                if picker_key(mut v, data, key) { continue }
                 // Legacy terminals report Ctrl+J as Enter. Ctrl+N also
                 // works when Shift+Enter is indistinguishable from Enter.
                 if multiline_input(v.editing) && v.request.is_empty() && !sending(v.reader)
@@ -113,14 +116,11 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
                     continue
                 }
                 if (code == 21 || (mods == terminal.MOD_CTRL && code == 'u')) && v.request.is_empty() && !sending(v.reader) {
-                    if v.picker.open { v.picker = ProjectPicker { open: true } }
-                    else { v.draft = ""; v.draftScroll = 0 }
+                    v.draft = ""; v.draftScroll = 0
                     continue
                 }
-                if (code == 'q' && v.editing == .None) || code == 3 || (code == 'c' && mods == terminal.MOD_CTRL) { return }
-                if picker_key(mut v, data, code) { continue }
                 let current = visible(data, v)
-                input(mut v, data, current, code)
+                input(mut v, data, current, key)
             }
         }
     }
@@ -143,14 +143,20 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
     defer std.sync.Channel.release(move requests)
     let replies = std.sync.Channel.new<Received>(1)
     defer std.sync.Channel.release(move replies)
+    let updatePath = automatic_updates(data.demo)
+    let updates = std.sync.Channel.new<str>(1)
+    if updatePath.is_empty() && !data.demo { let _ = updates.try_send("Tuneiform v$VERSION · Automatic updates off") }
+    defer std.sync.Channel.release(move updates)
     let panelRequests = std.sync.Channel.new<PanelRequest>(1)
     defer std.sync.Channel.release(move panelRequests)
     let panelReplies = std.sync.Channel.new<PanelReply>(1)
     defer std.sync.Channel.release(move panelReplies)
     scope {
+        let update = fork { update_monitor(updatePath, updates) }
         let panel = fork { panel_exchange(base, panelRequests, panelReplies) }
         let worker = fork { exchange(base, requests, replies) }
-        run(base, data, Link { requests, replies, panelRequests, panelReplies })
+        run(base, data, updates, Link { requests, replies, panelRequests, panelReplies })
+        std.tasks.Task.cancel(move update)
         std.tasks.Task.cancel(move panel)
         std.tasks.Task.cancel(move worker)
     }

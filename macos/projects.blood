@@ -8,7 +8,7 @@ priv struct DestinationSearch {
 
 priv fn open_project_menu(mut s: Desktop, mut cmds: ui.Cmds<Event>) {
     s.projectMenu = true
-    if s.view.editing == .Destination {
+    if s.view.editing == .Brief {
         s.destination = DestinationSearch { highlight: s.view.project.clone() }
         let menu = ui.key("root").child("body").child("projects").child("anchor").child("picker")
         cmds.focus(menu.child("search"))
@@ -25,62 +25,136 @@ priv fn project_button(mut v: ui.View<Event>, s: Desktop, width: f32) {
     v.describe(if open { ui.EXPANDED } else { 0u8 }, scope)
 }
 
-priv fn destination_controls(mut v: ui.View<Event>, s: Desktop) {
-    let queue = will_queue(s.data, s.view)
-    let scratch = scratch_destination(s.data, s.view)
-    let route = if !queue { "Board only" } else if s.view.orchestrate && !scratch { "Project orchestrator" } else { "Direct thread" }
-    let title = strong(mut v, 0xeaf1f7, 14.0)
-    v.row("heading", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-        v.text("title", if v.width() < 650.0 { route.clone() } else { "New task    ·    $route" }, title)
-        if scratch && v.width() >= 850.0 {
-            let detail = type_style(mut v, 0xb6b6bf, 13.0)
-            v.text("scratch", "New Scratch folder", detail)
-        }
-        if model_available(s.data, s.view) {
-            v.spacer("gap", .Fill, .Hug)
-            model_control(mut v, s)
-        } else if !queue {
-            v.spacer("gap", .Fill, .Hug)
-            panel_button(mut v, "choose-provider", provider_hint(s.data, s.view), .Key { code: 'p' })
-        } else {
-            let hint = type_style(mut v, 0xb6b6bf, 13.0)
-            v.text_box("provider-hint", provider_hint(s.data, s.view), .Fill, .Hug, hint)
+priv fn task_input_width(width: f32) -> f32 {
+    width * (100 - 2 * TASK_INSET_PERCENT).to_f32() / 100.0
+}
+
+// Fit long workspace and model names inside their controls at every zoom.
+priv fn task_selector(mut v: ui.View<Event>, key: str, value: str, width: f32, move event: Event) {
+    let font = ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
+    let caption = fit_caption(mut v, value, width - 40.0, font)
+    let style = v.style(ui.Style { bg: rgb(0x242428), hover_bg: rgb(0x303035), border: rgb(0x414147),
+        color: rgb(0xeaf1f7), text_align: .Some(.Left), border_w: 1.0, radius: 8.0,
+        pad: ui.Insets.xy(10.0, 6.0), font })
+    v.stack(key, ui.Box { h: .Fixed { pt: 32.0 } }) { mut v =>
+        v.button_box("toggle", caption, .Fill, .Fill, style, move event)
+        v.describe(0u8, value)
+        v.row("arrow", ui.Box { h: .Fill, justify: .End, align: .Center, pad: ui.Insets { right: 10.0 } }) { mut v =>
+            v.decorative()
+            let icon = type_style(mut v, 0xb7b7c1, 13.0)
+            v.text("icon", "▾", icon)
         }
     }
-    v.row("destination", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        let tight = v.width() < 650.0
-        let label = project_name(s.data, s.view)
-        let style = v.style(ui.Style {
-            color: rgb(0xf0f0f4), bg: rgb(0x242428), hover_bg: rgb(0x303035),
-            border_w: 1.0, border: rgb(if s.projectMenu { 0x468ce7 } else { 0x414147 }),
-            pad: ui.Insets { left: 12.0, right: 32.0, top: 6.0, bottom: 6.0 },
-            radius: 8.0, text_align: .Some(.Left), font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
-        })
-        let wide = v.width() >= (if queue { 800.0 } else { 650.0 })
-        let w: ui.Sizing = if wide { .Fixed { pt: 410.0 } } else { .Fill }
-        v.stack("project", ui.Box { w, h: .Fixed { pt: 34.0 } }) { mut v =>
-            v.button_box("toggle", label, .Fill, .Fill, style, .Key { code: 'p' })
-            v.describe(if s.projectMenu { ui.EXPANDED } else { 0u8 }, "Task project")
-            let inset = ui.Insets { top: 0.0, right: 10.0, bottom: 0.0, left: 0.0 }
-            v.row("arrow", ui.Box { h: .Fill, justify: .End, align: .Center, pad: inset }) { mut v =>
-                v.decorative()
-                let icon = type_style(mut v, 0xd2d2d7, 13.0)
-                v.text("icon", if s.projectMenu { "▾" } else { "▴" }, icon)
+}
+
+priv fn task_options(mut v: ui.View<Event>, s: Desktop, width: f32) {
+    let label = strong(mut v, 0xb6b6bf, 12.0)
+    let half = (width - 10.0) / 2.0
+    v.row("options", ui.Box { gap: 10.0 }) { mut v =>
+        v.col("workspace", ui.Box { gap: 5.0 }) { mut v =>
+            v.text("label", "Workspace", label)
+            let name = if s.view.project.is_empty() { "Local board" } else { project_name(s.data, s.view) }
+            task_selector(mut v, "project", name, half, .Key { code: 'p' })
+        }
+        v.col("provider", ui.Box { gap: 5.0 }) { mut v =>
+            v.text("label", "Provider & model", label)
+            if model_available(s.data, s.view) {
+                let value = if using_existing_agent(s.data, s.view) { "Current agent" } else { model_label(s.view) }
+                task_selector(mut v, "model", value, half, .Models { action: .Open })
+                if !s.projectMenu { v.key(.Char { ch: 'b' }, ui.Mods { cmd: true }, .Models { action: .Open }) }
+            } else if !will_queue(s.data, s.view) {
+                task_selector(mut v, "choose-provider", if half < 220.0 { "Choose T3…" } else { "Choose a T3 workspace" },
+                    half, .Key { code: 'p' })
+            } else {
+                let hint = type_style(mut v, 0xb6b6bf, 12.0)
+                v.text_box("provider-hint", provider_hint(s.data, s.view), .Fill, .Fixed { pt: 32.0 }, hint)
             }
         }
-        if queue && !scratch {
-            let direct = if tight { "Use direct" } else { "Use direct thread" }
-            control(mut v, "delivery", if s.view.orchestrate { direct } else { "Use orchestrator" }, 'm', false)
+    }
+}
+
+priv fn task_editor(mut v: ui.View<Event>, s: Desktop) {
+    let width = task_input_width(v.width())
+    let brief = s.view.editing == .Brief
+    let saving = !s.view.request.is_empty()
+    let small = width < 510.0
+    let tight = v.height() < 410.0
+    let pad: f32 = if small { 12.0 } else { 20.0 }
+    let style = v.style(ui.Style { bg: rgb(0x171719), border: rgb(0x414147), border_w: 1.0, radius: 15.0,
+        shadow_blur: 18.0, shadow_alpha: 0.28, shadow_dy: 8.0,
+        pad: ui.Insets.xy(pad, if tight { 8.0 } else { pad }) })
+    let size: f32 = if small { 15.0 } else { 18.0 }
+    let heading = strong(mut v, 0xf2f2f7, size)
+    let muted = type_style(mut v, 0xb6b6bf, 12.0)
+    let warn = strong(mut v, 0xffbf73, 12.0)
+    let queue = will_queue(s.data, s.view)
+    let scratch = scratch_destination(s.data, s.view)
+    let paid = queue && s.data.swarm
+    let title = if !brief { "Card title" } else if s.view.title.is_empty() { "New task" } else { s.view.title.clone() }
+    let change = if small { "Title" } else if s.view.title.is_empty() { "Add title" } else { "Edit title" }
+    let mode = if !s.view.orchestrate { "Direct" } else if small { "Swarm" } else { "Orchestrator" }
+    let delivery = "$mode   ⇄"
+    let count = s.view.prerequisites.selected.len()
+    let wait = if small { "Wait for  $count" } else { "Prerequisites  $count" }
+    // Control padding changes at a different width from the task labels.
+    // Reserve the actual button widths to keep a long title on one line.
+    let gap: f32 = 6.0
+    let space = width
+    if brief && !saving {
+        let font = ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
+        let button = gap + if v.width() < 620.0 { 12.0 } else { 24.0 }
+        space -= v.measure_text(change, font) + v.measure_text(wait, font) + 2.0 * button + gap
+        if queue && !scratch { space -= v.measure_text(delivery, font) + button }
+    }
+    let caption = fit_caption(mut v, title, space, ui.Font { size_pt: size, face: ui.FACE_SEMIBOLD })
+    v.row("editor", ui.Box { justify: .Center }) { mut v =>
+        v.col("input", ui.Box { w: .Fixed { pt: width + 2.0 * pad }, style, gap: if tight { 6.0 } else { 12.0 } }) { mut v =>
+            v.row("heading", ui.Box { align: .Center, gap }) { mut v =>
+                v.text("title", caption, heading)
+                if brief && !saving {
+                    v.spacer("gap", .Fill, .Hug)
+                    control(mut v, "title-option", change, 20, false)
+                    if queue && !scratch {
+                        control(mut v, "delivery", delivery, 15, false)
+                        v.describe(0u8, "Switch between a project orchestrator and a direct thread")
+                    }
+                    control(mut v, "prerequisites", wait, 7, false)
+                }
+            }
+            if brief && !saving { task_options(mut v, s, width) }
+            let placeholder = if brief { "Describe the task…" } else { "Leave blank to use the first line" }
+            growing_input(mut v, s, "draft", placeholder)
+            let used = s.view.draft.trim().len()
+            let limit = if brief { TASK_BRIEF_BYTES } else { TASK_TITLE_BYTES }
+            if !saving && !s.view.message.is_empty() {
+                v.text_box("error", s.view.message, .Fill, .Hug, warn)
+            }
+            v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                if saving {
+                    v.text("pending", s.view.message, muted)
+                    v.spacer("gap", .Fill, .Hug)
+                    control(mut v, "hide", "Hide", terminal.KEY_ESCAPE, false)
+                    return
+                }
+                if !brief || used > limit {
+                    v.text("size", "$used / $limit bytes", if used > limit { warn } else { muted })
+                } else {
+                    let route = if !queue { "Board only" } else if !s.data.swarm { "Dispatch paused" }
+                        else if small { "Paid T3 work" } else { "May start paid T3 work" }
+                    v.text("route", route, if paid { warn } else { muted })
+                }
+                v.spacer("gap", .Fill, .Hug)
+                if width > 565.0 { v.text("newline", "Shift + Return for a new line", muted) }
+                control(mut v, "cancel", "Cancel", terminal.KEY_ESCAPE, false)
+                control(mut v, "save", if brief { "Submit" } else { "Apply" }, terminal.KEY_ENTER, true)
+            }
         }
-        if wide { v.spacer("gap", .Fill, .Hug) }
-        control(mut v, "cancel", "Cancel", terminal.KEY_ESCAPE, false)
-        control(mut v, "next", "Continue", terminal.KEY_ENTER, true)
     }
 }
 
 priv fn choose_project(mut s: Desktop, name: str) {
     if !s.projectMenu { return }
-    if s.view.editing == .Destination {
+    if s.view.editing == .Brief {
         if choose_destination(mut s.view, s.data, name) { s.projectMenu = false }
         return
     }
@@ -92,6 +166,7 @@ priv fn choose_project(mut s: Desktop, name: str) {
         if !active { return }
     }
     s.view.project = name.clone()
+    if !s.view.created.is_empty() { s.view.created = ""; s.view.message = "" }
     s.view.cursor = 0
 }
 
@@ -119,7 +194,7 @@ priv fn destination_results(mut v: ui.View<Event>, s: Desktop) {
     let muted = type_style(mut v, 0xb6b6bf, 13.0)
     let title = strong(mut v, 0xeaf1f7, 13.0)
     v.row("heading", ui.Box { pad: ui.Insets.xy(6.0, 2.0), align: .Center }) { mut v =>
-        v.text("label", "New task project", title)
+        v.text("label", "Choose workspace", title)
         v.spacer("gap", .Fill, .Hug)
         v.text("count", if count == 1 { "1 result" } else { "$count results" }, muted)
     }
@@ -135,7 +210,7 @@ priv fn destination_results(mut v: ui.View<Event>, s: Desktop) {
         return
     }
     // Keep the focused search field while the keyboard highlight moves through live results.
-    let chrome: f32 = if v.height() < 470.0 { 232.0 } else { 268.0 }
+    let chrome: f32 = 155.0
     let capacity = std.num.min(8, (std.num.max(32.0, v.height() - chrome) / 32.0).to_u64())
     let rows = std.num.min(count, capacity)
     let height = rows.to_f32() * 32.0
@@ -176,10 +251,10 @@ priv fn project_menu(mut v: ui.View<Event>, s: Desktop) {
             bg: rgb(0x1b1b1e), radius: 10.0, border_w: 1.0, border: rgb(0x414147),
             pad: ui.Insets.all(6.0), shadow_blur: 14.0, shadow_dy: 6.0, shadow_alpha: 0.4
         })
-        if s.view.editing == .Destination {
-            // Align with the editor's 12pt inset and leave the 34pt trigger visible below.
-            let pad = ui.Insets { left: 12.0, right: 12.0, top: 0.0, bottom: 52.0 }
-            v.col("anchor", ui.Box { h: .Fill, justify: .End, pad }) { mut v =>
+        if s.view.editing == .Brief {
+            let inset = (v.width() - task_input_width(v.width())) * 0.5 - (if v.width() < 940.0 { 12.0 } else { 20.0 })
+            let pad = ui.Insets { left: inset, right: inset }
+            v.col("anchor", ui.Box { h: .Fill, justify: .Center, pad }) { mut v =>
                 v.col("picker", ui.Box { style: panel, max_w: 410.0, gap: 6.0 }) { mut v =>
                     destination_results(mut v, s)
                 }
@@ -223,39 +298,4 @@ test "native project menu follows active identities through refresh and preserve
     s.view.reader.id = "thread"
     apply_event(mut s, .Key { code: 'p' }, mut cmds)
     assert !s.projectMenu && s.actions[0] == 'p'
-}
-
-test "native destination search takes focus and handles arrows, Enter and Escape before the editor" {
-    provide { ui.WindowHost } {
-        let r = ui.app.Runner.open_headless<u64, Event>()
-        defer r.close()
-        let s = Desktop { compact: true, view: View { editing: .Destination, query: "bugs" } }
-        s.data.projects.push(Project { name: "one", title: "One", active: true })
-        s.data.projects.push(Project { name: "new", title: "One · Studio", target: true })
-        assert r.next(mut s, window, paint, apply_event)
-        let host = r.window_handle(1)
-        assert ui.WindowHost.post_event(host, ui.engine.EV_DOWN.to_u64(), 0, 60 * 16, 458 * 16) == 1
-        assert ui.WindowHost.post_event(host, ui.engine.EV_UP.to_u64(), 0, 60 * 16, 458 * 16) == 1
-        assert r.next(mut s, window, paint, apply_event)
-        assert s.projectMenu
-        let keys: Vec<u32> = ['o', 'n', 'e']
-        for ch in keys {
-            assert ui.WindowHost.post_event(host, ui.engine.EV_TEXT.to_u64(), 0, 0, ch.to_i64()) == 1
-        }
-        assert r.next(mut s, window, paint, apply_event)
-        assert s.destination.query == "one" && s.view.query == "bugs" && s.view.draft.is_empty()
-        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 63233, 0) == 1
-        assert r.next(mut s, window, paint, apply_event)
-        assert s.destination.highlight == "new"
-        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 13, 0) == 1
-        assert r.next(mut s, window, paint, apply_event)
-        assert !s.projectMenu && s.view.project == "new" && s.view.editing == .Destination && s.actions.is_empty()
-        assert ui.WindowHost.post_event(host, ui.engine.EV_DOWN.to_u64(), 0, 60 * 16, 458 * 16) == 1
-        assert ui.WindowHost.post_event(host, ui.engine.EV_UP.to_u64(), 0, 60 * 16, 458 * 16) == 1
-        assert r.next(mut s, window, paint, apply_event)
-        assert s.projectMenu && s.destination.query.is_empty()
-        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 27, 0) == 1
-        assert r.next(mut s, window, paint, apply_event)
-        assert !s.projectMenu && s.view.project == "new" && s.view.editing == .Destination && s.actions.is_empty()
-    }
 }

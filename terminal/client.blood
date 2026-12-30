@@ -5,6 +5,7 @@ namespace tuneiform
 priv struct Fetch { body: str = "", serial: u64 = 0, file: str = "", pictureRev: u64 = 0, receipt: bool = false }
 priv struct Received {
     board: Option<Snapshot> = .None, message: Option<str> = .None,
+    task: Option<TaskReceipt> = .None,
     serial: u64 = 0, page: Option<Transcript> = .None,
     pictureRev: u64 = 0, preview: Option<image.Image> = .None
 }
@@ -58,9 +59,11 @@ priv fn exchange(base: str, requests: std.sync.Channel<Fetch>, replies: std.sync
             // or dismiss a draft started while the history was loading.
             if !req.body.is_empty() {
                 let result = post(base, req.body.clone())
-                if !req.receipt { reply.message = .Some(result) }
+                if !req.receipt { reply = move result }
             }
-            reply.board = load_board(base)
+            // Let the UI acknowledge a save before waiting for a potentially
+            // large fleet snapshot. The next poll requests only the overview.
+            if reply.task.is_none() { reply.board = load_board(base) }
         }
         if replies.send(move reply).is_err() { break }
     }
@@ -74,6 +77,31 @@ priv struct Poll {
 // Only poll the local snapshot faster during discovery. T3 scans run independently.
 priv fn overview_interval(s: Snapshot) -> u64 {
     if loading_fleet(s) { 250_000_000 } else { 2_000_000_000 }
+}
+
+priv fn accept_task(mut v: View, receipt: TaskReceipt) {
+    v.request = ""
+    if receipt.id.is_empty() {
+        v.editing = .Brief
+        v.message = receipt.error.clone()
+        return
+    }
+    let reveal = v.editing == .Brief
+    submitted(mut v, "Saved")
+    v.message = "Task saved to board"
+    if reveal { v.created = receipt.id.clone() }
+}
+
+// Follow the new card until the next user action. Only an actual launch
+// receipt can say T3 accepted work. A local queue may still be paused.
+priv fn show_created(mut v: View, s: Snapshot) -> str {
+    let .Some(t) = card_by_id(s, v.created) else { return "" }
+    if v.collapsed.contains(t.lane) { v.collapsed = v.collapsed.filter { lane => lane != t.lane } }
+    let status = if !t.waitReason.is_empty() { t.waitReason.clone() }
+        else if !t.threadId.is_empty() && t.lane == "Running" { "T3 accepted" }
+        else { t.lane.clone() }
+    v.message = "Task saved · $status · ${t.title}"
+    t.id.clone()
 }
 
 priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, now: u64) -> bool {
@@ -97,7 +125,10 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
                 accept_page(mut v, page.clone(), now)
             }
         }
-        if (reply.pictureRev == 0 && reply.serial == 0) || reply.board.is_some() {
+        if reply.task is .Some(receipt) {
+            accept_task(mut v, receipt)
+            poll.overview = now
+        } else if (reply.pictureRev == 0 && reply.serial == 0) || reply.board.is_some() {
             if reply.message is .Some(message) { submitted(mut v, message) }
             if reply.board is .Some(snapshot) {
                 if data.boardTools != snapshot.boardTools && !snapshot.boardTools.is_empty() &&
@@ -108,6 +139,11 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
                 let id = if v.cursor < old.len() { row_id(data, v.page, old[v.cursor]) } else { "" }
                 data = snapshot
                 retain_project(mut v, data)
+                if !v.created.is_empty() {
+                    if v.page == .Board && v.reader.id.is_empty() && v.editing == .None && !v.message.is_empty() {
+                        id = show_created(mut v, data)
+                    } else { v.created = "" }
+                }
                 let rows = visible(data, v)
                 relocate(mut v, data, rows, id)
                 poll.misses = 0

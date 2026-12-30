@@ -89,16 +89,38 @@ priv fn native_navigator(mut v: ui.View<Event>, s: Desktop) {
 priv fn follow_nav_host(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) {
     if s.view.nav.revealHost.is_empty() { return }
     if s.view.page != .Fleet { s.view.nav.revealHost = ""; return }
-    let .Some(index) = r.find_slot(1) else { return }
-    let .Some(slot) = r.take_slot(index) else { return }
-    defer r.restore_slot(index, move slot)
     let list = ui.key("root").child("body").child("content").child("items")
-    let .Some(range) = slot.session.scene.scroll_range_of(list) else { return }
-    let .Some(port) = slot.session.scene.rect_of(list) else { return }
-    let .Some(card) = slot.session.scene.rect_of(list.child(s.view.nav.revealHost)) else { return }
-    s.view.nav.revealHost = ""
+    if reveal_row(mut r, list, list.child(s.view.nav.revealHost)) { s.view.nav.revealHost = "" }
+}
+
+// Reveal a saved task once per stage. Repeated polls must not fight scrolling.
+priv fn follow_task(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) {
+    let id = s.view.created
+    if id.is_empty() || s.view.page != .Board || !s.view.reader.id.is_empty() { return }
+    let .Some(t) = card_by_id(s.data, id) else { return }
+    let key = "$id-${t.lane}"
+    if key == s.revealedTask { return }
+    let .Some(viewport) = s.viewport else { return }
+    let across = board_columns(viewport.w)
+    let rows = visible(s.data, s.view)
+    if s.view.cursor >= rows.len() || s.data.cards[rows[s.view.cursor]].id != id { return }
+    let first = s.view.cursor
+    while first > 0 && s.data.cards[rows[first - 1]].lane == t.lane { first -= 1 }
+    let list = ui.key("root").child("body").child("content").child("board")
+    let row = list.child("${t.lane}-${(s.view.cursor - first) / across}")
+    if reveal_row(mut r, list, row.child(id)) { s.revealedTask = key }
+}
+
+priv fn reveal_row(mut r: ui.app.Runner<u64, Event>, list: ui.Id, target: ui.Id) -> bool {
+    let .Some(index) = r.find_slot(1) else { return false }
+    let .Some(slot) = r.take_slot(index) else { return false }
+    defer r.restore_slot(index, move slot)
+    let .Some(range) = slot.session.scene.scroll_range_of(list) else { return false }
+    let .Some(port) = slot.session.scene.rect_of(list) else { return false }
+    let .Some(card) = slot.session.scene.rect_of(target) else { return false }
     let dy = card.y - port.y
-    if dy >= 0.0 && dy + card.h <= port.h { return }
+    if dy >= 0.0 && dy + card.h <= port.h { return true }
     let now = slot.session.now_ns()
     if slot.session.scene.eph.scroll_by(list, dy, range.most, now) { slot.session.invalidate() }
+    true
 }

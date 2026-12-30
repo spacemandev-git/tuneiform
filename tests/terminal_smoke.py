@@ -2,6 +2,7 @@
 
 import base64
 import fcntl
+from http.client import parse_headers
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -12,6 +13,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import threading
@@ -32,7 +34,61 @@ def free_port():
         return sock.getsockname()[1]
 
 
-def smoke(demo, interrupt=False, stall=False, zone=None):
+def expect_stopped(port):
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                pass
+        except ConnectionRefusedError:
+            return
+        time.sleep(0.05)
+    raise AssertionError("An orphaned scheduler kept running after its owner exited")
+
+
+def smoke_env(port, data):
+    return dict(os.environ, PORT=str(port), TUNEIFORM_HOME=data, TERM="xterm-256color",
+                TUNEIFORM_CONFIG="tuneiform.example.json", TUNEIFORM_AUTO_UPDATE="0")
+
+
+def quit_during_connect(send, expect, proc, port):
+    # Leave a genuine MCP handshake unanswered until the owning UI quits.
+    with socket.socket() as upstream:
+        upstream.bind(("127.0.0.1", 0))
+        upstream.listen()
+        upstream.settimeout(5)
+        send(f"chttp://127.0.0.1:{upstream.getsockname()[1]}/mcp\r")
+        expect(b"y enable")
+        send("n")
+        with upstream.accept()[0] as peer, peer.makefile("rb") as request:
+            peer.settimeout(3)
+            assert request.readline().startswith(b"POST /mcp ")
+            size = int(parse_headers(request)["Content-Length"])
+            assert json.loads(request.read(size))["method"] == "initialize"
+            send("\x1b")
+            expect(b"q quit")
+            send("q")
+            assert proc.wait(timeout=5) == 0
+            expect_stopped(port)
+            # The server must release the blocked outbound socket as well.
+            try:
+                assert not request.read(1)
+            except ConnectionResetError:
+                pass  # The OS can signal a closed socket with either EOF or reset.
+
+
+def smoke_native_shutdown():
+    port = free_port()
+    with tempfile.TemporaryDirectory() as data:
+        capture = Path(data) / "task.png"
+        env = dict(smoke_env(port, data), TUNEIFORM_DEMO_SCREENSHOT=str(capture),
+                   TUNEIFORM_DEMO_PAGE="new", TUNEIFORM_DEMO_CARD="", TUNEIFORM_DEMO_SEARCH="")
+        subprocess.run(["terminal/tuneiform-mac", "--demo"], env=env, check=True, capture_output=True, timeout=45)
+        assert capture.stat().st_size > 10_000 and capture.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        expect_stopped(port)
+
+
+def smoke(demo, shutdown=None, stall=False, zone=None):
     port = free_port()
 
     def snapshot():
@@ -62,8 +118,7 @@ def smoke(demo, interrupt=False, stall=False, zone=None):
     resize(34, 145)
     before = termios.tcgetattr(slave)
     with tempfile.TemporaryDirectory() as data:
-        env = dict(os.environ, PORT=str(port), TUNEIFORM_HOME=data, TERM="xterm-256color")
-        env["TUNEIFORM_CONFIG"] = "tuneiform.example.json"
+        env = smoke_env(port, data)
         command = ["terminal/tuneiform"] + (["--demo"] if demo else [])
         if zone:
             env["TZ"] = zone  # Only the terminal client changes time zone.
@@ -170,19 +225,21 @@ def smoke(demo, interrupt=False, stall=False, zone=None):
                 return
             model = snapshot()
             assert model["demo"] == demo
-            if interrupt:
+            if shutdown == "connect":
+                quit_during_connect(send, expect, proc, port)
+                return
+            if shutdown == "forced":
                 proc.kill()
+                # The server must notice the closed pipe even while the
+                # owner is a zombie and signal zero still reports it alive.
+                expect_stopped(port)
                 proc.wait(timeout=5)
-                end = time.monotonic() + 5
-                while time.monotonic() < end:
-                    time.sleep(0.05)
-                    try:
-                        snapshot()
-                    except OSError:
-                        return
-                raise AssertionError("An orphaned scheduler kept running after its owner exited")
+                return
             if demo:
                 assert model["hosts"] and model["cards"]
+                # A second client may attach without taking ownership.
+                subprocess.run(["terminal/tuneiform", "--check"], env=env, check=True, capture_output=True, timeout=6)
+                assert snapshot()["demo"]
                 assert b"Waiting" in frame and b"Running" in frame
                 first = next(t["id"] for t in model["cards"] if t["inbox"] == "Open")
 
@@ -286,18 +343,15 @@ def smoke(demo, interrupt=False, stall=False, zone=None):
                 send("b")
                 expect(b"All projects")
 
-                # The project control opens by click or keyboard. Search and
-                # paste apply only to the dropdown, never to the task title.
+                # Project search and paste apply only to the dropdown.
                 send("n")
-                # The preceding board frame also contains "p project". Wait
-                # for the editor to draw its click target before sending input.
-                expect(b"p project  Enter continue")
-                send("\x1b[<0;13;33M\x1b[<0;13;33m")
+                expect(b"Ctrl+P project")
+                send("\x1b[<0;24;31M\x1b[<0;24;31m")
                 expect(b"Search projects")
                 send("missing-project")
                 expect(b"No matching projects")
-                send("\x15\x1b[200~orbi\x1b[201~\r\r")
-                expect(b"in Orbit")
+                send("\x15\x1b[200~orbi\x1b[201~\r")
+                expect(b"Orbit")
                 send("\x1b")
                 expect(b"q quit")
 
@@ -392,17 +446,31 @@ def smoke(demo, interrupt=False, stall=False, zone=None):
                 expect(b"Saved")
                 assert snapshot()["notes"][1]["text"] == "Local test only"
                 assert not (Path(data) / "connection.json").exists()
-                send("bnPrepare export\r")
-                expect(b"Brief for")
+                send("bn")
+                expect(b"Enter submit")
                 send("\x1b[200~Check the output\r\nSecond line\x1b[201~")
                 expect(b"Second line")
                 send("\x0eLast line")
                 expect(b"Last line")
+                send("\x07")
+                expect(b"Enter Apply")
+                send("\x1b")
+                expect(b"Last line")
+                # Ctrl+T edits the optional title without replacing the brief.
+                send("\x14\x15Prepare export")
+                expect(b"Prepare export")
+                send("\r")
+                expect(b"Last line")
+                send("\x14\x15Discard this title")
+                expect(b"Discard this title")
+                send("\x1b")
+                expect(b"Last line")
                 send("\r")
                 expect(b"Check the output")
-                assert snapshot()["cards"][0]["title"] == "Prepare export"
-                assert snapshot()["cards"][0]["brief"] == "Check the output\nSecond line\nLast line"
-                assert snapshot()["cards"][0]["lane"] == "Backlog"
+                task, = snapshot()["cards"]
+                assert task["title"] == "Prepare export"
+                assert task["brief"] == "Check the output\nSecond line\nLast line"
+                assert task["lane"] == "Backlog"
                 # The Backlog header remains clickable with no expanded cards.
                 send("\x1b[<0;4;4M\x1b[<0;4;4m")
                 expect("▸".encode())
@@ -424,6 +492,7 @@ def smoke(demo, interrupt=False, stall=False, zone=None):
             send("q")
             expect(b"\x1b[?1049l")
             assert proc.wait(timeout=6) == 0
+            expect_stopped(port)
             after = termios.tcgetattr(slave)
             # macOS sets PENDIN until the first read after leaving raw mode.
             pending = getattr(termios, "PENDIN", 0)
@@ -447,8 +516,13 @@ if __name__ == "__main__":
     for sample in (True, False):
         smoke(sample)
         print("Passed", "isolated demo" if sample else "empty workspace")
-    smoke(False, interrupt=True)
+    smoke(False, shutdown="connect")
+    print("Passed normal quit and server shutdown during a stalled MCP connection")
+    smoke(False, shutdown="forced")
     print("Passed scheduler shutdown after forced exit")
+    if sys.platform == "darwin" and Path("terminal/tuneiform-mac").is_file():
+        smoke_native_shutdown()
+        print("Passed native New Task capture and server shutdown")
     smoke(False, stall=True)
     print("Passed navigation, duplicate-submit protection and quit during blocked HTTP")
     for zone in LOCAL_TIMES:

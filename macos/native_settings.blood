@@ -107,6 +107,7 @@ priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
                 }
                 if !s.data.demo { settings_connection(mut v, s, tile) }
             }
+            if !s.view.updateStatus.is_empty() { v.text_box("updates", s.view.updateStatus, .Fill, .Hug, dim) }
             if !s.view.message.is_empty() { v.text_box("notice", s.view.message, .Fill, .Hug, dim) }
         }
     }

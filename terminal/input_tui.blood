@@ -14,16 +14,19 @@ priv fn scroll_input(mut scroll: u64, code: u32) -> bool {
 }
 
 priv struct DraftLayout {
-    lines: Vec<str> = [], height: u64 = 1
+    lines: Vec<str> = [], height: u64 = 1, inset: u64 = 1
 }
 
 priv fn draft_layout(g: terminal.Grid, v: View) -> DraftLayout {
     let layout = DraftLayout {}
     if !multiline_input(v.editing) { return layout }
-    let width = g.cols - 5
-    // Measure the cursor with the text so it wraps onto a new row when
-    // the last cell is occupied. Preserve intentional blank lines.
-    for line in "${v.draft}▏".split("\n") {
+    let task = task_input(v.editing)
+    if task { layout.inset = (g.cols * TASK_INSET_PERCENT + 50) / 100 }
+    // Keep a cell for the caret before the scrollbar. A full sixth line
+    // should only start scrolling when the next character is entered.
+    let width = g.cols - 2 * layout.inset - 3
+    let text = if task { v.draft.clone() } else { "${v.draft}▏" }
+    for line in text.split("\n") {
         let pos: u64 = 0
         while true {
             let part = if line.starts_with(" ") { literal_break(line, pos, width, g.width_method) }
@@ -33,7 +36,9 @@ priv fn draft_layout(g: terminal.Grid, v: View) -> DraftLayout {
             pos = part.next
         }
     }
-    layout.height = std.num.min(layout.lines.len(), std.num.min(6, g.rows / 4))
+    if task && !v.picker.open && v.request.is_empty() { layout.lines[layout.lines.len() - 1].push("▏") }
+    let limit = if task { TASK_INPUT_LINES } else { std.num.min(6, g.rows / 4) }
+    layout.height = std.num.min(layout.lines.len(), limit)
     move layout
 }
 
@@ -49,12 +54,14 @@ priv fn draw_draft(mut g: terminal.Grid, mut v: View, layout: DraftLayout, top: 
     let start = overflow - v.draftScroll
     let thumb = std.num.max(1, height * height / layout.lines.len())
     let at = start * (height - thumb) / std.num.max(1, overflow)
-    shade(mut g, 1, top, w - 2, height, focus())
+    let width = w - 2 * layout.inset
+    let bar = w - layout.inset - 1
+    shade(mut g, layout.inset, top, width, height, focus())
     for row in 0..height {
-        label(mut g, 2, top + row, w - 5, layout.lines[start + row], ink())
+        label(mut g, layout.inset + 1, top + row, width - 2, layout.lines[start + row], ink())
         if overflow > 0 {
             let active = row >= at && row < at + thumb
-            label(mut g, w - 2, top + row, 1, if active { "▌" } else { "│" }, if active { blue() } else { muted() })
+            label(mut g, bar, top + row, 1, if active { "▌" } else { "│" }, if active { blue() } else { muted() })
         }
     }
 }

@@ -21,6 +21,7 @@ TARGET = f"{SYSTEM}-{ARCH}"
 SUFFIX = ".exe" if SYSTEM == "windows" else ""
 TUI = TERMINAL / ("tuneiform" + SUFFIX)
 GUI = TERMINAL / "tuneiform-mac"
+APP_EXECUTABLE = Path("Tuneiform.app/Contents/MacOS/Tuneiform")
 HOME = Path.home() / ".blood"
 VERSION = re.search(r'const VERSION: str = "([^"]+)"', (TERMINAL / "engine.blood").read_text())[1]
 # Blood requires three fields in the Windows VERSIONINFO resource. Keep
@@ -75,24 +76,55 @@ def app_icon(work, resources):
     subprocess.run(["iconutil", "-c", "icns", icons, "-o", resources / "Tuneiform.icns"], check=True)
 
 
-def build_window(tests):
+def set_update_target(folder, target):
+    source = folder / "update_target.blood"
+    text = source.read_text(encoding="utf-8")
+    marker = 'priv const UPDATE_TARGET: str = ""'
+    if text.count(marker) != 1:
+        raise RuntimeError("Expected an empty update target in the development source")
+    source.write_text(text.replace(marker, f'priv const UPDATE_TARGET: str = "{target}"'), encoding="utf-8")
+
+
+def stage_terminal(folder):
+    for path in [*TERMINAL.glob("*.blood"), TERMINAL / "package.lock"]:
+        shutil.copy2(path, folder)
+    set_update_target(folder, TARGET)
+
+
+def build_terminal(tests, release):
+    if not release:
+        build(TERMINAL, TUI, tests)
+        return
+    with tempfile.TemporaryDirectory(prefix="tuneiform-terminal-") as temp:
+        folder = Path(temp)
+        stage_terminal(folder)
+        build(folder, TUI, tests)
+
+
+def stage_window(folder, release):
+    for path in TERMINAL.glob("*.blood"):
+        if path.name not in ("package.blood", "main.blood"):
+            shutil.copy2(path, folder)
+    for path in [*MACOS.glob("*.blood"), MACOS / "package.lock"]:
+        if (folder / path.name).exists():
+            raise RuntimeError(f"Native file would overwrite shared source: {path.name}")
+        shutil.copy2(path, folder)
+    if release:
+        set_update_target(folder, TARGET + "-app")
+    # Embed the mark so the standalone executable needs no resource path.
+    png = folder / "mark.png"
+    rasterize(MARK, 96, png)
+    data = "".join(f"\\x{byte:02x}" for byte in png.read_bytes())
+    (folder / "mark.blood").write_text(
+        'namespace tuneiform\n\npriv fn brand_image() -> Option<image.Image> {\n'
+        '    (try image.decode(b"' + data + '", image.Caps { max_pixels: 96 * 96 })).ok()\n}\n')
+
+
+def build_window(tests, release):
     # The terminal build never links the macOS GUI libraries.
     with tempfile.TemporaryDirectory(prefix="tuneiform-window-") as temp:
         folder = Path(temp)
-        for path in TERMINAL.glob("*.blood"):
-            if path.name not in ("package.blood", "main.blood"):
-                shutil.copy2(path, folder)
-        for path in [*MACOS.glob("*.blood"), MACOS / "package.lock"]:
-            if (folder / path.name).exists():
-                raise RuntimeError(f"Native file would overwrite shared source: {path.name}")
-            shutil.copy2(path, folder)
-        # Embed the mark so the standalone executable needs no resource path.
-        png = folder / "mark.png"
-        rasterize(MARK, 96, png)
-        data = "".join(f"\\x{byte:02x}" for byte in png.read_bytes())
-        (folder / "mark.blood").write_text(
-            'namespace tuneiform\n\npriv fn brand_image() -> Option<image.Image> {\n'
-            '    (try image.decode(b"' + data + '", image.Caps { max_pixels: 96 * 96 })).ok()\n}\n')
+        stage_window(folder, release)
         build(folder, GUI, tests)
 
 
@@ -100,7 +132,7 @@ def verify(directory):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = str(sock.getsockname()[1])
-    env = dict(os.environ, PORT=port, TUNEIFORM_HOME=str(directory.parent / "data"))
+    env = dict(os.environ, PORT=port, TUNEIFORM_AUTO_UPDATE="0", TUNEIFORM_HOME=str(directory.parent / "data"))
     env["PATH"] = os.path.join(os.environ["SystemRoot"], "System32") if SUFFIX else "/usr/bin:/bin"
     binary = directory / TUI.name
     version = subprocess.check_output([binary, "--version"], cwd=directory, env=env, timeout=20)
@@ -108,15 +140,16 @@ def verify(directory):
         raise RuntimeError("Unexpected executable version")
     subprocess.run([binary, "--check"], cwd=directory, env=env, check=True, timeout=45)
     if SYSTEM == "macos":
-        exe = directory / "Tuneiform.app/Contents/MacOS/Tuneiform"
+        exe = directory / APP_EXECUTABLE
         sizes = []
         for screen, card, compact in [("board", "", "0"), ("narrow", "", "1"),
                                       ("thread", "t3:studio:run-0-1", "0"),
                                       ("live", "", "0"), ("themes", "", "1"),
+                                      ("new", "", "0"), ("new", "", "1"),
                                       ("map-done", "", "0"), ("map", "", "1")]:
-            capture = directory.parent / (screen + ".png")
+            capture = directory.parent / f"{screen}-{compact}.png"
             demo = dict(env, TUNEIFORM_DEMO_SCREENSHOT=str(capture), TUNEIFORM_DEMO_COMPACT=compact,
-                        TUNEIFORM_DEMO_CARD=card, TUNEIFORM_DEMO_PAGE=screen)
+                        TUNEIFORM_DEMO_CARD=card, TUNEIFORM_DEMO_PAGE=screen, TUNEIFORM_DEMO_SEARCH="")
             subprocess.run([exe, "--demo"], env=demo, cwd=directory, timeout=45, check=True)
             if capture.stat().st_size < 10000:
                 raise RuntimeError(f"Native window did not render {screen}")
@@ -144,7 +177,7 @@ def package():
         if SYSTEM == "macos":
             contents = folder / "Tuneiform.app/Contents"
             (contents / "MacOS").mkdir(parents=True)
-            shutil.copy2(GUI, contents / "MacOS/Tuneiform")
+            shutil.copy2(GUI, folder / APP_EXECUTABLE)
             app_icon(work, contents / "Resources")
             info = dict(CFBundleIdentifier="com.github.spacemandev-git.tuneiform",
                         CFBundleExecutable="Tuneiform", CFBundleName="Tuneiform",
@@ -156,10 +189,15 @@ def package():
         archive = Path(shutil.make_archive(str(folder), "zip" if SUFFIX else "gztar", work, name))
         install = work / "installed copy"
         shutil.unpack_archive(archive, install)
-        verify(install / name)
+        installed = install / name
+        verify(installed)
         release = ROOT / "release"
         release.mkdir(exist_ok=True)
         shutil.copy2(archive, release / archive.name)
+        # Ship the exact executables verified after extracting the archive.
+        shutil.copy2(installed / TUI.name, release / f"{name}.ota")
+        if SYSTEM == "macos":
+            shutil.copy2(installed / APP_EXECUTABLE, release / f"{name}-app.ota")
         print("Verified", archive.name)
 
 
@@ -167,13 +205,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--test", action="store_true")
     parser.add_argument("--mac", action="store_true", help="Build only the native macOS app executable")
-    parser.add_argument("--package", action="store_true", help="Test, archive, extract and verify the release")
+    parser.add_argument("--package", action="store_true", help="Build and verify the release archive and .ota updates")
     options = parser.parse_args()
     if options.mac and (SYSTEM != "macos" or options.package):
         parser.error("--mac requires macOS and cannot be combined with --package")
+    tests = options.test or options.package
     if not options.mac:
-        build(TERMINAL, TUI, options.test or options.package)
-    if SYSTEM == "macos" and (options.mac or options.test or options.package):
-        build_window(options.test or options.package)
+        build_terminal(tests, options.package)
+    if SYSTEM == "macos" and (options.mac or tests):
+        build_window(tests, options.package)
     if options.package:
         package()

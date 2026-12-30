@@ -75,7 +75,7 @@ priv enum Page { Board, Inbox, Fleet, Services, Workspace }
 priv enum Scope { All, Agents, Tasks, Top }
 
 @derive(Copy, Eq)
-priv enum Editing { None, Search, Decision, Guide, Connect, BoardTools, Disconnect, Destination, Title, Brief, Dispatch, Reply, Answer, Update, Message, Attach, Rename }
+priv enum Editing { None, Search, Decision, Guide, Connect, BoardTools, Disconnect, Title, Brief, Dispatch, Reply, Answer, Update, Message, Attach, Rename }
 
 priv struct View {
     settings: SettingsPanel = SettingsPanel {},
@@ -104,11 +104,14 @@ priv struct View {
     mapOpen: bool = false, mapDone: bool = false, mapFolded: Set<str> = Set.new(),
     collapsed: Vec<str> = ["Done"],
     message: str = "",
+    updateStatus: str = "",
     request: str = "",
+    created: str = "",
     editing: Editing = .None,
     query: str = "",
     draft: str = "",
     draftScroll: u64 = 0,
+    taskBody: str = "", taskBodyScroll: u64 = 0,
     attachment: str = "",
     preview: Option<image.Image> = .None,
     picture: str = "",

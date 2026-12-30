@@ -17,8 +17,10 @@ test "select a connected provider for a Scratch thread and preserve the exact pa
     let choices = destination_options(s, "")
     assert choices[0].name.is_empty() && choices[1].scratch && !choices[2].scratch
     assert destination_options(s, "scratch studio")[0].scratch
-    let v = View { editing: .Destination, project: "scratch:studio", query: "old filter" }
-    edit(mut v, s, 'M')
+    let v = View { editing: .Brief, project: "scratch:studio", query: "old filter" }
+    assert choose_destination(mut v, s, "scratch:studio")
+    v.draft = "My prompt"
+    edit(mut v, s, 2)
     assert v.models.open && v.panelBusy && v.models.options.len() == 1
     model_search(mut v, "lab-2")
     model_key(mut v, s, terminal.KEY_ENTER)
@@ -42,11 +44,8 @@ test "select a connected provider for a Scratch thread and preserve the exact pa
     model_key(mut v, s, terminal.KEY_ENTER)
     model_key(mut v, s, terminal.KEY_ENTER)
     assert !v.models.open && model_label(v).contains("lab-2")
-    edit(mut v, s, terminal.KEY_ENTER)
-    v.draft = "A new thread"
-    submit(mut v, s)
     assert v.editing == .Brief && prompt(s, v).contains("Scratch")
-    v.draft = "My prompt"
+    assert v.draft == "My prompt" && v.request.is_empty()
     submit(mut v, s)
     let cmd = std.json.Value.parse(v.request) ?? .Null
     let pick = field(cmd, "modelSelection")
@@ -58,7 +57,7 @@ test "select a connected provider for a Scratch thread and preserve the exact pa
 
 test "provider search keeps remote results in the chosen account and only refreshes on demand" {
     let s = launch_options_fixture()
-    let v = View { editing: .Destination, project: "scratch:studio" }
+    let v = View { editing: .Brief, project: "scratch:studio" }
     open_models(mut v, s)
     assert !v.panelBody.contains("refresh")
     v.panelBusy = false
@@ -84,7 +83,7 @@ test "provider search keeps remote results in the chosen account and only refres
 
 test "stale search responses cannot change the selected account and changing destination restores defaults" {
     let s = launch_options_fixture()
-    let v = View { editing: .Destination, project: "t3:studio:p" }
+    let v = View { editing: .Brief, project: "t3:studio:p" }
     open_models(mut v, s)
     v.panelBusy = false
     models_response(mut v, s, std.json.Value.parse(r#"{"models":[],"omitted":6}"#) ?? .Null)
@@ -104,9 +103,6 @@ test "stale search responses cannot change the selected account and changing des
     model_pick(mut v, s, 1)
     assert v.modelSelection.is_some()
     assert choose_destination(mut v, s, "scratch:studio") && v.modelSelection.is_none()
-    edit(mut v, s, terminal.KEY_ENTER)
-    v.draft = "Title"
-    submit(mut v, s)
     v.draft = "Task"
     submit(mut v, s)
     assert !v.request.contains("modelSelection") && v.request.contains("scratch:studio")

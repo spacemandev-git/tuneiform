@@ -150,9 +150,15 @@ priv fn composer_event(mut s: Desktop, move ev: ui.InputEvent, step: f32, limit:
         s.compose.column = .None
         s.compose.manual = false
         s.compose.wheel = 0.0
-        if s.view.editing == .None && !s.view.draft.is_empty() { start_reply(mut s.view, s.data) }
-        s.compose.last = s.view.draft.clone()
+        composer_changed(mut s)
     }
+}
+
+priv fn composer_changed(mut s: Desktop) {
+    if s.compose.last == s.view.draft { return }
+    if task_input(s.compose.kind) { s.view.message = "" }
+    if s.view.editing == .None && !s.view.draft.is_empty() { start_reply(mut s.view, s.data) }
+    s.compose.last = s.view.draft.clone()
 }
 
 priv fn composer_clipboard(mut s: Desktop, host: u64) -> bool needs { ui.WindowHost } {
@@ -167,11 +173,10 @@ priv fn composer_clipboard(mut s: Desktop, host: u64) -> bool needs { ui.WindowH
     if s.compose.edit.paste {
         if ui.engine.host_clipboard_read(host) is .Some(value) {
             draft_paste(mut s.compose.edit, mut s.view.draft, value)
-            if s.view.editing == .None && !s.view.draft.is_empty() { start_reply(mut s.view, s.data) }
         } else { s.view.message = "Clipboard unavailable" }
         s.compose.edit.paste = false
     }
-    s.compose.last = s.view.draft.clone()
+    composer_changed(mut s)
     true
 }
 
@@ -216,8 +221,10 @@ priv fn growing_input(mut v: ui.View<Event>, s: Desktop, key: str, placeholder: 
     let c = s.compose
     let font = ui.Font { face: ui.FACE_MONO, size_pt: 14.0, line_height: 20.0 }
     let step = std.num.max(7.0, v.measure_text("MMMMMMMMMM", font) / 10.0)
-    let limit = std.num.clamp((v.height() / 140.0).to_u64(), 2, 6)
-    let width = if c.width > 0.0 { c.width } else { std.num.max(60.0, v.width() - 240.0) }
+    let task = task_input(s.view.editing)
+    let limit = if task { TASK_INPUT_LINES } else { std.num.clamp((v.height() / 140.0).to_u64(), 2, 6) }
+    let width = if task { task_input_width(v.width()) }
+        else if c.width > 0.0 { c.width } else { std.num.max(60.0, v.width() - 240.0) }
     let lo = std.num.min(c.edit.anchor, c.edit.caret)
     let hi = std.num.max(c.edit.anchor, c.edit.caret)
     let text = s.view.draft.replace("\t", " ")

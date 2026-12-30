@@ -1,0 +1,4 @@
+namespace tuneiform
+
+// Development builds keep updates off. Packaging sets the target on a temporary copy.
+priv const UPDATE_TARGET: str = ""

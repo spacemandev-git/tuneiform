@@ -15,11 +15,15 @@ priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.s
     if code == ',' && v.editing == .None { open_settings(mut v, s); return }
     if code == 'Y' && v.editing == .None { open_theme(mut v); return }
     if sending(v.reader) { return }
-    if v.request.is_empty() { v.message = "" }
+    if v.request.is_empty() { v.message = ""; v.created = "" }
     if v.editing != .None {
-        if v.editing == .Brief && code == 7 && v.request.is_empty() { pick_dependencies(mut v, s, "") }
-        else if v.request.is_empty() { edit(mut v, s, code) }
-        else if code == terminal.KEY_ESCAPE { finish_edit(mut v); v.message = "Request in progress…" }
+        if v.request.is_empty() { edit(mut v, s, code) }
+        else if code == terminal.KEY_ESCAPE {
+            // A hidden save can fail. Keep the task editor's fields until
+            // the board responds so the user can correct the original draft.
+            if v.editing == .Brief { v.editing = .None }
+            else { finish_edit(mut v); v.message = "Request in progress…" }
+        }
         return
     }
     if v.request.is_empty() {
@@ -70,15 +74,7 @@ priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.s
     }
     else if code == 'u' && !s.demo && s.connection != "disconnected" { v.editing = .Disconnect }
     else if code == 'n' {
-        clear_model(mut v)
-        v.orchestrate = true
-        v.prerequisites = DependencyPicker {}
-        v.previousProject = v.project.clone()
-        v.revision = ""
-        v.editing = .Title
-        for p in s.projects {
-            if task_destination(p) { v.editing = .Destination; break }
-        }
+        start_task(mut v, s)
     }
     else if code == 'y' && v.page == .Workspace && !s.demo {
         v.request = std.json.encode(Swarm { enabled: !s.swarm })

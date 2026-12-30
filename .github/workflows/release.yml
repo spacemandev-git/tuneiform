@@ -32,6 +32,8 @@ jobs:
             container: debian:bookworm-slim
     env:
       TARGET: ${{ matrix.target }}
+      # Packaged applications should only update against the disposable fixture in CI.
+      TUNEIFORM_AUTO_UPDATE: '0'
       BLOOD_TOOLCHAIN: local
       BLOOD_TOOLCHAIN_AUTO: '0'
       BLOOD_CPU: generic
@@ -89,13 +91,15 @@ jobs:
           printf '%s\n' "$newest" GLIBC_2.34 | sort -V -C
       - name: Exercise OAuth, discovery, swarm scheduling and board tools
         run: ${{ env.PYTHON }} tests/integration.py
+      - name: Test executable updates against a local fixture
+        run: ${{ env.PYTHON }} tests/update_smoke.py
       - name: Exercise keyboard input and terminal restoration
         if: runner.os != 'Windows'
         run: python3 tests/terminal_smoke.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-${{ matrix.target }}
-          path: release/tuneiform-*-${{ matrix.target }}.*
+          path: release/tuneiform-*-${{ matrix.target }}*
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
@@ -127,12 +131,19 @@ jobs:
             "tuneiform-$TAG-macos-arm64.tar.gz"
             "tuneiform-$TAG-linux-x64.tar.gz"
             "tuneiform-$TAG-linux-arm64.tar.gz"
+            "tuneiform-$TAG-windows-x64.ota"
+            "tuneiform-$TAG-macos-arm64.ota"
+            "tuneiform-$TAG-macos-arm64-app.ota"
+            "tuneiform-$TAG-linux-x64.ota"
+            "tuneiform-$TAG-linux-arm64.ota"
           )
           for file in "${files[@]}"; do test -s "$file"; done
           sha256sum "${files[@]}" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat > notes.md <<'NOTES'
           Extract the archive for your operating system and CPU. Run `./tuneiform --demo` on macOS or Linux, or `.\tuneiform.exe --demo` in Windows PowerShell.
+
+          The `.ota` files are executable updates for existing installations. For a new installation, download the `.zip` or `.tar.gz` archive.
 
           For your own workspace, run without `--demo`. Press **c** and paste your T3 Code MCP URL. Selecting a writable T3 project and creating a task queues real work automatically. Pause dispatch in Workspace.
 

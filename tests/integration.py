@@ -1019,6 +1019,161 @@ def test_thread_options():
     print("Passed projectless threads, scoped provider search, defaults and queued model choices across restart")
 
 
+def test_failed_startup():
+    with tempfile.TemporaryDirectory() as home:
+        invalid = Path(home) / "config.json"
+        invalid.write_text("{")
+        settings = dict(env, TUNEIFORM_HOME=home, TUNEIFORM_CONFIG=str(invalid))
+        result = subprocess.run([BINARY], env=settings, input=b"", capture_output=True, timeout=5)
+        assert result.returncode == 1 and b"Invalid configuration" in result.stderr, result
+        # Reuse the same port immediately after the failed child exits.
+        subprocess.run([BINARY, "--check"], env=settings, capture_output=True, check=True, timeout=6)
+    print("Passed startup failure cleanup and immediate server restart")
+
+
+@contextmanager
+def terminal_client(settings):
+    import fcntl
+    import select
+    import struct
+    import termios
+
+    master, slave = os.openpty()
+
+    def send(keys):
+        os.write(master, keys.encode("utf-8"))
+
+    def expect(text):
+        output = b""
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if select.select([master], [], [], 0.05)[0]:
+                output += os.read(master, 65536)
+                if text in output:
+                    return
+        raise AssertionError(f"Missing {text!r} in terminal output. Last bytes {output[-350:]!r}")
+
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 34, 180, 0, 0))
+        client = subprocess.Popen([BINARY], stdin=slave, stdout=slave, stderr=slave,
+                                  env=settings, start_new_session=True)
+        try:
+            expect(b"q quit")
+            yield send, expect
+            send("q")
+            assert client.wait(timeout=5) == 0
+        finally:
+            if client.poll() is None:
+                client.kill()
+                client.wait(timeout=5)
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def test_repeated_local_submissions():
+    # A burst of Enter presses must persist each draft once, even across
+    # restarts of the UI-owned server. Compare bodies, not just card counts.
+    from terminal_smoke import expect_stopped
+
+    expected = {}
+
+    def check():
+        cards = api()["cards"]
+        assert len(cards) == len(expected)
+        assert {t["title"]: t["brief"] for t in cards} == expected
+        assert all(t["kind"] == "local" and not t["linked"] for t in cards)
+
+    with tempfile.TemporaryDirectory() as home:
+        settings = dict(env, TUNEIFORM_HOME=home, TERM="xterm-256color",
+                        TUNEIFORM_CONFIG=str(Path(home) / "config.json"))
+        for batch in range(4):
+            with terminal_client(settings) as (send, expect):
+                check()
+                for i in range(5):
+                    title = f"Task {batch}-{i} • 大阪"
+                    brief = title + "\n" + "Compare deployment results.\n" * 8 + "Last line"
+                    send("n")
+                    expect(b"Enter submit")
+                    send("\x1b[200~" + brief + "\x1b[201~")
+                    expect(b"Last line")
+                    send("\x10")
+                    expect(b"Search projects")
+                    send("Workspace\r")
+                    expect(b"Enter submit")
+                    send("\r\r")
+                    expect(b"Task saved")
+                    expected[title] = brief
+                    check()
+            expect_stopped(port)
+            with closing(sqlite3.connect(Path(home) / "board.sqlite")) as db:
+                assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    print("Passed 20 double submissions and 4 restarts with exact multiline Unicode bodies")
+
+
+def test_terminal_new_task():
+    # Drive the actual client against a fresh board and the loopback MCP fixture.
+    title = "Prepare release notes"
+    brief = title + "\nList fixes and test results"
+    runs.clear()
+    titles.clear()
+    launch_options.set()
+    start = len(calls)
+    with tempfile.TemporaryDirectory() as home:
+        settings = dict(env, TUNEIFORM_HOME=home, TERM="xterm-256color")
+        with runtime(settings):
+            wait_for(lambda s: s)
+            command(type="connect", url=remote + "/direct")
+            wait_for(lambda s: s["swarm"] and s["slots"] and len(s["hosts"]) == 3)
+            with terminal_client(settings) as (send, expect):
+                send("n")
+                expect(b"Enter submit")
+                send("\r")
+                expect(b"before submitting")
+                assert not any(t["kind"] == "local" for t in api()["cards"])
+                # Pick a destination after typing. The first nonempty line
+                # becomes the title while the entire brief goes to T3.
+                send("\x0e" + brief.replace("\n", "\x0e"))  # Ctrl+N inserts a newline.
+                expect(b"List fixes")
+                send("\x10")
+                expect(b"Search projects")
+                send("Atlas west\r")
+                expect(b"Ctrl+B provider")
+                send("\x0f")  # Ctrl+O toggles between direct and orchestrated delivery.
+                expect(b"Direct thread")
+                send("\x0f\x02")  # Return to the orchestrator and choose a provider.
+                expect(b"home")
+                send("\x1b[B\r")
+                expect(b"base")
+                send("\r")
+                expect(b"List fixes")
+                hold("t3_thread_launch")
+                send("\r\r")
+
+                def during_launch():
+                    task, = [t for t in api()["cards"] if t["kind"] == "local"]
+                    assert task["title"] == title and task["brief"] == brief
+                    assert task["reserved"] and not task["linked"]
+                    expect(b"q quit")
+                    send("f")
+                    expect(b"min history")
+
+                while_blocked(during_launch)
+                task = wait_for(lambda s: next((t for t in s["cards"] if t["kind"] == "local" and t["linked"]), None))
+
+            launch, = [args for name, args in calls[start:] if name == "t3_thread_launch"]
+            assert launch["projectId"] == "p" and "environmentId" not in launch
+            assert launch["modelSelection"] == {"instanceId": "home", "model": "base"}
+            assert launch["clientRequestId"] == task["id"] and brief in launch["message"]
+            assert task["orchestrator"] and task["lane"] == "Running" and not task["reserved"]
+            assert task["linked"] == "t3:west:" + runs[task["id"]]["id"]
+            assert not any(name == "t3_thread_send" for name, _ in calls[start:])
+            # Quitting a client must leave an explicit --server running.
+            assert process.poll() is None and api()["connection"] == "connected"
+    launch_options.clear()
+    print("Passed terminal New task, multiline brief, responsive dispatch and single T3 launch receipt")
+
+
 def test_registration():
     read, update = "t3_mcp_servers_read", "t3_mcp_server_update"
     server = dict(command=str(BINARY), args=["--mcp"], env={"PORT": str(port)}, enabled=True)
@@ -1102,6 +1257,9 @@ def test_registration():
                 start = len(calls)
                 command(type="connect", url=url, registerBoard=True)
                 check_result(start, "Enabled", install=install)
+                # Registration can finish before the new session's first scan.
+                # Let the server publish it before reconnecting or stopping it.
+                wait_for(lambda s: s["connection"] == "connected" and len(s["hosts"]) == 3 and not s["refreshing"])
         primary_servers.clear()
     print("Passed opt-in MCP registration, readback, retries, conflicts and saved login")
 
@@ -1371,7 +1529,8 @@ with tempfile.TemporaryDirectory() as temp:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     cfg = Path(temp) / "config.json"
     cfg.write_text(json.dumps({"taskboard": {"url": remote + "/board", "operator": "operator"}}))
-    env = dict(os.environ, TUNEIFORM_HOME=temp, TUNEIFORM_CONFIG=str(cfg), PORT=str(port))
+    env = dict(os.environ, TUNEIFORM_HOME=temp, TUNEIFORM_CONFIG=str(cfg), PORT=str(port),
+               TUNEIFORM_AUTO_UPDATE="0")
     try:
         for attempt in range(2):
             with runtime(env):
@@ -1416,6 +1575,10 @@ with tempfile.TemporaryDirectory() as temp:
         print("Passed restart, SQLite integrity and disconnect")
         test_registration()
         test_thread_options()
+        test_failed_startup()
+        if os.name == "posix":
+            test_terminal_new_task()
+            test_repeated_local_submissions()
     finally:
         server.shutdown()
         server.server_close()

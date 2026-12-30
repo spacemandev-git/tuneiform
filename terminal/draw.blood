@@ -286,8 +286,15 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
         top += 1
     }
     let draft = draft_layout(g, v)
-    let footer = h - 1 - draft.height
-    let height: u64 = if live || graph || (v.page == .Board && !v.list && w >= 64 && h < 26) { 0 } else if v.detail { std.num.min((footer - top) / 2, 12) } else { 3 }
+    let footer = h - draft.height - editor_rows(g, v.editing)
+    // On a short screen the editor can replace the board, down to the
+    // navigation bar. Don't pass an inverted viewport to the board views.
+    if task_input(v.editing) && footer <= top {
+        draw_task(mut g, s, mut v, draft, footer, mut hits)
+        return
+    }
+    let height: u64 = if live || graph || footer < top + 4 || (v.page == .Board && !v.list && w >= 64 && h < 26) { 0 }
+        else if v.detail { std.num.min((footer - top) / 2, 12) } else { 3 }
     let bottom = footer - height
     let board = false
     if graph {
@@ -323,6 +330,10 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
         .Services => if s.demo || s.connection != "connected" { "Enter details" }
             else { "r set up board tools    ${s.boardTools}" },
     }
+    if task_input(v.editing) {
+        draw_task(mut g, s, mut v, draft, footer, mut hits)
+        return
+    }
     if v.editing != .None {
         let prompt = prompt(s, v)
         if v.editing == .BoardTools {
@@ -331,18 +342,14 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
             label(mut g, 1, footer + 1, w - 2, "y enable   n $skip   Esc cancel", ink())
             return
         }
-        if v.editing == .Destination {
-            draw_picker(mut g, s, mut v, footer, mut hits)
-            return
-        }
-        let help = if !v.message.is_empty() { v.message.clone() }
-            else if v.editing == .Brief { "Ctrl+G prerequisites (${v.prerequisites.selected.len()})   $prompt   Enter save" }
-            else { "$prompt    Enter save    Esc cancel" }
+        let help = if !v.message.is_empty() { v.message.clone() } else { "$prompt    Enter save    Esc cancel" }
         let hint = if draft.lines.is_empty() { "" } else if draft.lines.len() > draft.height { "Ctrl+N newline   ↑↓ scroll" }
             else { "Ctrl+N newline" }
-        let right = w - 1 - std.text.str_width(hint)
-        label(mut g, 1, footer, w - 2, help, mint())
-        if !hint.is_empty() && std.text.str_width(help) + 3 <= right { label(mut g, right, footer, w - right, hint, muted()) }
+        let right = w - draft.inset - std.text.str_width(hint)
+        label(mut g, draft.inset, footer, w - 2 * draft.inset, help, mint())
+        if !hint.is_empty() && draft.inset + std.text.str_width(help) + 2 <= right {
+            label(mut g, right, footer, w - draft.inset - right, hint, muted())
+        }
         if !v.request.is_empty() { return }
         draw_draft(mut g, mut v, draft, footer + 1)
         return

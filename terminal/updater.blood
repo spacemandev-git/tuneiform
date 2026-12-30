@@ -1,0 +1,132 @@
+namespace tuneiform
+
+// Keep the staged file on the installation volume. Nothing supplied by the
+// release feed is used as a local file name or a command line.
+priv fn stage_update(path: str, bytes: Vec<u8>, mode: u32) -> bool needs { std.sys.Fs } {
+    let .Ok(file) = try std.sys.AtomicFile.create(path, mode) else { return false }
+    if (try std.sys.AtomicFile.write_all(file, bytes.view_of())).is_err() {
+        std.sys.AtomicFile.abort(move file)
+        return false
+    }
+    (try std.sys.AtomicFile.commit(move file)).is_ok()
+}
+
+priv fn update_bundle_version(folder: str, version: str) -> bool needs { std.sys.Fs } {
+    if !folder.ends_with(".app/Contents/MacOS") { return true }
+    let .Ok(contents) = try std.path.parent(folder) else { return false }
+    let plist = std.path.join(contents, "Info.plist")
+    let info = std.sys.Fs.read_text(plist) ?? ""
+    let updated = info.replace("<string>$VERSION</string>", "<string>$version</string>")
+    updated != info && (try std.sys.Fs.write_atomic(plist, bytes_of(updated))).is_ok()
+}
+
+priv fn install_update(path: str, original: std.sys.Stat, asset: ReleaseAsset, bytes: Vec<u8>)
+-> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
+    let .Ok(folder) = try std.path.parent(path) else { return .Err("Unknown installation folder.") }
+    let key = random_key()
+    let work = std.path.join(folder, ".tuneiform-update-$key")
+    if key.is_empty() || (try std.sys.Fs.create_dir_mode(work, 448)).is_err() {
+        return .Err("Cannot write here. Move Tuneiform to a writable folder to update.")
+    }
+    let keepBackup = false
+    defer { if !keepBackup { let _ = try std.sys.Fs.remove_tree(work) } }
+    let windows = std.os.target() is .Windows
+    let candidate = std.path.join(work, if windows { "tuneiform.exe" } else { "tuneiform" })
+    let mode = if windows { 493u32 } else { original.mode.to_u32() & 511u32 }
+    if !stage_update(candidate, bytes, mode) { return .Err("Could not stage the update.") }
+    let tag = asset.tag
+    let version = tag[1..tag.len()]
+    let cmd = std.sys.command(candidate)
+    cmd.args.push("--version")
+    cmd.timeout_ns = 5_000_000_000
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if result.is_none() || (result is .Some(response) && response.stdout.trim() != "Tuneiform $version") {
+        return .Err("Update failed its launch or version check.")
+    }
+    let .Ok(current) = try std.sys.Fs.stat(path) else { return .Err("Cannot inspect installed Tuneiform.") }
+    if current != original { return .Err("Installation changed during update. Restart Tuneiform.") }
+    // Windows permits renaming a running image but won't replace it in situ.
+    // Keep the original available for rollback until the second move succeeds.
+    let backup = std.path.join(work, "previous.exe")
+    if windows && (try std.sys.Fs.rename(path, backup)).is_err() {
+        return .Err("Close other Tuneiform processes and retry the update.")
+    }
+    if (try std.sys.Fs.rename(candidate, path)).is_err() {
+        if windows && (try std.sys.Fs.rename(backup, path)).is_err() {
+            keepBackup = true
+            return .Err("Update failed. Restore the original from $backup.")
+        }
+        return .Err("Could not replace Tuneiform. The previous version is still installed.")
+    }
+    if UPDATE_TARGET == "macos-arm64-app" && !update_bundle_version(folder, version) {
+        return .Ok("Installed $tag. Restart Tuneiform. Finder may show the old version.")
+    }
+    .Ok("Installed $tag. Restart Tuneiform to use it.")
+}
+
+priv fn update_release(install: bool) -> Result<str, str>
+needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Random } {
+    if UPDATE_TARGET.is_empty() { return .Err("Updates require a packaged release build.") }
+    let .Ok(path) = try std.sys.Process.self_path() else { return .Err("Cannot locate installed Tuneiform.") }
+    let .Ok(original) = try std.sys.Fs.stat(path) else { return .Err("Cannot inspect installed Tuneiform.") }
+    if original.kind != .File { return .Err("Cannot update this installation.") }
+    let found = match latest_update(UPDATE_TARGET, VERSION) { .Ok(value) => move value, .Err(reason) => return .Err(reason.clone()) }
+    let .Some(asset) = found else { return .Ok("Tuneiform v$VERSION is up to date.") }
+    if !install { return .Ok("Tuneiform ${asset.tag} is available.") }
+    let bytes = match download_update(asset) { .Ok(value) => move value, .Err(reason) => return .Err(reason.clone()) }
+    install_update(path, original, asset, bytes)
+}
+
+priv fn update_command(install: bool) -> u8
+needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    match update_release(install) {
+        .Ok(message) => { out(message); 0 },
+        .Err(reason) => { std.sys.Stdio.eprintln(reason); 1 },
+    }
+}
+
+// Isolate the network request from the UI and its local server. Closing
+// the window must not wait on GitHub, DNS or the download timeout.
+priv fn background_update(path: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(path)
+    cmd.args.push("--update")
+    let failed = "Update failed. Run --update to retry."
+    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
+    }) else { return failed }
+    if (child.wait_within(280_000_000_000) ?? .None).is_none() {
+        // Never interrupt the two Windows moves. The updater has its own
+        // bounded request timeouts and does not run a server.
+        if std.os.target() is .Windows {
+            let detached = std.sys.IoChild.detach(move child)
+            match move detached {
+                .Err(err) => {
+                    let std.sys.IoDetachError { child: remaining, error: _ } = move err
+                    std.sys.IoChild.abort(move remaining)
+                },
+                .Ok(_) => (),
+            }
+        } else { std.sys.IoChild.abort(move child) }
+        return failed
+    }
+    let .Ok(output) = try std.sys.IoChild.close(move child) else { return failed }
+    if !output.stdout.trim().is_empty() { return output.stdout.trim() }
+    if !output.stderr.trim().is_empty() { return output.stderr.trim() }
+    failed
+}
+
+priv fn automatic_updates(demo: bool) -> str needs { std.sys.Env, std.sys.Process } {
+    if demo || UPDATE_TARGET.is_empty() || (std.sys.Env.var("TUNEIFORM_AUTO_UPDATE") ?? "") == "0" { return "" }
+    std.sys.Process.self_path() ?? ""
+}
+
+priv fn update_monitor(path: str, notices: std.sync.Channel<str>)
+needs { std.sys.Process, std.tasks.Tasks } {
+    if path.is_empty() { return }
+    while !std.tasks.scope_cancelled() {
+        let message = background_update(path)
+        let installed = message.starts_with("Installed ")
+        let _ = notices.try_send(move message)
+        if installed || (try std.tasks.sleep(std.time.Duration { ns: 21_600_000_000_000 })).is_err() { return }
+    }
+}

@@ -25,7 +25,7 @@ priv fn draw_settings(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: 
     action(mut g, mut hits, mut x, top + 1, '3', if wide { "3  90 days" } else { "3 90d" }, days == 90)
     action(mut g, mut hits, mut x, top + 1, '0', "0 Off", days == 0)
     label(mut g, 2, top + 2, w - 4, "T3 threads stay unchanged.", muted())
-    label(mut g, 1, h - 1, w - 2, v.message, mint())
+    label(mut g, 1, h - 1, w - 2, if v.message.is_empty() { v.updateStatus } else { v.message }, mint())
     let board = top + 3 + gap
     if s.demo {
         label(mut g, 2, board, w - 4, "Demo · Inbox changes are temporary.", muted())

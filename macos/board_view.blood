@@ -115,13 +115,15 @@ priv fn native_role(mut v: ui.View<Event>, c: Card) {
     v.text("role", role_label(c), style)
 }
 
+priv fn board_columns(width: f32) -> u64 { std.num.max(1, (width / 265.0).to_u64()) }
+
 priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<StageRow>, width: f32) {
     let families = family_index(s.data)
     let title = strong(mut v, 0xf0f4fb, 15.0)
     let dim = type_style(mut v, 0xadadb5, 12.0)
     let alert = strong(mut v, 0xffb96b, 12.0)
     let rule = v.style(ui.Style { bg: rgb(0x303033) })
-    let across = std.num.max(1, (width / 265.0).to_u64())
+    let across = board_columns(width)
     let inner = (width - (if width < 940.0 { 24.0 } else { 40.0 }) + 10.0) / across.to_f32() - 40.0
     let chars = ((width / across.to_f32() - 58.0) / 8.2).to_u64()
     let lane_style = v.style(ui.Style { hover_bg: rgb(0x1b1b1e), radius: 6.0, animate: true, pad: ui.Insets.xy(6.0, 4.0) })

@@ -35,17 +35,33 @@ priv fn open_link(link: str) -> str needs { std.sys.Process } {
     if result.is_some() { "Opened in browser" } else { "Could not open browser. Check the default browser." }
 }
 
-priv fn post(base: str, move data: str) -> str needs { http.Client, std.sys.Process } {
+// Creating work returns a durable board ID. This is distinct from the T3
+// thread ID that the scheduler obtains later, after reserving a slot.
+priv struct TaskReceipt { id: str = "", error: str = "" }
+
+priv fn post(base: str, move data: str) -> Received needs { http.Client, std.sys.Process } {
+    let creating = str_field(std.json.Value.parse(data) ?? .Null, "type") == "create"
     let .Ok(result) = try http.Client.post("$base/api/v1/command", .Json { data }, http.RequestOptions {
         headers: [("Origin", base.clone()), ("X-Tuneiform", "1")],
-        timeout: .Some(http.ClientTimeout { total_ms: 30000 })
-    }) else { return "Request unconfirmed. Check the source before retrying." }
+        timeout: .Some(http.ClientTimeout { total_ms: if creating { 8000 } else { 30000 } })
+    }) else {
+        if creating { return Received { task: .Some(TaskReceipt { error: "Save unconfirmed. Check the board before retrying." }) } }
+        return Received { message: .Some("Request unconfirmed. Check the source before retrying.") }
+    }
     let json = std.json.Cursor.new(result.body)
-    if result.status != 200 { return json.str_or("error", "Request failed") ?? "Request failed" }
+    if creating {
+        let id = json.str_or("id", "") ?? ""
+        if result.status == 200 && id.starts_with("local-") {
+            return Received { task: .Some(TaskReceipt { id }) }
+        }
+        let fallback = "Save unconfirmed. Check the board before retrying."
+        return Received { task: .Some(TaskReceipt { error: json.str_or("error", fallback) ?? fallback }) }
+    }
+    if result.status != 200 { return Received { message: .Some(json.str_or("error", "Request failed") ?? "Request failed") } }
     let authorize = json.str_or("authorize", "") ?? ""
-    if !authorize.is_empty() { return open_link(authorize) }
-    if (json.str_or("status", "") ?? "") == "error" { return "Check your T3 MCP URL and access." }
-    json.str_or("warning", "Saved") ?? "Saved"
+    if !authorize.is_empty() { return Received { message: .Some(open_link(authorize)) } }
+    if (json.str_or("status", "") ?? "") == "error" { return Received { message: .Some("Check your T3 MCP URL and access.") } }
+    Received { message: .Some(json.str_or("warning", "Saved") ?? "Saved") }
 }
 
 priv fn project_name(s: Snapshot, v: View) -> str {
@@ -73,18 +89,14 @@ priv fn editor_title(s: Snapshot, v: View) -> str {
         .Disconnect => "Type disconnect to clear the saved T3 sign-in",
         .Guide => "Agent instructions · Ctrl+U clears",
         .Decision => "Record decision for $scope",
-        .Destination => if will_queue(s, v) {
-            let route = if v.orchestrate && !scratch_destination(s, v) { "Project orchestrator" } else { "Direct thread" }
-            "New task    /    $scope    /    $route"
-        } else { "New task    /    $scope    /    Board only" },
-        .Title => if will_queue(s, v) && v.orchestrate && !scratch_destination(s, v) { "New task · $scope · Project orchestrator · title" } else { "New task in $scope · title" },
-        .Brief => if will_queue(s, v) {
+        .Title => "Custom title · Leave blank to use the first line",
+        .Brief => if !v.revision.is_empty() {
             let how = if v.orchestrate && !scratch_destination(s, v) { "Orchestrator" }
                 else if scratch_destination(s, v) { "New Scratch thread" } else { "Direct thread" }
-            let cue = if s.swarm { "Queue paid T3 work" } else { "Queue paused" }
+            let cue = if s.swarm { "Brief · Submit may start paid T3 work" } else { "Brief · Dispatch paused" }
             if v.modelSelection.is_some() { how.push(" · ${model_label(v)}") }
-            "$cue · enter brief · $scope · $how"
-        } else { "Brief for ${v.title}" },
+            "$cue · $scope · $how"
+        } else { "New task · Board only" },
         .Dispatch => "Start a paid T3 thread for this task? Type launch to confirm",
         .Update => "Stage: open / doing / waiting / review / done / dropped",
         .Reply => "Write a reply",
@@ -123,6 +135,9 @@ priv fn finish_edit(mut v: View) {
     clear_model(mut v)
     v.draft = ""
     v.draftScroll = 0
+    v.taskBody = ""
+    v.taskBodyScroll = 0
+    v.picker = ProjectPicker {}
     v.attachment = ""
     v.title = ""
     v.editing = .None
@@ -132,8 +147,47 @@ priv fn finish_edit(mut v: View) {
     reset_choices(mut v)
 }
 
+priv const TASK_INPUT_LINES: u64 = 6
+priv const TASK_INSET_PERCENT: u64 = 15
+priv const TASK_TITLE_BYTES: u64 = 160
+priv const TASK_BRIEF_BYTES: u64 = 8000
+
+priv fn task_input(kind: Editing) -> bool {
+    kind == .Title || kind == .Brief
+}
+
+// Only shorten the board label. The task body is always submitted in full.
+priv fn title_from_body(body: str) -> str {
+    let text = body.trim()
+    if text.is_empty() { return "New task" }
+    let end = text.find("\n") ?? text.len()
+    let first = text[0..end].trim().replace("\t", " ")
+    if first.len() <= TASK_TITLE_BYTES { return first }
+    let limit = TASK_TITLE_BYTES - "…".len()
+    let cut: u64 = 0
+    while cut < first.len() {
+        let next = first.next_grapheme(cut)
+        if next > limit { break }
+        cut = next
+    }
+    "${first[0..cut].trim()}…"
+}
+
+priv fn task_title(v: View) -> str {
+    if !v.title.is_empty() { return v.title.clone() }
+    title_from_body(if v.editing == .Title { v.taskBody } else { v.draft })
+}
+
+priv fn return_to_task(mut v: View) {
+    v.editing = .Brief
+    v.draft = std.mem.take(mut v.taskBody)
+    v.draftScroll = v.taskBodyScroll
+    v.taskBodyScroll = 0
+    v.message = ""
+}
+
 priv fn multiline_input(editing: Editing) -> bool {
-    editing == .Message || editing == .Reply || editing == .Brief || editing == .Guide || editing == .Decision
+    task_input(editing) || editing == .Message || editing == .Reply || editing == .Guide || editing == .Decision
 }
 
 priv fn paste_input(mut v: View, text: str) {
@@ -149,8 +203,11 @@ priv fn paste_input(mut v: View, text: str) {
 }
 
 priv fn append_input(mut v: View, code: u32) {
+    // Keep excess task text editable. Never silently send a truncated paste.
+    let room = if task_input(v.editing) { v.draft.len() < 64000 } else { v.draft.len() < 7997 }
     if ((!std.text.is_term_hazard(code) && (code < 0xE000 || code > 0xF8FF)) || (code == '\n' && multiline_input(v.editing)))
-        && code <= 0x10FFFF && v.draft.len() < 7997 {
+        && code <= 0x10FFFF && room {
+        if task_input(v.editing) { v.message = "" }
         std.text.push_scalar(mut v.draft, code)
         v.draftScroll = 0
     }
@@ -216,7 +273,19 @@ priv fn submit(mut v: View, s: Snapshot) {
         v.message = "Renaming thread…"
         return
     }
-    if value.is_empty() && v.attachment.is_empty() { return }
+    if v.editing == .Title {
+        if value.len() > TASK_TITLE_BYTES {
+            v.message = "Title exceeds $TASK_TITLE_BYTES bytes. Shorten it or leave it blank."
+            return
+        }
+        v.title = value.replace("\n", " ").replace("\t", " ")
+        return_to_task(mut v)
+        return
+    }
+    if value.is_empty() && v.attachment.is_empty() {
+        if v.editing == .Brief { v.message = "Describe the task before submitting." }
+        return
+    }
     if v.editing == .Message {
         let .Some(target) = recipient(s, v.reader) else { v.message = "Thread unavailable."; return }
         if !target.reply || target.id != v.selected || target.threadId != v.revision {
@@ -243,20 +312,22 @@ priv fn submit(mut v: View, s: Snapshot) {
     else if v.editing == .Disconnect && value == "disconnect" { data = "{\"type\":\"disconnect\"}" }
     else if v.editing == .Guide { data = std.json.encode(Guide { text: value.clone() }) }
     else if v.editing == .Decision { data = std.json.encode(Decision { type: "decision", project: scope, text: value.clone() }) }
-    else if v.editing == .Title {
-        v.title = value.clone()
-        v.editing = .Brief
-        v.draft = ""
-        return
-    } else if v.editing == .Brief {
-        let target: Option<str> = .None
-        for p in s.projects { if p.name == v.project && p.target && v.revision == p.name { target = .Some(p.name.clone()) } }
-        if !v.revision.is_empty() && target.is_none() { v.message = "Project access changed. Reopen New task."; return }
-        if v.modelSelection.is_some() && (target.is_none() || !model_available(s, v) || using_existing_agent(s, v)) {
-            v.message = "Model or destination changed. Reopen New task."
+    else if v.editing == .Brief {
+        if value.len() > TASK_BRIEF_BYTES {
+            v.message = "Brief exceeds $TASK_BRIEF_BYTES bytes. Shorten it before submitting."
             return
         }
-        data = std.json.encode(Create { project: scope ?? "Workspace", title: v.title.clone(), brief: value.clone(), target,
+        let target: Option<str> = .None
+        for p in s.projects { if p.name == v.project && p.target && v.revision == p.name { target = .Some(p.name.clone()) } }
+        if !valid_destination(s, v.project) || ((!v.revision.is_empty() || will_queue(s, v)) && target.is_none()) {
+            v.message = "Project access changed. Select a workspace again."
+            return
+        }
+        if v.modelSelection.is_some() && (target.is_none() || !model_available(s, v) || using_existing_agent(s, v)) {
+            v.message = "Model or destination changed. Select a model again."
+            return
+        }
+        data = std.json.encode(Create { project: scope ?? "Workspace", title: task_title(v), brief: value.clone(), target,
             orchestrate: v.orchestrate && will_queue(s, v) && !scratch_destination(s, v),
             modelSelection: v.modelSelection.clone(), dependsOn: v.prerequisites.selected.clone() })
     } else {
@@ -277,7 +348,7 @@ priv fn submit(mut v: View, s: Snapshot) {
         return
     }
     v.request = move data
-    v.message = "Updating board…    Esc hide"
+    v.message = if v.editing == .Brief { "Saving task to board…" } else { "Updating board…    Esc hide" }
 }
 
 priv fn submitted(mut v: View, message: str) {
@@ -294,6 +365,8 @@ priv fn submitted(mut v: View, message: str) {
     if v.editing == .Brief {
         v.query = ""
         v.scope = .All
+        v.mapOpen = false
+        v.live = false
         turn(mut v, .Board)
     }
     finish_edit(mut v)
@@ -319,25 +392,36 @@ priv fn edit(mut v: View, s: Snapshot, code: u32) {
         }
         return
     }
-    if code == terminal.KEY_ESCAPE && (v.editing == .Destination || v.editing == .Title || v.editing == .Brief) {
-        v.project = v.previousProject.clone()
-        v.cursor = 0
-        finish_edit(mut v)
-        retain_project(mut v, s)
-        return
-    }
-    if v.editing == .Destination {
-        if code == 'M' { open_models(mut v, s) }
-        else if (code == ' ' || code == 'm') && !scratch_destination(s, v) {
-            v.orchestrate = !v.orchestrate
-            if using_existing_agent(s, v) { clear_model(mut v) }
+    if v.editing == .Title && code == terminal.KEY_ESCAPE { return_to_task(mut v); return }
+    if v.editing == .Brief {
+        if code == terminal.KEY_ESCAPE {
+            v.project = v.previousProject.clone()
+            v.cursor = 0
+            finish_edit(mut v)
+            retain_project(mut v, s)
+            return
         }
-        else if code == terminal.KEY_ENTER {
-            if !valid_destination(s, v.project) { v.message = "Project unavailable. Choose another destination."; return }
-            v.revision = if will_queue(s, v) { v.project.clone() } else { "" }
+        if code == 20 {
+            v.taskBody = std.mem.take(mut v.draft)
+            v.taskBodyScroll = v.draftScroll
+            v.draft = v.title.clone()
+            v.draftScroll = 0
             v.editing = .Title
+            return
         }
-        return
+        if code == 7 { pick_dependencies(mut v, s, ""); return }
+        if code == 2 {
+            if model_available(s, v) { open_models(mut v, s) }
+            else { v.message = provider_hint(s, v) }
+            return
+        }
+        if code == 15 {
+            if will_queue(s, v) && !scratch_destination(s, v) {
+                v.orchestrate = !v.orchestrate
+                if using_existing_agent(s, v) { clear_model(mut v) }
+            }
+            return
+        }
     }
     if code == terminal.KEY_ESCAPE { finish_edit(mut v) }
     else if code == terminal.KEY_ENTER { submit(mut v, s) }

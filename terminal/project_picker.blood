@@ -1,7 +1,7 @@
 namespace tuneiform
 
 // The TUI dropdown owns its search and highlight. Neither is a board filter
-// or part of the title being composed.
+// or part of the task being composed.
 priv struct ProjectPicker {
     open: bool = false, query: str = "", highlight: str = "", shown: Vec<str> = []
 }
@@ -28,13 +28,11 @@ priv fn picker_row(picker: ProjectPicker, options: Vec<Project>) -> u64 {
     0
 }
 
-// Called only from the terminal event loop. Leave mode, Continue and Cancel
-// to the shared New Task editor while the dropdown is closed.
+// Plain letters, spaces, slashes and arrow keys belong to the draft.
 priv fn picker_key(mut v: View, s: Snapshot, code: u32) -> bool {
-    if v.editing != .Destination || !v.request.is_empty() { return false }
+    if v.editing != .Brief || !v.request.is_empty() { return false }
     if !v.picker.open {
-        if code != 'p' && code != '/' && code != terminal.KEY_DOWN && code != terminal.KEY_UP &&
-            code != terminal.KEY_RIGHT { return false }
+        if code != 16 { return false }
         open_picker(mut v)
         return true
     }
@@ -65,11 +63,16 @@ priv fn picker_key(mut v: View, s: Snapshot, code: u32) -> bool {
 }
 
 priv fn picker_click(mut v: View, s: Snapshot, hits: Vec<Hit>, x: u64, y: u64) {
+    if v.editing != .Brief || !v.request.is_empty() { return }
     for hit in hits {
         if y != hit.y || x < hit.x || x >= hit.x + hit.w { continue }
-        if !v.picker.open && hit.code == 'p' { open_picker(mut v) }
-        else if !v.picker.open && hit.code == 'M' { open_models(mut v, s) }
-        else if v.picker.open && hit.code == terminal.KEY_ENTER && hit.index < v.picker.shown.len() {
+        if !v.picker.open {
+            if hit.code == 16 { open_picker(mut v) }
+            else if hit.code == 2 || hit.code == 15 || hit.code == 7 || hit.code == 20 {
+                v.message = ""
+                edit(mut v, s, hit.code)
+            }
+        } else if hit.code == terminal.KEY_ENTER && hit.index < v.picker.shown.len() {
             // Use the key that was drawn, even if the project order changes.
             let key = v.picker.shown[hit.index].clone()
             if choose_destination(mut v, s, key) { v.picker = ProjectPicker {} }
@@ -79,78 +82,136 @@ priv fn picker_click(mut v: View, s: Snapshot, hits: Vec<Hit>, x: u64, y: u64) {
     v.picker = ProjectPicker {}
 }
 
-priv fn draw_picker(mut g: terminal.Grid, s: Snapshot, mut v: View, footer: u64, mut hits: Vec<Hit>) {
-    hits.clear()
-    let w = g.cols
-    let wide = w >= 68
+// The editor occupies at most eleven rows on the smallest supported screen.
+priv fn editor_rows(g: terminal.Grid, kind: Editing) -> u64 {
+    if kind == .Title { 2 } else if kind != .Brief { 1 } else if g.cols < 120 { 5 } else { 3 }
+}
+
+priv fn task_field(mut g: terminal.Grid, mut hits: Vec<Hit>, x: u64, y: u64, w: u64,
+        code: u32, key: str, value: str, arrow: str = "") {
+    shade(mut g, x, y, w, 1, panel())
+    let first = if key.is_empty() { 1 } else { key.len() + 2 }
+    let last = if arrow.is_empty() { w - 1 } else { w - 3 }
+    if code != 0 {
+        hits.push(Hit { x, y, w, code })
+        label(mut g, x + 1, y, key.len(), key, blue(), true)
+    }
+    label(mut g, x + first, y, last - first, value, if code == 0 { muted() } else { ink() })
+    if !arrow.is_empty() { label(mut g, x + last + 1, y, 1, arrow, mint()) }
+}
+
+priv fn task_controls(mut g: terminal.Grid, s: Snapshot, v: View, x: u64, y: u64, mut hits: Vec<Hit>) {
+    let w = g.cols - 2 * x
+    let stack = g.cols < 120
+    let project = if stack { w } else { (w - 1) / 2 }
+    task_field(mut g, mut hits, x, y, project, 16, if project >= 36 { "Ctrl+P project" } else { "^P" },
+        project_name(s, v), if v.picker.open { "▴" } else { "▾" })
+    let px = if stack { x } else { x + project + 1 }
+    let py = if stack { y + 1 } else { y }
+    let pw = g.cols - x - px
     let target = will_queue(s, v)
     let scratch = scratch_destination(s, v)
-    let models = model_available(s, v)
-    let mode = if !target { "Board only" } else if scratch || !v.orchestrate { "Direct thread" }
-        else if wide { "Project orchestrator" } else { "Orchestrator" }
-    let stack = w < 96
-    let y = if stack { footer - 1 } else { footer }
-    let room = if stack { w } else { std.num.min(104, w * 3 / 5) }
-    let end = std.num.min(81, if wide { room - 23 } else { room - 15 })
-    let left: u64 = if w < 56 && target { 1 } else { 11 }
-    shade(mut g, 0, y, w, footer + 2 - y, panel())
-    if left > 1 { label(mut g, 1, y, 9, "New task", ink(), true) }
-    shade(mut g, left, y, end - left, 1, focus())
-    label(mut g, left + 1, y, end - left - 4, project_name(s, v), mint(), true)
-    label(mut g, end - 2, y, 1, if v.picker.open { "▴" } else { "▾" }, mint())
-    label(mut g, end + 1, y, room - end - 2, mode, if target { blue() } else { muted() }, true)
-    let x = if stack { 1 } else { room }
-    let width = std.num.min(72, w - x - 1)
-    if models {
-        shade(mut g, x, footer, width, 1, focus())
-        let field: u64 = if width >= 50 { 21 } else { 13 }
+    if model_available(s, v) {
+        let key = if pw >= 42 { "Ctrl+B provider & model" } else if pw >= 36 { "Ctrl+B provider" } else { "^B" }
         let choice = if using_existing_agent(s, v) { "Current agent" } else { model_label(v) }
-        label(mut g, x + 1, footer, field - 1, if width >= 50 { "M Provider & model" } else { "M Provider" }, blue(), true)
-        label(mut g, x + field, footer, width - field - 3, choice, ink())
-        label(mut g, x + width - 2, footer, 1, "▾", blue())
-        if !v.picker.open { hits.push(Hit { x, y: footer, w: width, code: 'M' }) }
+        task_field(mut g, mut hits, px, py, pw, 2, key, choice, "▾")
     } else {
-        label(mut g, x, footer, width, provider_hint(s, v), muted())
+        let hint = provider_hint(s, v)
+        if hint.len() > pw - 2 {
+            hint = if target { "Restart for providers" } else { "T3 project for providers" }
+        }
+        task_field(mut g, mut hits, px, py, pw, 0, "", hint)
     }
-    if !v.picker.open {
-        hits.push(Hit { x: left, y, w: end - left, code: 'p' })
-        let help = if !target || scratch { "p project  Enter continue  Esc cancel" }
-            else if wide { "p project   Space orchestrator/direct   Enter continue   Esc cancel" }
-            else { "p pick  Space mode  ↵ next  Esc cancel" }
-        label(mut g, 1, footer + 1, w - 2, if v.message.is_empty() { help } else { v.message }, ink())
-        return
+
+    let title = if stack { w } else { w - 56 }
+    let ty = if stack { y + 3 } else { y + 1 }
+    task_field(mut g, mut hits, x, ty, title, 20, "Ctrl+T title", task_title(v))
+    let rx = if stack { x } else { x + title + 1 }
+    let ry = py + 1
+    let wide = !stack || w >= 55
+    let prereqs: u64 = if wide { 25 } else { 12 }
+    let route = if !target { "Board only" } else if scratch || (!v.orchestrate && wide) { "Direct thread" }
+        else if !v.orchestrate { "Direct" }
+        else if wide { "Project orchestrator" } else { "Main agent" }
+    let switchable = target && !scratch
+    let key = if !switchable { "" } else if wide { "Ctrl+O" } else { "^O" }
+    task_field(mut g, mut hits, rx, ry, g.cols - x - prereqs - 1 - rx, if switchable { 15 } else { 0 }, key, route)
+    task_field(mut g, mut hits, g.cols - x - prereqs, ry, prereqs, 7,
+        if wide { "Ctrl+G prerequisites" } else { "^G deps" }, "${v.prerequisites.selected.len()}")
+}
+
+priv fn draw_task(mut g: terminal.Grid, s: Snapshot, mut v: View, layout: DraftLayout, top: u64, mut hits: Vec<Hit>) {
+    hits.clear()
+    let x = layout.inset
+    let w = g.cols - x * 2
+    let help = g.rows - layout.height - 1
+    let title = v.editing == .Title
+    shade(mut g, 0, top, g.cols, g.rows - top, canvas())
+    if title {
+        label(mut g, x, top, w, if w < 50 { "Optional title · blank=auto" }
+            else { "Optional title · Leave blank to use the first line" }, ink(), true)
+    } else { task_controls(mut g, s, v, x, top, mut hits) }
+    if !v.request.is_empty() {
+        hits.clear()
+        label(mut g, x, help, w, "Saving task…   Esc hide", mint())
+    } else if !v.message.is_empty() {
+        label(mut g, x, help, w, v.message, amber())
+    } else {
+        let action = if title { "Enter apply" } else { "Enter submit" }
+        let route = if title || v.revision.is_empty() { "" } else if !s.swarm { "Swarm paused" }
+            else if w < 53 { "May cost money" } else { "May start paid T3 work" }
+        let text = action.clone()
+        if !route.is_empty() { text.push("  $route") }
+        if text.len() + 12 <= w { text.push("  Esc cancel") }
+        label(mut g, x, help, w, text, mint())
+        let hint = if layout.height < layout.lines.len() { "Ctrl+N newline   ↑↓ scroll" } else { "Ctrl+N newline" }
+        let room = std.text.str_width(hint)
+        if text.len() + room + 2 <= w { label(mut g, x + w - room, help, room, hint, muted()) }
     }
+    draw_draft(mut g, mut v, layout, help + 1)
+    if v.draft.is_empty() && !title { label(mut g, x + 2, help + 1, w - 3, "Describe the task…", muted()) }
+    if v.picker.open { draw_picker(mut g, s, mut v, top, help, x, mut hits) }
+}
+
+priv fn draw_picker(mut g: terminal.Grid, s: Snapshot, mut v: View, anchor: u64, help: u64, inset: u64, mut hits: Vec<Hit>) {
+    hits.clear()
     let options = destination_options(s, v.picker.query)
     let row = picker_row(v.picker, options)
-    let size = std.num.min(std.num.min(8, y - 4), std.num.max(1, options.len()))
-    let first = if row > size / 2 { std.num.min(row - size / 2, options.len() - size) } else { 0 }
-    let width = std.num.min(80, w - 2)
-    let top = y - size - 2
-    shade(mut g, 1, top, width, size + 2, panel())
-    stripe(mut g, 1, top, width, border())
+    // On short screens let the dropdown cover the other controls, while
+    // keeping the focused field and at least one result visible.
+    let bottom = if anchor >= 6 { anchor } else { help }
+    if bottom > anchor { shade(mut g, 0, anchor, g.cols, bottom - anchor, canvas()) }
+    let size = std.num.min(std.num.min(8, bottom - 2), std.num.max(1, options.len()))
+    let first = offset(row, options.len(), size)
+    let x = if g.cols < 56 { 1 } else { inset }
+    let width = std.num.min(80, g.cols - 2 * x)
+    let top = bottom - size - 2
+    shade(mut g, x, top, width, size + 2, panel())
+    stripe(mut g, x, top, width, border())
     let count = if options.is_empty() { 0 } else { row + 1 }
-    label(mut g, 2, top + 1, 16, "Search projects", mint(), true)
-    label(mut g, 18, top + 1, width - 27, ui.tokens.fit("${v.picker.query}▏", width - 27, .Left), ink())
-    label(mut g, width - 8, top + 1, 9, "$count/${options.len()}", muted())
-    hits.push(Hit { x: 1, y: top + 1, w: width, code: '/' })
+    label(mut g, x + 1, top + 1, 16, "Search projects", mint(), true)
+    label(mut g, x + 17, top + 1, width - 27, ui.tokens.fit("${v.picker.query}▏", width - 27, .Left), ink())
+    label(mut g, x + width - 9, top + 1, 9, "$count/${options.len()}", muted())
+    hits.push(Hit { x, y: top + 1, w: width, code: '/' })
     v.picker.shown.clear()
-    if options.is_empty() { label(mut g, 3, top + 2, width - 3, "No matching projects", muted()) }
+    if options.is_empty() { label(mut g, x + 2, top + 2, width - 3, "No matching projects", muted()) }
     for i in first..std.num.min(first + size, options.len()) {
         let p = options[i]
         let y = top + 2 + i - first
         if i == row {
             v.picker.highlight = p.name.clone()
-            shade(mut g, 1, y, width, 1, focus())
-            label(mut g, 2, y, 1, "›", mint(), true)
+            shade(mut g, x, y, width, 1, focus())
+            label(mut g, x + 1, y, 1, "›", mint(), true)
         }
-        label(mut g, 4, y, width - 6, destination_label(p), if i == row { mint() } else { ink() }, i == row)
-        if p.name == v.project { label(mut g, width - 1, y, 1, "✓", blue(), true) }
-        hits.push(Hit { x: 1, y, w: width, code: terminal.KEY_ENTER, index: v.picker.shown.len() })
+        label(mut g, x + 3, y, width - 6, destination_label(p), if i == row { mint() } else { ink() }, i == row)
+        if p.name == v.project { label(mut g, x + width - 2, y, 1, "✓", blue(), true) }
+        hits.push(Hit { x, y, w: width, code: terminal.KEY_ENTER, index: v.picker.shown.len() })
         v.picker.shown.push(p.name.clone())
     }
-    let help = if wide { "↑↓ move    Enter choose    Ctrl+U clear    Esc close" }
+    shade(mut g, 0, help, g.cols, 1, canvas())
+    let keys = if width >= 54 { "↑↓ move    Enter choose    Ctrl+U clear    Esc close" }
         else { "↑↓ move   Enter choose   Esc close" }
-    label(mut g, 1, footer + 1, w - 2, help, ink())
+    label(mut g, x, help, width, keys, mint())
 }
 
 test "project search consumes editor shortcuts, keeps the board filter and cancels in two steps" {
@@ -158,8 +219,15 @@ test "project search consumes editor shortcuts, keeps the board filter and cance
         Project { name: "here", title: "Here", active: true },
         Project { name: "remote", title: "Map room", target: true, machine: "east" }
     ] }
-    let v = View { editing: .Destination, project: "here", previousProject: "here", query: "board" }
-    assert picker_key(mut v, s, 'p')
+    let v = View { editing: .Brief, project: "here", previousProject: "here", query: "board" }
+    for ch in "p /Mmgobt".chars() {
+        assert !picker_key(mut v, s, ch)
+        edit(mut v, s, ch)
+    }
+    assert v.draft == "p /Mmgobt" && !v.picker.open && v.orchestrate
+    assert picker_key(mut v, s, 16)
+    for ch in [2u32, 7, 14, 15, 20] { assert picker_key(mut v, s, ch) }
+    assert v.picker.query.is_empty()
     for ch in "Map easté".chars() { assert picker_key(mut v, s, ch) }
     assert picker_key(mut v, s, terminal.KEY_ENTER)
     assert v.picker.open && v.orchestrate && v.project == "here"
@@ -167,14 +235,13 @@ test "project search consumes editor shortcuts, keeps the board filter and cance
     assert v.picker.query == "Map east"
     assert picker_key(mut v, s, terminal.KEY_ENTER)
     assert !v.picker.open && v.project == "remote" && v.picker.query.is_empty()
-    assert v.editing == .Destination && v.query == "board" && v.draft.is_empty()
-    assert picker_key(mut v, s, 'p') && picker_key(mut v, s, terminal.KEY_UP)
+    assert v.editing == .Brief && v.query == "board" && v.draft == "p /Mmgobt"
+    assert picker_key(mut v, s, 16) && picker_key(mut v, s, terminal.KEY_UP)
     assert picker_key(mut v, s, terminal.KEY_ESCAPE)
-    assert v.project == "remote" && !v.picker.open && v.editing == .Destination
+    assert v.project == "remote" && !v.picker.open && v.editing == .Brief
     assert !picker_key(mut v, s, ' ') && !picker_key(mut v, s, 'm')
     assert !picker_key(mut v, s, terminal.KEY_ENTER)
-    edit(mut v, s, terminal.KEY_ENTER)
-    assert v.editing == .Title && v.draft.is_empty() && v.revision == "remote"
+    assert v.draft == "p /Mmgobt" && v.revision == "remote"
     edit(mut v, s, terminal.KEY_ESCAPE)
     assert v.project == "here" && v.query == "board"
 }
@@ -184,24 +251,24 @@ test "clicking a scrolled dropdown selects the rendered project key at minimum s
     for i in 0..20 {
         s.projects.push(Project { name: "p$i", title: "Project $i", target: true })
     }
-    let v = View { editing: .Destination }
+    let v = View { editing: .Brief, draft: std.text.repeat("Row\n", 7) }
     let g = terminal.new_grid(40, 12)
     let hits: Vec<Hit> = []
     render(mut g, s, mut v, [], "", false, mut hits)
-    picker_click(mut v, s, hits, 13, 9)
+    picker_click(mut v, s, hits, 13, 1)
     assert v.picker.open
     assert picker_key(mut v, s, terminal.KEY_END)
     assert picker_key(mut v, s, terminal.KEY_UP) && v.picker.highlight == "p18"
     assert picker_key(mut v, s, terminal.KEY_DOWN) && v.picker.highlight == "p19"
     render(mut g, s, mut v, [], "", false, mut hits)
-    assert terminal.cell_text(g, 2, 8) == "›"
+    assert terminal.cell_text(g, 2, 4) == "›"
     s.projects[0].target = false
-    picker_click(mut v, s, hits, 3, 8)
-    assert !v.picker.open && v.project == "p19" && v.editing == .Destination
+    picker_click(mut v, s, hits, 3, 4)
+    assert !v.picker.open && v.project == "p19" && v.editing == .Brief
     open_picker(mut v)
     picker_text(mut v.picker, 'z')
     render(mut g, s, mut v, [], "", false, mut hits)
     assert v.picker.shown.is_empty()
-    picker_click(mut v, s, hits, 5, 1)
+    picker_click(mut v, s, hits, 5, 8)
     assert !v.picker.open && v.project == "p19" && v.picker.query.is_empty()
 }

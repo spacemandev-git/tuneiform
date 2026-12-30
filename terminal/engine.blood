@@ -101,7 +101,36 @@ priv fn bind_local(port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } 
     http.listen_on(http.LOOPBACK, port)?
 }
 
-priv fn serve(port: u16, demo: bool, owner: u64) -> u8
+// Only a UI that starts a server holds its stdin pipe. The OS closes the
+// writer even on a crash or force quit, independent of PID reuse or reaping.
+priv fn watch_owner(stopping: std.sync.Atomic<bool>)
+needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let input = std.bytes.Bytes.new()
+    // A broken pipe and EOF both mean the owner is gone.
+    while (std.sys.Stdio.read_in(mut input) ?? 0) > 0 { input.clear() }
+    stopping.store(true, .Release)
+    // Let the listener close and pending work unwind. A stalled network
+    // operation must not leave an orphaned dispatcher after the UI is gone.
+    if (try std.tasks.sleep(std.time.Duration { ns: 1_000_000_000 })).is_ok() { std.sys.Process.exit(0) }
+}
+
+priv fn serve(port: u16, demo: bool, owned: bool) -> u8
+needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+    let stopping = std.sync.Atomic.new(false)
+    defer { let _ = stopping.into_inner() }
+    if !owned { return serve_board(port, demo, stopping) }
+    scope {
+        // Keep the watchdog active through startup and worker shutdown.
+        let watcher = fork { watch_owner(stopping) }
+        let result = serve_board(port, demo, stopping)
+        std.tasks.Task.cancel(move watcher)
+        // A failed startup can leave the watcher waiting for its first read.
+        if !stopping.load(.Acquire) { std.sys.Process.exit(result) }
+        return result
+    }
+}
+
+priv fn serve_board(port: u16, demo: bool, stopping: std.sync.Atomic<bool>) -> u8
 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     let .Ok(listener) = try bind_local(port) else {
         std.sys.Stdio.eprintln("Could not listen on 127.0.0.1:$port. Check PORT.")
@@ -144,7 +173,7 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
     let store = std.sync.Mutex.new<Engine>(move e)
     defer { let _ = store.into_inner() }
     scope {
-        let worker = fork { background(store) }
+        let worker = fork { background(store, stopping) }
         let reader = fork { conversations(store) }
         let queueWorker = fork { panel_worker(store, "queue") }
         let reviewWorker = fork { panel_worker(store, "review") }
@@ -152,8 +181,7 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
         let renameWorker = fork { panel_worker(store, "rename") }
         let result: Option<()> = provide { Backend(store) } {
             try http.serve_on(listener, http.ServeOptions { config: http.Config { max_body: MAX_VIDEO + 64000 }, tick_ms: .Some(100) }, { _now =>
-                // Signal zero only checks existence. Explicit --server runs have no owner.
-                if owner != 0 && (try std.sys.Process.kill(owner, 0)).is_err() { return http.TickAction.Stop }
+                if stopping.load(.Acquire) { return http.TickAction.Stop }
                 http.TickAction.Continue
             })
         }
@@ -171,9 +199,13 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
     0
 }
 
-priv fn close_owned(move owned: Option<std.sys.IoChild>) needs { std.sys.Process } {
+priv fn close_owned(move owned: Option<std.sys.IoChild>) needs { std.sys.Process, std.sys.Stdio } {
     match move owned {
-        .Some(child) => std.sys.IoChild.abort(move child),
+        .Some(child) => {
+            child.close_stdin()
+            if (child.wait_within(1_250_000_000) ?? .None).is_none() { std.sys.IoChild.abort(move child) }
+            else if (try child.wait()).is_err() { std.sys.Stdio.eprintln("Cannot confirm Tuneiform server shutdown.") }
+        },
         .None => (),
     }
 }
@@ -184,7 +216,8 @@ needs { http.Client, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock,
     std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let args = std.os.args()
     if args.contains("--version") { out("Tuneiform $VERSION"); return 0 }
-    if args.contains("--help") { out("tuneiform [--server] [--demo] | --mcp | --mcp-config | --check | --version"); return 0 }
+    if args.contains("--help") { out("tuneiform [--server] [--demo] | --mcp | --mcp-config | --check | --version | --check-updates | --update"); return 0 }
+    if args.len() == 1 && (args[0] == "--check-updates" || args[0] == "--update") { return update_command(args[0] == "--update") }
     let check = args.contains("--check")
     let demo = args.contains("--demo") || check
     let default_port = if demo { "7402" } else { "7400" }
@@ -200,14 +233,7 @@ needs { http.Client, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock,
     let base = "http://127.0.0.1:$port"
     if args.contains("--mcp") { return agent(base) }
     if args.contains("--server") {
-        let owner: u64 = 0
-        for arg in args {
-            if arg.starts_with("--owner=") {
-                owner = std.num.parse_u64(arg[8..arg.len()]) ?? 0
-                if owner == 0 { return 1 }
-            }
-        }
-        return serve(port.to_u16(), demo, owner)
+        return serve(port.to_u16(), demo, args.contains("--owner-pipe"))
     }
     for arg in args {
         if arg != "--demo" && arg != "--check" && !arg.starts_with("-psn_") {
@@ -220,19 +246,21 @@ needs { http.Client, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock,
         let .Ok(path) = try std.sys.Process.self_path() else { return 1 }
         let cmd = std.sys.command(path)
         cmd.args.push("--server")
-        cmd.args.push("--owner=${std.sys.Process.pid()}")
+        cmd.args.push("--owner-pipe")
         if demo { cmd.args.push("--demo") }
         let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-            stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true
+            stdin: .Pipe, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true
         }) else { std.sys.Stdio.eprintln("Cannot start Tuneiform server."); return 1 }
+        for _ in 0..150 {
+            let exited = (child.wait_within(40_000_000) ?? .None).is_some()
+            initial = load_board(base)
+            // Another UI may have won the bind race. Check the port once
+            // before reporting a child startup failure.
+            if initial.is_some() || exited { break }
+        }
         .Some(move child)
     } else { .None }
     defer close_owned(move owned)
-    for _ in 0..150 {
-        if initial.is_some() { break }
-        std.sys.Clock.sleep(std.time.Duration { ns: 40_000_000 })
-        initial = load_board(base)
-    }
     let .Some(data) = initial else {
         std.sys.Stdio.eprintln("Could not reach Tuneiform on $base")
         return 1

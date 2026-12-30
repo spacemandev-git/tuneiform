@@ -78,10 +78,10 @@ priv fn next_launch(mut e: Engine, now: u64) -> Option<Pending> needs { std.sys.
     .Some(Pending { launch, session, generation: e.generation })
 }
 
-priv fn background(store: std.sync.Mutex<Engine>)
+priv fn background(store: std.sync.Mutex<Engine>, stopping: std.sync.Atomic<bool>)
 needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock } {
     if store.with({ mut e => e.demo }) { return }
-    while !std.tasks.scope_cancelled() {
+    while !stopping.load(.Acquire) && !std.tasks.scope_cancelled() {
         setup_board_tools(store)
         let now = clock_ms()
         let board: Option<(str, bool)> = store.with { mut e =>
@@ -116,7 +116,10 @@ needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock } {
             store.with { mut e => publish_scan(mut e, job, result, clock_ms()) }
         }
         if std.tasks.scope_cancelled() { break }
-        let pending = store.with { mut e => next_launch(mut e, clock_ms()) }
+        let pending: Option<Pending> = store.with { mut e =>
+            // The owner can close while a fleet scan is still in flight.
+            if stopping.load(.Acquire) { .None } else { next_launch(mut e, clock_ms()) }
+        }
         if pending is .Some(job) {
             let outcome = call_tool(mut job.session, job.launch.tool, job.launch.args)
             store.with { mut e =>

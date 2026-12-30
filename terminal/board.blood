@@ -223,7 +223,8 @@ priv fn commit_board(mut e: Engine, move board: Ledger, reply: str = "{\"ok\":tr
 }
 
 priv fn instruction(board: Ledger, t: Card) -> str {
-    let note = "Work on Tuneiform task ${t.id} in ${t.group}.\n\n${t.title}\n\n${t.brief}\n\nWorkspace instructions\n${board.guidance}\n\nOperator decisions"
+    let work = if t.title == title_from_body(t.brief) { t.brief.clone() } else { "${t.title}\n\n${t.brief}" }
+    let note = "Work on Tuneiform task ${t.id} in ${t.group}.\n\n$work\n\nWorkspace instructions\n${board.guidance}\n\nOperator decisions"
     for d in board.decisions {
         if d.project.is_empty() || d.project == t.project { note.push("\n- ${d.text}") }
     }
@@ -290,7 +291,7 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
         let title = str_field(cmd, "title").trim()
         let brief = str_field(cmd, "brief").trim()
         let target = str_field(cmd, "target")
-        if title.is_empty() || title.len() > 160 || brief.is_empty() || brief.len() > 8000 || project.is_empty() {
+        if title.is_empty() || title.len() > TASK_TITLE_BYTES || brief.is_empty() || brief.len() > TASK_BRIEF_BYTES || project.is_empty() {
             return error_reply("Enter a title, project and brief.")
         }
         let name = if target.is_empty() { project.clone() } else { target.clone() }

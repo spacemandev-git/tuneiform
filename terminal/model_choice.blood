@@ -110,7 +110,7 @@ priv fn request_models(mut v: View, query: str, refresh: bool = false) {
 priv fn model_retry(mut v: View) { request_models(mut v, "", true) }
 
 priv fn open_models(mut v: View, s: Snapshot) {
-    if v.editing != .Destination || v.panelBusy || !model_available(s, v) { return }
+    if v.editing != .Brief || !v.request.is_empty() || v.panelBusy || !model_available(s, v) { return }
     let .Some(p) = target_of(s, v.project) else { return }
     v.message = ""
     v.models = ModelPicker { open: true, destination: p.name.clone(), machine: p.machine.clone(),

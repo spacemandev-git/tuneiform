@@ -129,12 +129,11 @@ test "browse active threads across machines but keep empty targets available for
         cycle_project(mut v, s)
         assert v.project.is_empty()
     }
-    let dest = View { editing: .Destination, previousProject: "b" }
+    let dest = View { editing: .Brief, previousProject: "b" }
     assert choose_destination(mut dest, s, "a")
     assert dest.project == "a" && will_queue(s, dest)
-    edit(mut dest, s, terminal.KEY_ENTER)
     retain_project(mut dest, s)
-    assert dest.editing == .Title && dest.project == "a"
+    assert dest.editing == .Brief && dest.project == "a" && dest.revision == "a"
     edit(mut dest, s, terminal.KEY_ESCAPE)
     assert dest.project == "b"
     e.data.cards[0].lane = "Running"
@@ -706,4 +705,41 @@ test "question controls never submit a changed or private request" {
     v.editing = .Answer
     submit(mut v, s)
     assert v.request.is_empty() && v.message.contains("in T3")
+}
+
+test "a Unicode card label never splits a grapheme or duplicates work in the dispatch" {
+    let prefix = ""
+    for _ in 0..155 { prefix.push("a") }
+    let body = "${prefix}👩‍🔬 review\nEnsure this whole paragraph reaches the agent."
+    let s = sample_board()
+    let v = View {}
+    start_task(mut v, s)
+    v.draft = " \n\t$body  \n"
+    assert task_title(v) == "${prefix}…"
+    submit(mut v, s)
+    let request = std.json.Value.parse(v.request) ?? .Null
+    let t = test_card("local-label", "Backlog", "one")
+    t.title = str_field(request, "title")
+    t.brief = str_field(request, "brief")
+    assert t.title == "${prefix}…" && t.brief == body
+    let prompt = instruction(Ledger {}, t)
+    assert prompt.contains(body) && !prompt.contains(t.title)
+    t.title = "A custom title"
+    assert instruction(Ledger {}, t).contains("A custom title\n\n$body")
+}
+
+test "a board-only draft cannot silently switch to paid work on a refresh" {
+    let s = sample_board()
+    s.projects[0].active = true
+    s.projects[0].target = false
+    let v = View { project: s.projects[0].name.clone() }
+    start_task(mut v, s)
+    v.draft = "Check all reports"
+    s.projects[0].target = true
+    submit(mut v, s)
+    assert v.request.is_empty() && v.message.contains("access changed")
+    assert v.editing == .Brief && v.draft == "Check all reports"
+    assert choose_destination(mut v, s, s.projects[0].name)
+    submit(mut v, s)
+    assert !v.request.is_empty() && v.request.contains("\"orchestrate\":true")
 }

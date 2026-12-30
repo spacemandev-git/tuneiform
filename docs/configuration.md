@@ -6,6 +6,7 @@ Press **c** in the terminal or choose **Connect T3** in the Mac window. No confi
 | --- | --- |
 | `TUNEIFORM_CONFIG` | Path to a JSON configuration file. The default path is `config.json` under the data directory. |
 | `TUNEIFORM_HOME` | Data directory, normally `~/.tuneiform` |
+| `TUNEIFORM_AUTO_UPDATE` | Set to `0` to skip automatic GitHub update checks. Packaged apps check on startup and every six hours by default. |
 | `PORT` | Loopback port. Defaults are 7400 for live work and 7402 for the isolated demo. Use the same port for the server, TUI and board MCP tools. |
 
 The `t3` object accepts `refreshSeconds` from 5 to 600 and `includeSettled` as a boolean. A shorter interval or a large history increases MCP traffic. T3 permissions determine whether a thread can be read, messaged or launched. Tuneiform can display only the resources returned by the selected server and its links.

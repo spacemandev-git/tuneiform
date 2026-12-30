@@ -38,6 +38,12 @@ A fresh workspace has no machines, projects or credentials. Tuneiform discovers 
 
 **Upgrading to v0.13?** Close both interfaces and stop any separate `tuneiform --server` before starting the new version. Restart a standalone server first if you use one. Keep the same data directory and port to reuse your sign-in and board.
 
+**Automatic updates** are available in packaged builds that include the updater. The original v0.13 downloads need one manual upgrade. For a new install, extract the archive. The `.ota` files are for the updater.
+
+The terminal and Mac window each check the [latest stable release](https://github.com/spacemandev-git/tuneiform/releases/latest) on launch and every six hours. Each updates its own executable. **Settings** shows the result. Restart the updated interface to use it. Restart any standalone server separately. The updater checks the file size and SHA-256 digest from GitHub, then runs the staged executable with `--version` before replacing the installed copy. It requires a writable installation folder.
+
+Run `./tuneiform --check-updates` to check without installing or `./tuneiform --update` to install now. Use `.\tuneiform.exe` in PowerShell. Set `TUNEIFORM_AUTO_UPDATE=0` to disable background checks. Demo mode, standalone servers, MCP tools and development builds skip automatic checks.
+
 During initial discovery, **Syncing T3** shows the number of threads loaded so far. The board appears when the fleet scan finishes. Subsequent updates run in the background. **T3 error** means the upstream refresh failed and Tuneiform is retrying. **Local offline** means the interface has repeatedly failed to reach the local server.
 
 ## Run a swarm
@@ -71,19 +77,22 @@ Cards move with T3 status and agent reports. The default scan includes settled s
 
 **Automatic dispatch is on by default. Creating a task on a writable T3 machine can start paid work immediately, including with No project.** Press **w**, then **y** to pause or resume. Pausing keeps existing threads running. Choose **Workspace** for a local task.
 
-- Press **n** or click **New task**. Click the project dropdown or press **p** in the terminal. Type a project or machine name to narrow the list. Use **↑** and **↓** to highlight a match, then press **Enter** to select it. **Esc** closes the list without changing the destination.
+- Press **n** or click **New task** and start typing. The workspace and model controls sit above the draft. Changing them keeps your text. The first nonempty line becomes the card title. Use **Add title** or **Ctrl+T** in the terminal to set a custom title, then apply it with **Enter**.
+- Open the workspace dropdown or press **Ctrl+P** in the terminal. Type a project or machine name to narrow the list. Use **↑** and **↓** to highlight a match, then press **Enter** to select it. **Esc** closes the list without changing the destination.
 - Choose **No project · machine name** to start a direct thread in a fresh T3 Scratch folder. This works even on a machine with no Git projects when T3 supports Scratch. Destinations marked **Board only** keep tasks local.
 - **Project orchestrator** is the default for a writable T3 project. The first dispatch creates one persistent thread. Later tasks go to the same thread, even after a restart. Each task asks the orchestrator to delegate independent work through T3, verify it and report back on its own board card. Actual delegation depends on the agent and its T3 permissions.
-- Choose **Use direct thread** or press **Space** on a project for a dedicated thread in a new Git worktree. The picker includes writable projects even before their first thread.
-- Open **Provider & model** or press **M**. Choose a connected account, then a model. Search by account or model name, or keep **T3 default**. The first orchestrator can use your selection. If a project already has an orchestrator, **Current agent** keeps using it. Picking another model switches this task to a new direct thread.
-- Check the destination and model, then choose **Continue** to enter the title and brief. Choose **Prerequisites** or press **Ctrl+G** while entering the brief to wait for selected local tasks to reach Done. To change the list later, open the unstarted task and choose **Prerequisites** or press **D**. Click a waiting reason or press **W** to inspect the blocker.
+- Click **Orchestrator ⇄** or press **Ctrl+O** in the terminal to switch to **Direct** for a dedicated thread in a new Git worktree. The picker includes writable projects even before their first thread.
+- Open **Provider & model** with a click, **⌘B** on Mac or **Ctrl+B** in the terminal. Choose a connected account, then a model. Search by account or model name, or keep **T3 default**. The first orchestrator can use your selection. If a project already has an orchestrator, **Current agent** keeps using it. Picking another model switches this task to a new direct thread.
+- The brief accepts up to 8,000 bytes. It wraps and grows to six lines, then scrolls vertically. Use **Shift+Return** on Mac or **Ctrl+N** in the terminal for a new line. Only the automatic title is shortened to the 160-byte card limit. The full brief goes to the agent.
+- Choose **Prerequisites** or press **Ctrl+G** while entering the brief to wait for selected local tasks to reach Done. To change the list later, open the unstarted task and choose **Prerequisites** or press **D**. Click a waiting reason or press **W** to inspect the blocker.
+- Choose **Submit** or press **Enter** in the brief. **Task saved** confirms that Tuneiform recorded the card on the board. The card shows the reason for any wait. **T3 accepted** or **Queued in T3** means T3 returned a thread ID. If a save is unconfirmed, check the board before retrying to avoid starting duplicate work.
 - By default, Tuneiform waits five seconds between completed fleet scans and the next poll. When a slot opens, it offers queued work to that project's T3 environment. Urgent work goes first, then the oldest tasks. Projects with the same title on different machines stay distinct.
 - T3 enforces permissions. The queue uses CPU and memory availability without a token budget. [Scheduling details](docs/configuration.md#scheduling) explain how slots are estimated. The demo never dispatches.
 - If a thread finishes without an explicit completion report, its linked task goes to **Review**. Failures and uncertain launches go to **Waiting**. Check T3 before requeuing an uncertain launch. Operators resolve decisions and can reopen or drop work.
 
 | New task in the terminal | New task on macOS |
 | --- | --- |
-| ![Terminal project search with Orbit highlighted](docs/new-task.png) | ![Native project dropdown filtered to Orbit](docs/mac-new-task.png) |
+| ![Terminal task editor with workspace and model above the draft](docs/new-task.png) | ![Native task editor with a focused two-line brief](docs/mac-new-task.png) |
 
 <details>
 <summary>Choose a provider and model for a new Scratch thread</summary>
@@ -94,7 +103,7 @@ Cards move with T3 status and agent reports. The default scan includes settled s
 
 </details>
 
-To keep dispatch running with both interfaces closed, start `./tuneiform --server` or `.\tuneiform.exe --server` in a separate session first. Both interfaces reuse it. Otherwise closing the interface that started the server also stops polling and dispatch. T3 continues any work it already accepted.
+To keep dispatch running with both interfaces closed, start `./tuneiform --server` or `.\tuneiform.exe --server` in a separate session first. Both interfaces reuse it. When an interface starts its own server, quitting that interface stops the server, polling and dispatch. Other clients using the same port then need to reconnect. A crash or force quit also releases the server. T3 continues any work it already accepted.
 
 ### Swarm map
 
@@ -145,7 +154,7 @@ Use **Older**, **Newer** and **More text** to read beyond a single T3 response. 
 
 **Reply** sends to the selected thread and can start paid work. For a linked local card, switch to **Task log** to see its brief, updates and board decisions. An unlinked task opens its board history. Read-only cards retain the actions allowed by their source.
 
-Replies, task briefs, workspace instructions and decisions grow as you type or paste. The input shows up to six lines, fewer in a short window. For longer drafts, scroll inside the box or drag the scrollbar on Mac. In the terminal, use **↑** and **↓** to scroll the draft. **Shift+Return** on Mac or **Ctrl+N** in the terminal inserts a line break. **Enter** submits.
+Replies, workspace instructions and decisions grow as you type or paste. The input shows up to six lines, fewer in a short window. For longer drafts, scroll inside the box or drag the scrollbar on Mac. In the terminal, use **↑** and **↓** to scroll the draft. **Shift+Return** on Mac or **Ctrl+N** in the terminal inserts a line break. **Enter** submits.
 
 ![A multiline reply with its own scrollbar in a compact Mac window](docs/mac-draft.png)
 
@@ -225,7 +234,8 @@ Open **Settings** with **⌘,** on Mac or **,** in the terminal.
 | `1` – `6` · `a` on board | Fold or expand a stage · toggle Done |
 | `r` in Services | Set up board tools for the connected T3 server |
 | `M` in Services · `y` · `j` | View Board MCP · copy command · copy JSON |
-| `M` in New task · Ctrl+R | Choose a provider and model for the selected machine · refresh the catalog |
+| Ctrl+P · Ctrl+O · Ctrl+T in New task | Choose a workspace · toggle direct and orchestrated work · edit the card title |
+| Ctrl+B in New task · Ctrl+R | Choose a provider and model for the selected machine · refresh the catalog |
 | `n` · `v` · `t` | New task · change local stage · manually launch eligible work after confirmation |
 | `e` · `o` | Reply or answer · open the source |
 | Ctrl+N · ↑ ↓ · Enter in a draft | Insert a line break · scroll the draft · submit |
@@ -295,6 +305,7 @@ Run these commands from the repository root. Python 3.10+ is used only by the bu
 ```sh
 python3 scripts/build.py --test
 python3 tests/integration.py
+python3 tests/update_smoke.py  # disposable install and offline release fixture
 python3 tests/terminal_smoke.py  # macOS and Linux
 python3 scripts/build.py --package
 ```

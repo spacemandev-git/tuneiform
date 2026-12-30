@@ -1,0 +1,184 @@
+namespace tuneiform
+
+priv const RELEASE_FEED: str = "https://api.github.com/repos/spacemandev-git/tuneiform/releases/latest"
+priv const UPDATE_LIMIT: u64 = 64 * 1024 * 1024
+
+priv struct ReleaseAsset { tag: str, url: str, size: u64, digest: str }
+
+@derive(std.Json)
+priv struct GitHubAsset { name: str, state: str, size: u64, digest: Option<str> = .None }
+@derive(std.Json)
+priv struct GitHubRelease { tag_name: str, draft: bool, prerelease: bool, assets: Vec<GitHubAsset> }
+
+// Tuneiform publishes both vMAJOR.MINOR and vMAJOR.MINOR.PATCH. Treat an
+// omitted patch as zero and accept only canonical decimal components.
+priv fn release_version(version: str) -> Option<[u64; 3]> {
+    if version.len() > 62 { return .None }
+    let parts = version.split(".")
+    if parts.len() != 2 && parts.len() != 3 { return .None }
+    let numbers = [0u64; 3]
+    for i in 0..parts.len() {
+        let n = std.num.parse_u64(parts[i]) ?? 0
+        if "$n" != parts[i] { return .None }
+        numbers[i] = n
+    }
+    .Some(numbers)
+}
+
+priv fn release_targets() -> Vec<str> {
+    ["linux-x64", "linux-arm64", "windows-x64", "macos-arm64", "macos-arm64-app"]
+}
+
+priv fn release_url(tag: str, target: str) -> str {
+    "https://github.com/spacemandev-git/tuneiform/releases/download/$tag/tuneiform-$tag-$target.ota"
+}
+
+priv fn valid_update(size: u64, digest: str) -> bool {
+    if size == 0 || size > UPDATE_LIMIT || digest.len() != 71 || !digest.starts_with("sha256:") { return false }
+    for ch in digest[7..digest.len()].chars() {
+        if !(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f') { return false }
+    }
+    true
+}
+
+priv fn latest_update(target: str, current: str) -> Result<Option<ReleaseAsset>, str> needs { http.Client } {
+    if !release_targets().contains(target) { return .Err("Updates are unavailable for this platform.") }
+    let .Some(installed) = release_version(current) else { return .Err("Unknown installed version.") }
+    let .Ok(response) = try http.Client.get(RELEASE_FEED, http.RequestOptions {
+        headers: [("User-Agent", "Tuneiform-Updater"), ("Accept", "application/vnd.github+json")],
+        timeout: .Some(http.ClientTimeout { total_ms: 15_000 }), max_response_bytes: .Some(1_048_576)
+    }) else { return .Err("Could not reach GitHub to check for updates.") }
+    if response.status != 200 { return .Err("Update check failed (GitHub HTTP ${response.status}).") }
+    let .Ok(release) = try response.json<GitHubRelease>() else { return .Err("Invalid GitHub release data.") }
+    if release.draft || release.prerelease { return .Ok(.None) }
+    let tag = release.tag_name
+    if !tag.starts_with("v") { return .Err("Invalid release tag.") }
+    let .Some(candidate) = release_version(tag[1..tag.len()]) else { return .Err("Invalid release tag.") }
+    for i in 0..3 {
+        if candidate[i] > installed[i] { break }
+        if candidate[i] < installed[i] || i == 2 { return .Ok(.None) }
+    }
+    let name = "tuneiform-$tag-$target.ota"
+    for file in release.assets {
+        if file.name != name { continue }
+        let digest = file.digest ?? ""
+        if file.state != "uploaded" || !valid_update(file.size, digest) {
+            return .Err("Cannot verify the $tag download.")
+        }
+        // Never follow a URL supplied by the JSON document.
+        return .Ok(.Some(ReleaseAsset { tag: tag.clone(), url: release_url(tag, target), size: file.size, digest: digest.clone() }))
+    }
+    .Err("No $tag update for $target. Check the GitHub release.")
+}
+
+priv fn download_update(asset: ReleaseAsset) -> Result<Vec<u8>, str> needs { http.Client } {
+    let tag = asset.tag
+    if !tag.starts_with("v") || release_version(tag[1..tag.len()]).is_none() || !valid_update(asset.size, asset.digest) {
+        return .Err("Invalid update metadata.")
+    }
+    let trusted = for target in release_targets() {
+        if asset.url == release_url(tag, target) { break true }
+    } else { false }
+    if !trusted { return .Err("Invalid update URL.") }
+    let options = http.RequestOptions {
+        headers: [("User-Agent", "Tuneiform-Updater"), ("Accept", "application/octet-stream")],
+        timeout: .Some(http.ClientTimeout { total_ms: 120_000 }), max_response_bytes: .Some(asset.size)
+    }
+    let .Ok(response) = try http.Client.get(asset.url, options) else { return .Err("Could not download the update.") }
+    // ClientFetch makes a single request. GitHub normally returns a signed
+    // location. Permit one hop to the release CDN and never log its query.
+    if response.status == 302 || response.status == 307 {
+        let url = response.header("location") ?? ""
+        if !url.starts_with("https://release-assets.githubusercontent.com/github-production-release-asset/") ||
+            url.contains("#") || (try http.parse_url(url)).is_err() {
+            return .Err("Unexpected GitHub download redirect.")
+        }
+        let .Ok(download) = try http.Client.get(url, options) else { return .Err("Could not download the update.") }
+        response = move download
+    }
+    if response.status != 200 { return .Err("Download failed (GitHub HTTP ${response.status}).") }
+    if response.body.len() != asset.size { return .Err("Update size does not match the release.") }
+    let hash = std.enc.hex_32(std.crypto.sha256(response.body))
+    if "sha256:$hash" != asset.digest { return .Err("Update checksum does not match the release.") }
+    .Ok(move response.body)
+}
+
+test "release feed selects a newer stable binary and verifies the signed GitHub redirect" {
+    let metadata = r#"{"tag_name":"v0.13.1","draft":false,"prerelease":false,"assets":[
+        {"name":"tuneiform-v0.13.1-macos-arm64.ota","size":2,"state":"uploaded","digest":null},
+        {"name":"tuneiform-v0.13.1-macos-arm64-app.ota","size":3,"state":"uploaded",
+         "digest":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+         "browser_download_url":"https://example.invalid/replaced"}
+    ]}"#
+    let url = "https://github.com/spacemandev-git/tuneiform/releases/download/v0.13.1/tuneiform-v0.13.1-macos-arm64-app.ota"
+    let location = "https://release-assets.githubusercontent.com/github-production-release-asset/123/test?sig=demo"
+    let headers = http.ClientHeaders.new()
+    assert (try headers.append("Location", location)).is_ok()
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on(.Get, .Url { url: RELEASE_FEED }, 200, metadata)
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Url { url: url.clone() }, 302, move headers, []))
+        http.ClientStubCtrl.on(.Get, .Url { url: location.clone() }, 200, "abc")
+        let .Ok(found) = latest_update("macos-arm64-app", "0.13") else { assert false; return }
+        let .Some(asset) = found else { assert false; return }
+        assert asset.url == url && asset.tag == "v0.13.1" && asset.size == 3
+        assert download_update(asset) is .Ok(bytes) && bytes == std.bytes.of_str("abc")
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3 && requests[0].headers.contains("User-Agent")
+        assert requests[1].url == url && requests[2].url == location && requests[2].max_response_bytes == 3
+        assert latest_update("macos-arm64", "0.13").is_err()
+        assert latest_update("linux-arm64", "0.13").is_err()
+    }
+}
+
+test "release feed compares numeric versions and rejects malformed or unpublished builds" {
+    let metadata = r#"{"tag_name":"v0.13","draft":false,"prerelease":false,"assets":[
+        {"name":"tuneiform-v0.13-linux-x64.ota","state":"uploaded","size":3,
+         "digest":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}
+    ]}"#
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on(.Get, .Url { url: RELEASE_FEED }, 200, metadata)
+        for version in ["0.13", "0.13.0", "0.13.1", "1.0"] {
+            assert latest_update("linux-x64", version) is .Ok(found) && found.is_none()
+        }
+        assert latest_update("linux-x64", "0.9.15") is .Ok(found) && found.is_some()
+        for flag in ["draft", "prerelease"] {
+            http.ClientStubCtrl.clear_routes()
+            let preview = metadata.replace("\"$flag\":false", "\"$flag\":true")
+            http.ClientStubCtrl.on(.Get, .Url { url: RELEASE_FEED }, 200, preview)
+            assert latest_update("linux-x64", "0.12") is .Ok(found) && found.is_none()
+        }
+        for invalid in ["0.13", "v0.13-rc1", "v01.13", "v0.+13", "v1.2.3.4", "v1.2/foo", "v0.18446744073709551616"] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on(.Get, .Url { url: RELEASE_FEED }, 200, metadata.replace("v0.13", invalid))
+            assert latest_update("linux-x64", "0.12").is_err()
+        }
+    }
+}
+
+test "release feed refuses changed bytes, unsafe locations, and oversized updates" {
+    let asset = ReleaseAsset { tag: "v1.0", url: release_url("v1.0", "windows-x64"), size: 3,
+        digest: "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" }
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        for url in ["http://release-assets.githubusercontent.com/github-production-release-asset/fake",
+            "https://release-assets.githubusercontent.com.example.org/github-production-release-asset/fake",
+            "https://release-assets.githubusercontent.com@localhost/fake", "https://example.org/"] {
+            let headers = http.ClientHeaders.new()
+            assert (try headers.append("Location", url)).is_ok()
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Any, 302, move headers, []))
+            assert download_update(asset).is_err() && http.ClientStubCtrl.request_count() == 1
+        }
+        for body in ["ab", "cba", "abcd"] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on(.Get, .Any, 200, body)
+            assert download_update(asset).is_err()
+        }
+        http.ClientStubCtrl.clear_requests()
+        asset.size = UPDATE_LIMIT + 1
+        assert download_update(asset).is_err()
+        asset.size = 3
+        asset.url = "https://example.org/untrusted"
+        assert download_update(asset).is_err() && http.ClientStubCtrl.request_count() == 0
+    }
+}

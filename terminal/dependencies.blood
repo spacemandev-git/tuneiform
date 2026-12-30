@@ -129,7 +129,7 @@ priv struct DependencyPicker {
 }
 
 priv fn pick_dependencies(mut v: View, s: Snapshot, id: str) {
-    let picker = DependencyPicker { open: true, id: id.clone(), title: v.title.clone() }
+    let picker = DependencyPicker { open: true, id: id.clone(), title: if id.is_empty() { task_title(v) } else { "" } }
     if !id.is_empty() {
         let .Some(t) = card_by_id(s, id) else { return }
         if !can_depend(t) { v.message = "Choose an unstarted local task."; return }

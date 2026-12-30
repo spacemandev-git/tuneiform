@@ -147,3 +147,277 @@ test "native growing input scrolls by wheel and scrollbar without changing the c
         assert slot.session.scene.rect_of(id.child("line-0")).is_none()
     }
 }
+
+test "native task title and brief grow to six rows at fifteen percent insets, then scroll vertically" {
+    provide { ui.WindowHost } {
+        for compact in [false, true] {
+            let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            let s = Desktop { compact, data: demo_snapshot(2_000_000_000) }
+            assert desktop_frame(mut r, mut s)
+            for scale in [1000u64, 1500] {
+                if scale == 1500 { for step in 1..6 { zoom_key(mut r, mut s, '=', true, 1000 + step * 100) } }
+                for kind in [Editing.Title, .Brief] {
+                    s.view = View { editing: kind, title: "Review the project" }
+                    let id = composer_id(s.view)
+                    let group = ui.key("root").child("body").child("content").child("editor").child("input")
+                    for i in 0..7 {
+                        if i > 0 { s.view.draft.push("\n") }
+                        s.view.draft.push("Line $i")
+                        let area = input_area(mut r, mut s)
+                        assert area.h == 14.0 + 20.0 * std.num.min(i + 1, 6).to_f32()
+                        let .Some(slot) = r.take_slot(0) else { assert false; return }
+                        defer r.restore_slot(0, move slot)
+                        let scene = slot.session.scene
+                        let width = scene.slab.v.vw
+                        assert std.f32.abs(area.x - width * 0.15) < 1.0
+                        assert std.f32.abs(area.right() - width * 0.85) < 1.0
+                        let .Some(save) = scene.rect_of(group.child("actions").child("save")) else { assert false; return }
+                        assert save.y >= area.bottom() && save.bottom() <= scene.slab.v.vh
+                        assert scene.rect_of(id.child("line-0")).is_some() == (i < 6)
+                        assert scene.rect_of(id.child("line-$i")).is_some()
+                        let .Some(node) = scene.slab.v.decl.find(id) else { assert false; return }
+                        let marks: u64 = 0
+                        for paint in scene.slab.v.decl.paints {
+                            if paint.node == node && paint.mark.at.w == 4.0 { marks += 1 }
+                        }
+                        assert marks == (if i == 6 { 2 } else { 0 })
+                    }
+                    s.view.draft = std.text.repeat("long_identifier", 100)
+                    assert input_area(mut r, mut s).h == 134.0
+                    s.view.draft = "Short"
+                    assert input_area(mut r, mut s).h == 34.0
+                }
+            }
+        }
+    }
+}
+
+test "native task title passes focus to the brief on Apply and after an empty Submit" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { compact: true, data: sample_board(), view: View { editing: .Title } }
+        let initial = input_area(mut r, mut s)
+        let host = r.window_handle(1)
+        assert s.compose.focused
+        for ch in std.text.repeat("x", 125).chars() {
+            assert ui.WindowHost.post_event(host, ui.engine.EV_TEXT.to_u64(), 0, 0, ch.to_i64()) == 1
+        }
+        assert desktop_frame(mut r, mut s)
+        let wrapped = input_area(mut r, mut s)
+        assert wrapped.h > initial.h && wrapped.w == initial.w && s.view.draft == std.text.repeat("x", 125)
+        let save = ui.key("root").child("body").child("content").child("editor").child("input").child("actions").child("save")
+        click_control(mut r, mut s, save)
+        assert s.actions.len() == 1 && s.actions[0] == terminal.KEY_ENTER
+        desktop_input(mut s.view, s.data, s.actions[0])
+        s.actions.clear()
+        assert input_area(mut r, mut s).h == 34.0
+        assert s.view.editing == .Brief && s.view.title == std.text.repeat("x", 125)
+        assert s.view.draft.is_empty() && s.compose.top == 0 && s.compose.focused
+        assert ui.WindowHost.post_event(host, ui.engine.EV_TEXT.to_u64(), 0, 0, 'B') == 1
+        assert desktop_frame(mut r, mut s)
+        assert s.view.draft == "B" && s.view.request.is_empty()
+        input_press(mut r, mut s, 8)
+        assert s.view.draft.is_empty()
+        click_control(mut r, mut s, save)
+        assert s.actions.len() == 1
+        desktop_input(mut s.view, s.data, s.actions[0])
+        s.actions.clear()
+        let _ = input_area(mut r, mut s)
+        assert s.view.message.contains("Describe the task") && s.compose.focused && s.view.request.is_empty()
+        assert ui.WindowHost.post_event(host, ui.engine.EV_TEXT.to_u64(), 0, 0, 'C') == 1
+        assert desktop_frame(mut r, mut s)
+        assert s.view.draft == "C" && s.view.message.is_empty()
+        click_control(mut r, mut s, save)
+        assert s.actions.len() == 1
+        desktop_input(mut s.view, s.data, s.actions[0])
+        assert str_field(std.json.Value.parse(s.view.request) ?? .Null, "brief") == "C"
+    }
+}
+
+test "native task submit keeps text visible while saving and focuses the new card below the fold" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { compact: true, data: sample_board(), view: View { editing: .Brief, title: "Investigate",
+            project: "one", revision: "one", draft: "Review the issue\nVerify the fix" } }
+        s.data.projects[0].target = true
+        s.data.swarm = true
+        let _ = input_area(mut r, mut s)
+        let group = ui.key("root").child("body").child("content")
+        let actions = group.child("editor").child("input").child("actions")
+        click_control(mut r, mut s, actions.child("save"))
+        assert s.actions.len() == 1 && s.actions[0] == terminal.KEY_ENTER
+        desktop_input(mut s.view, s.data, s.actions[0])
+        s.actions.clear()
+        assert s.view.message.contains("Saving task") && !s.view.request.is_empty()
+        assert str_field(std.json.Value.parse(s.view.request) ?? .Null, "brief") == s.view.draft
+        assert input_area(mut r, mut s).h == 54.0
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        assert slot.session.scene.rect_of(actions.child("save")).is_none()
+        assert slot.session.scene.rect_of(actions.child("hide")).is_some()
+        r.restore_slot(0, move slot)
+        accept_task(mut s.view, TaskReceipt { id: "local-task" })
+        for i in 0..20 { s.data.cards.push(work_item("other-$i", "One", 1, "one", "Earlier task")) }
+        s.data.cards.push(work_item("local-task", "One", 1, "one", "Investigate"))
+        let id = show_created(mut s.view, s.data)
+        let rows = visible(s.data, s.view)
+        relocate(mut s.view, s.data, rows, id)
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        follow_task(mut r, mut s)
+        assert s.revealedTask == "local-task-Queued"
+        assert desktop_frame(mut r, mut s)
+        let .Some(visible_slot) = r.take_slot(0) else { assert false; return }
+        defer r.restore_slot(0, move visible_slot)
+        let list = group.child("board")
+        let .Some(port) = visible_slot.session.scene.rect_of(list) else { assert false; return }
+        let .Some(card) = visible_slot.session.scene.rect_of(list.child("Queued-10").child(id)) else { assert false; return }
+        assert card.y >= port.y && card.bottom() <= port.bottom() + 1.0
+    }
+}
+
+test "native destination search takes focus and handles arrows, Enter and Escape before the editor" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>()
+        defer r.close()
+        let s = Desktop { compact: true, view: View { editing: .Brief, query: "bugs", draft: "My draft" } }
+        s.data.projects.push(Project { name: "one", title: "One", active: true })
+        s.data.projects.push(Project { name: "new", title: "One · Studio", target: true })
+        let draft = input_area(mut r, mut s)
+        let host = r.window_handle(1)
+        let project = ui.key("root").child("body").child("content").child("editor").child("input")
+            .child("options").child("workspace").child("project").child("toggle")
+        click_control(mut r, mut s, project)
+        assert s.projectMenu && desktop_frame(mut r, mut s)
+        let keys: Vec<u32> = ['o', 'n', 'e']
+        for ch in keys {
+            assert ui.WindowHost.post_event(host, ui.engine.EV_TEXT.to_u64(), 0, 0, ch.to_i64()) == 1
+        }
+        assert r.next(mut s, window, paint, apply_event)
+        assert s.destination.query == "one" && s.view.query == "bugs" && s.view.draft == "My draft"
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 63233, 0) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert s.destination.highlight == "new"
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 13, 0) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert !s.projectMenu && s.view.project == "new" && s.view.editing == .Brief && s.actions.is_empty()
+        assert s.view.draft == "My draft" && s.view.revision == "new"
+        assert input_area(mut r, mut s).w == draft.w && s.compose.focused
+        click_control(mut r, mut s, project)
+        assert s.projectMenu && s.destination.query.is_empty() && desktop_frame(mut r, mut s)
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 27, 0) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert !s.projectMenu && s.view.project == "new" && s.view.editing == .Brief && s.actions.is_empty()
+        assert input_area(mut r, mut s).w == draft.w && s.compose.focused
+        assert ui.WindowHost.post_event(host, ui.engine.EV_TEXT.to_u64(), 0, 0, '!') == 1
+        assert desktop_frame(mut r, mut s) && s.view.draft == "My draft!"
+    }
+}
+
+// Exercise the same deferred key handling as the desktop loop. A click can
+// open a panel immediately or enqueue a shared editor action for this turn.
+priv fn task_option_click(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, id: ui.Id)
+needs { ui.WindowHost, std.sys.Process } {
+    click_control(mut r, mut s, id)
+    assert desktop_frame(mut r, mut s)
+    for code in s.actions { desktop_input(mut s.view, s.data, code) }
+    s.actions.clear()
+    r.invalidate_all()
+    assert desktop_frame(mut r, mut s)
+}
+
+priv fn check_task_focus(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, draft: str) needs { ui.WindowHost } {
+    assert s.view.editing == .Brief && s.view.draft == draft && s.view.request.is_empty()
+    assert s.compose.focused && !s.projectMenu && !panel_open(s.view)
+    assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_TEXT.to_u64(), 0, 0, '!') == 1
+    assert desktop_frame(mut r, mut s) && s.view.draft == "$draft!"
+    input_press(mut r, mut s, 8)
+    assert s.view.draft == draft
+}
+
+test "native task options preserve the brief and return typing focus without another click" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = model_desktop()
+        let text = "Review the log filters\nCheck both options"
+        s.view.draft = text.clone()
+        s.view.revision = s.view.project.clone()
+        s.data.projects[0].target = true
+        s.data.projects[0].machine = "studio"
+        s.data.cards.push(work_item("dependency", "Atlas", 1, "Atlas", "Prepare the logs"))
+        let _ = input_area(mut r, mut s)
+        let root = ui.key("root")
+        let body = root.child("body")
+        let editor = body.child("content").child("editor").child("input")
+        let heading = editor.child("heading")
+        let options = editor.child("options")
+        let projects = body.child("projects").child("anchor").child("picker").child("results")
+        task_option_click(mut r, mut s, options.child("workspace").child("project").child("toggle"))
+        assert s.projectMenu
+        task_option_click(mut r, mut s, projects.child("project-Atlas"))
+        assert s.view.project == "Atlas" && s.view.revision == "Atlas" && s.view.orchestrate
+        check_task_focus(mut r, mut s, text)
+        task_option_click(mut r, mut s, heading.child("delivery"))
+        assert !s.view.orchestrate
+        check_task_focus(mut r, mut s, text)
+        task_option_click(mut r, mut s, options.child("provider").child("model").child("toggle"))
+        assert s.view.models.open
+        native_model_catalog(mut s)
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        let rows = root.child("models").child("catalog").child("results")
+        task_option_click(mut r, mut s, rows.child("model-2"))
+        task_option_click(mut r, mut s, rows.child("model-1"))
+        assert s.view.modelSelection is .Some(model) && model.instanceId == "second" && model.model == "v2"
+        check_task_focus(mut r, mut s, text)
+        task_option_click(mut r, mut s, heading.child("prerequisites"))
+        assert s.view.prerequisites.open
+        task_option_click(mut r, mut s, root.child("options").child("dependency"))
+        task_option_click(mut r, mut s, root.child("buttons").child("apply"))
+        assert s.view.prerequisites.selected.contains("dependency")
+        check_task_focus(mut r, mut s, text)
+        task_option_click(mut r, mut s, heading.child("title-option"))
+        assert s.view.editing == .Title && s.compose.focused && s.view.draft.is_empty()
+        assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_TEXT.to_u64(), 0, 0, 'A') == 1
+        assert desktop_frame(mut r, mut s) && s.view.draft == "A"
+        task_option_click(mut r, mut s, editor.child("actions").child("save"))
+        assert s.view.title == "A" && s.view.modelSelection.is_some() && s.view.prerequisites.selected.contains("dependency")
+        check_task_focus(mut r, mut s, text)
+    }
+}
+
+test "native task long title stays on one line above six rows and a wrapped error at compact zoom" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = model_desktop()
+        s.data.projects[0].target = true
+        s.data.projects[0].machine = "studio"
+        s.view = View { editing: .Brief, project: "Atlas", revision: "Atlas",
+            title: "An extensively long title for the small task editor",
+            draft: "One\nTwo\nThree\nFour\nFive\nSix\nSeven",
+            message: "This project already has an orchestrator. Choose Direct thread to select a model." }
+        let editor = ui.key("root").child("body").child("content").child("editor").child("input")
+        assert desktop_frame(mut r, mut s)
+        for width in [480i64, 620] {
+            assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_RESIZE.to_u64(), 0, width * 16, 333 * 16) == 1
+            let area = input_area(mut r, mut s)
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let scene = slot.session.scene
+            let .Some(title) = scene.rect_of(editor.child("heading").child("title")) else { assert false; return }
+            let .Some(error) = scene.rect_of(editor.child("error")) else { assert false; return }
+            let .Some(save) = scene.rect_of(editor.child("actions").child("save")) else { assert false; return }
+            assert title.h < 25.0 && title.y >= 0.0 && area.h == 134.0
+            assert error.y >= area.bottom() && error.bottom() <= save.y && save.bottom() <= scene.slab.v.vh
+        }
+    }
+}

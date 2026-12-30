@@ -7,7 +7,7 @@ priv fn model_desktop() -> Desktop {
     s.data.hosts[0].canSelectModel = true
     s.data.projects.push(Project { name: "scratch:studio", title: "No project · studio",
         machine: "studio", group: "No project", scratch: true, target: true })
-    s.view.editing = .Destination
+    s.view.editing = .Brief
     s.view.query = "keep filter"
     s.view.project = "scratch:studio"
     s
@@ -34,9 +34,9 @@ test "native model menu selects the intended provider instance without continuin
         let picker = root.child("models").child("catalog")
         assert r.next(mut s, window, paint, apply_event)
         let .Some(slot) = r.take_slot(0) else { assert false; return }
-        assert slot.session.scene.rect_of(editor.child("destination").child("delivery")).is_none()
+        assert slot.session.scene.rect_of(editor.child("input").child("heading").child("delivery")).is_none()
         r.restore_slot(0, move slot)
-        click_control(mut r, mut s, editor.child("heading").child("model"))
+        click_control(mut r, mut s, editor.child("input").child("options").child("provider").child("model").child("toggle"))
         assert s.view.models.open && s.view.panelBusy
         assert r.next(mut s, window, paint, apply_event)
         let .Some(menu) = r.take_slot(0) else { assert false; return }
@@ -80,7 +80,7 @@ test "native model menu selects the intended provider instance without continuin
         assert s.view.models.cursor == 1
         assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 13, 0) == 1
         assert r.next(mut s, window, paint, apply_event)
-        assert !s.view.models.open && s.view.editing == .Destination && s.actions.is_empty()
+        assert !s.view.models.open && s.view.editing == .Brief && s.actions.is_empty()
         assert s.view.modelSelection is .Some(pick) && pick.model == "v2" && pick.instanceId == "second"
         assert s.view.query == "keep filter" && s.view.project == "scratch:studio" && s.view.request.is_empty()
     }
@@ -98,13 +98,13 @@ test "native model menu at maximum zoom keeps search, retry and Escape scoped to
         assert r.next(mut s, window, paint, apply_event)
         assert r.next(mut s, window, paint, apply_event)
         let root = ui.key("root")
-        let heading = root.child("body").child("content").child("editor").child("heading")
+        let heading = root.child("body").child("content").child("editor").child("input").child("options").child("provider")
         let .Some(slot) = r.take_slot(0) else { assert false; return }
-        let .Some(button) = slot.session.scene.rect_of(heading.child("model")) else { assert false; return }
-        let .Some(label) = slot.session.scene.rect_of(heading.child("field")) else { assert false; return }
-        assert label.x + label.w < button.x && button.x + button.w <= 457.0 && button.w > 100.0
+        let .Some(button) = slot.session.scene.rect_of(heading.child("model").child("toggle")) else { assert false; return }
+        let .Some(label) = slot.session.scene.rect_of(heading.child("label")) else { assert false; return }
+        assert label.bottom() < button.y && button.x + button.w <= 457.0 && button.w > 100.0
         r.restore_slot(0, move slot)
-        click_control(mut r, mut s, heading.child("model"))
+        click_control(mut r, mut s, heading.child("model").child("toggle"))
         assert s.view.models.open
         assert r.next(mut s, window, paint, apply_event)
         let host = r.window_handle(1)
@@ -122,7 +122,7 @@ test "native model menu at maximum zoom keeps search, retry and Escape scoped to
         assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 27, 0) == 1
         assert r.next(mut s, window, paint, apply_event)
         assert !s.view.models.open && !s.view.panelBusy && s.actions.is_empty()
-        assert s.view.editing == .Destination && s.view.project == "scratch:studio"
+        assert s.view.editing == .Brief && s.view.project == "scratch:studio"
     }
 }
 
@@ -136,7 +136,7 @@ test "native existing orchestrator can pick a provider for a direct thread or ke
         s.data.projects[0].target = true
         s.data.projects[0].machine = "studio"
         let root = ui.key("root")
-        let heading = root.child("body").child("content").child("editor").child("heading")
+        let heading = root.child("body").child("content").child("editor").child("input").child("options").child("provider")
         let picker = root.child("models").child("catalog")
         let rows = picker.child("results")
         assert r.next(mut s, window, paint, apply_event)
@@ -144,14 +144,14 @@ test "native existing orchestrator can pick a provider for a direct thread or ke
         assert r.next(mut s, window, paint, apply_event)
         assert r.next(mut s, window, paint, apply_event)
         let host = r.window_handle(1)
-        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 2, 'm', 0) == 1
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 1, 'b', 0) == 1
         assert r.next(mut s, window, paint, apply_event)
         assert s.view.models.open && s.view.panelBusy && s.view.models.direct
         assert r.next(mut s, window, paint, apply_event)
         click_control(mut r, mut s, rows.child("model-0"))
         assert !s.view.models.open && s.view.orchestrate && s.view.modelSelection.is_none()
         assert r.next(mut s, window, paint, apply_event)
-        click_control(mut r, mut s, heading.child("model"))
+        click_control(mut r, mut s, heading.child("model").child("toggle"))
         native_model_catalog(mut s)
         r.invalidate_all()
         assert r.next(mut s, window, paint, apply_event)
@@ -171,9 +171,9 @@ test "native existing orchestrator can pick a provider for a direct thread or ke
         click_control(mut r, mut s, rows.child("model-0"))
         assert !s.view.models.open && !s.view.panelBusy && !s.view.orchestrate
         assert s.view.modelSelection is .Some(pick) && pick.instanceId == "first" && pick.model == "v1"
-        assert s.view.editing == .Destination && s.actions.is_empty()
+        assert s.view.editing == .Brief && s.actions.is_empty()
         assert r.next(mut s, window, paint, apply_event)
-        click_control(mut r, mut s, heading.child("model"))
+        click_control(mut r, mut s, heading.child("model").child("toggle"))
         assert r.next(mut s, window, paint, apply_event)
         click_control(mut r, mut s, rows.child("model-0"))
         assert !s.view.orchestrate && s.view.modelSelection.is_none()
@@ -187,9 +187,9 @@ test "native board only provider prompt opens the destination chooser and unsupp
         r.set_idle_wait_ms(0)
         let s = model_desktop()
         s.view.project = ""
-        let heading = ui.key("root").child("body").child("content").child("editor").child("heading")
+        let heading = ui.key("root").child("body").child("content").child("editor").child("input").child("options").child("provider")
         assert r.next(mut s, window, paint, apply_event)
-        click_control(mut r, mut s, heading.child("choose-provider"))
+        click_control(mut r, mut s, heading.child("choose-provider").child("toggle"))
         assert s.projectMenu && !s.view.models.open
         choose_project(mut s, "scratch:studio")
         s.data.hosts[0].canSelectModel = false
@@ -197,7 +197,7 @@ test "native board only provider prompt opens the destination chooser and unsupp
         assert r.next(mut s, window, paint, apply_event)
         let .Some(slot) = r.take_slot(0) else { assert false; return }
         assert slot.session.scene.rect_of(heading.child("provider-hint")).is_some()
-        assert slot.session.scene.rect_of(heading.child("model")).is_none()
+        assert slot.session.scene.rect_of(heading.child("model").child("toggle")).is_none()
         r.restore_slot(0, move slot)
     }
 }
