@@ -1,19 +1,61 @@
 namespace tuneiform
 
-priv fn mcp_field(mut v: ui.View<Event>, key: str, name: str, value: str) {
-    let label = type_style(mut v, 0xb6b6bf, 12.0)
-    let mono = live_type(mut v, 0xe9e9ee, 13.0)
+// A discovery refresh can reorder the cards or replace a route mid-click.
+priv fn copy_service_url(mut s: Desktop, id: str, url: str) {
+    let settings_services = s.view.settings.open && s.view.settings.tab == "services" && !s.view.mcp.open
+    let page_services = s.view.page == .Services && !panel_open(s.view)
+    if (!settings_services && !page_services) || s.view.editing != .None || s.view.theme.open || url.is_empty() { return }
+    for service in s.data.services {
+        if service.id == id && service_url(service) == url {
+            s.view.mcp.copy = url.clone()
+            return
+        }
+    }
+    s.view.message = "Service address changed. Check the current URL."
+}
+
+priv fn native_service(mut v: ui.View<Event>, p: AppPalette, service: Endpoint, index: u64, style: ui.StyleId, heading: ui.StyleId, dim: ui.StyleId, clickable: bool = true) {
+    let url = service_url(service)
+    let status = strong(mut v, if service.enabled { p.positive } else { p.caution }, 13.0)
+    v.row(service.id, ui.Box { gap: 12.0, align: .Center, style }) { mut v =>
+        v.col("details", ui.Box { gap: 7.0 }) { mut v =>
+            if clickable { v.on_click(.Pick { index }) }
+            v.text_box("name", "${service.name}     ·     ${service.host}     ·     ${service.transport}", .Fill, .Hug, heading)
+            v.text("state", if service.enabled { "Enabled in T3" } else { "Disabled in T3" }, status)
+            if !url.is_empty() {
+                let mono = live_type(mut v, p.text, 13.0)
+                v.row("tailscale", ui.Box { gap: 10.0, align: .Start }) { mut v =>
+                    v.text("label", "Tailscale", dim)
+                    v.text_box("url", url, .Fill, .Hug, mono)
+                }
+            }
+        }
+        if !url.is_empty() {
+            panel_button(mut v, p, "copy", "Copy URL", .CopyServiceUrl { id: service.id.clone(), url })
+            v.describe(0u8, "Copy Tailscale URL for ${service.name} on ${service.host}")
+        }
+    }
+}
+
+priv fn mcp_field(mut v: ui.View<Event>, p: AppPalette, key: str, name: str, value: str) {
+    let label = type_style(mut v, p.subtle, 12.0)
+    let mono = live_type(mut v, p.text, 13.0)
     v.col(key, ui.Box { gap: 3.0 }) { mut v =>
         v.text("name", name, label)
         v.text("value", value, mono)
     }
 }
 
-priv fn mcp_code(mut v: ui.View<Event>, key: str, name: str, text: str) {
-    let label = strong(mut v, 0xd2d2d7, 13.0)
-    let mono = v.style(ui.Style { color: rgb(0x90c4ff),
-        font: ui.Font { face: ui.FACE_MONO, size_pt: 12.0, line_height: 17.0 } })
-    let inset = v.style(ui.Style { bg: rgb(0x101012), radius: 8.0, pad: ui.Insets.xy(12.0, 9.0) })
+priv fn mcp_code(mut v: ui.View<Event>, p: AppPalette, key: str, name: str, text: str) {
+    let label = strong(mut v, p.text, 13.0)
+    let mono = v.style(ui.Style {
+        color: rgb(p.accent),
+        font: ui.Font { face: ui.FACE_MONO, size_pt: 12.0, line_height: 17.0 }
+    })
+    let inset = v.style(ui.Style {
+        bg: rgb(p.base), border: .Some(border_subtle(p)), border_w: 1.0,
+        radius: CONTROL_RADIUS, pad: ui.Insets.xy(12.0, 9.0)
+    })
     v.col(key, ui.Box { gap: 6.0 }) { mut v =>
         v.text("heading", name, label)
         v.col("block", ui.Box { style: inset }) { mut v =>
@@ -22,15 +64,15 @@ priv fn mcp_code(mut v: ui.View<Event>, key: str, name: str, text: str) {
     }
 }
 
-priv fn native_fleet_access(mut v: ui.View<Event>, s: Desktop) {
-    let label = strong(mut v, 0xeaf1f7, 14.0)
-    let dim = type_style(mut v, 0xb6b6bf, 13.0)
-    let status = type_style(mut v, 0x90c4ff, 13.0)
+priv fn native_fleet_access(mut v: ui.View<Event>, s: Desktop, p: AppPalette) {
+    let label = strong(mut v, p.text, 14.0)
+    let dim = type_style(mut v, p.subtle, 13.0)
+    let status = type_style(mut v, p.accent, 13.0)
     let url = display_endpoint(s.data.fleetUrl)
     v.text_box("scope", "${FLEET_SCOPE} ${FLEET_TRANSPORT}", .Fill, .Hug, dim)
     v.scroll("details", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
         v.text_box("status", fleet_summary(s.data), .Fill, .Hug, status)
-        if url { mcp_code(mut v, "url", "Fleet MCP URL", s.data.fleetUrl) }
+        if url { mcp_code(mut v, p, "url", "Fleet MCP URL", s.data.fleetUrl) }
         for i in 0..s.data.hosts.len() {
             let host = s.data.hosts[i]
             if host.boardAccess.is_empty() { continue }
@@ -45,31 +87,32 @@ priv fn native_fleet_access(mut v: ui.View<Event>, s: Desktop) {
     v.row("footer", ui.Box { gap: 8.0, align: .Center }) { mut v =>
         if url {
             v.key(.Char { ch: 'y' }, ui.Mods {}, .Key { code: 'y' })
-            panel_button(mut v, "copy", "Copy URL", .Key { code: 'y' })
+            panel_button(mut v, p, "copy", "Copy URL", .Key { code: 'y' })
         }
         v.spacer("gap", .Fill, .Hug)
         if s.data.fleetSharing {
             v.key(.Char { ch: 'd' }, ui.Mods {}, .Key { code: 'd' })
-            panel_button(mut v, "disable", "Stop sharing", .Key { code: 'd' })
+            panel_button(mut v, p, "disable", "Stop sharing", .Key { code: 'd' })
         } else if s.data.connection == "connected" {
             v.key(.Char { ch: 'e' }, ui.Mods {}, .Key { code: 'e' })
-            panel_button(mut v, "enable", "Share with fleet", .Key { code: 'e' }, true)
+            panel_button(mut v, p, "enable", "Share with fleet", .Key { code: 'e' }, true)
         }
     }
 }
 
 priv fn native_board_mcp(mut v: ui.View<Event>, s: Desktop) {
+    let p = active_palette(s)
     let m = s.view.mcp
     let ready = !s.view.panelBusy && m.error.is_empty() && !m.command.is_empty()
     let width = std.num.min(680.0, content_width(v.width()))
-    let title = strong(mut v, 0xf2f2f7, 18.0)
-    let dim = type_style(mut v, 0xb6b6bf, 13.0)
-    let mint = strong(mut v, 0x85e2c5, 13.0)
-    let alert = type_style(mut v, 0xffbd77, 13.0)
-    let panel = v.style(ui.Style { bg: rgb(0x19191c), border: rgb(0x39393e), border_w: 1.0,
-        radius: 14.0, pad: ui.Insets.all(16.0) })
-    v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
-    v.row("mcp", ui.Box { justify: .Center, align: .Center, h: .Fill }) { mut v =>
+    let title = strong(mut v, p.text, 18.0)
+    let dim = type_style(mut v, p.subtle, 13.0)
+    let mint = strong(mut v, p.positive, 13.0)
+    let alert = type_style(mut v, p.caution, 13.0)
+    let panel = v.style(modal_panel_style(p, ui.Insets.all(16.0)))
+    let layer = modal_layer(mut v)
+    v.row("mcp", ui.Box { justify: .Center, align: .Center, h: .Fill, style: layer }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
         v.col("panel", ui.Box { style: panel, w: .Fixed { pt: width }, h: .Fill,
             max_h: if ready || m.fleet { 510.0 } else { 186.0 }, gap: 12.0 }) { mut v =>
             v.row("heading", ui.Box { gap: 12.0, align: .Center }) { mut v =>
@@ -79,11 +122,11 @@ priv fn native_board_mcp(mut v: ui.View<Event>, s: Desktop) {
                 v.spacer("gap", .Fill, .Hug)
                 if !m.fleet && !s.view.panelBusy {
                     v.key(.Char { ch: 'f' }, ui.Mods {}, .Key { code: 'f' })
-                    panel_button(mut v, "fleet", "Fleet access   ›", .Key { code: 'f' })
+                    panel_button(mut v, p, "fleet", "Fleet access   ›", .Key { code: 'f' })
                 }
-                panel_button(mut v, "close", "Esc   Close", .Key { code: terminal.KEY_ESCAPE })
+                panel_button(mut v, p, "close", "Esc   Close", .Key { code: terminal.KEY_ESCAPE })
             }
-            if m.fleet { native_fleet_access(mut v, s); return }
+            if m.fleet { native_fleet_access(mut v, s, p); return }
             // Long paths and small windows can scroll without hiding the copy or close controls.
             v.scroll("details", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
                 if s.view.panelBusy {
@@ -93,13 +136,13 @@ priv fn native_board_mcp(mut v: ui.View<Event>, s: Desktop) {
                 } else {
                     v.text_box("help", "Use these settings in an MCP client on this Mac. Keep Tuneiform running to share the board.", .Fill, .Hug, dim)
                     v.row("fields", ui.Box { gap: 10.0 }) { mut v =>
-                        mcp_field(mut v, "server", "Server name", "tuneiform")
-                        mcp_field(mut v, "transport", "Transport", "stdio")
-                        mcp_field(mut v, "argument", "Argument", "--mcp")
-                        mcp_field(mut v, "port", "Environment", "PORT=${m.port}")
+                        mcp_field(mut v, p, "server", "Server name", "tuneiform")
+                        mcp_field(mut v, p, "transport", "Transport", "stdio")
+                        mcp_field(mut v, p, "argument", "Argument", "--mcp")
+                        mcp_field(mut v, p, "port", "Environment", "PORT=${m.port}")
                     }
-                    mcp_code(mut v, "command", "Command", m.command)
-                    mcp_code(mut v, "json", "Client configuration", mcp_json(m))
+                    mcp_code(mut v, p, "command", "Command", m.command)
+                    mcp_code(mut v, p, "json", "Client configuration", mcp_json(m))
                 }
             }
             if ready {
@@ -107,13 +150,13 @@ priv fn native_board_mcp(mut v: ui.View<Event>, s: Desktop) {
                 v.key(.Char { ch: 'j' }, ui.Mods {}, .Key { code: 'j' })
                 v.row("footer", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                     v.text_box("notice", s.view.message, .Fill, .Hug, dim)
-                    panel_button(mut v, "command", "Copy command", .Key { code: 'y' })
-                    panel_button(mut v, "json", "Copy JSON", .Key { code: 'j' }, true)
+                    panel_button(mut v, p, "command", "Copy command", .Key { code: 'y' })
+                    panel_button(mut v, p, "json", "Copy JSON", .Key { code: 'j' }, true)
                 }
             } else if !s.view.panelBusy {
                 v.key(.Char { ch: 'r' }, ui.Mods {}, .Key { code: 'r' })
                 v.row("footer", ui.Box { justify: .End }) { mut v =>
-                    panel_button(mut v, "retry", "Retry", .Key { code: 'r' }, true)
+                    panel_button(mut v, p, "retry", "Retry", .Key { code: 'r' }, true)
                 }
             }
         }

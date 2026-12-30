@@ -1,6 +1,6 @@
 namespace tuneiform
 
-priv const VERSION: str = "0.13"
+priv const VERSION: str = "0.14"
 
 priv fn bytes_of(text: str) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(text.len())
@@ -20,6 +20,9 @@ priv fn json_reply(code: u16, text: str) -> http.Response {
 
 priv struct Engine {
     demoQueue: Vec<QueuedItem> = [], queueBusy: bool = false, reviewBusy: bool = false,
+    localT3: str = "", localHome: str = "", folderPaths: Vec<ProjectPath> = [],
+    localServices: LocalServices = LocalServices {}, serviceRoutes: Vec<ServiceRoute> = [],
+    storage: StorageInfo = StorageInfo {},
     panelJobs: Vec<PanelJob> = [], modelOffers: Vec<ModelOffer> = [],
     demo: bool, port: u16, data: Snapshot = Snapshot {}, next: u64 = 0, home: str = "",
     ledger: Ledger = Ledger {}, t3: Session = Session {}, settled: bool = false,
@@ -69,7 +72,8 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
         let kind = str_field(cmd, "type")
         if kind == "settings" { return store.with { mut e => settings_response(e) } }
         if kind == "boardConfig" { return store.with { mut e => board_config(e) } }
-        if kind == "queue" || kind == "review" || kind == "rename" || kind == "models" {
+        if kind == "queue" || kind == "review" || kind == "rename" || kind == "models" ||
+            kind == "projectFolders" || kind == "addProject" {
             if kind == "queue" && store.with({ mut e => e.demo }) && (try cmd.get("ticket")).is_err() {
                 return queue_command(store, cmd)
             }
@@ -141,6 +145,12 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
     if demo { e.data = demo_snapshot(clock_ms()); e.demoQueue = demo_queue() }
     else {
         e.home = config_home()
+        e.localHome = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+        if !e.localHome.is_empty() {
+            let root = std.sys.Env.var("T3_HOME") ?? std.path.join(e.localHome, ".t3")
+            e.storage.directory = std.path.join(root, "userdata")
+            e.localT3 = (std.sys.Fs.read_text(std.path.join(root, "userdata/environment-id")) ?? "").trim()
+        }
         e.executable = std.sys.Process.self_path() ?? ""
         if !(std.sys.Fs.exists(e.home) ?? false) {
             if (try std.sys.Fs.create_dir_mode(e.home, 448)).is_err() { std.sys.Stdio.eprintln("Cannot create Tuneiform home"); return 1 }
@@ -161,6 +171,7 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
             if e.board_url.ends_with("/") { e.board_url = e.board_url[0..e.board_url.len() - 1].clone() }
             if !e.board_url.is_empty() && (try http.parse_url(e.board_url)).is_err() { return 1 }
             e.operator = str_field(board_config, "operator")
+            e.storage.totals = disk_totals(field(opts, "diskTotalGbByEnvironment"))
             e.settled = bool_field(opts, "includeSettled")
             e.interval = std.num.min(600, std.num.max(5, uint_field(opts, "refreshSeconds"))) * 1000
         }
@@ -184,6 +195,7 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
         let queueWorker = fork { panel_worker(store, "queue") }
         let reviewWorker = fork { panel_worker(store, "review") }
         let modelWorker = fork { panel_worker(store, "models") }
+        let folderWorker = fork { panel_worker(store, "projectFolders") }
         let renameWorker = fork { panel_worker(store, "rename") }
         let result: Option<()> = provide { Backend(store) } {
             try http.serve_on(listener, http.ServeOptions { config: http.Config { max_body: MAX_VIDEO + 64000 }, tick_ms: .Some(100) }, { _now =>
@@ -192,6 +204,7 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
             })
         }
         std.tasks.Task.cancel(move modelWorker)
+        std.tasks.Task.cancel(move folderWorker)
         std.tasks.Task.cancel(move renameWorker)
         std.tasks.Task.cancel(move reviewWorker)
         std.tasks.Task.cancel(move queueWorker)

@@ -2,9 +2,13 @@ namespace tuneiform
 
 // One worker polls and dispatches. It releases the board mutex before remote I/O.
 // Copy just the inputs to a scan, leaving the live board editable.
+priv struct DiscoveryCatalog {
+    paths: Vec<ProjectPath> = [], local: LocalServices = LocalServices {}
+}
+
 priv struct Scan {
     generation: u64, session: Session, connected: bool, settled: bool,
-    previous: Snapshot, running: Vec<Card>
+    initial: bool, running: Vec<Card>, catalog: DiscoveryCatalog
 }
 
 priv fn start_scan(mut e: Engine, now: u64) -> Option<Scan> {
@@ -20,7 +24,8 @@ priv fn start_scan(mut e: Engine, now: u64) -> Option<Scan> {
     }
     .Some(Scan {
         generation: e.generation, session, connected: e.data.connection == "connected", settled: e.settled,
-        previous: Snapshot { hosts: e.data.hosts.clone() },
+        catalog: DiscoveryCatalog { local: LocalServices { machine: e.localT3.clone(), port: e.port } },
+        initial: e.data.hosts.is_empty(),
         running: e.ledger.tasks.filter { t => (t.orchestrator || ((t.lane == "Running" || t.status == "queued") &&
             !t.orchestrated)) && !t.threadId.is_empty() }
     })
@@ -40,7 +45,7 @@ priv fn refresh(mut job: Scan, now: u64, progress: u64 -> ()) -> Option<Snapshot
             return .None
         }
     }
-    discover(mut job.session, job.previous, job.settled, job.running, now, progress)
+    discover(mut job.session, mut job.catalog, job.settled, job.running, now, progress)
 }
 
 priv fn publish_scan(mut e: Engine, job: Scan, result: Option<Snapshot>, now: u64) needs { std.sys.Fs } {
@@ -63,6 +68,8 @@ priv fn publish_scan(mut e: Engine, job: Scan, result: Option<Snapshot>, now: u6
     e.next = now + e.interval
     if result is .Some(data) {
         e.data = data.clone()
+        e.folderPaths = job.catalog.paths.clone()
+        e.localServices = job.catalog.local.clone()
         for host in mut e.data.hosts {
             if !host.boardAccess.is_empty() && e.t3.login.fleetGrant == job.session.login.fleetGrant {
                 for check in mut e.fleet.checks {
@@ -121,7 +128,7 @@ needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock } {
         let started = clock_ms()
         let scan = store.with { mut e => start_scan(mut e, started) }
         if scan is .Some(job) {
-            let initial = job.previous.hosts.is_empty()
+            let initial = job.initial
             let generation = job.generation
             let result = refresh(mut job, started) { count =>
                 // Expose just the counter while the worker builds the first

@@ -7,12 +7,7 @@ priv fn swarm_role(c: Card, node: SwarmNode) -> str {
 }
 
 priv fn switch_map(mut v: View) {
-    v.mapOpen = !v.mapOpen
-    v.live = false
-    v.list = false
-    v.across = 0
-    v.cursor = 0
-    v.detail = false
+    select_mode(mut v, if v.mode == .Swarm { .Kanban } else { .Swarm })
 }
 
 priv fn fold_branch(mut v: View, id: str) {

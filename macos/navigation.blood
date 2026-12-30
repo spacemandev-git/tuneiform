@@ -16,15 +16,16 @@ priv fn nav_event(mut s: Desktop, move action: NavAction) {
     }
 }
 
-priv fn nav_result(mut v: ui.View<Event>, item: NavItem, selected: bool, height: f32) {
-    let accent = if !item.prompt.is_empty() { 0xffbc75 } else if item.lane.is_empty() { 0x76dfbf } else { lane_color(item.lane) }
+priv fn nav_result(mut v: ui.View<Event>, p: AppPalette, item: NavItem, selected: bool, height: f32) {
+    let accent = if !item.prompt.is_empty() { p.caution } else if item.lane.is_empty() { p.positive } else { lane_tone(p, item.lane) }
     let badge = strong(mut v, accent, 12.0)
-    let name = strong(mut v, 0xefeff2, 14.0)
-    let info = type_style(mut v, 0xc3c4cb, 12.0)
-    let style = card_style(mut v, item.mainAgent, ui.Style {
-        bg: rgb(if selected { 0x1a2b43 } else { 0x171719 }), hover_bg: rgb(0x222c3a),
-        border: if selected { rgb(0x4b94eb) } else { .None }, border_w: 1.0,
-        radius: 8.0, pad: ui.Insets.xy(12.0, 5.0)
+    let name = strong(mut v, p.text, 14.0)
+    let info = type_style(mut v, p.subtle, 12.0)
+    let style = card_style(mut v, p, item.mainAgent, ui.Style {
+        bg: if selected { .Some(active_row_bg(p)) } else { rgb(p.tile) },
+        hover_bg: if selected { .Some(active_row_hover(p)) } else { .Some(surface_hover(p)) },
+        border: if selected { rgb(p.accent) } else { .None }, border_w: 1.0,
+        radius: CONTROL_RADIUS, pad: ui.Insets.xy(12.0, 5.0)
     }, selected)
     v.col("${item.category}-${item.id}", ui.Box { style, h: .Fixed { pt: height }, gap: 3.0, justify: .Center }) { mut v =>
         v.on_click(.Navigate { action: .Choose { kind: item.kind, id: item.id.clone() } })
@@ -40,46 +41,57 @@ priv fn nav_result(mut v: ui.View<Event>, item: NavItem, selected: bool, height:
 }
 
 priv fn native_navigator(mut v: ui.View<Event>, s: Desktop) {
+    let p = active_palette(s)
     let nav = s.view.nav
     let count = nav.rows.len()
-    let name = strong(mut v, 0xf3f5fb, 18.0)
-    let dim = type_style(mut v, 0xb9bac2, 13.0)
-    let alert = type_style(mut v, 0xffbd77, 13.0)
-    let close = v.style(ui.Style { bg: rgb(0x1f2024), hover_bg: rgb(0x313338), color: rgb(0xc8c9ce),
-        pad: ui.Insets.xy(9.0, 6.0), radius: 7.0, font: ui.Font { size_pt: 13.0 } })
-    let search = v.style(ui.Style { bg: rgb(0x141417), color: rgb(0xf3f4f9), border: rgb(0x468ce7),
-        pad: ui.Insets.xy(10.0, 8.0), radius: 8.0, border_w: 1.0, font: ui.Font { size_pt: 15.0 } })
+    let width = std.num.min(640.0, content_width(v.width()))
+    let max_h = std.num.min(620.0, content_height(v.height()))
+    let name = strong(mut v, p.text, 18.0)
+    let dim = type_style(mut v, p.subtle, 13.0)
+    let alert = type_style(mut v, p.caution, 13.0)
+    let panel = v.style(modal_panel_style(p, ui.Insets.all(16.0), true, true, true))
+    let close = v.style(ui.Style {
+        bg: rgb(p.raised), hover_bg: .Some(control_hover(p)), color: rgb(p.text),
+        pad: ui.Insets.xy(9.0, 6.0), radius: CONTROL_RADIUS, font: ui.Font { size_pt: 13.0 }
+    })
+    let search = v.style(ui.Style {
+        bg: rgb(p.base), color: rgb(p.text), border: rgb(p.accent),
+        pad: ui.Insets.xy(10.0, 8.0), radius: CONTROL_RADIUS, border_w: 1.0, font: ui.Font { size_pt: 15.0 }
+    })
     let h: f32 = 69.0
-    let slots = std.num.max(1, ((content_height(v.height()) - 138.0) / (h + 6.0)).to_u64())
+    let slots = std.num.max(1, ((max_h - 146.0) / (h + 6.0)).to_u64())
     let first = offset(nav.cursor, count, slots)
-    v.col("navigator", ui.Box { h: .Fill, gap: 9.0 }) { mut v =>
-        v.row("heading", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            v.text_box("title", nav.heading, .Fill, .Fixed { pt: 24.0 }, name)
-            v.button_styled("close", "Esc   Close", close, .Navigate { action: .Key { code: terminal.KEY_ESCAPE } })
-        }
-        v.field("search", "Find a project, machine, agent or task", nav.query, ui.FieldSpec { style: search },
-            { move query => Event.Navigate { action: .Filter { query: move query } } })
-        v.on_key(.Up, ui.Mods {}, .Navigate { action: .Key { code: terminal.KEY_UP } })
-        v.on_key(.Down, ui.Mods {}, .Navigate { action: .Key { code: terminal.KEY_DOWN } })
-        v.on_key(.Enter, ui.Mods {}, .Navigate { action: .Key { code: terminal.KEY_ENTER } })
-        v.key(.Escape, ui.Mods {}, .Navigate { action: .Key { code: terminal.KEY_ESCAPE } })
-        v.col("results", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
-            if count == 0 { v.text("empty", "No results in this overview", dim) }
-            for i in first..std.num.min(first + slots, count) {
-                nav_result(mut v, nav.entries[nav.rows[i]], i == nav.cursor, h)
+    let layer = modal_layer(mut v)
+    v.row("navigator", ui.Box { justify: .Center, align: .Center, h: .Fill, style: layer }) { mut v =>
+        v.col("panel", ui.Box { style: panel, w: .Fixed { pt: width }, h: .Fill, max_h, gap: 9.0 }) { mut v =>
+            v.row("heading", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                v.text_box("title", nav.heading, .Fill, .Fixed { pt: 24.0 }, name)
+                v.button_styled("close", "Esc   Close", close, .Navigate { action: .Key { code: terminal.KEY_ESCAPE } })
             }
-        }
-        v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
-            match ev.kind {
-                .Wheel { dy, .. } => .Send(.Navigate { action: .Key {
-                    code: if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP } } }),
-                _ => .Pass,
+            v.field("search", "Find a project, machine, agent or task", nav.query, ui.FieldSpec { style: search },
+                { move query => Event.Navigate { action: .Filter { query: move query } } })
+            v.on_key(.Up, ui.Mods {}, .Navigate { action: .Key { code: terminal.KEY_UP } })
+            v.on_key(.Down, ui.Mods {}, .Navigate { action: .Key { code: terminal.KEY_DOWN } })
+            v.on_key(.Enter, ui.Mods {}, .Navigate { action: .Key { code: terminal.KEY_ENTER } })
+            v.key(.Escape, ui.Mods {}, .Navigate { action: .Key { code: terminal.KEY_ESCAPE } })
+            v.col("results", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+                if count == 0 { v.text("empty", "No results in this overview", dim) }
+                for i in first..std.num.min(first + slots, count) {
+                    nav_result(mut v, p, nav.entries[nav.rows[i]], i == nav.cursor, h)
+                }
             }
-        }
-        if !nav.notice.is_empty() { v.text_box("notice", nav.notice, .Fill, .Hug, alert) }
-        else {
-            let position = if count > 0 { "${nav.cursor + 1} of $count" } else { "0 results" }
-            v.text("hint", "↑ ↓   Move    ·    Return   Open    ·    $position", dim)
+            v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+                match ev.kind {
+                    .Wheel { dy, .. } => .Send(.Navigate { action: .Key {
+                        code: if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP } } }),
+                    _ => .Pass,
+                }
+            }
+            if !nav.notice.is_empty() { v.text_box("notice", nav.notice, .Fill, .Hug, alert) }
+            else {
+                let position = if count > 0 { "${nav.cursor + 1} of $count" } else { "0 results" }
+                v.text("hint", "↑ ↓   Move    ·    Return   Open    ·    $position", dim)
+            }
         }
     }
 }
@@ -109,6 +121,62 @@ priv fn follow_task(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) {
     let list = ui.key("root").child("body").child("content").child("board")
     let row = list.child("${t.lane}-${(s.view.cursor - first) / across}")
     if reveal_row(mut r, list, row.child(id)) { s.revealedTask = key }
+}
+
+priv fn follow_cursor(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) {
+    if !s.revealCursor || !s.actions.is_empty() { return }
+    if !s.view.reader.id.is_empty() || panel_open(s.view) || s.view.editing != .None || s.view.theme.open {
+        s.revealCursor = false
+        return
+    }
+    if s.view.page == .Board && s.view.mode == .Swarm {
+        s.revealCursor = false
+        return
+    }
+    let rows = visible(s.data, s.view)
+    if s.view.cursor >= rows.len() {
+        s.revealCursor = false
+        return
+    }
+    let content = ui.key("root").child("body").child("content")
+    if s.view.page == .Board && s.view.mode == .Live {
+        let id = s.data.cards[rows[s.view.cursor]].id
+        let list = content.child("live")
+        let rails = list.child("rails")
+        for col in ["feed", "agents", "summary"] {
+            if reveal_visible(mut r, list, rails.child(col).child(id)) { break }
+        }
+    } else if s.view.page == .Board {
+        let c = s.data.cards[rows[s.view.cursor]]
+        let width = if s.viewport is .Some(size) { size.w } else if s.compact { 720.0 } else { 1340.0 }
+        let across = board_columns(width)
+        let first = s.view.cursor
+        while first > 0 && s.data.cards[rows[first - 1]].lane == c.lane { first -= 1 }
+        let list = content.child("board")
+        let row = list.child("${c.lane}-${(s.view.cursor - first) / across}")
+        if !reveal_visible(mut r, list, row) {
+            let items = content.child("items")
+            let _ = reveal_visible(mut r, items, items.child(c.id))
+        }
+    } else {
+        let items = content.child("items")
+        let _ = reveal_visible(mut r, items, items.child(row_id(s.data, s.view.page, rows[s.view.cursor])))
+    }
+    s.revealCursor = false
+}
+
+priv fn reveal_visible(mut r: ui.app.Runner<u64, Event>, list: ui.Id, target: ui.Id) -> bool {
+    let .Some(index) = r.find_slot(1) else { return false }
+    let .Some(slot) = r.take_slot(index) else { return false }
+    defer r.restore_slot(index, move slot)
+    let .Some(range) = slot.session.scene.scroll_range_of(list) else { return false }
+    let .Some(port) = slot.session.scene.rect_of(list) else { return false }
+    let .Some(card) = slot.session.scene.rect_of(target) else { return false }
+    let dy = if card.y < port.y { card.y - port.y } else { std.num.max(0.0, card.bottom() - port.bottom()) }
+    if dy == 0.0 { return true }
+    let now = slot.session.now_ns()
+    if slot.session.scene.eph.scroll_by(list, dy, range.most, now) { slot.session.invalidate() }
+    true
 }
 
 priv fn reveal_row(mut r: ui.app.Runner<u64, Event>, list: ui.Id, target: ui.Id) -> bool {

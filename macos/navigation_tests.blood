@@ -14,7 +14,7 @@ test "native navigator family opens from the count and filters from keyboard foc
         let host = r.window_handle(1)
         assert r.next(mut s, window, paint, apply_event)
         let .Some(slot) = r.take_slot(0) else { assert false; return }
-        let results = ui.key("root").child("navigator").child("results")
+        let results = ui.key("root").child("navigator").child("panel").child("results")
         let p = app_palette(theme_name(s.view.theme))
         for item in s.view.nav.entries {
             let key = results.child("${item.category}-${item.id}")
@@ -54,7 +54,7 @@ test "native navigator command K targets a machine and reveals its fleet card" {
         nav_paste(mut s.view, s.data, "machine edge-02")
         r.invalidate_all()
         assert r.next(mut s, window, paint, apply_event)
-        click_control(mut r, mut s, ui.key("root").child("navigator").child("results").child("Machine-edge-02"))
+        click_control(mut r, mut s, ui.key("root").child("navigator").child("panel").child("results").child("Machine-edge-02"))
         assert !s.view.nav.open && s.view.page == .Fleet && s.view.nav.revealHost == "edge-02"
         assert r.next(mut s, window, paint, apply_event)
         follow_nav_host(mut r, mut s)
@@ -66,5 +66,125 @@ test "native navigator command K targets a machine and reveals its fleet card" {
         let .Some(port) = slot.session.scene.rect_of(list) else { assert false; return }
         let .Some(card) = slot.session.scene.rect_of(list.child("edge-02")) else { assert false; return }
         assert card.y >= port.y - 1.0 && card.y + card.h <= port.y + port.h + 1.0
+    }
+}
+
+priv fn click_at(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, x: f32, y: f32)
+needs { ui.WindowHost, std.sys.Process } {
+    let host = r.window_handle(1)
+    let px = (x * 16.0).to_i64()
+    let py = (y * 16.0).to_i64()
+    for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
+        assert ui.WindowHost.post_event(host, kind.to_u64(), 0, px, py) == 1
+    }
+    assert desktop_frame(mut r, mut s)
+    for code in s.actions {
+        sync_board_across(mut s)
+        desktop_input(mut s.view, s.data, code)
+    }
+    s.actions.clear()
+    r.invalidate_all()
+    assert desktop_frame(mut r, mut s)
+}
+
+priv fn assert_modal_frame(mut r: ui.app.Runner<u64, Event>, card_id: ui.Id, max_w: f32) -> (ui.Rect, ui.Rect) {
+    let root = ui.key("root")
+    let .Some(slot) = r.take_slot(0) else { assert false; return (ui.Rect.zero(), ui.Rect.zero()) }
+    defer r.restore_slot(0, move slot)
+    let scene = slot.session.scene
+    let .Some(behind) = scene.rect_of(root.child("behind")) else { assert false; return (ui.Rect.zero(), ui.Rect.zero()) }
+    assert behind.w > 800.0 && behind.h > 500.0
+    let .Some(backdrop) = scene.rect_of(root.child("backdrop")) else { assert false; return (ui.Rect.zero(), ui.Rect.zero()) }
+    let .Some(node) = scene.slab.v.decl.find(root.child("backdrop")) else { assert false; return (ui.Rect.zero(), ui.Rect.zero()) }
+    let style = scene.slab.v.decl.style_of(node.to_u64())
+    assert style.overlay && style.blocks_input
+    assert style.bg is .Some(color) && color.a > 0.5 && color.a < 1.0
+    let .Some(card) = scene.rect_of(card_id) else { assert false; return (ui.Rect.zero(), ui.Rect.zero()) }
+    assert card.w <= max_w + 0.5 && card.x > backdrop.x + 100.0 && card.right() < backdrop.right() - 100.0
+    (backdrop, card)
+}
+
+test "native Jump, Settings, Board MCP, and Models render as centered dimmed overlays and dismiss on backdrop click or Escape" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: demo_snapshot(2_000_000_000) }
+        s.data.demo = false
+        s.data.connection = "connected"
+        s.data.hosts[0].canSelectModel = true
+        assert desktop_frame(mut r, mut s)
+        let root = ui.key("root")
+        let host = r.window_handle(1)
+
+        // 1. Jump overlay: dimmed board behind, centered card <= 640, click inside stays open, click backdrop dismisses.
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 1, 'k', 0) == 1
+        assert desktop_frame(mut r, mut s)
+        assert desktop_frame(mut r, mut s)
+        assert s.view.nav.open
+        let (nav_bg, nav_card) = assert_modal_frame(mut r, root.child("navigator").child("panel"), 640.0)
+        click_at(mut r, mut s, nav_card.x + 16.0, nav_card.y + 16.0)
+        assert s.view.nav.open
+        click_at(mut r, mut s, nav_bg.x + 12.0, nav_bg.y + 12.0)
+        assert !s.view.nav.open
+
+        // 2. Settings overlay + nested Board MCP overlay.
+        settings_chord(mut r, mut s, 1, 44)
+        assert s.view.settings.open
+        s.view.panelBusy = false
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        let (set_bg, set_card) = assert_modal_frame(mut r, root.child("settings").child("panel"), 640.0)
+        click_at(mut r, mut s, set_card.x + 16.0, set_card.y + 16.0)
+        assert s.view.settings.open
+        // Open Board MCP from Settings -> Services & MCP, dismiss MCP by clicking backdrop -> returns to Settings.
+        desktop_click(mut r, mut s, root.child("settings").child("panel").child("tabs").child("services"))
+        desktop_click(mut r, mut s, root.child("settings").child("panel").child("details").child("board").child("actions").child("mcp"))
+        assert s.view.mcp.open && s.view.settings.open
+        s.view.panelBusy = false
+        s.view.mcp.command = "/Applications/Tuneiform.app/Contents/MacOS/Tuneiform"
+        s.view.mcp.port = "7766"
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        let (mcp_bg, mcp_card) = assert_modal_frame(mut r, root.child("mcp").child("panel"), 680.0)
+        click_at(mut r, mut s, mcp_card.x + 16.0, mcp_card.y + 16.0)
+        assert s.view.mcp.open
+        click_at(mut r, mut s, mcp_bg.x + 12.0, mcp_bg.y + 12.0)
+        assert !s.view.mcp.open && s.view.settings.open
+        // Dismiss Settings by clicking its backdrop.
+        click_at(mut r, mut s, set_bg.x + 12.0, set_bg.y + 12.0)
+        assert !s.view.settings.open
+
+        // 3. Models overlay over New Task: dimmed board behind, click inside stays open, click backdrop closes Models only.
+        s.view.project = "Atlas"
+        s.data.projects[0].target = true
+        s.data.projects[0].machine = "studio"
+        start_task(mut s.view, s.data)
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        open_models(mut s.view, s.data)
+        native_model_catalog(mut s)
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        assert s.view.models.open && s.view.editing == .Brief
+        let (mod_bg, mod_card) = assert_modal_frame(mut r, root.child("models").child("catalog"), 660.0)
+        click_at(mut r, mut s, mod_card.x + 16.0, mod_card.y + 16.0)
+        assert s.view.models.open
+        click_at(mut r, mut s, mod_bg.x + 12.0, mod_bg.y + 12.0)
+        assert !s.view.models.open && s.view.editing == .Brief && s.actions.is_empty()
+        s.view.editing = .None
+
+        // 4. Jump over an open thread: Escape closes Jump without closing the underlying thread.
+        s.view.reader.id = s.data.cards[0].id.clone()
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 1, 'k', 0) == 1
+        assert desktop_frame(mut r, mut s)
+        assert desktop_frame(mut r, mut s)
+        assert s.view.nav.open && !s.view.reader.id.is_empty()
+        let _ = assert_modal_frame(mut r, root.child("navigator").child("panel"), 640.0)
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 27, 0) == 1
+        assert desktop_frame(mut r, mut s)
+        assert !s.view.nav.open && !s.view.reader.id.is_empty() && s.actions.is_empty()
     }
 }

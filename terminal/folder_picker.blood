@@ -1,0 +1,132 @@
+namespace tuneiform
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct FolderCommand { type: str, id: str, path: str = "", create: bool = false }
+
+@derive(std.Json)
+priv struct FolderListing { path: str, parent: str, options: Vec<str>, browse: bool }
+
+priv struct FolderPicker {
+    open: bool = false, machine: str = "", name: str = "", path: str = "", browse: bool = false,
+    parent: str = "", options: Vec<str> = [], shown: Vec<str> = [], cursor: u64 = 0,
+    create: bool = false, error: str = ""
+}
+
+priv fn folder_eligible(h: Node) -> bool {
+    h.canAddProject && !h.readonly && h.status == "live" && !h.id.is_empty() &&
+        (h.access.is_empty() || h.access == "full-access")
+}
+
+priv fn folder_hosts(s: Snapshot) -> Vec<Node> {
+    if s.demo || s.connection != "connected" { return [] }
+    s.hosts.filter { h => folder_eligible(h) }
+}
+
+priv fn folders_available(s: Snapshot) -> bool {
+    if !s.demo && s.connection == "connected" {
+        for h in s.hosts { if folder_eligible(h) { return true } }
+    }
+    false
+}
+
+priv fn folder_host(s: Snapshot, id: str) -> Option<Node> {
+    if !s.demo && s.connection == "connected" {
+        for h in s.hosts { if h.id == id && folder_eligible(h) { return .Some(h.clone()) } }
+    }
+    .None
+}
+
+priv fn open_folders(mut v: View, s: Snapshot) {
+    if !folders_available(s) || panel_open(v) || v.panelBusy || !v.request.is_empty() || !v.reader.id.is_empty() ||
+        (v.editing != .Brief && (v.editing != .None || v.page != .Board)) { return }
+    v.picker = ProjectPicker {}
+    v.folders = FolderPicker { open: true }
+    v.message = ""
+}
+
+priv fn request_folders(mut v: View) {
+    let request = FolderCommand { type: "projectFolders", id: v.folders.machine.clone(), path: v.folders.path.clone() }
+    send_panel(mut v, request.type, request.id, std.json.encode(request))
+}
+
+priv fn choose_folder_host(mut v: View, s: Snapshot, id: str) {
+    if !v.folders.open || !v.folders.machine.is_empty() || v.panelBusy { return }
+    let .Some(h) = folder_host(s, id) else { v.folders.error = "Machine unavailable. Choose another computer."; return }
+    v.folders = FolderPicker { open: true, machine: id.clone(), name: h.name.clone() }
+    request_folders(mut v)
+}
+
+priv fn folder_path(mut v: View, path: str) {
+    if v.panelBusy || !v.folders.open || v.folders.machine.is_empty() { return }
+    v.folders.path = path.clone()
+    v.folders.error = ""
+}
+
+priv fn visit_folder(mut v: View, path: str) {
+    if v.panelBusy || !v.folders.open || v.folders.machine.is_empty() { return }
+    folder_path(mut v, path)
+    v.folders.create = false
+    if v.folders.browse { request_folders(mut v) }
+}
+
+priv fn close_folders(mut v: View) {
+    if !v.folders.open || (v.panelBusy && v.panelKind == "addProject") { return }
+    cancel_panel(mut v)
+    v.folders = FolderPicker {}
+}
+
+priv fn folder_back(mut v: View) {
+    if !v.folders.open || (v.panelBusy && v.panelKind == "addProject") { return }
+    if v.folders.machine.is_empty() { close_folders(mut v); return }
+    cancel_panel(mut v)
+    v.folders = FolderPicker { open: true }
+}
+
+priv fn add_project(mut v: View, s: Snapshot) {
+    if !v.folders.open || v.folders.machine.is_empty() || v.panelBusy { return }
+    let .Some(host) = folder_host(s, v.folders.machine) else {
+        v.folders.error = "Machine unavailable. Check T3 access or choose another computer."
+        return
+    }
+    let path = v.folders.path.trim()
+    if folder_title(path, host.windows).is_empty() {
+        v.folders.error = "Enter an absolute folder path or ~/folder on this machine."
+        return
+    }
+    v.folders.error = ""
+    let request = FolderCommand { type: "addProject", id: host.id.clone(), path, create: v.folders.create }
+    send_panel(mut v, request.type, request.id, std.json.encode(request))
+}
+
+priv fn folder_response(mut v: View, mut s: Snapshot, raw: std.json.Value) {
+    if !v.folders.open || v.panelId != v.folders.machine { return }
+    let error = str_field(raw, "error")
+    if !error.is_empty() { v.folders.error = error; return }
+    if v.panelKind == "projectFolders" {
+        let .Ok(list) = try std.json.decode<FolderListing>(raw.encode()) else {
+            v.folders.error = "Cannot list folders. You can still enter a path."
+            return
+        }
+        v.folders.path = list.path
+        v.folders.parent = list.parent
+        v.folders.browse = list.browse
+        v.folders.options = list.options
+        v.folders.cursor = 0
+        v.folders.shown.clear()
+        return
+    }
+    v.folders.error = "Project unconfirmed. Check Projects in T3 before retrying."
+    let .Ok(p) = try std.json.decode<Project>(field(raw, "project").encode()) else { return }
+    if !p.target || p.machine != v.folders.machine || p.projectId.is_empty() || p.scratch ||
+        p.name != "t3:${p.machine}:${p.projectId}" || folder_host(s, p.machine).is_none() { return }
+    let exists = for project in s.projects { if project.name == p.name { break true } } else { false }
+    if !exists { s.projects.push(p.clone()) }
+    // The first task makes the new project active. Until then it belongs
+    // in the destination picker, outside the active board filter.
+    if v.editing == .None { start_task(mut v, s) }
+    if choose_destination(mut v, s, p.name) {
+        close_folders(mut v)
+        v.message = "Selected ${p.title}"
+    }
+}

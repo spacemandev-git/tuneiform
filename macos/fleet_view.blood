@@ -1,0 +1,215 @@
+namespace tuneiform
+
+// T3 can report available disk without a total. Keep that measurement
+// visible on Kanban and Live even when no percentage can be computed.
+priv fn free_percentages(mut v: ui.View<Event>, p: AppPalette, h: Node) {
+    let cap = host_capacity(h)
+    let disk = compact_disk(cap)
+    let size: f32 = if disk.len() > 7 { 10.5 } else { 11.0 }
+    let dim = type_style(mut v, p.subtle, size)
+    let stat = type_style(mut v, p.text, size)
+    v.row("metrics", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+        v.text("label", "Free", dim)
+        v.text("cpu", "CPU ${cap.cpuFree}", stat)
+        v.text("ram", "RAM ${cap.ramFree}", stat)
+        v.text("disk", "Disk $disk", stat)
+    }
+}
+
+priv fn overview_strip(mut v: ui.View<Event>, s: Desktop, width: f32, height: f32) {
+    let p = active_palette(s)
+    let available = content_width(width)
+    let pool = fleet_totals(s.data)
+    let cap = pool.capacity
+    let alert = pool.offline > 0 || pool.highLoad > 0
+    let live = strong(mut v, p.positive, 12.0)
+    let failed = strong(mut v, p.caution, 12.0)
+    let dim = type_style(mut v, p.subtle, 12.0)
+    let bright = strong(mut v, p.text, 12.0)
+    if !s.view.fleetExpanded {
+        let bar = v.style(ui.Style {
+            bg: rgb(p.tile), hover_bg: .Some(surface_hover(p)),
+            border: .Some(border_subtle(p)), border_w: 1.0, radius: CARD_RADIUS,
+            animate: true, pad: ui.Insets.xy(11.0, 7.0)
+        })
+        v.row("compute", ui.Box { gap: 8.0, align: .Center, style: bar }) { mut v =>
+            v.on_click(.Key { code: 'H' })
+            v.describe(0u8, "Compute, ${pool.online}/${pool.hosts} online, ${pool.slots} open slots")
+            v.text("dot", "●", if alert { failed } else { live })
+            v.text("online", "${pool.online}/${pool.hosts} online", if pool.offline > 0 { failed } else { bright })
+            if pool.offline > 0 {
+                v.text("sep-offline", "·", dim)
+                v.text("offline", "${pool.offline} offline", failed)
+            }
+            if pool.highLoad > 0 {
+                v.text("sep-load", "·", dim)
+                v.text("high-load", "${pool.highLoad} high load", failed)
+            }
+            if available >= 540.0 && cap.cores != "—" {
+                v.text("sep-cores", "·", dim)
+                v.text("cores", "${cap.cores} cores", dim)
+            }
+            if available >= 620.0 && cap.ram != "—" {
+                v.text("sep-ram", "·", dim)
+                v.text("ram", cap.ram, dim)
+            }
+            if available >= 380.0 {
+                v.text("sep-slots", "·", dim)
+                v.text("slots", "${pool.slots} open slots", live)
+            }
+            v.spacer("gap", .Fill, .Hug)
+            v.text("toggle", "▸ Machines", dim)
+        }
+        return
+    }
+    let header = v.style(ui.Style {
+        hover_bg: .Some(surface_hover(p)), radius: SUBTLE_RADIUS,
+        animate: true, pad: ui.Insets.xy(6.0, 3.0)
+    })
+    v.row("compute-header", ui.Box { gap: 8.0, align: .Center, style: header }) { mut v =>
+        v.on_click(.Key { code: 'H' })
+        v.describe(ui.EXPANDED, "Compute, ${pool.online}/${pool.hosts} online")
+        v.text("toggle", "▾ Compute", dim)
+        v.text("online", "${pool.online}/${pool.hosts} online", if pool.offline > 0 { failed } else { dim })
+        if pool.offline > 0 { v.text("offline", "·   ${pool.offline} offline", failed) }
+        if pool.highLoad > 0 { v.text("high-load", "·   ${pool.highLoad} high load", failed) }
+        v.spacer("gap", .Fill, .Hug)
+        v.text("slots", "${pool.slots} open slots", live)
+    }
+    // Keep all machines reachable in a separate scroll area at high zoom.
+    let across = std.num.min(s.data.hosts.len(), std.num.max(1, ((available + 8.0) / 250.0).to_u64()))
+    let columns = Vec.filled<ui.GridTrack>(across, ui.GridTrack.fr(1.0))
+    let tile = (available + 8.0) / across.to_f32() - 8.0
+    let compact = height < 670.0 || s.data.hosts.len() > across * 2
+    let max_h = std.num.clamp(height * 0.27, 114.0, 210.0)
+    let label = strong(mut v, p.text, 14.0)
+    let pad = if compact { ui.Insets.xy(9.0, 7.0) } else { ui.Insets.xy(10.0, 11.0) }
+    let style = v.style(ui.Style {
+        bg: rgb(p.tile), hover_bg: .Some(surface_hover(p)),
+        border: .Some(border_subtle(p)), border_w: 1.0, radius: CARD_RADIUS, pad
+    })
+    v.scroll("compute", ui.Box { max_h }) { mut v =>
+        v.grid("machines", ui.Box { gap: 8.0 }, columns.view_of()) { mut v =>
+            for h in s.data.hosts {
+                v.col(h.id, ui.Box { h: .Fixed { pt: if compact { 52.0 } else { 62.0 } }, gap: if compact { 3.0 } else { 5.0 }, style }) { mut v =>
+                    v.on_click(.Key { code: 'f' })
+                    let status = if h.status == "live" { "${h.slots} slots" } else { h.status.clone() }
+                    let color = if h.status == "live" { live } else { failed }
+                    v.describe(0u8, "${h.name}, ${h.status}, $status")
+                    v.row("name", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                        v.text("dot", "●", color)
+                        let used = v.measure_text(status, ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD })
+                        let title = fit_caption(mut v, h.name, tile - used - 48.0, ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD })
+                        v.text("host", title, label)
+                        v.spacer("gap", .Fill, .Hug)
+                        v.text("slots", status, color)
+                    }
+                    free_percentages(mut v, p, h)
+                }
+            }
+        }
+    }
+}
+
+// Keep ratios and their percentages together, with matching columns on
+// the pinned pool summary and every machine. Unknown totals stay unknown.
+priv fn native_capacity(mut v: ui.View<Event>, p: AppPalette, cap: Capacity, summary: bool) {
+    let compact = v.width() < 720.0
+    let dim = type_style(mut v, p.subtle, if compact { 11.5 } else { 13.0 })
+    let percent = strong(mut v, p.positive, if compact { 12.0 } else { 14.0 })
+    let scale: f32 = if summary { if compact { 15.0 } else { 21.0 } } else if compact { 13.0 } else { 15.0 }
+    let value = strong(mut v, p.text, scale)
+    let style = if summary {
+        v.style(ui.Style {
+            bg: rgb(p.tile), border: .Some(border_subtle(p)), border_w: 1.0,
+            radius: CARD_RADIUS, pad: ui.Insets.all(if compact { 9.0 } else { 14.0 })
+        })
+    } else { v.style(ui.Style {}) }
+    let cores = if cap.cores == "—" { "—" } else { "${cap.cores} cores" }
+    let items = [("cpu", "CPU free", cap.cpuFree.clone(), cores),
+        ("ram", "RAM free", cap.ramFree.clone(), cap.ram.clone()),
+        ("disk", "Disk free", cap.diskFree.clone(), cap.disk.clone())]
+    v.row("capacity", ui.Box { gap: 8.0 }) { mut v =>
+        for item in items {
+            v.col(item.0, ui.Box { gap: 4.0, style }) { mut v =>
+                v.row("heading", ui.Box { gap: 7.0, align: .Center }) { mut v =>
+                    v.text("label", item.1, dim)
+                    v.text("percent", item.2, percent)
+                }
+                v.text_box("amount", item.3, .Fill, .Hug, value)
+            }
+        }
+    }
+}
+
+priv fn usage_history_chart(mut v: ui.View<Event>, p: AppPalette, key: str, label: str, host: Node, field: u64, tone: u32, width: u64) {
+    let heading = strong(mut v, tone, 11.5)
+    let busy = v.style(ui.Style { bg: rgb(tone), radius: 1.0 })
+    let high = v.style(ui.Style { bg: rgb(p.caution), radius: 1.0 })
+    let empty = v.style(ui.Style { bg: .Some(border_subtle(p)), radius: 1.0 })
+    let max_slot: u64 = 0
+    for sample in host.history {
+        if sample.len() > field && sample[0] >= 0 {
+            max_slot = std.num.max(max_slot, sample[0].to_u64())
+        }
+    }
+    let n = std.num.max(60, max_slot + 1)
+    let levels = Vec.filled<i64>(width, -1)
+    for sample in host.history {
+        if sample.len() <= field || sample[0] < 0 || sample[0].to_u64() >= n { continue }
+        let x = width - 1 - sample[0].to_u64() * width / n
+        levels[x] = std.num.max(levels[x], sample[field])
+    }
+    v.col(key, ui.Box { gap: 3.0 }) { mut v =>
+        v.text("label", label, heading)
+        v.row("bars", ui.Box { h: .Fixed { pt: 24.0 }, align: .End, gap: 2.0 }) { mut v =>
+            for j in 0..width {
+                let value = levels[j]
+                let style = if value < 0 { empty } else if value > 84 { high } else { busy }
+                let height = if value < 0 { 2.0 } else { 3.0 + std.num.min(100, value).to_f32() * 0.21 }
+                v.rect("sample-$j", ui.Box { h: .Fixed { pt: height }, style })
+            }
+        }
+    }
+}
+
+priv fn pool_summary(mut v: ui.View<Event>, p: AppPalette, data: Snapshot, width: f32) {
+    let pool = fleet_totals(data)
+    let title = strong(mut v, p.text, if width < 620.0 { 14.0 } else { 17.0 })
+    let dim = type_style(mut v, p.subtle, if width < 620.0 { 12.0 } else { 14.0 })
+    let slots = strong(mut v, p.positive, if width < 620.0 { 12.0 } else { 14.0 })
+    v.col("pool", ui.Box { gap: 9.0 }) { mut v =>
+        v.row("heading", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            v.text("title", "Fleet capacity", title)
+            v.spacer("gap", .Fill, .Hug)
+            v.text("online", "${pool.online}/${pool.hosts} online", dim)
+            v.text("running", "${pool.running} running", dim)
+            v.text("slots", "${pool.slots} open slots", slots)
+        }
+        native_capacity(mut v, p, pool.capacity, true)
+    }
+}
+
+priv fn fleet_machine(mut v: ui.View<Event>, p: AppPalette, h: Node) {
+    let live = h.status == "live"
+    let title = strong(mut v, p.accent, 15.0)
+    let label = type_style(mut v, p.subtle, 13.0)
+    let status = strong(mut v, if live { p.positive } else { p.caution }, 13.0)
+    v.row("name", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+        v.text("dot", "●", status)
+        v.text_box("host", h.name, .Fill, .Hug, title)
+        if !h.model.is_empty() { v.text_box("model", h.model, .Fill, .Hug, label) }
+        v.text("slots", if live { "${h.slots} open slots" } else { h.status.clone() }, status)
+    }
+    if live {
+        native_capacity(mut v, p, host_capacity(h), false)
+        if !h.history.is_empty() {
+            let bars = std.num.clamp(((content_width(v.width()) - 64.0) / 14.0).to_u64(), 16, 42)
+            v.row("history", ui.Box { gap: 14.0 }) { mut v =>
+                usage_history_chart(mut v, p, "cpu-chart", "CPU", h, 1, p.accent, bars)
+                usage_history_chart(mut v, p, "ram-chart", "RAM", h, 2, p.secondary, bars)
+            }
+        }
+    }
+    if !h.error.is_empty() { v.text_box("error", h.error, .Fill, .Hug, type_style(mut v, p.caution, 13.0)) }
+}

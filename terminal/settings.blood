@@ -1,7 +1,10 @@
 namespace tuneiform
 
+priv const SERVICE_PICK_BASE: u32 = 0x200000
+
 priv struct SettingsPanel {
-    open: bool = false, url: str = "", error: str = "", scroll: u64 = 0
+    open: bool = false, tab: str = "general", url: str = "", error: str = "", scroll: u64 = 0,
+    serviceCursor: u64 = 0
 }
 
 // The operator can inspect the configured MCP endpoint. Keep login tokens,
@@ -28,12 +31,17 @@ priv fn read_settings(mut v: View, raw: std.json.Value) {
     else { v.settings.error = "Cannot show this MCP URL." }
 }
 
-priv fn open_settings(mut v: View, s: Snapshot) {
+priv fn open_settings_tab(mut v: View, s: Snapshot, tab: str) {
     if panel_open(v) || v.theme.open || v.editing != .None || !v.reader.id.is_empty() ||
         !v.request.is_empty() || v.panelBusy { return }
     v.message = ""
-    v.settings = SettingsPanel { open: true }
+    let target = if tab == "services" { "services" } else { "general" }
+    v.settings = SettingsPanel { open: true, tab: target }
     if !s.demo { send_panel(mut v, "settings", "", r#"{"type":"settings"}"#) }
+}
+
+priv fn open_settings(mut v: View, s: Snapshot) {
+    open_settings_tab(mut v, s, "general")
 }
 
 priv fn close_settings(mut v: View) {
@@ -45,12 +53,53 @@ priv fn close_settings(mut v: View) {
 priv fn settings_key(mut v: View, s: Snapshot, code: u32) {
     if !v.settings.open { return }
     if code == terminal.KEY_ESCAPE || code == ',' { close_settings(mut v); return }
-    if code == terminal.KEY_UP && v.settings.scroll > 0 { v.settings.scroll -= 1 }
-    else if code == terminal.KEY_DOWN { v.settings.scroll += 1 }
-    else if code == terminal.KEY_HOME { v.settings.scroll = 0 }
-    else if code == terminal.KEY_END { v.settings.scroll = 1_000_000 }
+    if code == terminal.KEY_TAB {
+        v.settings.tab = if v.settings.tab == "services" { "general" } else { "services" }
+        v.message = ""
+        return
+    }
+    if code == 'g' { v.settings.tab = "general"; v.message = ""; return }
+    if code == 's' { v.settings.tab = "services"; v.message = ""; return }
+    let services = v.settings.tab == "services"
+    if services {
+        if code >= SERVICE_PICK_BASE {
+            let idx = (code - SERVICE_PICK_BASE).to_u64()
+            if idx < s.services.len() { v.settings.serviceCursor = idx }
+            return
+        }
+        if !s.services.is_empty() {
+            let last = s.services.len() - 1
+            v.settings.serviceCursor = std.num.min(v.settings.serviceCursor, last)
+            if (code == terminal.KEY_UP || code == 'k') && v.settings.serviceCursor > 0 { v.settings.serviceCursor -= 1; return }
+            if (code == terminal.KEY_DOWN || code == 'j') && v.settings.serviceCursor < last { v.settings.serviceCursor += 1; return }
+            if code == terminal.KEY_HOME { v.settings.serviceCursor = 0; return }
+            if code == terminal.KEY_END { v.settings.serviceCursor = last; return }
+        }
+    } else {
+        if code == terminal.KEY_UP && v.settings.scroll > 0 { v.settings.scroll -= 1 }
+        else if code == terminal.KEY_DOWN { v.settings.scroll += 1 }
+        else if code == terminal.KEY_HOME { v.settings.scroll = 0 }
+        else if code == terminal.KEY_END { v.settings.scroll = 1_000_000 }
+    }
     if !v.request.is_empty() { return }
     if code == 'Y' { open_theme(mut v); return }
+    if services {
+        if code == 'y' && !s.services.is_empty() {
+            let idx = std.num.min(v.settings.serviceCursor, s.services.len() - 1)
+            let url = service_url(s.services[idx])
+            if !url.is_empty() { v.mcp.copy = url }
+            return
+        }
+        if s.demo { return }
+        if code == 'f' || code == 'M' {
+            if v.panelBusy { cancel_panel(mut v) }
+            open_board_mcp(mut v, s, code == 'f')
+        } else if code == 'r' && s.connection == "connected" {
+            close_settings(mut v)
+            v.editing = .BoardTools
+        }
+        return
+    }
     if code >= '0' && code <= '3' {
         let days: u64 = match code { '1' => 7, '2' => 30, '3' => 90, _ => 0 }
         if s.doneDays == days { return }

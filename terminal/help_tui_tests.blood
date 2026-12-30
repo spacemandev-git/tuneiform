@@ -1,0 +1,266 @@
+namespace tuneiform
+
+priv fn grid_text(g: terminal.Grid, from: u64, to: u64) -> str {
+    let out = ""
+    for y in from..to {
+        out.push(role_row(g, y))
+        out.push("\n")
+    }
+    out
+}
+
+test "1-line contextual footer omits redundant tabs and adapts hints to page, card and status" {
+    provide { std.sys.Host } {
+        let s = demo_snapshot(2_000_000_000)
+        // Make a Waiting/Question card with structured questions + children + waitReason.
+        let waiting = test_card("wait-1", "Waiting", s.projects[0].name)
+        waiting.reason = "Question"
+        waiting.inbox = "Open"
+        waiting.questions.push(Question { id: "q1", title: "Ship?", multiple: false, options: ["Yes"] })
+        waiting.children = 2
+        waiting.waitReason = "Blocked on migration"
+        let finishable = test_card("rev-1", "Review", s.projects[0].name)
+        finishable.inbox = "Open"
+        finishable.reason = "Review"
+        finishable.canSettle = true
+        finishable.threadId = "t-rev-1"
+        s.cards.push(move finishable)
+        s.cards.push(move waiting)
+
+        // 1. Kanban with Waiting/Question + family + blocker card
+        let v = View {}
+        let rows = visible(s, v)
+        let wait_idx = for i in 0..rows.len() { if s.cards[rows[i]].id == "wait-1" { break i } } else { 0 }
+        v.cursor = wait_idx
+        let g = terminal.new_grid(140, 30)
+        let hits: Vec<Hit> = []
+        render(mut g, s, mut v, rows, "", false, mut hits)
+        let foot = role_row(g, 29)
+        assert foot.contains("Enter open") && foot.contains("e answer") && foot.contains("F family") && foot.contains("W blocker")
+        assert foot.contains("n new") && foot.contains("/ search") && foot.contains("V view")
+        assert foot.contains("? keys") && foot.contains("q quit")
+        assert !foot.contains("b board") && !foot.contains("i inbox") && !foot.contains("f fleet") && !foot.contains("w workspace")
+        // Row h - 2 is reclaimed (not a second footer line).
+        let prev = role_row(g, 28)
+        assert !prev.contains("q quit") && !prev.contains("b board")
+
+        // Clickable `? keys` hit opens the help overlay.
+        let help_hit = for hit in hits { if hit.code == '?' { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
+        assert help_hit.w > 0 && help_hit.y == 29 && help_hit.x + help_hit.w <= 140
+        pointer(mut v, s, hits, help_hit.x, help_hit.y)
+        assert v.helpOpen
+        input(mut v, s, rows, terminal.KEY_ESCAPE)
+        assert !v.helpOpen
+
+        // Select the finishable Review card on Kanban -> footer shows `d done`, and pressing `d` settles it.
+        let rev_idx = for i in 0..rows.len() { if s.cards[rows[i]].id == "rev-1" { break i } } else { 0 }
+        v.cursor = rev_idx
+        render(mut g, s, mut v, rows, "", false, mut hits)
+        assert role_row(g, 29).contains("d done")
+        input(mut v, s, rows, 'd')
+        assert v.request.contains("\"type\":\"settle\"") && v.request.contains("rev-1")
+        v.request = ""
+        v.message = ""
+
+        // 2. Live view
+        let live = View { mode: .Live }
+        let live_r = visible(s, live)
+        render(mut g, s, mut live, live_r, "", false, mut hits)
+        let live_foot = role_row(g, 29)
+        assert live_foot.contains("Enter open") && live_foot.contains("V view") && live_foot.contains("? keys") && live_foot.contains("q quit")
+
+        // 3. Swarm view
+        let swarm = View { mode: .Swarm }
+        let swarm_r = visible(s, swarm)
+        render(mut g, s, mut swarm, swarm_r, "", false, mut hits)
+        let swarm_foot = role_row(g, 29)
+        assert swarm_foot.contains("Enter open") && swarm_foot.contains("←→ branch") && swarm_foot.contains("V view")
+        assert swarm_foot.contains("/ search") && swarm_foot.contains("? keys") && swarm_foot.contains("q quit")
+
+        // 4. Inbox view (finishable card shows d done, e reply, x handle, z snooze)
+        let inbox = View { page: .Inbox }
+        let inbox_r = visible(s, inbox)
+        let inbox_rev = for i in 0..inbox_r.len() { if s.cards[inbox_r[i]].id == "rev-1" { break i } } else { 0 }
+        inbox.cursor = inbox_rev
+        render(mut g, s, mut inbox, inbox_r, "", false, mut hits)
+        let inbox_foot = role_row(g, 29)
+        assert inbox_foot.contains("Enter open") && inbox_foot.contains("d done") && inbox_foot.contains("e reply")
+        assert inbox_foot.contains("x handle") && inbox_foot.contains("z snooze") && inbox_foot.contains("? keys") && inbox_foot.contains("q quit")
+
+        // 5. Fleet view
+        let fleet = View { page: .Fleet }
+        let fleet_r = visible(s, fleet)
+        render(mut g, s, mut fleet, fleet_r, "", false, mut hits)
+        let fleet_foot = role_row(g, 29)
+        assert fleet_foot.contains("Enter details") && fleet_foot.contains("↑↓ machine") && fleet_foot.contains("? keys") && fleet_foot.contains("q quit")
+        fleet.detail = true
+        render(mut g, s, mut fleet, fleet_r, "", false, mut hits)
+        assert role_row(g, 29).contains("Esc all machines")
+
+        // 6. Workspace view
+        let ws = View { page: .Workspace }
+        let ws_r = visible(s, ws)
+        render(mut g, s, mut ws, ws_r, "", false, mut hits)
+        let ws_foot = role_row(g, 29)
+        assert ws_foot.contains("g instructions") && ws_foot.contains("d decision") && ws_foot.contains("y swarm")
+        assert ws_foot.contains("? keys") && ws_foot.contains("q quit")
+
+        // 7. Status messages keep `? keys` and `q quit` on the right.
+        v.message = "Saved cleanly"
+        render(mut g, s, mut v, rows, "", false, mut hits)
+        let msg_foot = role_row(g, 29)
+        assert msg_foot.contains("Saved cleanly") && msg_foot.contains("? keys") && msg_foot.contains("q quit")
+        v.message = ""
+        render(mut g, s, mut v, rows, "", true, mut hits)
+        let off_foot = role_row(g, 29)
+        assert off_foot.contains("Reconnecting") && off_foot.contains("? keys") && off_foot.contains("q quit")
+
+        // 8. Narrow 40x12 terminal keeps bounds clean and `? keys · q quit` intact.
+        let small = terminal.new_grid(40, 12)
+        for page in [Page.Board, Page.Inbox, Page.Fleet, Page.Workspace, Page.Services] {
+            let sv = View { page }
+            let sr = visible(s, sv)
+            render(mut small, s, mut sv, sr, "", false, mut hits)
+            let sf = role_row(small, 11)
+            assert sf.contains("? keys") && sf.contains("q quit")
+            for hit in hits { assert hit.x + hit.w <= 40 && hit.y + hit.h <= 12 }
+        }
+    }
+}
+
+test "help overlay opens, scrolls and closes cleanly across compact and wide screens" {
+    provide { std.sys.Host } {
+        let s = demo_snapshot(2_000_000_000)
+        let v = View {}
+        let rows = visible(s, v)
+
+        // Pressing `?` while editing inserts `?` into draft instead of opening help.
+        v.editing = .Search
+        input(mut v, s, rows, '?')
+        assert !v.helpOpen && v.draft == "?"
+        finish_edit(mut v)
+
+        // Pressing `?` when idle opens help overlay.
+        input(mut v, s, rows, '?')
+        assert v.helpOpen && panel_open(v)
+
+        // Wide 120x30 renders all 5 groups in 2 columns without scrolling.
+        let wide = terminal.new_grid(120, 30)
+        let hits: Vec<Hit> = []
+        render(mut wide, s, mut v, rows, "", false, mut hits)
+        let all_wide = grid_text(wide, 0, 30)
+        assert role_row(wide, 0).contains("Keyboard shortcuts") && role_row(wide, 0).contains("Esc Close")
+        assert all_wide.contains("Navigation") && all_wide.contains("Board & Views")
+        assert all_wide.contains("Cards & Tasks") && all_wide.contains("Inbox & Thread") && all_wide.contains("General")
+        assert v.helpScroll == 0
+        for hit in hits { assert hit.x + hit.w <= 120 && hit.y + hit.h <= 30 }
+
+        // Compact 40x12 renders cleanly with scrolling across all groups.
+        let small = terminal.new_grid(40, 12)
+        render(mut small, s, mut v, rows, "", false, mut hits)
+        assert role_row(small, 0).contains("Keyboard shortcuts") && role_row(small, 0).contains("Esc Close")
+        assert grid_text(small, 2, 11).contains("Navigation")
+        for hit in hits { assert hit.x + hit.w <= 40 && hit.y + hit.h <= 12 }
+
+        // Scroll down with j, Down, PageDown, End; verify later groups become visible and scroll clamps.
+        let seen_board = false
+        let seen_cards = false
+        let seen_inbox = false
+        let seen_general = false
+        for step in 0..8 {
+            input(mut v, s, rows, if step % 2 == 0 { terminal.KEY_PAGE_DOWN } else { 'j' })
+            render(mut small, s, mut v, rows, "", false, mut hits)
+            let view_text = grid_text(small, 2, 11)
+            if view_text.contains("Board & Views") { seen_board = true }
+            if view_text.contains("Cards & Tasks") { seen_cards = true }
+            if view_text.contains("Inbox & Thread") { seen_inbox = true }
+            if view_text.contains("General") { seen_general = true }
+        }
+        assert seen_board && seen_cards && seen_inbox && seen_general
+        input(mut v, s, rows, terminal.KEY_END)
+        render(mut small, s, mut v, rows, "", false, mut hits)
+        let max_scroll = v.helpScroll
+        assert max_scroll > 0 && grid_text(small, 2, 11).contains("Quit Tuneiform")
+        input(mut v, s, rows, terminal.KEY_UP)
+        assert v.helpScroll == max_scroll - 1
+        input(mut v, s, rows, 'k')
+        assert v.helpScroll == max_scroll - 2
+        input(mut v, s, rows, terminal.KEY_PAGE_UP)
+        input(mut v, s, rows, terminal.KEY_HOME)
+        assert v.helpScroll == 0
+
+        // Clicking header `Esc Close` closes help.
+        render(mut small, s, mut v, rows, "", false, mut hits)
+        let close_hit = for hit in hits { if hit.code == terminal.KEY_ESCAPE { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
+        assert close_hit.w > 0 && close_hit.y == 0
+        panel_click(mut v, s, hits, close_hit.x, close_hit.y)
+        assert !v.helpOpen && v.helpScroll == 0
+
+        // Closing with Esc, ?, q, and Enter all work.
+        for closer in [terminal.KEY_ESCAPE, '?', 'q', terminal.KEY_ENTER] {
+            input(mut v, s, rows, '?')
+            assert v.helpOpen
+            input(mut v, s, rows, terminal.KEY_DOWN)
+            input(mut v, s, rows, closer)
+            assert !v.helpOpen && v.helpScroll == 0
+        }
+
+        // Opening and closing `?` from inside Reader preserves the open card.
+        open_card(mut v, s.cards[rows[0]])
+        let open_id = v.reader.id.clone()
+        assert !open_id.is_empty()
+        input(mut v, s, rows, '?')
+        assert v.helpOpen
+        render(mut wide, s, mut v, rows, "", false, mut hits)
+        assert role_row(wide, 0).contains("Keyboard shortcuts")
+        input(mut v, s, rows, '?')
+        assert !v.helpOpen && v.reader.id == open_id
+    }
+}
+
+test "Kanban detail strip is collapsed by default and expands when detail is toggled" {
+    provide { std.sys.Host } {
+        let s = sample_board()
+        s.cards[0].detail = "UNIQUE_DETAIL_PREVIEW_42"
+        s.notes[0].text = "UNIQUE_WORKSPACE_NOTE_77"
+        let hits: Vec<Hit> = []
+
+        // Kanban (w >= 64, !v.list, !v.detail) at tall height (h = 30 >= 26) collapses detail strip to 0 rows.
+        let v = View {}
+        let rows = visible(s, v)
+        let g = terminal.new_grid(120, 30)
+        render(mut g, s, mut v, rows, "", false, mut hits)
+        assert !grid_text(g, 0, 30).contains("UNIQUE_DETAIL_PREVIEW_42")
+
+        // When v.detail is toggled on, Kanban shows the detail panel above the 1-line footer.
+        v.detail = true
+        render(mut g, s, mut v, rows, "", false, mut hits)
+        assert grid_text(g, 4, 29).contains("UNIQUE_DETAIL_PREVIEW_42")
+        assert role_row(g, 29).contains("? keys")
+        input(mut v, s, rows, terminal.KEY_ESCAPE)
+        assert !v.detail
+
+        // Board list view (v.list == true) keeps the 3-row preview strip by default.
+        let list_v = View { list: true }
+        render(mut g, s, mut list_v, rows, "", false, mut hits)
+        assert grid_text(g, 26, 29).contains("UNIQUE_DETAIL_PREVIEW_42")
+
+        // Narrow Board (w < 64 single-line fallback) keeps the 3-row preview strip by default.
+        let narrow = terminal.new_grid(52, 26)
+        let narrow_v = View {}
+        render(mut narrow, s, mut narrow_v, rows, "", false, mut hits)
+        assert grid_text(narrow, 22, 25).contains("UNIQUE_DETAIL_PREVIEW_42")
+
+        // Inbox keeps the 3-row preview strip by default.
+        let inbox_v = View { page: .Inbox }
+        let inbox_r = visible(s, inbox_v)
+        render(mut g, s, mut inbox_v, inbox_r, "", false, mut hits)
+        assert grid_text(g, 26, 29).contains("UNIQUE_DETAIL_PREVIEW_42")
+
+        // Workspace keeps the 3-row preview strip by default.
+        let ws_v = View { page: .Workspace }
+        let ws_r = visible(s, ws_v)
+        render(mut g, s, mut ws_v, ws_r, "", false, mut hits)
+        assert grid_text(g, 26, 29).contains("UNIQUE_WORKSPACE_NOTE_77")
+    }
+}

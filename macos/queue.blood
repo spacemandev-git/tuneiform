@@ -28,28 +28,29 @@ priv fn queue_event(mut s: Desktop, move action: QueueAction) {
     } else { queue_key(mut s.view, s.data, action.code) }
 }
 
-priv fn queue_control(mut v: ui.View<Event>, s: Desktop, key: str, label: str, code: u32, primary: bool = false) {
+priv fn queue_control(mut v: ui.View<Event>, s: Desktop, p: AppPalette, key: str, label: str, code: u32, primary: bool = false) {
     let danger = primary && (s.view.queue.mode == .Cancel || s.view.queue.mode == .Discard)
     let compact = v.width() < 640.0
     let style = v.style(ui.Style {
-        color: rgb(if primary { 0xffffff } else { 0xe2e2e8 }),
-        bg: rgb(if danger { 0xb43443 } else if primary { 0x2669db } else { 0x222227 }),
-        hover_bg: rgb(if danger { 0xcc4353 } else if primary { 0x3888f7 } else { 0x323239 }),
+        color: rgb(if primary { 0xffffff } else { p.text }),
+        bg: if danger { .Some(danger_bg()) } else if primary { rgb(p.primary) } else { rgb(p.raised) },
+        hover_bg: if danger { .Some(danger_hover()) } else if primary { .Some(primary_hover(p)) } else { .Some(control_hover(p)) },
         pad: ui.Insets.xy(if compact { 7.0 } else { 11.0 }, 7.0),
-        radius: 7.0, font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
+        radius: CONTROL_RADIUS, font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
     })
     v.button_styled(key, label, style, .Queue { action: queue_action(s, code) })
 }
 
-priv fn queue_row(mut v: ui.View<Event>, s: Desktop, i: u64) {
+priv fn queue_row(mut v: ui.View<Event>, s: Desktop, p: AppPalette, i: u64) {
     let chosen = i == s.view.queue.cursor
     let style = v.style(ui.Style {
-        bg: rgb(if chosen { 0x152b43 } else { 0x19191d }), hover_bg: rgb(if chosen { 0x193858 } else { 0x222227 }),
-        border: rgb(if chosen { 0x528cd2 } else { 0x303036 }), border_w: 1.0,
-        radius: 8.0, pad: ui.Insets.xy(11.0, 9.0)
+        bg: if chosen { .Some(active_row_bg(p)) } else { rgb(p.tile) },
+        hover_bg: if chosen { .Some(active_row_hover(p)) } else { .Some(surface_hover(p)) },
+        border: if chosen { rgb(p.accent) } else { .Some(border_subtle(p)) }, border_w: 1.0,
+        radius: CONTROL_RADIUS, pad: ui.Insets.xy(11.0, 9.0)
     })
-    let number = strong(mut v, if chosen { 0x9dccff } else { 0xa6a6b2 }, 13.0)
-    let title = type_style(mut v, if chosen { 0xe3f1ff } else { 0xd8d8df }, 14.0)
+    let number = strong(mut v, if chosen { p.accent } else { p.subtle }, 13.0)
+    let title = type_style(mut v, p.text, 14.0)
     let text = queue_preview(s.view.queue.items[i])
     let cols = std.num.max(24.0, (v.width() - 140.0) / 8.0).to_u64()
     v.row("entry-$i", ui.Box { style, gap: 10.0, align: .Baseline }) { mut v =>
@@ -62,14 +63,15 @@ priv fn queue_row(mut v: ui.View<Event>, s: Desktop, i: u64) {
 }
 
 priv fn native_queue(mut v: ui.View<Event>, s: Desktop) {
+    let p = active_palette(s)
     let q = s.view.queue
     let n = q.items.len()
     let busy = s.view.panelBusy
     let compact = v.width() < 640.0 || v.height() < 500.0
-    let title = strong(mut v, 0x82dfc6, 15.0)
-    let body = type_style(mut v, 0xd8d8e0, 14.0)
-    let dim = type_style(mut v, 0xb2b2bc, 13.0)
-    let warn = strong(mut v, 0xffcb86, 13.0)
+    let title = strong(mut v, p.positive, 15.0)
+    let body = type_style(mut v, p.text, 14.0)
+    let dim = type_style(mut v, p.subtle, 13.0)
+    let warn = strong(mut v, p.caution, 13.0)
     let check = q.mode == .Edit && q.stale
     let confirm = if check { terminal.KEY_TAB } else { terminal.KEY_ENTER }
     v.key(.Escape, ui.Mods {}, .Queue { action: queue_action(s, terminal.KEY_ESCAPE) })
@@ -82,23 +84,25 @@ priv fn native_queue(mut v: ui.View<Event>, s: Desktop) {
     }
     v.col("queue", ui.Box { h: .Fill, gap: if compact { 5.0 } else { 9.0 } }) { mut v =>
         v.row("header", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            queue_control(mut v, s, "back", "‹ Back", terminal.KEY_ESCAPE)
+            queue_control(mut v, s, p, "back", "‹ Back", terminal.KEY_ESCAPE)
             v.text_box("title", "Next in this thread   ·   $n", .Fill, .Hug, title)
-            if !busy && q.mode == .Browse { queue_control(mut v, s, "refresh", "Refresh", 'r') }
+            if !busy && q.mode == .Browse { queue_control(mut v, s, p, "refresh", "Refresh", 'r') }
         }
         v.text_box("thread", q.title, .Fill, .Hug, dim)
         v.scroll("messages", ui.Box { h: .Fill, gap: 7.0 }) { mut v =>
             if q.mode == .Browse {
                 if n == 0 && !busy && q.notice.is_empty() { v.text("empty", "No queued messages.", dim) }
-                for i in 0..n { queue_row(mut v, s, i) }
+                for i in 0..n { queue_row(mut v, s, p, i) }
             } else {
                 v.text_box("prompt", queue_prompt(q), .Fill, .Hug, if q.mode == .Edit { title } else { warn })
                 if q.mode == .Edit {
                     let rev = s.view.panelRev
                     let index = q.cursor
-                    let style = v.style(ui.Style { bg: rgb(0x17171c), color: rgb(0xf4f4fa), radius: 8.0,
-                        border: rgb(0x4384da), border_w: 1.0, pad: ui.Insets.xy(10.0, 7.0),
-                        font: ui.Font { size_pt: 14.0 } })
+                    let style = v.style(ui.Style {
+                        bg: rgb(p.raised), color: rgb(p.text), radius: CONTROL_RADIUS,
+                        border: rgb(p.accent), border_w: 1.0, pad: ui.Insets.xy(10.0, 7.0),
+                        font: ui.Font { size_pt: 14.0 }
+                    })
                     if !busy {
                         v.field("draft-$rev", "Edit queued message", q.draft, ui.FieldSpec { style }, { move text =>
                             Event.Queue { action: QueueAction { revision: rev, mode: .Edit, cursor: index,
@@ -120,16 +124,16 @@ priv fn native_queue(mut v: ui.View<Event>, s: Desktop) {
                 if n == 0 || q.revision.is_empty() { return }
                 if !compact { v.text("position", "Message ${q.cursor + 1} of $n", dim) }
                 v.spacer("space", .Fill, .Hug)
-                if q.cursor > 0 { queue_control(mut v, s, "up", "↑ Up", 'u') }
-                if q.cursor + 1 < n { queue_control(mut v, s, "down", "↓ Down", 'd') }
-                queue_control(mut v, s, "cancel", "Cancel", 'x')
-                if !queue_active(s.data, s.view).is_empty() { queue_control(mut v, s, "steer", "Steer now", 's') }
-                queue_control(mut v, s, "edit", "Edit", 'e', true)
+                if q.cursor > 0 { queue_control(mut v, s, p, "up", "↑ Up", 'u') }
+                if q.cursor + 1 < n { queue_control(mut v, s, p, "down", "↓ Down", 'd') }
+                queue_control(mut v, s, p, "cancel", "Cancel", 'x')
+                if !queue_active(s.data, s.view).is_empty() { queue_control(mut v, s, p, "steer", "Steer now", 's') }
+                queue_control(mut v, s, p, "edit", "Edit", 'e', true)
             } else {
                 v.spacer("space", .Fill, .Hug)
                 let back = if q.mode == .Discard { "Keep editing" } else if q.mode == .Edit { "Cancel" } else { "Go back" }
-                queue_control(mut v, s, "dismiss", back, terminal.KEY_ESCAPE)
-                queue_control(mut v, s, "confirm", queue_button(q), confirm, true)
+                queue_control(mut v, s, p, "dismiss", back, terminal.KEY_ESCAPE)
+                queue_control(mut v, s, p, "confirm", queue_button(q), confirm, true)
             }
         }
     }

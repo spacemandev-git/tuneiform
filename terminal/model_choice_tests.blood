@@ -12,7 +12,7 @@ priv fn launch_options_fixture() -> Snapshot {
     s
 }
 
-test "select a connected provider for a Scratch thread and preserve the exact pair through the brief" {
+test "select a model across multiple provider accounts in one step and preserve the exact pair through the brief" {
     let s = launch_options_fixture()
     let choices = destination_options(s, "")
     assert choices[0].name.is_empty() && choices[1].scratch && !choices[2].scratch
@@ -23,6 +23,7 @@ test "select a connected provider for a Scratch thread and preserve the exact pa
     edit(mut v, s, 2)
     assert v.models.open && v.panelBusy && v.models.options.len() == 1
     model_search(mut v, "lab-2")
+    assert v.models.options.is_empty() && !model_accepts_enter(v)
     model_key(mut v, s, terminal.KEY_ENTER)
     assert v.models.open && v.query == "old filter"
     let raw = std.json.Value.parse(r#"{"providers":[{"providerInstanceId":"disabled","canRunChildTask":false,"models":[{"id":"no"}]},{"providerInstanceId":"lab-1","canRunChildTask":true,"displayName":"Lab","models":[{"id":"x"}]},{"providerInstanceId":"lab-2","displayName":"Lab","canRunChildTask":true,"models":[{"id":"x","label":"Example"},{"id":"x"}]}]}"#) ?? .Null
@@ -32,16 +33,10 @@ test "select a connected provider for a Scratch thread and preserve the exact pa
     catalog.omittedByProvider.insert("lab-1", 12)
     v.panelBusy = false
     models_response(mut v, s, std.json.Value.parse(std.json.encode(catalog)) ?? .Null)
-    assert v.models.cursor == 1 && v.models.options.len() == 3
-    assert v.models.options[1].model.is_empty() && v.models.options[2].model == "x"
-    model_key(mut v, s, terminal.KEY_ENTER)
-    assert v.models.providerId == "lab-2" && v.models.options.len() == 1 && v.models.cursor == 0
-    assert v.models.omitted == 0
-    assert v.modelSelection.is_none() && v.models.query.is_empty()
-    model_key(mut v, s, terminal.KEY_ESCAPE)
-    assert v.models.open && v.models.providerId.is_empty() && v.models.cursor == 2
+    assert v.models.cursor == 0 && v.models.options.len() == 1
+    assert v.models.options[0].instanceId == "lab-2" && v.models.options[0].model == "x"
     assert v.models.omitted == 12
-    model_key(mut v, s, terminal.KEY_ENTER)
+    // Single Enter selects (lab-2, x) directly and closes the picker.
     model_key(mut v, s, terminal.KEY_ENTER)
     assert !v.models.open && model_label(v).contains("lab-2")
     assert v.editing == .Brief && prompt(s, v).contains("Scratch")
@@ -55,53 +50,88 @@ test "select a connected provider for a Scratch thread and preserve the exact pa
     assert v.modelSelection.is_none() && v.modelLabel.is_empty()
 }
 
-test "provider search keeps remote results in the chosen account and only refreshes on demand" {
+test "flat picker groups accounts, filters by model or account name, and keeps default, refresh and escape intact" {
     let s = launch_options_fixture()
     let v = View { editing: .Brief, project: "scratch:studio" }
     open_models(mut v, s)
     assert !v.panelBody.contains("refresh")
     v.panelBusy = false
-    let raw = std.json.Value.parse(r#"{"models":[{"instanceId":"lab","provider":"Team","model":"x","label":"Example"},{"instanceId":"lab","provider":"Team","model":"y","label":"Other"}],"omitted":12}"#) ?? .Null
-    models_response(mut v, s, raw)
-    assert v.models.options.len() == 2
-    model_pick(mut v, s, 1)
-    assert v.models.options.len() == 2 && v.models.providerId == "lab"
-    model_search(mut v, "extra")
-    assert v.models.options.is_empty() && !model_accepts_enter(v)
-    request_models(mut v, "extra")
-    v.panelBusy = false
-    models_response(mut v, s, std.json.Value.parse(r#"{"models":[{"instanceId":"lab-2","provider":"Team","model":"extra","label":"Extra"},{"instanceId":"lab","provider":"Team","model":"extra","label":"Extra"}]}"#) ?? .Null)
-    assert v.models.options.len() == 1 && v.models.options[0].instanceId == "lab"
-    assert model_accepts_enter(v)
+    let catalog = r#"{"models":[
+        {"instanceId":"codex-work","provider":"Codex","model":"gpt-5.4","label":"GPT-5.4"},
+        {"instanceId":"codex-work","provider":"Codex","model":"gpt-5.3","label":"GPT-5.3"},
+        {"instanceId":"codex-personal","provider":"Codex","model":"gpt-5.4","label":"GPT-5.4"},
+        {"instanceId":"claude-team","provider":"Claude Code","model":"claude-opus-4","label":"Claude Opus 4"}
+    ]}"#
+    models_response(mut v, s, std.json.Value.parse(catalog) ?? .Null)
+    assert v.models.options.len() == 5 && v.models.cursor == 0
+    assert v.models.options[0].instanceId.is_empty() && v.models.options[0].label == "T3 default"
+    // Visual rows include 3 non-selectable account headers plus 5 selectable rows.
+    let rows = model_list_rows(v.models.options)
+    assert rows.len() == 8
+    assert rows[1] is .Header { instanceId: "codex-work", .. }
+    assert rows[4] is .Header { instanceId: "codex-personal", .. }
+    assert rows[6] is .Header { instanceId: "claude-team", .. }
+    // Search by model name ("5.4") matches across both Codex accounts and hides Claude.
+    model_search(mut v, "5.4")
+    assert v.models.options.len() == 2 && v.models.cursor == 0
+    assert v.models.options[0].instanceId == "codex-work" && v.models.options[1].instanceId == "codex-personal"
+    model_key(mut v, s, terminal.KEY_DOWN)
+    assert v.models.cursor == 1
     model_key(mut v, s, terminal.KEY_ENTER)
-    assert v.modelSelection is .Some(pick) && pick.model == "extra" && pick.instanceId == "lab"
+    assert !v.models.open && v.modelSelection is .Some(p1) && p1.instanceId == "codex-personal" && p1.model == "gpt-5.4"
+    assert model_label(v).contains("codex-personal")
+    // Re-open, search by model name ("opus"), and pick in one step.
     open_models(mut v, s)
     v.panelBusy = false
-    model_retry(mut v)
+    models_response(mut v, s, std.json.Value.parse(catalog) ?? .Null)
+    assert v.models.cursor == 3
+    model_search(mut v, "opus")
+    assert v.models.options.len() == 1 && v.models.options[0].instanceId == "claude-team"
+    model_key(mut v, s, terminal.KEY_ENTER)
+    assert !v.models.open && v.modelSelection is .Some(p2) && p2.instanceId == "claude-team" && p2.model == "claude-opus-4"
+    // Re-open, search by account name ("codex-work"), and cancel with Escape.
+    open_models(mut v, s)
+    v.panelBusy = false
+    models_response(mut v, s, std.json.Value.parse(catalog) ?? .Null)
+    model_search(mut v, "codex-work")
+    assert v.models.options.len() == 2 && v.models.options[0].model == "gpt-5.4" && v.models.options[1].model == "gpt-5.3"
+    model_key(mut v, s, terminal.KEY_ESCAPE)
+    assert !v.models.open && v.modelSelection is .Some(p3) && p3.instanceId == "claude-team" && p3.model == "claude-opus-4"
+    // Re-open, search "default" to pick T3 default, and verify Ctrl+R triggers refresh.
+    open_models(mut v, s)
+    v.panelBusy = false
+    model_key(mut v, s, 18)
     assert bool_field(std.json.Value.parse(v.panelBody) ?? .Null, "refresh")
+    v.panelBusy = false
+    models_response(mut v, s, std.json.Value.parse(catalog) ?? .Null)
+    model_search(mut v, "default")
+    assert v.models.options.len() == 1 && v.models.options[0].instanceId.is_empty() && model_accepts_enter(v)
+    model_key(mut v, s, terminal.KEY_ENTER)
+    assert !v.models.open && v.modelSelection.is_none()
 }
 
-test "stale search responses cannot change the selected account and changing destination restores defaults" {
+test "remote search merges grouped results, ignores stale replies and destination changes restore defaults" {
     let s = launch_options_fixture()
     let v = View { editing: .Brief, project: "t3:studio:p" }
     open_models(mut v, s)
     v.panelBusy = false
-    models_response(mut v, s, std.json.Value.parse(r#"{"models":[],"omitted":6}"#) ?? .Null)
+    models_response(mut v, s, std.json.Value.parse(r#"{"models":[{"instanceId":"codex-work","provider":"Codex","model":"gpt-5.3","label":"GPT-5.3"}],"omitted":6}"#) ?? .Null)
     model_search(mut v, "other")
-    assert v.models.due > 0
+    assert v.models.options.is_empty() && !model_accepts_enter(v) && v.models.due > 0
     request_models(mut v, "other")
     model_search(mut v, "wanted")
-    let raw = std.json.Value.parse(r#"{"models":[{"instanceId":"instance","provider":"Studio","model":"id","label":"Remote"}]}"#) ?? .Null
+    let raw = std.json.Value.parse(r#"{"models":[{"instanceId":"codex-personal","provider":"Codex","model":"gpt-wanted","label":"Wanted"},{"instanceId":"codex-work","provider":"Codex","model":"gpt-wanted","label":"Wanted"}]}"#) ?? .Null
     v.panelBusy = false
     models_response(mut v, s, raw)
-    assert v.models.options.len() == 1 && v.models.due > 0
+    // Stale response for "other" must be ignored while query is "wanted".
+    assert v.models.options.is_empty() && v.models.due > 0
     request_models(mut v, "wanted")
     assert v.panelBody.contains("wanted") && v.panelBody.contains("t3:studio:p")
     v.panelBusy = false
     models_response(mut v, s, raw)
-    assert v.models.cursor == 1
-    model_pick(mut v, s, 1)
-    assert v.modelSelection.is_some()
+    assert v.models.options.len() == 2 && v.models.cursor == 0 && model_accepts_enter(v)
+    model_pick(mut v, s, 0)
+    assert !v.models.open && v.modelSelection is .Some(pick) && pick.instanceId == "codex-personal" && pick.model == "gpt-wanted"
     assert choose_destination(mut v, s, "scratch:studio") && v.modelSelection.is_none()
     v.draft = "Task"
     submit(mut v, s)

@@ -8,6 +8,7 @@ Press **c** in the terminal or choose **Connect T3** in the Mac window. No confi
 | `TUNEIFORM_HOME` | Data directory, normally `~/.tuneiform` |
 | `TUNEIFORM_AUTO_UPDATE` | Set to `0` to skip automatic GitHub update checks. Packaged apps check on startup and every six hours by default. |
 | `TUNEIFORM_TAILSCALE` | Optional path to the Tailscale CLI on the board computer. |
+| `T3_HOME` | T3 data directory on the board computer. Defaults to `~/.t3`. Tuneiform reads the local environment ID here for [folder browsing](#project-folders). |
 | `PORT` | Loopback port. Defaults are 7400 for live work and 7402 for the isolated demo. Use the same port for the server, TUI and board MCP tools. |
 
 The `t3` object accepts `refreshSeconds` from 5 to 600 and `includeSettled` as a boolean. A shorter interval or a large history increases MCP traffic. T3 permissions determine whether a thread can be read, messaged or launched. Tuneiform can display only the resources returned by the selected server and its links.
@@ -19,6 +20,43 @@ By default the board also checks the newest 100 settled threads per environment 
 Open **Settings** with **⌘,** on Mac or **,** in the terminal. Copy the T3 MCP URL with **y** or choose **Connect T3** to edit it. Open **Board MCP** with **M** for the local stdio configuration. The T3 URL and board server have separate roles. See [agent access](#agent-access) for setup.
 
 **Hide Done after** filters Open and Handled completion notifications using the thread’s last update time from T3. The cutoff is 30 days by default. Press **1**, **2** or **3** for 7, 30 or 90 days. Press **0** to turn the filter off. Widening the window restores eligible notifications with their original handling state. The filter skips active snoozes and items without a usable timestamp. It never settles a T3 thread or removes a task. All clients using the same board share this setting.
+
+The **Kanban / Live / Swarm** switch and **Show Done** affect only the current client. Live starts with Done hidden. Changing views preserves each view’s Done setting and leaves inbox retention unchanged.
+
+## Project folders
+
+On Mac, choose **+ Add folder** from the board’s project menu or the New task workspace menu. In the terminal press **Ctrl+F** on the board or in the workspace picker. Choose a live, writable computer. T3 must offer both `t3_project_create` and `t3_thread_launch`. Linked computers require **full-access**.
+
+- **Local browsing** starts in your home folder. At startup the board server reads `$T3_HOME/userdata/environment-id` (default `~/.t3/userdata/environment-id`). Tuneiform lists local directories only when the selected computer’s ID matches that file. In the terminal use **Enter** to open a folder, **Ctrl+P** for its parent or **Ctrl+O** to browse a typed path.
+- **Folder suggestions** appear if the ID is missing or differs. T3’s MCP server exposes project roots and tracked folders. Tuneiform also suggests their parent paths so you can type a sibling folder name. For other locations, enter an absolute path or `~/folder` on the selected computer.
+
+Choosing a path that exactly matches a registered project selects that project. For a new project, the folder must exist by default. Enable **Create missing folder** (**Ctrl+N** in the terminal) to let T3 create it. **Add project** (**⌘Return** on Mac or **Ctrl+S** in the terminal) registers the folder in T3 using its final name and selects it in a new or existing draft. Cancelling the draft leaves the project registered. **Submit** creates the task. The project enters the board filter once it has an active thread.
+
+## Fleet capacity
+
+Fleet totals include online machines. Each percentage divides the combined free amount by the combined total, so a 32-core machine carries four times the weight of an eight-core machine in the CPU figure. An open slot estimates capacity for one additional thread under the [scheduling rules](#scheduling).
+
+Tuneiform uses disk totals from T3 when available. Some T3 MCP servers report only free disk space. For a matching local T3 environment, Tuneiform can read the size of the volume containing T3’s data directory when its free space agrees with T3’s reading to within 1 GB. Tuneiform never runs disk commands on linked computers.
+
+For machines that omit the total, you can supply the volume size in decimal GB under `t3.diskTotalGbByEnvironment`. Replace the example key with the exact `hosts[].id` from the [overview](api.md). Restart Tuneiform after editing the file.
+
+```json
+{
+  "t3": {
+    "diskTotalGbByEnvironment": {
+      "example-environment-id": 1000
+    }
+  }
+}
+```
+
+T3 readings take precedence, followed by configured sizes and then the local volume check. Tuneiform ignores totals smaller than the reported free space. If any online machine lacks a disk total, Fleet still shows the combined free GB when available and leaves the pool’s disk total and percentage blank with a dash.
+
+## Service URLs
+
+Services shows a Tailscale URL when T3 supplies a recognized HTTP or HTTPS address on a [tailnet DNS name](https://tailscale.com/docs/features/magicdns) or a Tailscale [IPv4](https://tailscale.com/docs/concepts/tailscale-ip-addresses) or [IPv6](https://tailscale.com/docs/concepts/ipv6) address. Tuneiform keeps only familiar service paths such as `/mcp`, `/sse` and paths named for the service. It omits URLs with embedded credentials, arbitrary path tokens, query strings or fragments.
+
+For a local loopback service, Tuneiform can also read existing [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve) routes and match the upstream port and path. It skips Funnel routes. The local Tuneiform command shows the shared board URL when [fleet access](#fleet-access) is active through Tailscale. Viewing Services never enables sharing, changes a route or contacts the listed services.
 
 ## Scheduling
 

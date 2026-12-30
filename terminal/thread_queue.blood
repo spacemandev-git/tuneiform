@@ -196,7 +196,11 @@ priv fn prepare_queue(mut e: Engine, cmd: std.json.Value) -> PanelWork {
 
 priv fn queue_command(store: std.sync.Mutex<Engine>, cmd: std.json.Value) -> http.Response needs { http.Client } {
     let work = store.with { mut e => prepare_queue(mut e, cmd) }
-    perform_panel(store, move work)
+    match move work {
+        .Reply { response } => response,
+        .Queue { job, request } => execute_queue(store, move job, request),
+        _ => error_reply("Invalid queue request.", 400)
+    }
 }
 
 priv fn execute_queue(store: std.sync.Mutex<Engine>, move job: QueueJob, request: QueueCommand) -> http.Response needs { http.Client } {

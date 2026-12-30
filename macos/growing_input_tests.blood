@@ -373,8 +373,7 @@ test "native task options preserve the brief and return typing focus without ano
         r.invalidate_all()
         assert desktop_frame(mut r, mut s)
         let rows = root.child("models").child("catalog").child("results")
-        task_option_click(mut r, mut s, rows.child("model-2"))
-        task_option_click(mut r, mut s, rows.child("model-1"))
+        task_option_click(mut r, mut s, rows.child("model-3"))
         assert s.view.modelSelection is .Some(model) && model.instanceId == "second" && model.model == "v2"
         check_task_focus(mut r, mut s, text)
         task_option_click(mut r, mut s, heading.child("prerequisites"))

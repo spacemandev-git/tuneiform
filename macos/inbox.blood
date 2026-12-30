@@ -1,9 +1,9 @@
 namespace tuneiform
 
-priv fn finish_control(mut v: ui.View<Event>, t: Card) {
+priv fn finish_control(mut v: ui.View<Event>, p: AppPalette, t: Card) {
     let style = v.style(ui.Style {
-        color: rgb(0x8de7ca), bg: rgb(0x15332b), hover_bg: rgb(0x215341),
-        radius: 8.0, pad: ui.Insets.xy(10.0, 8.0),
+        color: rgb(p.positive), bg: .Some(badge_bg(p, p.positive)), hover_bg: .Some(badge_hover(p, p.positive)),
+        radius: CONTROL_RADIUS, pad: ui.Insets.xy(10.0, 8.0),
         font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD }
     })
     let label = if v.width() < 650.0 { "✓  Done" } else { "✓  Move to Done" }

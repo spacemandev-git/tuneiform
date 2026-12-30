@@ -4,11 +4,11 @@ A terminal and native macOS control board for [T3 Code](https://github.com/pingd
 
 [Install](#install) · [Connect T3](#connect-t3-code) · [Subagents](#run-a-swarm) · [Swarm map](#swarm-map) · [Threads](#work-inside-a-card) · [Mac app](#native-macos-window) · [Controls](#keyboard-controls) · [Contributing](#contributing)
 
-![Live board with agents and queued work on the left, running tasks in the center, and completions and fleet charts on the right](docs/mac-live.png)
+![Live board with agents and queued work on the left, running tasks in the center, and free capacity on the right](docs/mac-live.png)
 
 [Watch the five-second Live demo](docs/swarm-demo.mp4) to see tasks move from the queue to active work and completion. The video and screenshots use simulated projects. Run `./tuneiform --demo` to explore them without a T3 account.
 
-**New in v0.13** · Trace delegation across machines in the [Swarm map](#swarm-map). Press **G** in the terminal or **⌘G** on Mac. You can also start a thread without a project, choose a connected provider and model, rename threads and manage inbox cleanup in [Settings](#settings).
+**New in v0.14** · A cleaner, calmer board in both the terminal and Mac app: foldable Kanban compute bar (**H**), urgent-first stages (**Waiting → Running → Review**), deduplicated **Live** view, unified **Kanban / Live / Swarm** switch, streamlined single-row Thread Reader, consolidated **Settings → Services & MCP** (with Tailscale URLs), single-step searchable model picker, **?** keymap help overlay, macOS keyboard navigation and dimmed modal overlays, direct semantic palette themes, project folder registration, and fleet sharing.
 
 ## Install
 
@@ -16,14 +16,14 @@ Download a [release](https://github.com/spacemandev-git/tuneiform/releases/lates
 
 | Platform | Download | Try the isolated demo from the extracted folder |
 | --- | --- | --- |
-| macOS 15+ on Apple Silicon | [macOS arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.13/tuneiform-v0.13-macos-arm64.tar.gz) | `./tuneiform --demo` or `open Tuneiform.app --args --demo` |
-| Linux on Intel or AMD | [Linux x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.13/tuneiform-v0.13-linux-x64.tar.gz) | `./tuneiform --demo` |
-| Linux on Arm | [Linux arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.13/tuneiform-v0.13-linux-arm64.tar.gz) | `./tuneiform --demo` |
-| Windows on Intel or AMD | [Windows x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.13/tuneiform-v0.13-windows-x64.zip) | `.\tuneiform.exe --demo` in PowerShell |
+| macOS 15+ on Apple Silicon | [macOS arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.14/tuneiform-v0.14-macos-arm64.tar.gz) | `./tuneiform --demo` or `open Tuneiform.app --args --demo` |
+| Linux on Intel or AMD | [Linux x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.14/tuneiform-v0.14-linux-x64.tar.gz) | `./tuneiform --demo` |
+| Linux on Arm | [Linux arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.14/tuneiform-v0.14-linux-arm64.tar.gz) | `./tuneiform --demo` |
+| Windows on Intel or AMD | [Windows x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.14/tuneiform-v0.14-windows-x64.zip) | `.\tuneiform.exe --demo` in PowerShell |
 
 Linux downloads require glibc 2.34 or newer, available on Debian 12 and Ubuntu 22.04 or later. Windows support is experimental.
 
-These builds are unsigned and the macOS app is unnotarized. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.13/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
+These builds are unsigned and the macOS app is unnotarized. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.14/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
 
 ## Connect T3 Code
 
@@ -36,7 +36,7 @@ These builds are unsigned and the macOS app is unnotarized. Compare the archive'
 
 A fresh workspace has no machines, projects or credentials. Tuneiform discovers them through your T3 server, subject to its access rules. The demo uses synthetic data in memory and never connects to your T3 account.
 
-**Upgrading to v0.13?** Close both interfaces and stop any separate `tuneiform --server` before starting the new version. Restart a standalone server first if you use one. Keep the same data directory and port to reuse your sign-in and board.
+**Upgrading to v0.14?** Close both interfaces and stop any separate `tuneiform --server` before starting the new version. Restart a standalone server first if you use one. Keep the same data directory and port to reuse your sign-in and board.
 
 **Automatic updates** are available in packaged builds that include the updater. The original v0.13 downloads need one manual upgrade. For a new install, extract the archive. The `.ota` files are for the updater.
 
@@ -60,13 +60,15 @@ Agents with access to this board’s MCP tools can send a longer brief with `tas
 
 ![Terminal board with four demo machines, queued tasks, active subagents and collapsed Done](docs/terminal.png)
 
+Click **Kanban**, **Live** or **Swarm** on the board, or press **Shift+V** to cycle through them. Switching views keeps your project and search. Each view remembers its own Done setting.
+
 **Main agents** and **Orchestrators** have tinted cards in Kanban, Live, the Swarm map, Inbox, Jump and the agent family view. On Kanban, Live and the map they also have pixel portraits. An orchestrator is the main agent Tuneiform reuses for new project tasks. Both can delegate work. Subagents have neutral backgrounds. Forks and tasks have their own labels.
 
 Click **All work** or press **g** to cycle through **All work**, **Subagents**, **Tasks** and **Top level**. Top level hides delegated cards while keeping their counts and pending decisions on their parent. Open the count to see the family. The filter leaves the inbox and scheduling unchanged.
 
 On Board, Inbox and Workspace, the project filter lists projects with queued, running, waiting or review threads, including subagents. **All projects** keeps standalone tasks and recent results visible. When the last active thread finishes, the filter returns to **All projects** once you leave the card or finish editing.
 
-Click a stage heading to fold or expand it. The count stays visible. **Done** starts folded. In the terminal, use **1** through **6** in stage order, or **a** for Done.
+In **Kanban**, click a stage heading to fold or expand it. The count stays visible. **Done** starts folded. In the terminal, use **1** through **6** in stage order, or **a** for Done.
 
 | Stage | Work shown |
 | --- | --- |
@@ -89,6 +91,7 @@ Cards move with T3 status and agent reports. The default scan includes settled s
 
 - Press **n** or click **New task** and start typing. The workspace and model controls sit above the draft. Changing them keeps your text. The first nonempty line becomes the card title. Use **Add title** or **Ctrl+T** in the terminal to set a custom title, then apply it with **Enter**.
 - Open the workspace dropdown or press **Ctrl+P** in the terminal. Type a project or machine name to narrow the list. Use **↑** and **↓** to highlight a match, then press **Enter** to select it. **Esc** closes the list without changing the destination.
+- To register a folder in T3, choose **+ Add folder** in the workspace menu or the Mac board’s project menu. In the terminal, press **Ctrl+F** on the board or in the workspace picker. Choose a computer, browse locally or enter a path on that computer, then choose **Add project**. Tuneiform selects the [new project](docs/configuration.md#project-folders) in your draft. Only **Submit** creates a task.
 - Choose **No project · machine name** to start a direct thread in a fresh T3 Scratch folder. This works even on a machine with no Git projects when T3 supports Scratch. Destinations marked **Board only** keep tasks local.
 - **Project orchestrator** is the default for a writable T3 project. The first dispatch creates one persistent thread. Later tasks go to the same thread, even after a restart. Each task asks the orchestrator to delegate independent work through T3, verify it and report back on its own board card. Actual delegation depends on the agent and its T3 permissions.
 - Click **Orchestrator ⇄** or press **Ctrl+O** in the terminal to switch to **Direct** for a dedicated thread in a new Git worktree. The picker includes writable projects even before their first thread.
@@ -117,7 +120,7 @@ To keep dispatch running with both interfaces closed, start `./tuneiform --serve
 
 ### Swarm map
 
-On the board, choose **Swarm map** or press **⌘G** on Mac. Press **G** in the terminal. The map follows T3 delegation links across machines. In the demo, follow **Atlas** → **Benchmark index writes under load** → **Backfill historical embeddings**. A **Helper** is a thread delegated by another subagent. The map follows further generations as long as T3 reports their parent links.
+Choose **Swarm** on the board or press **⌘G** on Mac or **G** in the terminal. The map follows T3 delegation links across machines. In the demo, follow **Atlas** → **Benchmark index writes under load** → **Backfill historical embeddings**. A **Helper** is a thread delegated by another subagent. The map follows further generations as long as T3 reports their parent links.
 
 ![Mac Swarm map with the Atlas orchestrator connected to a benchmark subagent and its backfill helper](docs/mac-swarm-map.png)
 
@@ -136,9 +139,9 @@ The map reads the board snapshot without opening transcripts. A thread with a mi
 
 ### Live view
 
-Switch from Kanban with **Live** or **⌘L** on Mac, or **L** in the terminal. The Mac window animates tasks moving between stages. Both interfaces mark subagents with a branch arrow and show their parent when space permits. Live follows your current project, search and scope while preserving the collapsed stages for your return to Kanban.
+Choose **Live** or press **⌘L** on Mac or **L** in the terminal. **Done** starts hidden. Choose **Show Done** or press **a** to include completed tasks. The Mac window animates tasks moving between stages. Both interfaces mark subagents with a branch arrow and show their parent when space permits.
 
-![Terminal Live view with the active roster, task stream and CPU and RAM histories](docs/live.png)
+![Terminal Live view with the active roster, task stream and available capacity](docs/live.png)
 
 ### Work inside a card
 
@@ -196,13 +199,23 @@ For approvals and private requests, choose **Open in T3**. Paste secrets only in
 
 ### Fleet
 
-![CPU and memory history with available slots on four simulated hosts](docs/fleet.png)
+![Terminal Fleet showing free CPU, RAM, disk and open slots on four simulated hosts](docs/fleet.png)
 
-The pool summary adds up used and total cores, used and total RAM, free disk and open slots for online machines. For example, 25% utilization on eight cores contributes two cores used. Offline machines stay in the list. A dash means there is no reliable total for that measurement. T3 reports free disk space only.
+**Fleet** shows free CPU, RAM and disk as percentages and as free / total amounts. The summary combines online machines. For example, a machine with eight cores at 25% utilization contributes six free cores. **Open slots** estimates how many more threads the scheduler could start given memory, running work and access limits.
 
-![Native Fleet showing pooled usage and available slots above per-machine histories](docs/mac-fleet.png)
+Kanban and Live show the same free percentages in a compact form. If T3 reports only free disk space, the board shows free GB and Fleet marks the missing total and percentage with a dash. See [disk totals](docs/configuration.md#fleet-capacity) for older T3 servers.
 
-Services lists the name, transport and enabled state of MCP servers when T3 allows it. **Board MCP** shows the settings for Tuneiform’s own local server, even before sign-in. Run `./tuneiform --mcp-config` to print the JSON for that executable. The server inventory keeps other commands, arguments and credentials private.
+![Native Fleet showing free and total capacity for the pool and each machine](docs/mac-fleet.png)
+
+### Services
+
+**Services** lists the MCP servers T3 lets you see on each machine. If Tuneiform can identify a [Tailscale address](docs/configuration.md#service-urls), choose **Copy URL** on Mac or select the service and press **y** in the terminal. The enabled state comes from T3. Tuneiform does not probe the service.
+
+![Mac Services showing a Tailscale URL and Copy URL action](docs/mac-services.png)
+
+**Board MCP** shows the settings for Tuneiform’s own local server, even before sign-in. Run `./tuneiform --mcp-config` to print the JSON for that executable. The server inventory keeps other commands, arguments and credentials private.
+
+![Terminal Services with the selected server’s Tailscale URL](docs/services.png)
 
 ### Native macOS window
 
@@ -236,15 +249,18 @@ Open **Settings** with **⌘,** on Mac or **,** in the terminal.
 | `,` · `1` `2` `3` `0` in Settings | Open Settings · hide Done after 7, 30 or 90 days, or turn cleanup off |
 | Arrows, `j` `k`, Home, End, Page Up / Down | Navigate |
 | `p` · `/` · Esc | Cycle active projects · search · back or clear filters |
-| `g` · `m` on board | Cycle All work, Subagents, Tasks and Top level · toggle list or stage rows |
-| `L` · `Y` | Toggle Live on the board · open Appearance |
-| `G` on board · `←` `→` · `a` in map | Toggle Swarm map · navigate or fold branches · toggle Done |
+| `V` on board · `K` · `L` · `G` | Cycle views · select Kanban · toggle Live · toggle Swarm |
+| `g` in Kanban or Live · `m` on board | Cycle All work, Subagents, Tasks and Top level · toggle list or stage rows |
+| `←` `→` in Swarm · `Y` | Navigate or fold branches · open Appearance |
 | `J` or Ctrl+K · `F` | Jump to a project, machine or card · view a family |
 | `W` · `D` · Ctrl+G | Inspect blocker · edit prerequisites · choose prerequisites during a new task brief |
-| `1` – `6` · `a` on board | Fold or expand a stage · toggle Done |
+| `1` – `6` in Kanban · `a` on board | Fold or expand a stage · toggle Done in the current view |
 | `r` in Services | Set up board tools for the connected T3 server |
+| `y` in Services | Copy the selected service’s Tailscale URL when available |
 | `M` in Services · `y` · `j` | View Board MCP · copy command · copy JSON |
 | Ctrl+P · Ctrl+O · Ctrl+T in New task | Choose a workspace · toggle direct and orchestrated work · edit the card title |
+| Ctrl+F on board or in workspace picker | Add a T3 project folder |
+| Ctrl+N · Ctrl+S in folder picker | Toggle creation of a missing folder · add the project |
 | Ctrl+B in New task · Ctrl+R | Choose a provider and model for the selected machine · refresh the catalog |
 | `n` · `v` · `t` | New task · change local stage · manually launch eligible work after confirmation |
 | `e` · `o` | Reply or answer · open the source |
@@ -254,7 +270,7 @@ Open **Settings** with **⌘,** on Mac or **,** in the terminal.
 | `d` in inbox or thread | Move an eligible item to Done |
 | `x` · `z` · `r` in inbox | Handle · snooze for an hour · reopen |
 | `g` · `d` · `y` in workspace | Edit launch instructions · record a decision · pause or resume dispatch |
-| `h` · Enter | Cycle 5, 15 and 60 minute histories · open card or expand details |
+| Enter | Open card or expand details |
 | `c` · `u` · `q` | Connect · disconnect · quit |
 
 Inside a card the keys change.

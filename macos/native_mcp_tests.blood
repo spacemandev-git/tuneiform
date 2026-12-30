@@ -9,6 +9,73 @@ priv fn desktop_click(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, id: ui.I
     assert desktop_frame(mut r, mut s)
 }
 
+test "native Services copies the selected route by identity and omits missing or unsafe links" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let url = "https://worker.example.ts.net:17401/mcp"
+        let s = Desktop { compact: true, data: Snapshot { connection: "connected", services: [
+            Endpoint { id: "one/docs", name: "docs", host: "one", machine: "one", transport: "stdio", enabled: true },
+            Endpoint { id: "two/docs", name: "docs", host: "two", machine: "two", transport: "HTTP", enabled: true, tailscaleUrl: url.clone() },
+            Endpoint { id: "three/docs", name: "docs", host: "three", machine: "three", transport: "HTTP", enabled: false,
+                tailscaleUrl: "https://user:pass@worker.example.ts.net/mcp" }
+        ] }, view: View { page: .Services } }
+        let items = ui.key("root").child("body").child("content").child("items")
+        let card = items.child("two/docs")
+        assert desktop_frame(mut r, mut s)
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        for service in s.data.services {
+            let row = items.child(service.id)
+            assert slot.session.scene.rect_of(row.child("details").child("state")).is_some()
+            assert slot.session.scene.rect_of(row.child("details").child("tailscale")).is_some() == (row == card)
+            assert slot.session.scene.rect_of(row.child("copy")).is_some() == (row == card)
+        }
+        r.restore_slot(0, move slot)
+        click_control(mut r, mut s, card.child("copy"))
+        assert s.view.mcp.copy == url && s.view.cursor == 0 && s.view.request.is_empty() && s.actions.is_empty()
+        s.view.mcp.copy = ""
+        click_control(mut r, mut s, card.child("details"))
+        assert s.view.cursor == 1 && s.view.mcp.copy.is_empty()
+        s.data.services[1].tailscaleUrl = "http://100.89.1.2:3000/mcp"
+        let cmds = ui.Cmds.new<Event>()
+        apply_event(mut s, .CopyServiceUrl { id: "two/docs", url }, mut cmds)
+        assert s.view.mcp.copy.is_empty() && s.view.message.contains("changed")
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        click_control(mut r, mut s, card.child("copy"))
+        assert s.view.mcp.copy == "http://100.89.1.2:3000/mcp"
+    }
+}
+
+test "native Services wraps long Tailscale URLs beside the copy control at maximum zoom" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let url = "https://long-compute-node-for-database-migrations.example.ts.net:17401/mcp"
+        let s = Desktop { compact: true, data: Snapshot { connection: "connected", services: [
+            Endpoint { id: "one/docs", name: "docs", host: "one", machine: "one", transport: "HTTP", enabled: true, tailscaleUrl: url.clone() }
+        ] }, view: View { page: .Services } }
+        assert desktop_frame(mut r, mut s)
+        for step in 1..6 { zoom_key(mut r, mut s, '=', true, 1000 + step * 100) }
+        assert desktop_frame(mut r, mut s) && desktop_frame(mut r, mut s)
+        let card = ui.key("root").child("body").child("content").child("items").child("one/docs")
+        let row = card.child("details").child("tailscale")
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        let scene = slot.session.scene
+        let .Some(tile) = scene.rect_of(card) else { assert false; return }
+        let .Some(label) = scene.rect_of(row.child("label")) else { assert false; return }
+        let .Some(link) = scene.rect_of(row.child("url")) else { assert false; return }
+        let .Some(button) = scene.rect_of(card.child("copy")) else { assert false; return }
+        assert label.right() < link.x && link.right() < button.x && button.right() < tile.right()
+        assert link.h > 26.0 && link.bottom() <= tile.bottom() && button.bottom() <= scene.slab.v.vh
+        r.restore_slot(0, move slot)
+        click_control(mut r, mut s, card.child("copy"))
+        assert s.view.mcp.copy == url
+    }
+}
+
 test "native board MCP opens offline, retries and copies just the local executable or client JSON" {
     provide { ui.WindowHost, std.sys.Host } {
         let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
@@ -104,10 +171,12 @@ test "native fleet sharing opens without granting access and can be stopped offl
         s.data.connection = "connected"
         assert desktop_frame(mut r, mut s)
         let root = ui.key("root")
-        let board = root.child("settings").child("panel").child("details").child("board")
+        let settings = root.child("settings").child("panel")
+        let board = settings.child("details").child("board").child("actions")
         let panel = root.child("mcp").child("panel")
         let footer = panel.child("footer")
         desktop_click(mut r, mut s, root.child("navigation").child("settings"))
+        desktop_click(mut r, mut s, settings.child("tabs").child("services"))
         desktop_click(mut r, mut s, board.child("fleet"))
         assert s.view.mcp.fleet && s.view.request.is_empty() && !s.view.panelBusy
         desktop_click(mut r, mut s, footer.child("enable"))

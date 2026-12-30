@@ -1,0 +1,211 @@
+namespace tuneiform
+
+test "native board switch selects each view directly and keeps the selected view in place" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: swarm_fixture(), view: View { project: "east", scope: .Agents } }
+        let actions = ui.key("root").child("actions")
+        let bar = actions.child("mode")
+        assert desktop_frame(mut r, mut s)
+        let x: f32 = 0.0
+        for mode in [BoardMode.Kanban, .Live, .Swarm, .Live, .Kanban] {
+            let key = bar.child(board_mode_title(mode))
+            click_control(mut r, mut s, key)
+            map_frame(mut r, mut s)
+            assert s.view.mode == mode && s.view.project == "east" && s.view.scope == .Agents
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            let scene = slot.session.scene
+            let .Some(track) = scene.rect_of(bar) else { assert false; return }
+            if x == 0.0 { x = track.x }
+            assert std.f32.abs(track.x - x) < 0.5 && scene.rect_of(actions.child("scope")).is_some() == (mode != .Swarm)
+            for label in ["Kanban", "Live", "Swarm"] {
+                let .Some(i) = scene.slab.v.decl.find(bar.child(label)) else { assert false; return }
+                let style = scene.slab.v.decl.style_of(i.to_u64())
+                assert (style.bg == rgb(app_palette("Graphite").primary)) == (board_mode_title(mode) == label)
+            }
+            r.restore_slot(0, move slot)
+            s.view.cursor = 1
+            click_control(mut r, mut s, key)
+            assert s.view.mode == mode && s.view.cursor == 1 && s.view.reader.id.is_empty()
+        }
+        for mode in [BoardMode.Live, .Swarm, .Kanban] {
+            map_press(mut r, mut s, 'v', 2)
+            assert s.view.mode == mode && s.actions.is_empty()
+        }
+    }
+}
+
+test "native board switch shows every choice with long filters at minimum width and maximum zoom" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { compact: true, data: swarm_fixture(), view: View { project: "east", scope: .Agents,
+            query: "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW" } }
+        s.data.projects.push(Project { name: "east", title: s.view.query.clone(), active: true })
+        let actions = ui.key("root").child("actions")
+        let bar = actions.child("mode")
+        assert desktop_frame(mut r, mut s)
+        for step in 0..6 {
+            if step > 0 { zoom_key(mut r, mut s, '=', true, 1000 + step * 100) }
+            map_frame(mut r, mut s)
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let scene = slot.session.scene
+            let .Some(bounds) = scene.rect_of(actions) else { assert false; return }
+            let x = bounds.x
+            for key in [actions.child("project"), actions.child("search"), actions.child("scope"),
+                bar.child("Kanban"), bar.child("Live"), bar.child("Swarm"), actions.child("new")] {
+                let .Some(rect) = scene.rect_of(key) else { assert false; return }
+                assert rect.x >= x - 0.5 && rect.w >= 30.0 && rect.h >= 22.0 && rect.right() <= bounds.right() + 1.0
+                x = rect.right()
+            }
+        }
+        for mode in [BoardMode.Swarm, .Live, .Kanban] {
+            click_control(mut r, mut s, bar.child(board_mode_title(mode)))
+            map_frame(mut r, mut s)
+            assert s.view.mode == mode && !s.view.query.is_empty()
+        }
+    }
+}
+
+priv fn board_key(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, key: i64, mods: u64 = 0)
+needs { ui.WindowHost, std.sys.Process } {
+    assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_KEY.to_u64(), mods, key, 0) == 1
+    assert desktop_frame(mut r, mut s)
+    for code in s.actions {
+        sync_board_across(mut s)
+        desktop_input(mut s.view, s.data, code)
+    }
+    s.actions.clear()
+    r.invalidate_all()
+    assert desktop_frame(mut r, mut s)
+    follow_cursor(mut r, mut s)
+    assert desktop_frame(mut r, mut s)
+}
+
+test "native kanban keyboard arrows move across cards and lanes, reveal below fold, and open card, new task, or search" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let cards: Vec<Card> = [
+            test_card("w0", "Waiting", "one"),
+            test_card("w1", "Waiting", "one"),
+            test_card("r0", "Running", "one"),
+            test_card("r1", "Running", "one"),
+            test_card("r2", "Running", "one")
+        ]
+        for i in 0..12 { cards.push(test_card("q$i", "Queued", "one")) }
+        let s = Desktop { compact: true, data: Snapshot {
+            demo: true,
+            projects: [Project { name: "one", title: "One", active: true }],
+            cards: move cards
+        } }
+        assert desktop_frame(mut r, mut s)
+        // Compact width 720 -> board_columns(720) == 2 cards per Kanban row.
+        assert s.view.across == 2 && s.view.cursor == 0
+        board_key(mut r, mut s, 63235)
+        assert s.view.cursor == 1
+        board_key(mut r, mut s, 63233)
+        assert s.view.cursor == 3
+        board_key(mut r, mut s, 63233)
+        assert s.view.cursor == 4
+        board_key(mut r, mut s, 63232)
+        assert s.view.cursor == 2
+        board_key(mut r, mut s, 63232)
+        assert s.view.cursor == 0
+        board_key(mut r, mut s, 63235)
+        assert s.view.cursor == 1
+        board_key(mut r, mut s, 63234)
+        assert s.view.cursor == 0
+        // Enter opens the selected card.
+        board_key(mut r, mut s, 63235)
+        assert s.view.cursor == 1
+        board_key(mut r, mut s, 13)
+        assert s.view.reader.id == "w1"
+        board_key(mut r, mut s, 27)
+        assert s.view.reader.id.is_empty() && s.view.cursor == 1
+        // 'n' opens New Task, Escape closes it.
+        board_key(mut r, mut s, 'n')
+        assert s.view.editing == .Brief
+        board_key(mut r, mut s, 27)
+        assert s.view.editing == .None
+        // '/' opens Search, Escape closes it.
+        board_key(mut r, mut s, '/')
+        assert s.view.editing == .Search
+        board_key(mut r, mut s, 27)
+        assert s.view.editing == .None
+        // Moving down past the fold scrolls the selected card into the Kanban viewport.
+        for _ in 0..8 { board_key(mut r, mut s, 63233) }
+        assert s.view.cursor >= 15
+        let list = ui.key("root").child("body").child("content").child("board")
+        let rows = visible(s.data, s.view)
+        let selected = s.data.cards[rows[s.view.cursor]]
+        let first = s.view.cursor
+        while first > 0 && s.data.cards[rows[first - 1]].lane == selected.lane { first -= 1 }
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        defer r.restore_slot(0, move slot)
+        let .Some(port) = slot.session.scene.rect_of(list) else { assert false; return }
+        let .Some(card_row) = slot.session.scene.rect_of(list.child("${selected.lane}-${(s.view.cursor - first) / 2}")) else {
+            assert false
+            return
+        }
+        assert slot.session.scene.scroll_of(list) > 0.0
+        assert card_row.y >= port.y - 1.0 && card_row.bottom() <= port.bottom() + 1.0
+    }
+}
+
+test "native live and inbox keyboard navigation moves selection and opens cards, new task, and search" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { compact: true, data: demo_snapshot(2_000_000_000) }
+        s.view.mode = .Live
+        assert desktop_frame(mut r, mut s)
+        assert s.view.across == 0 && s.view.cursor == 0
+        let live_rows = visible(s.data, s.view)
+        assert live_rows.len() >= 2
+        board_key(mut r, mut s, 63233)
+        assert s.view.cursor == 1
+        board_key(mut r, mut s, 63232)
+        assert s.view.cursor == 0
+        board_key(mut r, mut s, 63233)
+        board_key(mut r, mut s, 13)
+        assert s.view.reader.id == s.data.cards[live_rows[1]].id
+        board_key(mut r, mut s, 27)
+        assert s.view.reader.id.is_empty()
+        board_key(mut r, mut s, 'n')
+        assert s.view.editing == .Brief
+        board_key(mut r, mut s, 27)
+        assert s.view.editing == .None
+        board_key(mut r, mut s, '/')
+        assert s.view.editing == .Search
+        board_key(mut r, mut s, 27)
+        assert s.view.editing == .None
+        // Switch to Inbox and verify arrow nav, Enter, 'n', and '/'.
+        s.view.page = .Inbox
+        s.view.cursor = 0
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        let inbox_rows = visible(s.data, s.view)
+        assert inbox_rows.len() >= 2
+        board_key(mut r, mut s, 63233)
+        assert s.view.cursor == 1
+        board_key(mut r, mut s, 13)
+        assert s.view.reader.id == s.data.cards[inbox_rows[1]].id
+        board_key(mut r, mut s, 27)
+        assert s.view.reader.id.is_empty() && s.view.page == .Inbox
+        board_key(mut r, mut s, 'n')
+        assert s.view.editing == .Brief
+        board_key(mut r, mut s, 27)
+        assert s.view.editing == .None
+        board_key(mut r, mut s, '/')
+        assert s.view.editing == .Search
+        board_key(mut r, mut s, 27)
+        assert s.view.editing == .None
+    }
+}

@@ -1,6 +1,6 @@
 namespace tuneiform
 
-test "Settings fits beside startup progress and exposes each action across display sizes" {
+test "Settings fits beside startup progress, opens from status pill, and exposes each action across display sizes" {
     provide { std.sys.Host } {
         let s = Snapshot { connection: "connected", loadedThreads: 77 }
         for w in [40u64, 48, 49, 51, 52, 69, 102, 133, 152] {
@@ -10,13 +10,24 @@ test "Settings fits beside startup progress and exposes each action across displ
             let v = View {}
             render(mut g, s, mut v, [], "", false, mut hits)
             assert role_row(g, 1).contains("77")
-            for hit in hits {
-                if hit.code == ',' {
-                    assert role_row(g, hit.y).contains(", Settings")
-                    pointer(mut v, s, hits, hit.x + 1, hit.y)
-                }
+            assert !role_row(g, 0).contains("Services") && !role_row(g, 0).contains("Y Theme")
+            if w >= 102 {
+                assert role_row(g, 0).contains("Board") && role_row(g, 0).contains("Inbox") &&
+                    role_row(g, 0).contains("Fleet") && role_row(g, 0).contains("Workspace")
             }
-            assert v.settings.open && v.panelBusy && v.panelKind == "settings"
+            if w > 48 {
+                let pill = for hit in hits { if hit.code == ',' && hit.y == 0 && hit.x >= w - 16 { break hit } }
+                    else { Hit { x: 0, y: 0, w: 0 } }
+                assert pill.w > 0 && role_row(g, 0).contains("●")
+                pointer(mut v, s, hits, pill.x + 1, pill.y)
+                assert v.settings.open && v.settings.tab == "general" && v.panelBusy && v.panelKind == "settings"
+                close_settings(mut v)
+            }
+            let btn = for hit in hits { if hit.code == ',' && !(hit.y == 0 && hit.x >= w - 16) { break hit } }
+                else { Hit { x: 0, y: 0, w: 0 } }
+            assert btn.w > 0 && role_row(g, btn.y).contains(", Settings")
+            pointer(mut v, s, hits, btn.x + 1, btn.y)
+            assert v.settings.open && v.settings.tab == "general" && v.panelBusy && v.panelKind == "settings"
             v.panelBusy = false
             v.settings.url = "https://example.test/mcp"
             render(mut g, s, mut v, [], "", false, mut hits)
@@ -25,13 +36,26 @@ test "Settings fits beside startup progress and exposes each action across displ
                 assert hit.x + hit.w <= w && hit.y < h
                 keys.push(hit.code)
             }
-            for code in [terminal.KEY_ESCAPE, 'Y', '1', '2', '3', '0', 'M', 'c', 'u', 'y'] {
+            for code in [terminal.KEY_ESCAPE, 'g', 's', 'Y', '1', '2', '3', '0', 'c', 'u', 'y'] {
                 assert keys.contains(code)
             }
-            let top: u64 = if h < 16 { 2 } else { 4 }
+            let top: u64 = if h < 16 { 3 } else { 5 }
             assert role_row(g, top).contains("Hide Done inbox items after 30 days")
             assert role_row(g, top + 2).contains("T3 threads stay unchanged")
-            if w >= 52 { assert role_row(g, top + 5).contains("Tuneiform: <task>") }
+            if w >= 52 { assert role_row(g, top + 4).contains("Tuneiform: <task>") }
+            panel_key(mut v, s, terminal.KEY_TAB)
+            assert v.settings.tab == "services"
+            render(mut g, s, mut v, [], "", false, mut hits)
+            let svc_keys: Vec<u32> = []
+            for hit in hits {
+                assert hit.x + hit.w <= w && hit.y < h
+                svc_keys.push(hit.code)
+            }
+            for code in [terminal.KEY_ESCAPE, 'g', 's', 'M', 'f', 'r'] {
+                assert svc_keys.contains(code)
+            }
+            panel_key(mut v, s, 'g')
+            render(mut g, s, mut v, [], "", false, mut hits)
             for hit in hits { if hit.code == '1' { panel_click(mut v, s, hits, hit.x, hit.y) } }
             assert v.request.contains("retention") && v.request.contains("7")
             render(mut g, s, mut v, [], "", false, mut hits)
@@ -49,7 +73,7 @@ test "Settings wraps long URLs without changing copy, preserves the theme and re
         v.theme.applied = "Forest"
         input(mut v, s, [], ',')
         render(mut g, s, mut v, [], "", false, mut hits)
-        assert role_row(g, 1).contains("Forest") && role_row(g, 2).contains("Show all")
+        assert role_row(g, 2).contains("Forest") && role_row(g, 3).contains("Show all")
         assert role_row(g, 8).contains("Loading")
         v.panelBusy = false
         v.settings.url = "https://example.test/${std.text.repeat("long-path/", 12)}mcp"
@@ -94,9 +118,56 @@ test "Settings hides unavailable and live-only actions" {
         s.demo = true
         input(mut demo, s, [], ',')
         render(mut g, s, mut demo, [], "", false, mut hits)
-        assert !demo.panelBusy && hits.len() == 6 && role_row(g, 5).contains("temporary")
+        assert !demo.panelBusy && hits.len() == 8 && role_row(g, 6).contains("temporary")
         for hit in hits { assert hit.code != 'M' && hit.code != 'c' && hit.code != 'u' && hit.code != 'y' }
+        panel_key(mut demo, s, 's')
+        render(mut g, s, mut demo, [], "", false, mut hits)
+        for hit in hits { assert hit.code != 'M' && hit.code != 'f' && hit.code != 'r' }
         panel_key(mut demo, s, terminal.KEY_ESCAPE)
         assert !demo.settings.open
+    }
+}
+
+test "s shortcut opens Settings Services & MCP tab with service selection, Tailscale URL copy and board tools" {
+    provide { std.sys.Host } {
+        let url1 = "https://worker.example.ts.net:17401/mcp"
+        let url2 = "http://100.89.1.2:3000/mcp"
+        let s = Snapshot { connection: "connected", services: [
+            Endpoint { id: "lab/docs", host: "lab", machine: "lab", name: "docs", transport: "HTTP",
+                enabled: true, tailscaleUrl: url1.clone() },
+            Endpoint { id: "lab/local", host: "lab", machine: "lab", name: "local", transport: "stdio",
+                enabled: false },
+            Endpoint { id: "other/docs", host: "other", machine: "other", name: "docs", transport: "HTTP",
+                enabled: true, tailscaleUrl: url2.clone() }
+        ] }
+        for w in [40u64, 52, 62, 90, 140] {
+            let g = terminal.new_grid(w, 12)
+            let hits: Vec<Hit> = []
+            let v = View {}
+            input(mut v, s, [], 's')
+            assert v.settings.open && v.settings.tab == "services"
+            v.panelBusy = false
+            render(mut g, s, mut v, [], "", false, mut hits)
+            for hit in hits { assert hit.x + hit.w <= w && hit.y < g.rows }
+            assert role_row(g, 2).contains("M Board MCP")
+            assert role_row(g, 3).contains("T3 MCP servers") && role_row(g, 3).contains("1 / 3")
+            let copy = for hit in hits { if hit.code == 'y' { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
+            assert copy.w > 0 && role_row(g, copy.y).contains("y Copy URL")
+            panel_click(mut v, s, hits, copy.x + 1, copy.y)
+            assert v.mcp.copy == url1 && !v.mcp.open
+            v.mcp.copy = ""
+            panel_key(mut v, s, terminal.KEY_DOWN)
+            assert v.settings.serviceCursor == 1
+            render(mut g, s, mut v, [], "", false, mut hits)
+            for hit in hits { assert hit.code != 'y' }
+            panel_key(mut v, s, 'y')
+            assert v.mcp.copy.is_empty()
+            panel_key(mut v, s, terminal.KEY_DOWN)
+            assert v.settings.serviceCursor == 2
+            panel_key(mut v, s, 'y')
+            assert v.mcp.copy == url2
+            panel_key(mut v, s, 'r')
+            assert !v.settings.open && v.editing == .BoardTools
+        }
     }
 }

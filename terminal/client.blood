@@ -109,7 +109,7 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
         let query = v.models.query.trim()
         request_models(mut v, query)
     }
-    let changed = poll_panel(link, data, mut v)
+    let changed = false
     if poll.overview == 0 { poll.overview = poll.next }
     if poll.pending && link.replies.try_recv() is .Ok(reply) {
         poll.pending = false
@@ -170,6 +170,11 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
             poll.overview = now + if poll.misses > 0 { 500_000_000 } else { overview_interval(data) }
         }
         changed = true
+    }
+    // Resolve a new destination after any overview already in flight. An
+    // older snapshot must not remove a just-confirmed project from a draft.
+    if !poll.pending || v.panelKind != "addProject" {
+        if poll_panel(link, mut data, mut v) { changed = true }
     }
     // Rename uses the panel worker. Keep the editor locked until its
     // receipt arrives, but never send the same write on the board worker.

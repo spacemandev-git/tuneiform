@@ -5,6 +5,7 @@ namespace tuneiform
 priv enum PanelWork {
     Reply { response: http.Response },
     Models { machine: str, query: str, refresh: bool, generation: u64 },
+    Folders { request: FolderCommand, generation: u64 },
     Rename { request: Rename, generation: u64 },
     Queue { job: QueueJob, request: QueueCommand },
     Review { owner: Card, pr: ReviewRef, session: Session, generation: u64 }
@@ -36,6 +37,7 @@ priv fn panel_command(mut e: Engine, kind: str, cmd: std.json.Value, now: u64) -
     if ticket.is_empty() { return error_reply("Could not start a request.") }
     let work = if kind == "queue" { prepare_queue(mut e, cmd) }
         else if kind == "models" { prepare_models(e, cmd, now) }
+        else if kind == "projectFolders" || kind == "addProject" { prepare_folders(e, cmd, now) }
         else if kind == "rename" { prepare_rename(mut e, cmd, now) }
         else { prepare_review(mut e, cmd, now) }
     if work is .Reply { response } { return response.clone() }
@@ -70,14 +72,15 @@ priv fn next_panel(mut e: Engine, kind: str, now: u64) -> Option<(str, PanelWork
         e.panelJobs = e.panelJobs.filter { job => job.expires > now && job.generation == generation }
     }
     for job in mut e.panelJobs {
-        if job.kind != kind { continue }
+        if job.kind != kind && !(kind == "projectFolders" && job.kind == "addProject") { continue }
         if std.mem.take(mut job.work) is .Some(work) { return .Some((job.ticket.clone(), move work)) }
     }
     .None
 }
 
-priv fn perform_panel(store: std.sync.Mutex<Engine>, move work: PanelWork) -> http.Response needs { http.Client } {
+priv fn perform_panel(store: std.sync.Mutex<Engine>, move work: PanelWork) -> http.Response needs { http.Client, std.sys.Fs } {
     match move work {
+        .Folders { request, generation } => execute_folders(store, request, generation),
         .Reply { response } => response,
         .Models { machine, query, refresh, generation } => execute_models(store, machine, query, refresh, generation),
         .Rename { request, generation } => execute_rename(store, request, generation),
@@ -86,7 +89,7 @@ priv fn perform_panel(store: std.sync.Mutex<Engine>, move work: PanelWork) -> ht
     }
 }
 
-priv fn panel_worker(store: std.sync.Mutex<Engine>, kind: str) needs { std.tasks.Tasks, http.Client, std.sys.Clock } {
+priv fn panel_worker(store: std.sync.Mutex<Engine>, kind: str) needs { std.tasks.Tasks, http.Client, std.sys.Clock, std.sys.Fs } {
     if store.with({ mut e => e.demo }) { return }
     while !std.tasks.scope_cancelled() {
         let next = store.with { mut e => next_panel(mut e, kind, clock_ms()) }

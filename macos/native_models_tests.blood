@@ -23,7 +23,7 @@ priv fn native_model_catalog(mut s: Desktop) {
     filter_models(mut s.view)
 }
 
-test "native model menu selects the intended provider instance without continuing the scratch editor" {
+test "native flat model picker selects across provider accounts in one step and filters by model or account" {
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
         defer r.close()
@@ -32,6 +32,7 @@ test "native model menu selects the intended provider instance without continuin
         let root = ui.key("root")
         let editor = root.child("body").child("content").child("editor")
         let picker = root.child("models").child("catalog")
+        let rows = picker.child("results")
         assert r.next(mut s, window, paint, apply_event)
         let .Some(slot) = r.take_slot(0) else { assert false; return }
         assert slot.session.scene.rect_of(editor.child("input").child("heading").child("delivery")).is_none()
@@ -43,46 +44,79 @@ test "native model menu selects the intended provider instance without continuin
         assert menu.session.scene.focused() == picker.child("search")
         r.restore_slot(0, move menu)
         native_model_catalog(mut s)
-        assert s.view.models.options.len() == 3 && s.view.models.options[1].model.is_empty()
-        assert s.view.models.options[2].instanceId == "second"
+        assert s.view.models.options.len() == 4
+        assert s.view.models.options[0].instanceId.is_empty()
+        assert s.view.models.options[1].instanceId == "first" && s.view.models.options[1].model == "v1"
+        assert s.view.models.options[3].instanceId == "second" && s.view.models.options[3].model == "v2"
         r.invalidate_all()
         assert r.next(mut s, window, paint, apply_event)
+        let .Some(grouped) = r.take_slot(0) else { assert false; return }
+        assert grouped.session.scene.rect_of(rows.child("group-first")).is_some()
+        assert grouped.session.scene.rect_of(rows.child("group-second")).is_some()
+        assert grouped.session.scene.rect_of(picker.child("heading").child("cancel")).is_some()
+        r.restore_slot(0, move grouped)
         click_control(mut r, mut s, picker.child("footer").child("refresh"))
         assert s.view.panelBusy && s.view.panelBody.contains("\"refresh\":true")
         native_model_catalog(mut s)
         r.invalidate_all()
         assert r.next(mut s, window, paint, apply_event)
+        // A stale click whose option disappeared must not select another model.
         let stale = model_choice(s.view.models.options[1])
         s.view.models.options[1].instanceId = "different"
         let cmds = ui.Cmds.new<Event>()
         apply_event(mut s, move stale, mut cmds)
-        assert s.view.models.open && s.view.modelSelection.is_none() && s.view.models.providerId.is_empty()
-        let rows = picker.child("results")
-        click_control(mut r, mut s, rows.child("model-2"))
-        assert s.view.models.providerId == "second" && s.view.models.options.len() == 2
-        assert s.view.models.options[0].model == "v1" && s.view.models.options[1].model == "v2"
+        assert s.view.models.open && s.view.modelSelection.is_none()
+        // Single click picks (second, v2) directly and closes the picker.
+        native_model_catalog(mut s)
+        r.invalidate_all()
         assert r.next(mut s, window, paint, apply_event)
-        let .Some(models) = r.take_slot(0) else { assert false; return }
-        assert models.session.scene.focused() == picker.child("search")
-        assert models.session.scene.rect_of(rows.child("model-0").child("open")).is_none()
-        r.restore_slot(0, move models)
-        click_control(mut r, mut s, picker.child("heading").child("back"))
-        assert s.view.models.open && s.view.models.providerId.is_empty() && s.view.modelSelection.is_none()
+        click_control(mut r, mut s, rows.child("model-3"))
+        assert !s.view.models.open && s.view.editing == .Brief && s.actions.is_empty()
+        assert s.view.modelSelection is .Some(pick) && pick.model == "v2" && pick.instanceId == "second"
+        assert s.view.query == "keep filter" && s.view.project == "scratch:studio" && s.view.request.is_empty()
+        // Re-open with two Codex accounts + Claude Code to verify search across model & account names.
         assert r.next(mut s, window, paint, apply_event)
-        let .Some(accounts) = r.take_slot(0) else { assert false; return }
-        assert accounts.session.scene.focused() == picker.child("search")
-        r.restore_slot(0, move accounts)
-        click_control(mut r, mut s, rows.child("model-2"))
+        click_control(mut r, mut s, editor.child("input").child("options").child("provider").child("model").child("toggle"))
+        s.view.panelBusy = false
+        s.view.models.base.models = [
+            LaunchModel { instanceId: "codex-work", provider: "Codex", model: "gpt-5.4", label: "GPT-5.4" },
+            LaunchModel { instanceId: "codex-personal", provider: "Codex", model: "gpt-5.4", label: "GPT-5.4" },
+            LaunchModel { instanceId: "claude-team", provider: "Claude Code", model: "claude-opus-4", label: "Claude Opus 4" }
+        ]
+        filter_models(mut s.view)
+        model_search(mut s.view, "5.4")
+        r.invalidate_all()
         assert r.next(mut s, window, paint, apply_event)
+        let .Some(filtered) = r.take_slot(0) else { assert false; return }
+        assert filtered.session.scene.rect_of(rows.child("group-codex-work")).is_some()
+        assert filtered.session.scene.rect_of(rows.child("group-codex-personal")).is_some()
+        assert filtered.session.scene.rect_of(rows.child("group-claude-team")).is_none()
+        r.restore_slot(0, move filtered)
         let host = r.window_handle(1)
         assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 63233, 0) == 1
         assert r.next(mut s, window, paint, apply_event)
         assert s.view.models.cursor == 1
         assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 13, 0) == 1
         assert r.next(mut s, window, paint, apply_event)
-        assert !s.view.models.open && s.view.editing == .Brief && s.actions.is_empty()
-        assert s.view.modelSelection is .Some(pick) && pick.model == "v2" && pick.instanceId == "second"
-        assert s.view.query == "keep filter" && s.view.project == "scratch:studio" && s.view.request.is_empty()
+        assert !s.view.models.open && s.view.modelSelection is .Some(p2) && p2.instanceId == "codex-personal" && p2.model == "gpt-5.4"
+        assert r.next(mut s, window, paint, apply_event)
+        // Re-open, filter by model ("opus"), and select in one step.
+        click_control(mut r, mut s, editor.child("input").child("options").child("provider").child("model").child("toggle"))
+        s.view.panelBusy = false
+        s.view.models.base.models = [
+            LaunchModel { instanceId: "codex-work", provider: "Codex", model: "gpt-5.4", label: "GPT-5.4" },
+            LaunchModel { instanceId: "claude-team", provider: "Claude Code", model: "claude-opus-4", label: "Claude Opus 4" }
+        ]
+        model_search(mut s.view, "opus")
+        r.invalidate_all()
+        assert r.next(mut s, window, paint, apply_event)
+        let .Some(opus_slot) = r.take_slot(0) else { assert false; return }
+        assert opus_slot.session.scene.rect_of(rows.child("group-claude-team")).is_some()
+        assert opus_slot.session.scene.rect_of(rows.child("group-codex-work")).is_none()
+        r.restore_slot(0, move opus_slot)
+        assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 13, 0) == 1
+        assert r.next(mut s, window, paint, apply_event)
+        assert !s.view.models.open && s.view.modelSelection is .Some(p3) && p3.instanceId == "claude-team" && p3.model == "claude-opus-4"
     }
 }
 
@@ -126,7 +160,7 @@ test "native model menu at maximum zoom keeps search, retry and Escape scoped to
     }
 }
 
-test "native existing orchestrator can pick a provider for a direct thread or keep the original agent" {
+test "native existing orchestrator can pick a model for a direct thread in one step or keep Current agent" {
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
         defer r.close()
@@ -159,16 +193,17 @@ test "native existing orchestrator can pick a provider for a direct thread or ke
         let .Some(notice) = slot.session.scene.rect_of(picker.child("context").child("direct")) else { assert false; return }
         assert notice.x > 40.0 && notice.x + notice.w < 460.0
         r.restore_slot(0, move slot)
-        click_control(mut r, mut s, rows.child("model-1"))
-        assert s.view.orchestrate && s.view.models.providerId == "first"
-        assert r.next(mut s, window, paint, apply_event)
+        // Escape cancels cleanly without switching away from the orchestrator.
         assert ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0, 27, 0) == 1
         assert r.next(mut s, window, paint, apply_event)
-        assert s.view.orchestrate && s.view.models.open && s.view.models.providerId.is_empty()
+        assert !s.view.models.open && s.view.orchestrate && s.view.modelSelection.is_none()
+        assert r.next(mut s, window, paint, apply_event)
+        // Re-open and pick (first, v1) directly in one click.
+        click_control(mut r, mut s, heading.child("model").child("toggle"))
+        native_model_catalog(mut s)
+        r.invalidate_all()
         assert r.next(mut s, window, paint, apply_event)
         click_control(mut r, mut s, rows.child("model-1"))
-        assert r.next(mut s, window, paint, apply_event)
-        click_control(mut r, mut s, rows.child("model-0"))
         assert !s.view.models.open && !s.view.panelBusy && !s.view.orchestrate
         assert s.view.modelSelection is .Some(pick) && pick.instanceId == "first" && pick.model == "v1"
         assert s.view.editing == .Brief && s.actions.is_empty()
@@ -180,16 +215,20 @@ test "native existing orchestrator can pick a provider for a direct thread or ke
     }
 }
 
-test "native board only provider prompt opens the destination chooser and unsupported hosts show a hint" {
+test "native board only hides provider controls and unsupported hosts show a hint" {
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
         defer r.close()
         r.set_idle_wait_ms(0)
         let s = model_desktop()
         s.view.project = ""
-        let heading = ui.key("root").child("body").child("content").child("editor").child("input").child("options").child("provider")
+        let options = ui.key("root").child("body").child("content").child("editor").child("input").child("options")
+        let heading = options.child("provider")
         assert r.next(mut s, window, paint, apply_event)
-        click_control(mut r, mut s, heading.child("choose-provider").child("toggle"))
+        let .Some(board_slot) = r.take_slot(0) else { assert false; return }
+        assert board_slot.session.scene.rect_of(heading).is_none()
+        r.restore_slot(0, move board_slot)
+        click_control(mut r, mut s, options.child("workspace").child("project").child("toggle"))
         assert s.projectMenu && !s.view.models.open
         choose_project(mut s, "scratch:studio")
         s.data.hosts[0].canSelectModel = false

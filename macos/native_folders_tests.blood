@@ -1,0 +1,178 @@
+namespace tuneiform
+
+priv fn native_folder_desktop() -> Desktop {
+    let s = model_desktop()
+    s.data.hosts[0].canAddProject = true
+    s.data.hosts[1].canAddProject = true
+    s.view.draft = "Keep the original request"
+    s.view.revision = s.view.project.clone()
+    s
+}
+
+priv fn confirm_native_folder(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, draft: str) needs { ui.WindowHost } {
+    assert s.view.panelBusy && s.view.panelKind == "addProject" && desktop_frame(mut r, mut s)
+    let machine = s.view.folders.machine.clone()
+    let name = "t3:$machine:p"
+    let project = Project { name: name.clone(), title: "New", target: true, machine, projectId: "p" }
+    let raw = std.json.Value.parse("{\"project\":${std.json.encode(project)}}") ?? .Null
+    s.view.panelBusy = false
+    folder_response(mut s.view, mut s.data, raw)
+    assert !s.view.folders.open && s.view.project == name && s.view.revision == name
+    r.invalidate_all()
+    assert desktop_frame(mut r, mut s) && desktop_frame(mut r, mut s)
+    check_task_focus(mut r, mut s, draft)
+}
+
+test "native folder picker returns focus to a draft and never submits it on Return" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = native_folder_desktop()
+        let root = ui.key("root")
+        let body = root.child("body")
+        let editor = body.child("content").child("editor").child("input")
+        let picker = root.child("folders").child("catalog")
+        let _ = input_area(mut r, mut s)
+        click_control(mut r, mut s, editor.child("options").child("workspace").child("project").child("toggle"))
+        assert s.projectMenu && desktop_frame(mut r, mut s)
+        click_control(mut r, mut s, body.child("projects").child("anchor").child("picker").child("heading").child("add-folder"))
+        assert !s.projectMenu && s.view.folders.open && desktop_frame(mut r, mut s)
+        input_press(mut r, mut s, 63233)
+        assert s.view.folders.cursor == 1
+        input_press(mut r, mut s, 13)
+        assert s.view.folders.machine == folder_hosts(s.data)[1].id && !s.view.folders.create
+        cancel_panel(mut s.view)
+        s.view.folders.path = ""
+        s.view.folders.browse = false
+        s.view.folders.options = ["/work/alpha", "/work/beta"]
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        assert slot.session.scene.focused() == picker.child("location").child("path")
+        r.restore_slot(0, move slot)
+        input_press(mut r, mut s, 63233)
+        input_press(mut r, mut s, 13)
+        assert s.view.folders.path == "/work/alpha" && !s.view.panelBusy
+        assert desktop_frame(mut r, mut s)
+        assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_TEXT.to_u64(), 0, 0, 'x') == 1
+        input_press(mut r, mut s, 13)
+        assert s.view.folders.path.contains("x") && s.actions.is_empty() && !s.view.panelBusy
+        input_press(mut r, mut s, 27)
+        assert s.view.folders.open && s.view.folders.machine.is_empty()
+        input_press(mut r, mut s, 27)
+        assert !s.view.folders.open && desktop_frame(mut r, mut s)
+        assert s.view.project == "scratch:studio" && s.view.query == "keep filter"
+        check_task_focus(mut r, mut s, "Keep the original request")
+
+        // The new project becomes the destination without submitting or replacing the original task.
+        open_folders(mut s.view, s.data)
+        choose_folder_host(mut s.view, s.data, "studio")
+        cancel_panel(mut s.view)
+        s.view.folders.options = ["/work/new"]
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        click_control(mut r, mut s, picker.child("results").child("folder-0"))
+        assert s.view.folders.path == "/work/new" && desktop_frame(mut r, mut s)
+        input_press(mut r, mut s, 13, 1)
+        confirm_native_folder(mut r, mut s, "Keep the original request")
+    }
+}
+
+test "native folder picker on the board browses directories and requires explicit confirmation to add" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = native_folder_desktop()
+        s.view = View {}
+        let root = ui.key("root")
+        let picker = root.child("folders").child("catalog")
+        assert desktop_frame(mut r, mut s)
+        click_control(mut r, mut s, root.child("actions").child("project"))
+        assert s.projectMenu && desktop_frame(mut r, mut s)
+        click_control(mut r, mut s, root.child("body").child("projects").child("choices").child("add-folder"))
+        assert !s.projectMenu && s.view.folders.open && desktop_frame(mut r, mut s)
+        click_control(mut r, mut s, picker.child("results").child("host-0"))
+        let id = folder_hosts(s.data)[0].id.clone()
+        assert s.view.folders.machine == id
+        cancel_panel(mut s.view)
+        s.view.folders.path = "/work"
+        s.view.folders.parent = "/"
+        s.view.folders.browse = true
+        s.view.folders.options = ["/work/atlas", "/work/second"]
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        click_control(mut r, mut s, picker.child("results").child("folder-1"))
+        assert s.view.panelBusy && s.view.panelKind != "addProject" && s.view.panelBody.contains("/work/second")
+        cancel_panel(mut s.view)
+        s.view.folders.parent = "/work"
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        click_control(mut r, mut s, picker.child("location").child("parent"))
+        assert s.view.panelBusy && s.view.panelKind != "addProject" && s.view.panelBody.contains("/work")
+        cancel_panel(mut s.view)
+        s.view.folders.path = "/work/new"
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        click_control(mut r, mut s, picker.child("footer").child("create"))
+        assert s.view.folders.create && !s.view.panelBusy && desktop_frame(mut r, mut s)
+        click_control(mut r, mut s, picker.child("footer").child("add"))
+        assert s.view.panelBusy && s.view.panelKind == "addProject" && s.view.panelBody.contains("/work/new")
+        assert s.view.panelBody.contains("\"create\":true")
+        assert s.view.request.is_empty() && s.actions.is_empty()
+        confirm_native_folder(mut r, mut s, "")
+    }
+}
+
+test "native folder picker rejects stale machine and folder clicks after a refresh" {
+    let s = native_folder_desktop()
+    let cmds = ui.Cmds.new<Event>()
+    open_folders(mut s.view, s.data)
+    s.data.hosts[0].readonly = true
+    apply_event(mut s, .Folders { action: .Host { id: "studio" } }, mut cmds)
+    assert s.view.folders.machine.is_empty() && !s.view.panelBusy
+    apply_event(mut s, .Folders { action: .Host { id: "forge-01" } }, mut cmds)
+    assert s.view.folders.machine == "forge-01" && s.view.panelBusy
+    cancel_panel(mut s.view)
+    s.view.folders.options = ["/work/new"]
+    apply_event(mut s, .Folders { action: .Visit { machine: "studio", path: "/work/new" } }, mut cmds)
+    apply_event(mut s, .Folders { action: .Visit { machine: "forge-01", path: "/work/old" } }, mut cmds)
+    assert s.view.folders.path.is_empty() && !s.view.panelBusy
+    apply_event(mut s, .Folders { action: .Cancel }, mut cmds)
+    assert !s.view.folders.open && s.view.draft == "Keep the original request"
+}
+
+test "native folder picker keeps the path, options and confirmation within the minimum window at maximum zoom" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = native_folder_desktop()
+        open_folders(mut s.view, s.data)
+        s.view.folders.machine = "studio"
+        s.view.folders.name = "Development computer with a very long name"
+        s.view.folders.browse = true
+        s.view.folders.parent = "/"
+        s.view.folders.path = "/work"
+        s.view.folders.error = "The specified folder was not found. Please check the path and try again."
+        for i in 0..20 { s.view.folders.options.push("/work/option$i") }
+        let picker = ui.key("root").child("folders").child("catalog")
+        assert desktop_frame(mut r, mut s)
+        for step in 1..6 { zoom_key(mut r, mut s, '=', true, 1000 + step * 100) }
+        assert desktop_frame(mut r, mut s)
+        assert desktop_frame(mut r, mut s)
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        defer r.restore_slot(0, move slot)
+        let scene = slot.session.scene
+        let .Some(area) = scene.rect_of(picker) else { assert false; return }
+        assert area.x >= 0.0 && area.y >= 0.0 && area.right() <= 480.5 && area.bottom() <= 334.0
+        for key in [picker.child("heading").child("cancel"), picker.child("location").child("path"),
+            picker.child("location").child("browse"), picker.child("results").child("folder-1"),
+            picker.child("footer").child("create"), picker.child("footer").child("add")] {
+            let .Some(rect) = scene.rect_of(key) else { assert false; return }
+            assert rect.x >= area.x && rect.right() <= area.right() && rect.bottom() <= area.bottom()
+            assert rect.w >= 38.0 && rect.h >= 22.0
+        }
+    }
+}

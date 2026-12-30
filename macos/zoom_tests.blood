@@ -93,6 +93,7 @@ test "Command zoom keeps all machines reachable on board and fleet at both windo
             defer r.close()
             r.set_idle_wait_ms(0)
             let s = Desktop { data: demo_snapshot(2_000_000_000), compact }
+            s.view.fleetExpanded = true
             assert fleet_frame(mut r, mut s) == 0.0
             for i in 0..13 {
                 let machine = s.data.hosts[0].clone()
@@ -134,7 +135,7 @@ test "native outer margins frame the toolbar, fleet and board through resize and
         assert desktop_frame(mut r, mut s)
         let root = ui.key("root")
         let content = root.child("body").child("content")
-        for size in [(1340i64, 900i64, 32.0f32), (720, 500, 20.0), (650, 500, 20.0), (620, 500, 20.0), (480, 333, 16.0)] {
+        for size in [(1340i64, 900i64, 48.0f32, 44.0f32), (720, 500, 28.0, 28.0), (650, 500, 28.0, 28.0), (620, 500, 28.0, 28.0), (480, 333, 20.0, 16.0)] {
             assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_RESIZE.to_u64(), 0, size.0 * 16, size.1 * 16) == 1
             assert desktop_frame(mut r, mut s)
             assert desktop_frame(mut r, mut s)
@@ -143,17 +144,18 @@ test "native outer margins frame the toolbar, fleet and board through resize and
             let scene = slot.session.scene
             let .Some(nav) = scene.rect_of(root.child("navigation")) else { assert false; return }
             let .Some(board) = scene.rect_of(content.child("board")) else { assert false; return }
-            let edge = size.2
-            let right = size.0.to_f32() - edge
-            assert nav.y == edge && board.bottom() == size.1.to_f32() - edge
+            let edge_x = size.2
+            let edge_y = size.3
+            let right = size.0.to_f32() - edge_x
+            assert nav.y == edge_y && board.bottom() == size.1.to_f32() - edge_y
             for id in [root.child("navigation"), root.child("actions"), content.child("compute"), content.child("board")] {
                 let .Some(rect) = scene.rect_of(id) else { assert false; return }
-                assert rect.x == edge && rect.right() == right
+                assert rect.x == edge_x && rect.right() == right
             }
-            for key in ["workspace", "disconnect"] {
-                let .Some(button) = scene.rect_of(root.child("navigation").child(key)) else { assert false; return }
-                assert button.right() <= right + 1.0 && button.w >= 68.0 + 2.0 * control_padding(size.0.to_f32())
-            }
+            let .Some(workspace) = scene.rect_of(root.child("navigation").child("workspace")) else { assert false; return }
+            assert workspace.right() <= right + 1.0 && workspace.w >= 68.0 + 2.0 * control_padding(size.0.to_f32())
+            let .Some(settings) = scene.rect_of(root.child("navigation").child("settings")) else { assert false; return }
+            assert settings.right() <= right + 1.0 && settings.w >= 18.0
             let .Some(new_task) = scene.rect_of(root.child("actions").child("new")) else { assert false; return }
             assert new_task.right() <= right + 1.0 && new_task.w > 45.0
         }

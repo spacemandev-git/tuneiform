@@ -3,9 +3,9 @@ namespace tuneiform
 test "swarm map navigates a hierarchy, preserves folds and opens exactly the focused thread" {
     provide { std.sys.Host } {
         let s = swarm_fixture()
-        let v = View { live: true, scope: .Tasks, collapsed: ["Done", "Waiting"] }
+        let v = View { mode: .Live, scope: .Tasks, collapsed: ["Done", "Waiting"] }
         input(mut v, s, [], 'G')
-        assert v.mapOpen && !v.live && !v.list && v.cursor == 0
+        assert v.mode == .Swarm && !v.list && v.cursor == 0
         for key in [terminal.KEY_RIGHT, terminal.KEY_RIGHT] {
             let rows = visible(s, v)
             input(mut v, s, rows, key)
@@ -15,7 +15,7 @@ test "swarm map navigates a hierarchy, preserves folds and opens exactly the foc
         input(mut v, s, rows, terminal.KEY_ENTER)
         assert v.reader.id == "t3:east:helper"
         input(mut v, s, rows, terminal.KEY_ESCAPE)
-        assert v.mapOpen && v.reader.id.is_empty() && v.cursor == 2
+        assert v.mode == .Swarm && v.reader.id.is_empty() && v.cursor == 2
         input(mut v, s, rows, terminal.KEY_LEFT)
         assert v.cursor == 1
         input(mut v, s, rows, terminal.KEY_LEFT)
@@ -26,15 +26,15 @@ test "swarm map navigates a hierarchy, preserves folds and opens exactly the foc
         input(mut v, s, [0, 1, 2], terminal.KEY_LEFT)
         assert v.cursor == 0 && v.mapFolded.len() == 1
         input(mut v, s, [0, 1, 2], terminal.KEY_ESCAPE)
-        assert v.mapOpen && v.query.is_empty() && v.project == "east" && visible(s, v) == [0, 1]
+        assert v.mode == .Swarm && v.query.is_empty() && v.project == "east" && visible(s, v) == [0, 1]
         input(mut v, s, [0, 1], terminal.KEY_ESCAPE)
-        assert v.mapOpen && visible(s, v) == [0, 1, 3, 4]
+        assert v.mode == .Swarm && visible(s, v) == [0, 1, 3, 4]
         input(mut v, s, [0, 1, 3, 4], 'L')
-        assert v.live && !v.mapOpen
+        assert v.mode == .Live
         input(mut v, s, [], 'G')
-        assert v.mapOpen && !v.live && v.mapFolded.len() == 1
+        assert v.mode == .Swarm && v.mapFolded.len() == 1
         input(mut v, s, [], 'm')
-        assert v.list && !v.live && !v.mapOpen && v.scope == .Tasks
+        assert v.list && v.mode == .Kanban && v.scope == .Tasks
         assert v.collapsed == ["Done", "Waiting"]
     }
 }

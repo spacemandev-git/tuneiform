@@ -197,7 +197,9 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
                 assert summer in latest and "Subagent · Iris".encode() in latest, (zone, latest)
                 assert b"review complete" in latest and b"docs.example" not in thread
 
-                # On the 145 x 34 screen the last reply starts at (16, 29).
+                assert b"[ ] pages" in thread and b"Esc back" in thread
+
+                # On the 145 x 34 screen (2-row top/bottom margin, 2-line idle reader footer) the last reply starts at (16, 29).
                 # Hold the button through the link and check the highlight before release.
                 send("\x1b[<0;16;29M\x1b[<32;37;29M")
                 drag = expect(b"review complete")
@@ -213,12 +215,12 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
                 assert b"37 threads loaded" in frame
                 assert read_started.wait(5)
                 send("f")
-                assert b"OFFLINE" not in expect(b"min history", timeout=1)
+                assert b"OFFLINE" not in expect(b"Fleet capacity", timeout=1)
                 resume_reads.set()
                 send("wyy")
                 assert write_started.wait(2), writes
-                send("s")
-                expect(b"T3 MCP servers", timeout=1)
+                send("i")
+                expect(b"Open inbox", timeout=1)
                 assert writes == [dict(type="swarm", enabled=False)], writes
                 send("q")
                 assert proc.wait(timeout=2) == 0
@@ -241,6 +243,28 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
                 subprocess.run(["terminal/tuneiform", "--check"], env=env, check=True, capture_output=True, timeout=6)
                 assert snapshot()["demo"]
                 assert b"Waiting" in frame and b"Running" in frame
+                # Top bar tabs, 1-line contextual footer, urgent lane order, folded Backlog/Done, collapsed compute bar.
+                assert b"b  Board" in frame and b"i  Inbox" in frame and b"f  Fleet" in frame and b"w  Workspace" in frame
+                assert b"s  Services" not in frame
+                assert b"Enter open" in frame and b"? keys" in frame and b"b board" not in frame
+                assert frame.index(b"1  Waiting") < frame.index(b"2  Running") < frame.index(b"3  Review")
+                assert "▸ 5  Backlog".encode() in frame and "▸ 6  Done".encode() in frame
+                assert b"Free" in frame and b"Apple M4 Pro" not in frame
+
+                # Toggle the Kanban compute bar open and closed with H.
+                send("H")
+                expanded = expect(b"Intel Core i7")
+                assert "▾".encode() in expanded and b"Apple M4 Pro" in expanded and b"forge-01" in expanded
+                send("H")
+                expect("▸".encode())
+
+                # Open and close the grouped keymap help overlay with ? and Esc.
+                send("?")
+                help_view = expect(b"Esc / ? / q / Enter close")
+                assert b"Keyboard shortcuts" in help_view and b"Navigation" in help_view
+                assert b"Board & Views" in help_view and b"Cards & Tasks" in help_view
+                send("\x1b")
+                expect(b"? keys")
                 first = next(t["id"] for t in model["cards"] if t["inbox"] == "Open")
 
                 # Find a nested helper by role and follow its two parent links.
@@ -255,21 +279,23 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
                 send("\x1b")
                 expect(b"Set retention limits")
                 send("G")
-                expect(b"Enter thread")
+                expect(b"m layout")
 
-                # Enter Live, preview the theme picker, open a running thread,
+                # Enter Live, preview the theme picker, open a thread,
                 # then return through the compact list to the original board.
-                send("L")
-                live = expect(b"L Kanban")
-                assert b"RUNNING" in live and b"QUEUED" in live and b"COMPUTE" in live
+                send("V")
+                live = expect(b"f Fleet")
+                assert b"Show Done" in live and b"Needs you:" in live
+                assert b"NEEDS YOU" in live and b"QUEUED" in live and b"BACKLOG" in live and b"COMPUTE" in live
+                assert b"RUNNING" not in live and "running  ·".encode() not in live
                 send("Y")
                 expect(b"Appearance")
                 send("Yj\r")
                 expect(b"Esc Back")
                 send("\x1b")
-                expect(b"L Kanban")
+                expect(b"COMPUTE")
                 send("m")
-                expect(b"Enter thread")
+                expect(b"m layout")
                 send("m")
                 expect("▾".encode())
 
@@ -307,13 +333,16 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
                 send("e")
                 expect(b"Edit before sending")
                 send("\x1b")
-                expect(b"Esc back   e reply")
+                expect(b"Esc back")
                 send("\x1b")
                 expect(b"q quit")
 
                 # Click the first card (SGR mouse coordinates are one-based).
-                send("\x1b[<0;8;12M\x1b[<0;8;12m")
-                expect(b"Esc Back")
+                # Waiting is the first stage; its first card opens with its decision prompt.
+                send("\x1b[<0;10;9M\x1b[<0;10;9m")
+                expect(b"Five attempts")
+                send("\x1b")
+                expect(b"Esc back")
                 send("\x1b")
                 expect(b"q quit")
                 send("ij\r")
@@ -394,9 +423,14 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
                 resize(16, 68)
                 os.killpg(proc.pid, signal.SIGWINCH)
                 send("f")
-                expect(b"min history")
+                expect(b"Fleet capacity")
                 send("s")
-                expect(b"Services")
+                svc = expect(b"T3 MCP servers")
+                assert b"Services & MCP" in svc
+                send("y")
+                expect(b"\x1b]52;c;" + base64.b64encode(b"https://studio.example.ts.net:17401/mcp") + b"\x07")
+                send("\x1b")
+                expect(b"Fleet capacity")
                 assert not list(Path(data).iterdir())
             else:
                 assert model["connection"] == "disconnected"
@@ -425,7 +459,8 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
                 executable = Path("terminal/tuneiform").resolve()
                 config = subprocess.check_output([executable, "--mcp-config"], env=env, timeout=5).strip()
                 send("s")
-                expect(b"M Board MCP")
+                svc = expect(b"M Board MCP")
+                assert b"Services & MCP" in svc
                 send("M")
                 expect(b"j Copy JSON")
                 send("y")
@@ -434,9 +469,8 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
                 expect(b"\x1b]52;c;" + base64.b64encode(config) + b"\x07")
                 send("\x1b")
                 expect(b"M Board MCP")
-                send("b")
-                # The renderer can retain the common "Enter " prefix.
-                expect(b"thread   L Live")
+                send("\x1b")
+                expect(b"? keys")
                 send("chttps://local.example/mcp\r")
                 expect(b"y enable")
                 send("\x1b")
@@ -466,22 +500,27 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
                 send("\x1b")
                 expect(b"Last line")
                 send("\r")
-                expect(b"Check the output")
+                expect(b"Task saved")
                 task, = snapshot()["cards"]
                 assert task["title"] == "Prepare export"
                 assert task["brief"] == "Check the output\nSecond line\nLast line"
                 assert task["lane"] == "Backlog"
-                # The Backlog header remains clickable with no expanded cards.
-                send("\x1b[<0;6;5M\x1b[<0;6;5m")
+                # The Backlog header starts folded and remains clickable with no expanded cards.
+                send("\x1b[<0;8;8M\x1b[<0;8;8m")
+                unfolded = expect(b"Prepare export")
+                assert b"Check the output" not in unfolded
+                send("5")
                 expect("▸".encode())
-                send("1")
-                expect(b"Check the output")
+                send("5")
+                expect(b"Prepare export")
                 send("eReady for review\r")
-                expect(b"Ready for review")
+                expect(b"Saved")
                 send("vdone\r")
                 expect(b"Done")
                 assert snapshot()["cards"][0]["lane"] == "Done"
                 send("a")
+                expect(b"Prepare export")
+                send("m")
                 expect(b"Stage changed to done")
                 send("Y")
                 expect(b"Appearance")

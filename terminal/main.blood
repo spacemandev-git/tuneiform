@@ -71,7 +71,8 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
             if ev is .Paste { span } && (v.editing != .None || panel_open(v)) && v.request.is_empty() && !sending(v.reader) {
                 let a = span.off.to_u64()
                 let text = std.text.from_utf8_slice(screen.rx.view_of()[a..a + span.len.to_u64()]) ?? ""
-                if v.models.open { model_search(mut v, "${v.models.query}$text") }
+                if v.folders.open { folder_paste(mut v, text) }
+                else if v.models.open { model_search(mut v, "${v.models.query}$text") }
                 else if v.nav.open { nav_paste(mut v, data, text) }
                 else if v.queue.open { queue_paste(mut v, data, text) }
                 else if panel_open(v) { continue }
@@ -82,9 +83,10 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
             }
             if ev is .Key { code, mods, kind, .. } {
                 if kind == terminal.KEY_RELEASE { continue }
+                let ctrl = mods == terminal.MOD_CTRL && code >= 'a' && code <= 'z'
                 if panel_open(v) {
-                    panel_key(mut v, data, if mods == terminal.MOD_CTRL && code == 'u' { 21 }
-                        else if v.models.open && mods == terminal.MOD_CTRL && code == 'r' { 18 } else { code })
+                    let shortcut = v.folders.open || code == 'u' || (v.models.open && code == 'r')
+                    panel_key(mut v, data, if ctrl && shortcut { code - 'a' + 1 } else { code })
                     continue
                 }
                 if v.editing == .None && (code == 11 || (mods == terminal.MOD_CTRL && code == 'k')) {
@@ -100,7 +102,7 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
                     continue
                 }
                 if (code == 'q' && v.editing == .None) || code == 3 || (code == 'c' && mods == terminal.MOD_CTRL) { return }
-                let key = if task_input(v.editing) && mods == terminal.MOD_CTRL && code >= 'a' && code <= 'z' {
+                let key = if ctrl && (task_input(v.editing) || (v.editing == .None && code == 'f')) {
                     code - 'a' + 1
                 } else { code }
                 // The project search owns all input, including clear and
@@ -133,8 +135,10 @@ priv fn check_demo(base: str, data: Snapshot) -> u8 needs { std.sys.Stdio } {
     let body = terminal.new_grid(0, 0)
     let hits: Vec<Hit> = []
     let rows = visible(data, v)
-    let _ = draw_terminal(mut grid, mut body, data, mut v, rows, base, false, mut hits)
-    if terminal.cell_text(grid, 3, 1) != "π" || terminal.cell_text(grid, 5, 1) != "T" { return 1 }
+    let area = draw_terminal(mut grid, mut body, data, mut v, rows, base, false, mut hits)
+    let x = area.x.to_u64()
+    let y = area.y.to_u64()
+    if terminal.cell_text(grid, x + 1, y) != "π" || terminal.cell_text(grid, x + 3, y) != "T" { return 1 }
     std.sys.Stdio.eprintln("Tuneiform demo OK")
     0
 }

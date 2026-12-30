@@ -1,0 +1,175 @@
+namespace tuneiform
+
+// Interpret a path on the destination OS. Never resolve a linked machine's
+// path against the board server's current directory or home.
+priv fn folder_absolute(path: str, windows: bool) -> bool {
+    if path.is_empty() || path.len() > 4096 || !valid_thread_title(path) || path != path.trim() { return false }
+    let home = path.starts_with("~/") || (windows && path.starts_with("~\\"))
+    if !home {
+        if windows {
+            if std.path.parse_win_prefix(path).kind != .DriveAbs { return false }
+        } else if !path.starts_with("/") { return false }
+    }
+    let rest = if windows { path[2..path.len()].clone().replace("\\", "/") } else { path.clone() }
+    for part in rest.split("/") {
+        if part == "." || part == ".." { return false }
+        if windows && !part.is_empty() && (!windows_document_component(part) ||
+            part.contains(":") || part.contains("?") || part.contains("\"")) { return false }
+    }
+    true
+}
+
+priv fn folder_title(path: str, windows: bool) -> str {
+    if !folder_absolute(path, windows) { return "" }
+    let flavor = if windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    let name = std.path.file_name_in(flavor, path) ?? ""
+    if name.trim() == "~" && path.starts_with("~") { return "" }
+    name.trim()
+}
+
+// Private to the server. Reuse discovery so opening a remote picker needs
+// no extra T3 calls, and keep filesystem paths out of public board snapshots.
+priv struct ProjectPath { machine: str, path: str, project: str = "" }
+
+priv fn remember_folders(mut paths: Vec<ProjectPath>, host: Node, key: str, raw: std.json.Value) {
+    let root = str_field(raw, "workspaceRoot")
+    if folder_absolute(root, host.windows) {
+        paths.push(ProjectPath { machine: host.id.clone(), path: root, project: key.clone() })
+    }
+    for folder in list_field(raw, "trackedFolders") {
+        let path = str_field(folder, "path")
+        if folder_absolute(path, host.windows) { paths.push(ProjectPath { machine: host.id.clone(), path }) }
+    }
+}
+
+priv fn editable_machine(e: Engine, id: str) -> Option<Node> {
+    if e.demo || e.t3.primary.is_empty() || !e.t3.tools.contains("t3_project_create") { return .None }
+    let .Some(h) = folder_host(e.data, id) else { return .None }
+    if id != e.t3.primary && h.access != "full-access" { return .None }
+    .Some(move h)
+}
+
+priv fn prepare_folders(e: Engine, cmd: std.json.Value, now: u64) -> PanelWork {
+    let .Ok(request) = try std.json.decode<FolderCommand>(cmd.encode()) else {
+        return .Reply { response: error_reply("Invalid folder request.", 400) }
+    }
+    let .Some(host) = editable_machine(e, request.id) else {
+        return .Reply { response: error_reply("Choose a connected computer with full T3 access.") }
+    }
+    if request.type == "addProject" {
+        if folder_title(request.path, host.windows).is_empty() {
+            return .Reply { response: error_reply("Choose a named folder with an absolute path or ~/folder.", 400) }
+        }
+        for item in e.folderPaths {
+            if item.machine != host.id || item.project.is_empty() || item.path != request.path { continue }
+            for p in e.data.projects {
+                if p.name == item.project && p.target && p.machine == host.id {
+                    return .Reply { response: json_reply(200, "{\"project\":${std.json.encode(p)}}") }
+                }
+            }
+        }
+    } else if request.type != "projectFolders" || request.create ||
+        (!request.path.is_empty() && !folder_absolute(request.path, host.windows)) {
+        return .Reply { response: error_reply("Invalid folder path.", 400) }
+    }
+    for job in e.panelJobs {
+        if job.kind == request.type && job.generation == e.generation && job.expires > now && job.result.is_none() {
+            return .Reply { response: error_reply("Another folder request is still in progress. Try again shortly.") }
+        }
+    }
+    .Folders { request, generation: e.generation }
+}
+
+priv fn folder_listing(path: str, parent: str, move options: Vec<str>, browse: bool) -> http.Response {
+    options.sort_by { a, b => a.cmp(b) }
+    json_reply(200, std.json.encode(FolderListing { path: path.clone(), parent: parent.clone(), options: move options, browse }))
+}
+
+priv fn local_folders(home: str, requested: str) -> http.Response needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let path = if requested.is_empty() { home.clone() }
+        else if requested.starts_with("~/") || (flavor == .Windows && requested.starts_with("~\\")) {
+            // Keep the separator so even a repeated slash stays relative to home.
+            "$home${requested[1..requested.len()]}"
+        } else { requested.clone() }
+    if !folder_absolute(path, flavor == .Windows) {
+        return error_reply("Enter an absolute folder path on this machine.", 400)
+    }
+    let .Ok(entries) = try std.sys.Fs.list(path) else {
+        return error_reply("Cannot browse this folder. Check the path and permissions.")
+    }
+    let options: Vec<str> = []
+    for entry in entries {
+        if entry.kind != .Dir || entry.hidden || entry.name.starts_with(".") || !valid_thread_title(entry.name) { continue }
+        let child = std.path.join_in(flavor, path, entry.name)
+        if child.len() <= 4096 { options.push(child) }
+        if options.len() >= 1000 { break }
+    }
+    folder_listing(path, std.path.parent_in(flavor, path) ?? "", move options, true)
+}
+
+// T3 MCP exposes project roots and tracked folders, but no remote readdir.
+// These are suggestions only. The user may enter a different path directly.
+priv fn linked_folders(paths: Vec<ProjectPath>, windows: bool, path: str) -> http.Response {
+    let options: Vec<str> = []
+    let known: Set<str> = Set.new()
+    let flavor = if windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    let sep = if windows { "\\" } else { "/" }
+    for item in paths {
+        // Include a prefix for entering a sibling of an existing project.
+        let parent = std.path.parent_in(flavor, item.path) ?? ""
+        let prefix = "$parent$sep"
+        if !folder_title(parent, windows).is_empty() && known.insert(prefix.clone()) { options.push(prefix) }
+        if known.insert(item.path.clone()) { options.push(item.path.clone()) }
+        if options.len() >= 1000 { break }
+    }
+    folder_listing(path, "", move options, false)
+}
+
+priv fn register_folder(mut session: Session, host: Node, request: FolderCommand) -> Option<Project> needs { http.Client } {
+    let title = folder_title(request.path, host.windows)
+    if title.is_empty() { return .None }
+    let args = scoped(session, host.id, "\"title\":${quote(title)},\"workspaceRoot\":${quote(request.path)},\"createWorkspaceRootIfMissing\":${request.create}")
+    let result = call_tool(mut session, "t3_project_create", args)
+    let pid = str_field(result, "id")
+    let name = str_field(result, "title")
+    if !valid_thread_title(pid) || !valid_thread_title(name) || str_field(result, "workspaceRoot").is_empty() ||
+        !field(result, "deletedAt").is_null() || !field(result, "archivedAt").is_null() { return .None }
+    .Some(Project { name: "t3:${host.id}:$pid", title: "$name · ${host.name}", target: true,
+        machine: host.id.clone(), projectId: pid, group: name })
+}
+
+priv fn execute_folders(store: std.sync.Mutex<Engine>, request: FolderCommand, generation: u64) -> http.Response
+needs { http.Client, std.sys.Fs } {
+    let ready: Option<(Session, Node, str, Vec<ProjectPath>)> = store.with { mut e =>
+        if e.generation != generation { return .None }
+        let .Some(host) = editable_machine(e, request.id) else { return .None }
+        let home = if e.localT3 == host.id { e.localHome.clone() } else { "" }
+        let paths: Vec<ProjectPath> = []
+        let session = e.t3.clone()
+        if request.type == "addProject" { e.t3.serial += 1 }
+        else if home.is_empty() { paths = e.folderPaths.filter { item => item.machine == request.id } }
+        .Some((move session, move host, home, move paths))
+    }
+    let .Some((session, host, home, paths)) = ready else { return error_reply("T3 connection changed. Choose the machine again.") }
+    let registered: Option<Project> = .None
+    let response = if request.type == "addProject" {
+        registered = register_folder(mut session, host, request)
+        if registered is .Some(project) { json_reply(200, "{\"project\":${std.json.encode(project)}}") }
+        else { error_reply("T3 could not confirm this folder. Check the path, permissions and existing projects before retrying.") }
+    } else if !home.is_empty() { local_folders(home, request.path) }
+    else { linked_folders(paths, host.windows, request.path) }
+    store.with { mut e =>
+        if generation != e.generation { return error_reply("T3 connection changed. Check Projects in T3.") }
+        if request.type == "addProject" { e.next = 0 }
+        if editable_machine(e, request.id).is_none() { return error_reply("Machine unavailable. Check Projects in T3.") }
+        if registered is .Some(p) {
+            let exists = for prior in e.data.projects { if prior.name == p.name { break true } } else { false }
+            if !exists {
+                e.data.projects.push(p.clone())
+                e.folderPaths.push(ProjectPath { machine: p.machine.clone(), path: request.path.clone(), project: p.name.clone() })
+            }
+        }
+        move response
+    }
+}

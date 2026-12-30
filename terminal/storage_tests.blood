@@ -1,0 +1,33 @@
+namespace tuneiform
+
+test "Fleet reads disk totals from T3, matches exact configured machine IDs and never fills in a partial pool" {
+    let raw = r#"{"environmentId":"id","machine":{"diskFreeGb":12.5}}"#
+    let named = machine_reading(std.json.Value.parse(raw)?, "Laptop", "id", 1, false)
+    let other = machine_reading(std.json.Value.parse(raw.replace("\"id\"", "\"other\""))?, "Laptop", "other", 1, false)
+    let reported = machine_reading(std.json.Value.parse(r#"{"environmentId":"api","machine":{"diskFreeBytes":20000000000,"diskTotalBytes":80000000000}}"#)?, "Laptop", "api", 1, false)
+    assert reported.diskTotal == 80 && reported.free == 20
+    let measured = machine_reading(std.json.Value.parse(r#"{"environmentId":"new","machine":{"diskFreeGb":0,"diskTotalGb":500.4}}"#)?, "Mac", "new", 1, false)
+    assert measured.diskTotal == 500 && host_capacity(measured).disk == "0/500.4 GB"
+    let e = Engine { demo: false, port: 7400, localT3: "id", data: Snapshot { connection: "connected", hosts: [named, other, reported] } }
+    e.storage.detected = 25.0
+    e.storage.totals = disk_totals(std.json.Value.parse(r#"{"Laptop":900,"other":10,"api":1024,"zero":0,"bad":"1024"}"#)?)
+    assert !e.storage.totals.contains("zero") && !e.storage.totals.contains("bad")
+    let first = snapshot(e, 1)
+    assert first.hosts[0].diskTotal == 25 && first.hosts[1].diskTotal == -1 && first.hosts[2].diskTotal == 80
+    assert host_capacity(first.hosts[0]).diskFree == "50%"
+    assert fleet_totals(first).capacity.disk == "45/— GB"
+    e.storage.totals = disk_totals(std.json.Value.parse(r#"{"other":75}"#)?)
+    let all = snapshot(e, 1)
+    assert fleet_totals(all).capacity.disk == "45/180 GB" && fleet_totals(all).capacity.diskFree == "25%"
+    assert e.data.hosts[0].diskTotal == -1 && all.hosts[1].history.is_empty()
+}
+
+test "local disk capacity converts drive and filesystem measurements to decimal GB safely" {
+    let raw = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/test   976562500  0  488281250  50% /my disk\n"
+    let .Some(unix) = disk_reading(raw, false) else { assert false; return }
+    let .Some(win) = disk_reading("1000000000000\r\n500000000000\r\n", true) else { assert false; return }
+    assert fleet_amount(unix.free) == "500" && fleet_amount(win.free) == "500"
+    assert fleet_amount(win.total) == "1000" && fleet_amount(unix.total) == "1000"
+    assert disk_reading("0\n0", true).is_none() && disk_reading("abc\n1", true).is_none()
+    assert disk_reading("header\n/dev/test  5  0  12   0%   /", false).is_none()
+}

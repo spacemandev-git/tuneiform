@@ -10,7 +10,14 @@ priv fn pointer(mut v: View, data: Snapshot, hits: Vec<Hit>, x: u64, y: u64) nee
     let rows = visible(data, v)
     for hit in hits {
         if x < hit.x || x >= hit.x + hit.w || y < hit.y || y >= hit.y + hit.h { continue }
-        if hit.code == 'C' && v.mapOpen && v.page == .Board && v.reader.id.is_empty() && hit.index < rows.len() {
+        // A second input can switch pages before this frame is repainted.
+        // Never interpret a Services copy click as a Workspace swarm toggle.
+        if hit.code == 'y' && v.page != .Services { return }
+        // Clicking the selected segment leaves it active. The keyboard
+        // shortcuts L and G also toggle back to Kanban.
+        if v.page == .Board && v.reader.id.is_empty() &&
+            ((hit.code == 'L' && v.mode == .Live) || (hit.code == 'G' && v.mode == .Swarm)) { return }
+        if hit.code == 'C' && v.mode == .Swarm && v.page == .Board && v.reader.id.is_empty() && hit.index < rows.len() {
             v.cursor = hit.index
             let _ = swarm_key(mut v, data, rows, 'C')
         } else if (hit.code == 'F' || hit.code == 'W') && v.page == .Board && v.reader.id.is_empty() && hit.index < rows.len() {

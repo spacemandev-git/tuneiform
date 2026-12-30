@@ -38,57 +38,145 @@ priv fn age(minutes: u64) -> str {
     else if minutes < 1440 { "${minutes / 60}h" } else { "${minutes / 1440}d" }
 }
 
-priv fn usage(pct: i64) -> str {
-    if pct < 0 { "  — " } else if pct < 10 { "  $pct%" }
-    else if pct < 100 { " $pct%" } else { "$pct%" }
+// Separate current CPU capacity from the number of schedulable slots.
+priv fn available_summary(c: Capacity, slots: u64, width: u64) -> str {
+    let full = "Free  CPU ${c.cpuFree}   RAM ${c.ramFree}   Disk ${compact_disk(c)}    $slots slots"
+    if std.text.str_width(full) <= width { return full }
+    "Free CPU ${c.cpuFree} RAM ${c.ramFree}  $slots slots"
 }
 
-priv fn load_color(pct: i64) -> terminal.Color {
-    if pct >= 85 { amber() } else if pct < 0 { muted() } else { mint() }
-}
-
-priv fn spark(host: Node, field: u64, minutes: u64, width: u64) -> str {
-    let window = minutes * 4
-    let cells = std.num.min(width, window)
-    if cells == 0 { return "" }
-    let values = Vec.filled<i64>(cells, -1)
-    for p in host.history {
-        if p.len() <= field || p[0] < 0 || p[0].to_u64() >= window { continue }
-        let slot = cells - 1 - p[0].to_u64() * cells / window
-        values[slot] = std.num.max(values[slot], p[field])
+priv fn fleet_status_badge(pool: FleetTotals, compact: bool) -> str {
+    let parts: Vec<str> = []
+    if !compact || (pool.offline == 0 && pool.highLoad == 0) {
+        parts.push("${pool.online}/${pool.hosts} online")
     }
-    let levels: Vec<str> = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
-    let out = ""
-    for n in values {
-        if n < 0 { out.push("·") }
-        else { out.push(levels[std.num.min(n.to_u64() * 8 / 101, 7)]) }
-    }
-    out
+    if pool.offline > 0 { parts.push("${pool.offline} offline") }
+    if pool.highLoad > 0 { parts.push(if compact { "${pool.highLoad} busy" } else { "${pool.highLoad} high load" }) }
+    std.text.join(parts, " · ")
 }
 
-priv fn machine(mut g: terminal.Grid, n: Node, y: u64, minutes: u64, active: bool) {
-    let w = g.cols
-    if active { shade(mut g, 0, y, w, 1, focus()) }
-    let dot = if n.status == "live" { mint() } else { amber() }
-    label(mut g, 1, y, 1, "●", dot)
-    let width: u64 = if w >= 95 { 20 } else { 14 }
-    label(mut g, 3, y, width - 4, n.name, ink())
-    if n.status != "live" {
-        label(mut g, width, y, w, "${n.status}   ${n.error}", amber())
+priv fn board_fleet(mut g: terminal.Grid, s: Snapshot, y: u64, hosts: u64) {
+    let pool = fleet_totals(s)
+    let c = pool.capacity
+    let alert = pool.offline > 0 || pool.highLoad > 0
+    let arrow = if hosts > 0 { "▾" } else { "▸" }
+    let disk = if c.diskFree == "—" { compact_disk(c) } else { "${c.diskFree}  ${c.disk}" }
+    let title = "Free   CPU ${c.cpuFree}  ${c.cores} cores    RAM ${c.ramFree}  ${c.ram}    Disk $disk    ${pool.slots} open slots"
+    let full_badge = fleet_status_badge(pool, false)
+    let short_badge = fleet_status_badge(pool, true)
+    let avail = std.u64.saturating_sub(g.cols, 4)
+    let summary = if std.text.str_width(title) <= avail &&
+        (!alert || std.text.str_width(title) + 3 + std.text.str_width(short_badge) <= avail) { title }
+        else { available_summary(c, pool.slots, avail) }
+    label(mut g, 1, y, 1, arrow, if alert { amber() } else { mint() }, true)
+    label(mut g, 3, y, avail, summary, mint(), true)
+    let x = 3 + std.text.str_width(summary) + 3
+    let badge = if x + std.text.str_width(full_badge) < g.cols { full_badge }
+        else if x + std.text.str_width(short_badge) < g.cols { short_badge } else { "" }
+    if !badge.is_empty() {
+        label(mut g, x, y, g.cols - x - 1, badge, if alert { amber() } else { muted() }, alert)
+    }
+    for i in 0..hosts {
+        let h = s.hosts[i]
+        let row = y + 1 + i
+        let active = h.status == "live"
+        let pos = std.num.min(30, std.num.max(12, g.cols / 4))
+        label(mut g, 1, row, 1, "●", if active { mint() } else { amber() })
+        label(mut g, 3, row, pos - 4, h.name, ink())
+        if !active {
+            label(mut g, pos, row, g.cols - pos, "${h.status}   ${h.error}", amber())
+            continue
+        }
+        let data = host_capacity(h)
+        let compact = "CPU ${data.cpuFree} RAM ${data.ramFree}"
+        let full = "CPU ${data.cpuFree}   RAM ${data.ramFree}   Disk ${compact_disk(data)}"
+        let tail = "${h.slots} slots"
+        let room = std.u64.saturating_sub(g.cols - pos, tail.len() + 3)
+        let line = if std.text.str_width(full) <= room { full.clone() }
+            else if std.text.str_width(compact) <= room { compact.clone() } else { "C${data.cpuFree} R${data.ramFree}" }
+        label(mut g, pos, row, room, line, if host_high_load(h) { amber() } else { blue() })
+        let end = pos + std.num.min(room, std.num.max(std.text.str_width(line), 36)) + 2
+        label(mut g, end, row, tail.len(), tail, mint())
+        if end + 20 < g.cols { label(mut g, end + 12, row, g.cols, h.model, muted()) }
+    }
+}
+
+// Reuse the same columns for the entire pool and each machine. On narrow
+// screens stack resources vertically to keep free and total amounts together.
+priv fn capacity_rows(mut g: terminal.Grid, c: Capacity, top: u64, stacked: bool) {
+    let names = ["CPU", "RAM", "Disk"]
+    let percents = [c.cpuFree.clone(), c.ramFree.clone(), c.diskFree.clone()]
+    let cores = if c.cores == "—" { "—" } else { "${c.cores} cores" }
+    let amounts = [cores, c.ram.clone(), c.disk.clone()]
+    let width = if stacked { g.cols - 3 } else { (g.cols - 3) / 3 }
+    for i in 0..3 {
+        let x = 2 + if stacked { 0 } else { width * i }
+        let y = top + if stacked { i } else { 0 }
+        label(mut g, x, y, 4, names[i], muted())
+        label(mut g, x + 5, y, 9, "${percents[i]} free", blue())
+        label(mut g, x + 15, y, width - 16, amounts[i], ink())
+    }
+}
+
+priv fn fleet_header(mut g: terminal.Grid, s: Snapshot, top: u64, stacked: bool) {
+    let pool = fleet_totals(s)
+    let slots = if g.cols < 52 { "${pool.slots} slots" } else { "${pool.slots} open slots" }
+    let online = "${pool.online}/${pool.hosts} online"
+    let title = "Fleet capacity  $online  $slots"
+    let more = "   ${pool.running} running"
+    if title.len() + more.len() <= g.cols - 2 { title.push(more) }
+    if g.cols >= 106 { title.push("     Free / total") }
+    shade(mut g, 0, top, g.cols, if stacked { 4 } else { 2 }, panel())
+    label(mut g, 1, top, g.cols - 2, title, mint(), true)
+    capacity_rows(mut g, pool.capacity, top + 1, stacked)
+}
+
+priv fn fleet_machines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>,
+        top: u64, bottom: u64, mut hits: Vec<Hit>) {
+    let room = bottom - top
+    if v.detail {
+        let host = s.hosts[rows[v.cursor]]
+        shade(mut g, 0, top, g.cols, 2, panel())
+        let slots = "${host.slots} open slots"
+        let end = g.cols - 2 - std.num.min(g.cols / 2, slots.len())
+        label(mut g, 2, top, end - 3, host.name, ink(), true)
+        if host.status == "live" { label(mut g, end, top, slots.len(), slots, mint(), true) }
+        let access = if host.readonly { " · read only" } else { "" }
+        label(mut g, 2, top + 1, g.cols - 4, "${host.status}$access   ${host.model}", muted())
+        let y = top + 2
+        if host.status == "live" {
+            capacity_rows(mut g, host_capacity(host), y, true)
+            y += 3
+        }
+        if !host.pressure.is_empty() {
+            label(mut g, 2, y, g.cols - 4, "Resource pressure · ${host.pressure}", amber())
+            y += 1
+        }
+        wrap(mut g, y, bottom, host.error)
+        hits.push(Hit { x: 0, y: top, w: g.cols, h: room, index: v.cursor })
         return
     }
-    label(mut g, width, y, 3, "CPU", muted())
-    label(mut g, width + 4, y, 4, usage(n.cpu), load_color(n.cpu))
-    let chart = if w >= 95 { std.num.min(w - 72, 52) } else if w >= 70 { 10 } else { 0 }
-    if chart > 0 { label(mut g, width + 9, y, chart, spark(n, 1, minutes, chart), mint()) }
-    let x = width + chart + 10
-    label(mut g, x, y, 3, "RAM", muted())
-    label(mut g, x + 4, y, 4, usage(n.memory), load_color(n.memory))
-    if w >= x + 19 {
-        label(mut g, x + 10, y, 9, "${n.slots} slots", mint())
+    let stacked = g.cols < 102
+    let height: u64 = if stacked { 4 } else { 2 }
+    let gap: u64 = if room >= 2 * height + 1 { 1 } else { 0 }
+    let slots = (room + gap) / (height + gap)
+    let start = offset(v.cursor, rows.len(), slots)
+    for i in start..std.num.min(rows.len(), start + slots) {
+        let host = s.hosts[rows[i]]
+        let y = top + (i - start) * (height + gap)
+        let live = host.status == "live"
+        let info = if live { "${host.slots} slots" } else { host.status.clone() }
+        let status = std.num.min(g.cols / 2, std.text.str_width(info))
+        let end = g.cols - 2 - status
+        if i == v.cursor { shade(mut g, 0, y, g.cols, height, focus()) }
+        label(mut g, 2, y, 1, "●", if live { mint() } else { amber() })
+        let name = "${host.name}    ${host.model}"
+        label(mut g, 4, y, end - 5, name, ink(), true)
+        label(mut g, end, y, status, info, if live { mint() } else { amber() }, true)
+        if live { capacity_rows(mut g, host_capacity(host), y + 1, stacked) }
+        else { label(mut g, 4, y + 1, g.cols - 6, host.error, amber()) }
+        hits.push(Hit { x: 0, y, w: g.cols, h: height, index: i })
     }
-    if n.free >= 0 && w >= x + 32 { label(mut g, x + 20, y, 14, "${n.free} GB free", muted()) }
-    if w > x + 38 { label(mut g, x + 36, y, w, n.model, muted()) }
 }
 
 priv fn offset(cursor: u64, count: u64, slots: u64) -> u64 {
@@ -110,19 +198,12 @@ priv fn lines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u
         let finish = v.page == .Inbox && can_finish(s.cards[index])
         if finish { hits.push(Hit { x: w - 5, y, w: 5, index: i, code: 'd' }) }
         hits.push(Hit { x: 0, y, w, index: i })
-        if v.page == .Fleet {
-            machine(mut g, s.hosts[index], y, v.minutes, active)
-        } else if v.page == .Workspace {
+        if v.page == .Workspace {
             let note = s.notes[index]
             label(mut g, 1, y, 20, note.label, if index == 0 { mint() } else { blue() })
             label(mut g, 23, y, w - 24, note.text, ink())
         } else if v.page == .Services {
-            let svc = s.services[index]
-            label(mut g, 1, y, 1, "●", if svc.enabled { mint() } else { amber() })
-            label(mut g, 3, y, 14, svc.host, ink())
-            label(mut g, 18, y, 6, svc.transport, blue())
-            label(mut g, 25, y, 29, svc.name, ink())
-            label(mut g, 56, y, w, if svc.enabled { "Enabled" } else { "Disabled" }, muted())
+            service_row(mut g, s.services[index], y)
         } else {
             let c = s.cards[index]
             let state = if v.page == .Inbox { c.reason.clone() } else { c.lane.clone() }
@@ -151,28 +232,15 @@ priv fn wrap(mut g: terminal.Grid, y: u64, bottom: u64, text: str) {
     }
 }
 
-priv fn details(mut g: terminal.Grid, s: Snapshot, v: View, index: u64, top: u64, bottom: u64) {
+priv fn details(mut g: terminal.Grid, s: Snapshot, v: View, index: u64, top: u64, bottom: u64, mut hits: Vec<Hit>) {
     let w = g.cols
     shade(mut g, 0, top, w, bottom - top, panel())
-    if v.page == .Fleet {
-        let n = s.hosts[index]
-        let hardware = if n.status == "live" { "${n.model}    ${n.cores} cores    ${n.ram} GB RAM    ${n.slots} slots" } else { n.status.clone() }
-        label(mut g, 2, top, w - 4, "${n.name}    $hardware    ${n.error}", mint())
-        if n.status != "live" { return }
-        let titles: Vec<str> = ["CPU", "RAM"]
-        for i in 0..2 {
-            if top + i + 1 >= bottom { break }
-            label(mut g, 2, top + 1 + i, 3, titles[i], muted())
-            label(mut g, 7, top + 1 + i, w - 10, spark(n, i + 1, v.minutes, w - 10), blue())
-        }
-    } else if v.page == .Workspace {
+    if v.page == .Workspace {
         let note = s.notes[index]
         label(mut g, 2, top, w - 4, note.label, mint())
         wrap(mut g, top + 1, bottom, note.text)
     } else if v.page == .Services {
-        let svc = s.services[index]
-        label(mut g, 2, top, w - 4, "${svc.host} / ${svc.name}    ${svc.transport}", mint())
-        wrap(mut g, top + 1, bottom, if svc.enabled { "Enabled in T3" } else { "Disabled in T3" })
+        service_details(mut g, s.services[index], top, bottom, v.editing == .None && v.request.is_empty(), mut hits)
     } else {
         let c = s.cards[index]
         let owner = if c.agent.is_empty() { "Unassigned" } else { c.agent.clone() }
@@ -189,6 +257,22 @@ priv fn draw(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, base: s
     let view = v.clone()
     let hits: Vec<Hit> = []
     render(mut g, s, mut view, rows, base, offline, mut hits)
+}
+
+// The same three adjacent targets fit beside Settings even at 40 columns.
+priv fn board_switch(mut g: terminal.Grid, v: View, mut hits: Vec<Hit>) {
+    let modes = [BoardMode.Kanban, BoardMode.Live, BoardMode.Swarm]
+    let codes: Vec<u32> = ['K', 'L', 'G']
+    let x: u64 = 1
+    for i in 0..modes.len() {
+        let title = board_mode_title(modes[i])
+        let active = v.mode == modes[i]
+        let w = title.len() + 2
+        shade(mut g, x, 1, w, 1, if active { focus() } else { panel() })
+        label(mut g, x + 1, 1, w - 2, title, if active { mint() } else { muted() }, active)
+        hits.push(Hit { x, y: 1, w, code: codes[i] })
+        x += w
+    }
 }
 
 priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, base: str, offline: bool, mut hits: Vec<Hit>, outer: u64 = 0) {
@@ -210,9 +294,9 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
     let count: u64 = 0
     for c in s.cards { if c.inbox == "Open" { count += 1 } }
     let status = connection_label(s, offline)
-    let names = ["b  Board", "i  Inbox $count", "f  Fleet ${s.hosts.len()}", "s  Services", "w  Workspace"]
-    let codes: Vec<u32> = ['b', 'i', 'f', 's', 'w']
-    let pages: Vec<Page> = [.Board, .Inbox, .Fleet, .Services, .Workspace]
+    let names = ["b  Board", "i  Inbox $count", "f  Fleet ${s.hosts.len()}", "w  Workspace"]
+    let codes: Vec<u32> = ['b', 'i', 'f', 'w']
+    let pages: Vec<Page> = [.Board, .Inbox, .Fleet, .Workspace]
     shade(mut g, 0, 0, w, 1, panel())
     label(mut g, 1, 0, 1, "π", mint(), true)
     label(mut g, 3, 0, 9, "TUNEIFORM", blue(), true)
@@ -224,15 +308,17 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
         label(mut g, x, 0, names[i].len(), names[i], if pages[i] == v.page { blue() } else { muted() }, pages[i] == v.page)
         x += names[i].len() + 3
     }
-    if x + 19 < w - 16 {
+    if x + 9 < w - 16 {
         action(mut g, mut hits, mut x, 0, 'J', "J Jump")
-        action(mut g, mut hits, mut x, 0, 'Y', "Y Theme")
     }
-    let live = v.page == .Board && v.live
-    let graph = v.page == .Board && v.mapOpen
-    if v.page == .Board && x + 9 < w - 16 { action(mut g, mut hits, mut x, 0, 'L', "L Live", live) }
-    if v.page == .Board && x + 8 < w - 16 { action(mut g, mut hits, mut x, 0, 'G', "G Map", graph) }
-    if w > 48 || live { label(mut g, w - 16, 0, 16, "●  $status", if offline || s.connection == "error" { amber() } else { mint() }) }
+    let live = v.page == .Board && v.mode == .Live
+    let graph = v.page == .Board && v.mode == .Swarm
+    if w > 48 || live {
+        let status_text = "●  $status"
+        let status_w = std.num.min(16, ui.tokens.str_width_with(status_text, g.width_method))
+        label(mut g, w - 16, 0, 16, status_text, if offline || s.connection == "error" { amber() } else { mint() })
+        if v.editing == .None { hits.push(Hit { x: w - 16, y: 0, w: status_w, code: ',' }) }
+    }
     // Keep every existing navigation control available on compact screens.
     let second = x > w - 30
     if v.editing == .None {
@@ -242,16 +328,13 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
     if !offline && loading_fleet(s) {
         let count_text = if w <= 48 { "Syncing · ${s.loadedThreads} loaded" } else { sync_count(s) }
         label(mut g, 1, 1, if second { w - 15 } else { w - 2 }, count_text, mint(), true)
-    }
+    } else if v.page == .Board && v.editing == .None { board_switch(mut g, v, mut hits) }
     let top: u64 = 2
-    if (v.page == .Fleet || (v.page == .Board && !live && !graph && h >= 17)) && !s.hosts.is_empty() {
-        fleet_header(mut g, s, top)
-        top += 1
-    }
-    if v.page == .Board && !live && !graph && h >= 25 && !s.hosts.is_empty() {
-        let total = std.num.min(s.hosts.len(), std.num.min(6, h / 6))
-        for i in 0..total { machine(mut g, s.hosts[i], top + i, v.minutes, false) }
-        top += total + 1
+    if v.page == .Board && !live && !graph && h >= 17 && !s.hosts.is_empty() {
+        let total: u64 = if v.fleetExpanded { std.num.min(s.hosts.len(), std.num.min(6, h / 6)) } else { 0 }
+        board_fleet(mut g, s, top, total)
+        hits.push(Hit { x: 1, y: top, w: w - 2, code: 'H' })
+        top += if total > 0 { total + 2 } else { 1 }
     }
     let project = "All projects"
     let active: u64 = 0
@@ -266,7 +349,7 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
         .Board => if graph { "Swarm map  /  $project" }
             else if live { "Live  /  $project  /  ${scope_name(v.scope)}" }
             else { "$project    /    ${scope_name(v.scope)}    /    $projects    /    ${swarm_label(s)}" },
-        .Fleet => "Fleet    /    ${v.minutes} min history",
+        .Fleet => "Fleet capacity",
         .Services => if w < 60 { "T3 MCP servers" } else { "Services    /    T3 MCP servers" },
     }
     let position = if rows.is_empty() { 0 } else { v.cursor + 1 }
@@ -286,23 +369,45 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
         top += 1
     }
     let draft = draft_layout(g, v, outer)
-    let footer = h - draft.height - editor_rows(g, v.editing)
+    let footer = if v.editing == .None { h - 1 } else { h - draft.height - editor_rows(g, v.editing) }
     // On a short screen the editor can replace the board, down to the
     // navigation bar. Don't pass an inverted viewport to the board views.
     if task_input(v.editing) && footer <= top {
         draw_task(mut g, s, mut v, draft, footer, mut hits)
         return
     }
-    let height: u64 = if live || graph || footer < top + 4 || (v.page == .Board && !v.list && w >= 64 && h < 26) { 0 }
-        else if v.detail { std.num.min((footer - top) / 2, 12) } else { 3 }
+    let kanban = v.page == .Board && !live && !graph && !v.list && w >= 64
+    let height: u64 = if live || graph || footer < top + 4 { 0 }
+        else if v.detail { std.num.min((footer - top) / 2, 12) }
+        else if kanban { 0 }
+        else { 3 }
+    if v.page == .Services && height > 0 && v.cursor < rows.len() && v.editing == .None {
+        let url = service_url(s.services[rows[v.cursor]])
+        if !url.is_empty() {
+            // Reserve enough wrapped rows for the URL and leave at least
+            // one service in the list when the screen is short.
+            let width = w - 4
+            let count = (std.text.str_width(url) + width - 1) / width
+            height = std.num.max(height, std.num.min(2 + count, footer - top - 1))
+        }
+    }
     let bottom = footer - height
     let board = false
-    if graph {
+    if v.page == .Fleet {
+        if !rows.is_empty() && v.editing == .None {
+            let stacked = w < 102
+            if !v.detail { fleet_header(mut g, s, top - 1, stacked) }
+            let first = if v.detail { top } else if stacked { top + 3 } else { top + 1 }
+            fleet_machines(mut g, s, v, rows, first, footer, mut hits)
+        }
+        board = !rows.is_empty()
+        height = 0
+    } else if graph {
         draw_swarm(mut g, s, v, rows, top, bottom, mut hits)
         board = true
-    } else if live && !rows.is_empty() {
+    } else if live {
         draw_live(mut g, s, v, rows, top, bottom, mut hits)
-        board = true
+        board = !rows.is_empty()
     } else if v.page == .Board && !live && !v.list && w >= 64 && bottom >= top + 4 {
         v.across = std.num.max(2, g.cols / 33)
         board = bands(mut g, s, v, rows, top, bottom, mut hits)
@@ -314,21 +419,12 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
             else if s.connection == "disconnected" && !s.demo && s.cards.is_empty() { "Connect T3 with [c] and paste your MCP URL. Find it in T3 Code → Settings → Sharing & access." }
             else if v.page == .Inbox { "No items in this inbox." }
             else if v.page == .Services { "No services reported. Service telemetry is optional." }
+            else if live && !v.liveDone && live_done_count(s, v) > 0 { "No active work. Press a to show completed tasks." }
             else { "No work in this view. Esc clears filters." }
         wrap(mut g, top + 1, footer, prompt)
     } else if !rows.is_empty() {
         if !board { lines(mut g, s, v, rows, top, bottom, mut hits) }
-        if height > 0 { details(mut g, s, v, rows[v.cursor], bottom, footer) }
-    }
-    let keys = match v.page {
-        .Workspace => "y pause/resume swarm  d record decision  p project  g instructions  c connect  u disconnect",
-        .Inbox => "Enter thread   d move to Done   e reply   x handle   z snooze   r reopen   a change inbox   p project",
-        .Board => if graph { "←→ branch  Enter open  F family  / search  p project  L Live  G Kanban" }
-            else if live { "L Kanban   G Map   Enter open   J jump   F family   W blocker   g filter   / search   p project   n new   h history" }
-            else { "Enter thread   L Live   G Map   F family   J jump   1–6 fold   g filter   / search   p project   n new   D prerequisites   W blocker   m layout" },
-        .Fleet => "h history   Enter charts",
-        .Services => if s.demo || s.connection != "connected" { "Enter details" }
-            else { "r set up board tools    ${s.boardTools}" },
+        if height > 0 { details(mut g, s, v, rows[v.cursor], bottom, footer, mut hits) }
     }
     if task_input(v.editing) {
         draw_task(mut g, s, mut v, draft, footer, mut hits)
@@ -366,11 +462,137 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
         draw_draft(mut g, mut v, draft, footer + 1)
         return
     }
-    shade(mut g, 0, footer, w, 2, panel())
-    let hint = if offline { "Reconnecting to the local server · showing last known state" }
+    draw_footer(mut g, s, v, rows, footer, offline, mut hits)
+}
+
+priv fn fit_hints(parts: Vec<str>, room: u64, method: ui.tokens.WidthMethod) -> str {
+    let out = ""
+    let used: u64 = 0
+    for part in parts {
+        let pw = ui.tokens.str_width_with(part, method)
+        if out.is_empty() {
+            out = part.clone()
+            used = pw
+        } else if used + 3 + pw <= room {
+            out.push(" · $part")
+            used += 3 + pw
+        }
+    }
+    out
+}
+
+priv fn footer_actions(s: Snapshot, v: View, rows: Vec<u64>, room: u64, method: ui.tokens.WidthMethod) -> str {
+    let parts: Vec<str> = []
+    let selected = !rows.is_empty() && v.cursor < rows.len()
+    let position = if rows.is_empty() { 0 } else { v.cursor + 1 }
+    match v.page {
+        .Board => if v.mode == .Swarm {
+            if selected {
+                let c = s.cards[rows[v.cursor]]
+                parts.push("Enter open")
+                parts.push("←→ branch")
+                if c.children > 0 || subagent(c) { parts.push("F family") }
+            }
+            parts.push("V view")
+            parts.push("/ search")
+            parts.push("p project")
+            parts.push("n new")
+        } else {
+            if selected {
+                let c = s.cards[rows[v.cursor]]
+                parts.push("Enter open")
+                if requires_t3(c) { parts.push("e open in T3") }
+                else if !c.questions.is_empty() || c.lane == "Waiting" || c.reason == "Question" { parts.push("e answer") }
+                if can_finish(c) { parts.push("d done") }
+                if c.children > 0 || subagent(c) { parts.push("F family") }
+                if !c.waitReason.is_empty() { parts.push("W blocker") }
+            } else if s.connection == "disconnected" && !s.demo {
+                parts.push("c connect")
+            }
+            parts.push("n new")
+            parts.push("/ search")
+            parts.push("V view")
+            parts.push("p project")
+            parts.push("g filter")
+            if v.mode == .Live { parts.push("a done") }
+            else { parts.push("1–6 fold") }
+            parts.push("J jump")
+            if v.mode == .Kanban { parts.push("m layout") }
+        },
+        .Inbox => {
+            if selected {
+                let c = s.cards[rows[v.cursor]]
+                parts.push("Enter open")
+                if can_finish(c) { parts.push("d done") }
+                if !c.questions.is_empty() || c.reason == "Question" { parts.push("e answer") }
+                else { parts.push("e reply") }
+                if v.box == "Open" {
+                    parts.push("x handle")
+                    parts.push("z snooze")
+                } else {
+                    parts.push("r reopen")
+                }
+            }
+            parts.push("a inbox")
+            parts.push("T triage")
+            parts.push("p project")
+            parts.push("/ search")
+        },
+        .Fleet => if v.detail {
+            parts.push("↑↓ machine")
+            parts.push("Esc all machines")
+        } else if selected {
+            parts.push("Enter details")
+            parts.push("↑↓ machine")
+            parts.push("$position/${rows.len()}")
+        } else {
+            if !s.demo && s.connection == "disconnected" { parts.push("c connect") }
+            parts.push(", settings")
+        },
+        .Workspace => {
+            parts.push("g instructions")
+            parts.push("d decision")
+            parts.push("y swarm")
+            parts.push("p project")
+            parts.push("n new")
+            if !s.demo {
+                if s.connection == "disconnected" { parts.push("c connect") }
+                else { parts.push("u disconnect") }
+            }
+        },
+        .Services => {
+            if !s.demo {
+                parts.push("M board MCP")
+                if s.connection == "connected" { parts.push("r board tools") }
+                parts.push("y copy URL")
+            }
+            parts.push("Enter details")
+        },
+    }
+    fit_hints(parts, room, method)
+}
+
+priv fn draw_footer(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, footer: u64, offline: bool, mut hits: Vec<Hit>) {
+    let w = g.cols
+    shade(mut g, 0, footer, w, 1, panel())
+    let help_text = "? keys"
+    let quit_text = " · q quit"
+    let help_w = ui.tokens.str_width_with(help_text, g.width_method)
+    let quit_w = ui.tokens.str_width_with(quit_text, g.width_method)
+    let tail_w = help_w + quit_w
+    let rx = std.u64.saturating_sub(w, tail_w + 1)
+    let room = std.u64.saturating_sub(rx, 3)
+    let status = if offline { "Reconnecting to the local server · showing last known state" }
         else if s.connection == "authorizing" { "Complete T3 sign-in in your browser. Press c to reconnect." }
         else if !v.message.is_empty() { v.message.clone() }
-        else if !s.error.is_empty() { s.error.clone() } else { keys.clone() }
-    label(mut g, 1, footer, w - 2, hint, if offline || !s.error.is_empty() { amber() } else { mint() })
-    label(mut g, 1, footer + 1, w - 2, "q quit   ↑↓←→ move   b board   i inbox   f fleet   s services   w workspace   c connect   o source", muted())
+        else if !s.error.is_empty() { s.error.clone() }
+        else { "" }
+    if !status.is_empty() {
+        label(mut g, 1, footer, room, status, if offline || !s.error.is_empty() { amber() } else { mint() })
+    } else {
+        label(mut g, 1, footer, room, footer_actions(s, v, rows, room, g.width_method), muted())
+    }
+    label(mut g, rx, footer, help_w, help_text, mint(), true)
+    label(mut g, rx + help_w, footer, quit_w, quit_text, muted())
+    hits.push(Hit { x: rx, y: footer, w: help_w, code: '?' })
 }

@@ -6,16 +6,17 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
     for name in ["Atlas", "Orbit", "Prism", "Relay"] {
         s.projects.push(Project { name: name.clone(), title: name.clone() })
     }
-    s.hosts.push(Node { id: "studio", name: "studio", model: "Apple M4 Pro", status: "live", cpu: 38, memory: 33, cores: 12, ram: 32, free: 670, slots: 7, error: "", history: [] })
-    s.hosts.push(Node { id: "forge-01", name: "forge-01", model: "AMD Ryzen 9", status: "live", cpu: 45, memory: 39, cores: 32, ram: 128, free: 570, slots: 17, error: "", history: [] })
-    s.hosts.push(Node { id: "nova", name: "nova", model: "Apple M3 Max", status: "live", cpu: 8, memory: 49, cores: 16, ram: 64, free: 470, slots: 14, error: "", history: [] })
-    s.hosts.push(Node { id: "edge-02", name: "edge-02", model: "Intel Core i7", status: "live", cpu: 14, memory: 60, cores: 8, ram: 16, free: 370, slots: 6, error: "", history: [] })
+    s.hosts.push(Node { id: "studio", name: "studio", model: "Apple M4 Pro", status: "live", cpu: 38, memory: 33, cores: 12, ram: 32, free: 670, diskTotal: 1000, slots: 7, error: "", history: [] })
+    s.hosts.push(Node { id: "forge-01", name: "forge-01", model: "AMD Ryzen 9", status: "live", cpu: 45, memory: 39, cores: 32, ram: 128, free: 570, diskTotal: 2000, slots: 17, error: "", history: [] })
+    s.hosts.push(Node { id: "nova", name: "nova", model: "Apple M3 Max", status: "live", cpu: 8, memory: 49, cores: 16, ram: 64, free: 470, diskTotal: 1000, slots: 14, error: "", history: [] })
+    s.hosts.push(Node { id: "edge-02", name: "edge-02", model: "Intel Core i7", status: "live", cpu: 14, memory: 60, cores: 8, ram: 16, free: 370, diskTotal: 500, slots: 6, error: "", history: [] })
     for h in mut s.hosts {
-        for i in 0..240 {
-            let delta = (i * 37 + i * i * 7 + h.cores) % 25
-            h.history.push([i.to_i64(), h.cpu + delta.to_i64() - 12, h.memory + delta.to_i64() / 5 - 2])
-        }
-        s.services.push(Endpoint { id: "docs/${h.id}", name: "docs", host: h.name.clone(), machine: h.id.clone(), transport: "HTTP", enabled: true })
+        let bridge = h.id == "studio"
+        let name = if bridge || h.id == "forge-01" { "tuneiform" } else { "docs" }
+        let url = if name == "tuneiform" { "https://studio.example.ts.net:17401/mcp" }
+            else if h.id == "nova" { "https://nova.example.ts.net/docs/mcp" } else { "" }
+        s.services.push(Endpoint { id: "${h.id}/$name", name, host: h.name.clone(), machine: h.id.clone(),
+            transport: if bridge { "stdio" } else { "HTTP" }, enabled: true, tailscaleUrl: url })
     }
     s.cards.push(Card {
         id: "t3:nova:retry", title: "Choose a retry policy for failed jobs", group: "Relay", project: "Relay",

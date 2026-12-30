@@ -1,0 +1,209 @@
+namespace tuneiform
+
+priv enum NativeFolderAction {
+    Open, Back, Cancel, Host { id: str }, Path { value: str },
+    Visit { machine: str, path: str }, Move { down: bool }, Choose { typed: bool }, Create, Add
+}
+
+priv fn native_folder_event(mut s: Desktop, move action: NativeFolderAction, mut cmds: ui.Cmds<Event>) {
+    if action is .Open {
+        if !s.projectMenu || panel_open(s.view) || !folders_available(s.data) { return }
+        s.projectMenu = false
+        s.folderHighlight = false
+        open_folders(mut s.view, s.data)
+        return
+    }
+    if !s.view.folders.open || (s.view.panelBusy && s.view.panelKind == "addProject") { return }
+    let input = ui.key("root").child("folders").child("catalog").child("location").child("path")
+    let choosing = s.view.folders.machine.is_empty()
+    match move action {
+        .Open => {},
+        .Cancel => close_folders(mut s.view),
+        .Back => folder_back(mut s.view),
+        .Host { id } => {
+            if !choosing { return }
+            choose_folder_host(mut s.view, s.data, id)
+        },
+        .Path { value } => {
+            if choosing { return }
+            s.folderHighlight = false
+            folder_path(mut s.view, value)
+            return
+        },
+        .Move { down } => {
+            if s.view.panelBusy { return }
+            let n = if choosing { folder_hosts(s.data).len() } else { s.view.folders.options.len() }
+            if n == 0 { return }
+            let i = std.num.min(s.view.folders.cursor, n - 1)
+            s.view.folders.cursor = if !choosing && !s.folderHighlight { 0 }
+                else if down { std.num.min(i + 1, n - 1) } else { i - std.num.min(i, 1) }
+            s.folderHighlight = true
+            return
+        },
+        .Choose { typed } => {
+            if s.view.panelBusy { return }
+            let i = s.view.folders.cursor
+            if choosing {
+                let hosts = folder_hosts(s.data)
+                if i < hosts.len() { choose_folder_host(mut s.view, s.data, hosts[i].id) }
+            } else if !typed && s.folderHighlight && i < s.view.folders.options.len() {
+                let path = s.view.folders.options[i].clone()
+                visit_folder(mut s.view, path)
+            } else if s.view.folders.browse {
+                let path = s.view.folders.path.clone()
+                visit_folder(mut s.view, path)
+            }
+        },
+        .Visit { machine, path } => {
+            // A list refresh or a machine change can invalidate a pressed row.
+            if choosing || s.view.panelBusy || machine != s.view.folders.machine || path.is_empty() ||
+                (s.view.folders.parent != path && !s.view.folders.options.contains(path)) { return }
+            visit_folder(mut s.view, path)
+        },
+        .Create => {
+            if !choosing { s.view.folders.create = !s.view.folders.create }
+        },
+        .Add => {
+            if !choosing && !s.view.panelBusy { add_project(mut s.view, s.data) }
+            return
+        }
+    }
+    s.folderHighlight = false
+    if !s.view.folders.machine.is_empty() { cmds.focus(input) }
+}
+
+priv fn native_folder_option(mut v: ui.View<Event>, p: AppPalette, key: str, text: str, width: f32, selected: bool, move event: Event, leaf: str = "") {
+    let font = ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
+    // Long paths often share a prefix. Keep the actual folder name visible.
+    let caption = fit_caption(mut v, text, width - 58.0, font)
+    if caption != text && !leaf.is_empty() {
+        caption = fit_caption(mut v, "$leaf    ·    $text", width - 58.0, font)
+    }
+    let style = v.style(ui.Style {
+        bg: if selected { .Some(active_row_bg(p)) } else { rgb(p.base) },
+        hover_bg: if selected { .Some(active_row_hover(p)) } else { .Some(surface_hover(p)) },
+        color: rgb(p.text),
+        border: if selected { rgb(p.accent) } else { .None }, border_w: 1.0, text_align: .Some(.Left),
+        radius: CONTROL_RADIUS, pad: ui.Insets.xy(10.0, 5.0), font
+    })
+    v.button_box(key, caption, .Fill, .Fixed { pt: 32.0 }, style, move event)
+    v.describe(if selected { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, text)
+}
+
+priv fn native_folder_location(mut v: ui.View<Event>, s: Desktop, p: AppPalette) {
+    let f = s.view.folders
+    let field = v.style(ui.Style {
+        bg: rgb(p.base), color: rgb(if s.view.panelBusy { p.subtle } else { p.text }),
+        border: if s.view.panelBusy { .Some(border_subtle(p)) } else { rgb(p.accent) },
+        pad: ui.Insets.xy(10.0, 8.0), radius: CONTROL_RADIUS, border_w: 1.0, font: ui.Font { size_pt: 14.0 }
+    })
+    v.row("location", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        if !f.parent.is_empty() && !s.view.panelBusy {
+            panel_button(mut v, p, "parent", "↑ Parent", .Folders { action: .Visit { machine: f.machine.clone(), path: f.parent.clone() } })
+            v.describe(0u8, "Go up to ${f.parent}")
+        }
+        let placeholder = if s.view.panelBusy { "Loading…" } else { "Paste an absolute folder path" }
+        v.field("path", placeholder, f.path, ui.FieldSpec { style: field },
+            { move text => Event.Folders { action: .Path { value: move text } } })
+        v.on_key(.Up, ui.Mods {}, .Folders { action: .Move { down: false } })
+        v.on_key(.Down, ui.Mods {}, .Folders { action: .Move { down: true } })
+        v.on_key(.Enter, ui.Mods {}, .Folders { action: .Choose { typed: false } })
+        if f.browse && !s.view.panelBusy { panel_button(mut v, p, "browse", "Browse", .Folders { action: .Choose { typed: true } }) }
+    }
+}
+
+priv fn native_folders(mut v: ui.View<Event>, s: Desktop) {
+    let p = active_palette(s)
+    let f = s.view.folders
+    let choosing = f.machine.is_empty()
+    let saving = s.view.panelBusy && s.view.panelKind == "addProject"
+    let hosts = if choosing { folder_hosts(s.data) } else { [] }
+    let windows = if folder_host(s.data, f.machine) is .Some(host) { host.windows } else { false }
+    let count = if choosing { hosts.len() } else { f.options.len() }
+    let width = std.num.min(660.0, content_width(v.width()))
+    let height = std.num.min(546.0, content_height(v.height()))
+    let chrome: f32 = if choosing { 146.0 } else { 224.0 }
+    let rows = (std.num.max(36.0, height - chrome) / 36.0).to_u64()
+    let first = offset(f.cursor, count, rows)
+    let end = std.num.min(count, first + rows)
+    let title = strong(mut v, p.text, 18.0)
+    let dim = type_style(mut v, p.subtle, 13.0)
+    let alert = type_style(mut v, p.caution, 13.0)
+    let panel = v.style(ui.Style {
+        bg: rgb(p.tile), border: .Some(border_subtle(p)), border_w: 1.0,
+        radius: PANEL_RADIUS, pad: ui.Insets.all(14.0)
+    })
+    v.row("folders", ui.Box { justify: .Center, align: .Center, h: .Fill }) { mut v =>
+        v.col("catalog", ui.Box { style: panel, w: .Fixed { pt: width }, h: .Fixed { pt: height }, gap: 8.0 }) { mut v =>
+            v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text("title", "Add project", title)
+                if !choosing {
+                    let host = strong(mut v, p.positive, 14.0)
+                    let name = fit_caption(mut v, f.name, width - 305.0, ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD })
+                    v.text("host", name, host)
+                }
+                v.spacer("gap", .Fill, .Hug)
+                if saving { v.text("saving", "Adding project…", dim); return }
+                if !choosing { panel_button(mut v, p, "back", "‹ Back", .Folders { action: .Back }) }
+                panel_button(mut v, p, "cancel", "Cancel", .Folders { action: .Cancel })
+            }
+            v.key(.Escape, ui.Mods {}, .Folders { action: .Back })
+            if choosing {
+                v.key(.Up, ui.Mods {}, .Folders { action: .Move { down: false } })
+                v.key(.Down, ui.Mods {}, .Folders { action: .Move { down: true } })
+                v.key(.Enter, ui.Mods {}, .Folders { action: .Choose { typed: false } })
+            } else {
+                native_folder_location(mut v, s, p)
+                v.key(.Enter, ui.Mods { cmd: true }, .Folders { action: .Add })
+            }
+            v.row("context", ui.Box { align: .Center }) { mut v =>
+                let caption = if choosing { "Choose a T3 computer" } else if f.browse { "Subfolders" } else { "T3 folder suggestions" }
+                v.text("label", caption, dim)
+                v.spacer("gap", .Fill, .Hug)
+                if count > rows && !s.view.panelBusy { v.text("range", "${first + 1}–$end of $count", dim) }
+            }
+            v.col("results", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+                if s.view.panelBusy {
+                    if !saving { v.text("loading", "Loading folders…", dim) }
+                } else if count == 0 {
+                    let hint = if choosing { "No connected computers available" }
+                        else if f.browse { "No subfolders" } else { "Enter a path on the selected computer above." }
+                    v.text("empty", hint, dim)
+                } else {
+                    for i in first..end {
+                        if choosing {
+                            let host = hosts[i]
+                            let label = if host.name == host.id || host.name.is_empty() { host.id.clone() }
+                                else { "${host.name}    ·    ${host.id}" }
+                            native_folder_option(mut v, p, "host-$i", label, width, i == f.cursor,
+                                .Folders { action: .Host { id: host.id.clone() } })
+                        } else {
+                            let path = f.options[i]
+                            native_folder_option(mut v, p, "folder-$i", path, width, s.folderHighlight && i == f.cursor,
+                                .Folders { action: .Visit { machine: f.machine.clone(), path: path.clone() } }, folder_title(path, windows))
+                        }
+                    }
+                }
+            }
+            v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+                match ev.kind {
+                    .Wheel { dy, .. } => .Send(.Folders { action: .Move { down: dy > 0.0 } }),
+                    _ => .Pass,
+                }
+            }
+            if !f.error.is_empty() {
+                v.text_box("error", f.error, .Fill, .Fixed { pt: 32.0 }, alert)
+            } else if choosing || height > 400.0 {
+                v.text("help", "↑↓  Move     Return  Select     Esc  Back", dim)
+            }
+            if !choosing && !s.view.panelBusy {
+                v.row("footer", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    let mark = if f.create { "☑" } else { "☐" }
+                    panel_button(mut v, p, "create", "$mark  Create missing folder", .Folders { action: .Create }, f.create)
+                    v.spacer("gap", .Fill, .Hug)
+                    panel_button(mut v, p, "add", "Add project   ⌘↩", .Folders { action: .Add }, true)
+                }
+            }
+        }
+    }
+}

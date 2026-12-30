@@ -282,7 +282,7 @@ priv fn fleet_slots(mut data: Snapshot) {
     }
 }
 
-priv fn machine_reading(raw: std.json.Value, label: str, id: str, previous: Snapshot, now: u64, locked: bool) -> Node {
+priv fn machine_reading(raw: std.json.Value, label: str, id: str, now: u64, locked: bool) -> Node {
     let n = Node { id: id.clone(), name: label.clone(), status: "down", model: "", error: "Unreachable",
         cpu: -1, memory: -1, ram: 0, cores: 0, free: -1, history: [], readonly: locked }
     if id.is_empty() || str_field(raw, "environmentId") != id { return n }
@@ -297,8 +297,11 @@ priv fn machine_reading(raw: std.json.Value, label: str, id: str, previous: Snap
     let total = field(m, "memoryTotalGb").as_f64() ?? 0.0
     let available = field(m, "memoryAvailableGb").as_f64()
     let free = available ?? 0.0
-    let disk = field(m, "diskFreeGb").as_f64() ?? -1.0
-    n.telemetry = .Some(Telemetry { cpuUsedPercent: busy, memoryTotalGb: total, memoryAvailableGb: available ?? -1.0, diskFreeGb: disk })
+    let disk = disk_gb(m, "diskFreeGb", "diskFreeBytes")
+    let size = disk_gb(m, "diskTotalGb", "diskTotalBytes")
+    let capacity = if valid_disk_total(size, disk) { size } else { -1.0 }
+    if capacity > 0.0 { n.diskTotal = std.f64.round(capacity).to_i64() }
+    n.telemetry = .Some(Telemetry { cpuUsedPercent: busy, memoryTotalGb: total, memoryAvailableGb: available ?? -1.0, diskFreeGb: disk, diskTotalGb: capacity })
     if disk >= 0.0 && disk < 1.0e12 { n.free = std.f64.round(disk).to_i64() }
     if busy >= 0.0 && busy <= 100.0 { n.cpu = std.f64.round(busy).to_i64() }
     if total > 0.0 && total <= 1.0e9 {
@@ -316,18 +319,10 @@ priv fn machine_reading(raw: std.json.Value, label: str, id: str, previous: Snap
     if !locked && n.pressure != "severe" && n.memory >= 0 && n.cpu >= 0 && n.cores > 0 {
         n.slots = std.num.min(std.f64.floor(n.cores.to_f64() * (100.0 - busy) / 100.0).to_u64(), std.f64.floor(free).to_u64())
     }
-    n.history.push([0, n.cpu, n.memory])
-    for old in previous.hosts {
-        if old.id != id || now < old.at { continue }
-        let shift = (now / 15000 - old.at / 15000).to_i64()
-        for p in old.history {
-            if p.len() == 3 && p[0] + shift > 0 && p[0] + shift < 240 { n.history.push([p[0] + shift, p[1], p[2]]) }
-        }
-    }
     n
 }
 
-priv fn inventory(mut s: Session, mut data: Snapshot, mut h: Node) needs { http.Client } {
+priv fn inventory(mut s: Session, mut data: Snapshot, mut h: Node, mut local: LocalServices) needs { http.Client } {
     let args = scoped(s, h.id)
     let raw = call_tool(mut s, "t3_mcp_servers_read", args)
     let servers = field(raw, "servers")
@@ -336,9 +331,7 @@ priv fn inventory(mut s: Session, mut data: Snapshot, mut h: Node) needs { http.
     }
     if servers is .Object { keys, values } {
         for i in 0..keys.len() {
-            let transport = if str_field(values[i], "url").is_empty() { "stdio" } else { "HTTP" }
-            data.services.push(Endpoint { id: "${h.id}/${keys[i]}", name: keys[i].clone(), host: h.name.clone(),
-                machine: h.id.clone(), transport, enabled: field(values[i], "enabled").as_bool() ?? true })
+            data.services.push(service_entry(h, keys[i], values[i], mut local))
         }
     }
 }
@@ -352,11 +345,14 @@ priv fn managed_scratch(item: std.json.Value) -> bool {
     str_field(item, "title") == "No project" || str_field(field(item, "projectIcon"), "name") == "message-square-dashed"
 }
 
-priv fn inspect_host(mut s: Session, mut data: Snapshot, mut pending: Vec<PendingChild>, previous: Snapshot, raw: std.json.Value,
+priv fn inspect_host(mut s: Session, mut data: Snapshot, mut catalog: DiscoveryCatalog, mut pending: Vec<PendingChild>, raw: std.json.Value,
     id: str, name: str, locked: bool, include_settled: bool, running: Vec<Card>, now: u64, progress: u64 -> ()) needs { http.Client } {
-    let h = machine_reading(raw, name, id, previous, now, locked)
+    let h = machine_reading(raw, name, id, now, locked)
     if h.status != "live" { data.hosts.push(move h); return }
     let writable = !locked && s.tools.contains("t3_thread_launch")
+    let platform = std.text.lower(str_field(field(raw, "platform"), "os"))
+    h.windows = platform == "windows" || platform == "win32"
+    h.canAddProject = writable && s.tools.contains("t3_project_create")
     h.canSelectModel = writable && s.tools.contains("orchestrator_capabilities")
     let scratch_id = ""
     if page_items(mut s, id, "projects", "", { _ => }) is .Some(projects) {
@@ -369,6 +365,7 @@ priv fn inspect_host(mut s: Session, mut data: Snapshot, mut pending: Vec<Pendin
             let found = false
             for p in data.projects { if p.name == key { found = true } }
             if !found && !pid.is_empty() {
+                if h.canAddProject { remember_folders(mut catalog.paths, h, key, item) }
                 data.projects.push(Project { name: key, title: "$title · $name", target: writable,
                     machine: id.clone(), projectId: pid, group: title })
             }
@@ -418,11 +415,11 @@ priv fn inspect_host(mut s: Session, mut data: Snapshot, mut pending: Vec<Pendin
         }
     } else { h.error = "Cannot read threads"; progress(prior) }
     if !writable || !h.error.is_empty() { h.slots = 0 }
-    inventory(mut s, mut data, mut h)
+    inventory(mut s, mut data, mut h, mut catalog.local)
     data.hosts.push(move h)
 }
 
-priv fn discover(mut s: Session, previous: Snapshot, settled: bool, running: Vec<Card>, now: u64,
+priv fn discover(mut s: Session, mut catalog: DiscoveryCatalog, settled: bool, running: Vec<Card>, now: u64,
     progress: u64 -> ()) -> Option<Snapshot> needs { http.Client } {
     let main = call_tool(mut s, "t3_environment_read", "{}")
     let primary = str_field(main, "environmentId")
@@ -432,7 +429,7 @@ priv fn discover(mut s: Session, previous: Snapshot, settled: bool, running: Vec
     let links = call_tool(mut s, "t3_environment_links", "{}")
     if links.is_null() { data.error = "Linked environments unavailable. Check T3 access." }
     let pending: Vec<PendingChild> = []
-    inspect_host(mut s, mut data, mut pending, previous, main, primary, str_field(main, "label"), false, settled, running, now, progress)
+    inspect_host(mut s, mut data, mut catalog, mut pending, main, primary, str_field(main, "label"), false, settled, running, now, progress)
     let visited: Vec<str> = [primary.clone()]
     for item in list_field(links, "links") {
         let id = str_field(item, "environmentId")
@@ -440,8 +437,10 @@ priv fn discover(mut s: Session, previous: Snapshot, settled: bool, running: Vec
         visited.push(id.clone())
         let args = scoped(s, id)
         let raw = if str_field(item, "status") == "reachable" { call_tool(mut s, "t3_environment_read", args) } else { std.json.Value.Null }
-        inspect_host(mut s, mut data, mut pending, previous, raw, id, str_field(item, "label"), str_field(item, "access") == "read-only", settled, running, now, progress)
-        data.hosts[data.hosts.len() - 1].access = str_field(item, "access")
+        inspect_host(mut s, mut data, mut catalog, mut pending, raw, id, str_field(item, "label"), str_field(item, "access") == "read-only", settled, running, now, progress)
+        let last = data.hosts.len() - 1
+        data.hosts[last].access = str_field(item, "access")
+        if data.hosts[last].access != "full-access" { data.hosts[last].canAddProject = false }
     }
     pending_cards(mut data, pending)
     fleet_slots(mut data)

@@ -103,3 +103,107 @@ test "native Rename is unavailable for read-only threads and cannot replace a re
         assert s.view.editing == .Message && s.view.draft == "Unsent" && s.view.request.is_empty()
     }
 }
+
+test "native board-only New Task hides provider and delivery until a writable T3 workspace is chosen" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = model_desktop()
+        s.view.project = ""
+        s.view.revision = ""
+        s.data.projects[0].target = true
+        s.data.projects[0].machine = "studio"
+        let editor = ui.key("root").child("body").child("content").child("editor").child("input")
+        let heading = editor.child("heading")
+        let options = editor.child("options")
+        assert desktop_frame(mut r, mut s)
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        let scene = slot.session.scene
+        let .Some(opt_rect) = scene.rect_of(options) else { assert false; return }
+        let .Some(ws_btn) = scene.rect_of(options.child("workspace").child("project").child("toggle")) else { assert false; return }
+        assert ws_btn.w > opt_rect.w - 4.0
+        assert scene.rect_of(options.child("provider")).is_none()
+        assert scene.rect_of(heading.child("delivery")).is_none()
+        assert scene.rect_of(heading.child("prerequisites")).is_some()
+        r.restore_slot(0, move slot)
+        click_control(mut r, mut s, options.child("workspace").child("project").child("toggle"))
+        assert s.projectMenu
+        choose_project(mut s, "Atlas")
+        assert !s.projectMenu && s.view.project == "Atlas" && will_queue(s.data, s.view)
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        let .Some(queued) = r.take_slot(0) else { assert false; return }
+        let qscene = queued.session.scene
+        let .Some(qopt) = qscene.rect_of(options) else { assert false; return }
+        let .Some(qws) = qscene.rect_of(options.child("workspace").child("project").child("toggle")) else { assert false; return }
+        assert qws.w < qopt.w * 0.6
+        assert qscene.rect_of(options.child("provider").child("model").child("toggle")).is_some()
+        assert qscene.rect_of(heading.child("delivery")).is_some()
+        r.restore_slot(0, move queued)
+        s.projectMenu = true
+        choose_project(mut s, "")
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        let .Some(back) = r.take_slot(0) else { assert false; return }
+        assert back.session.scene.rect_of(options.child("provider")).is_none()
+        assert back.session.scene.rect_of(heading.child("delivery")).is_none()
+        r.restore_slot(0, move back)
+    }
+}
+
+test "native inline custom title preserves New Task context and applies or cancels cleanly" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = model_desktop()
+        s.compact = false
+        s.data.projects[0].target = true
+        s.data.projects[0].machine = "studio"
+        s.view.project = "Atlas"
+        s.view.revision = "Atlas"
+        let body = "Audit deployment logs\nGroup failures by service"
+        s.view.draft = body.clone()
+        let _ = input_area(mut r, mut s)
+        let editor = ui.key("root").child("body").child("content").child("editor").child("input")
+        let heading = editor.child("heading")
+        let options = editor.child("options")
+        task_option_click(mut r, mut s, heading.child("title-option"))
+        assert s.view.editing == .Title && s.compose.focused && s.view.draft.is_empty() && s.view.taskBody == body
+        let title_area = input_area(mut r, mut s)
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        let scene = slot.session.scene
+        assert scene.rect_of(heading.child("title")).is_some()
+        assert scene.rect_of(options.child("workspace")).is_some()
+        assert scene.rect_of(options.child("provider")).is_some()
+        assert scene.rect_of(editor.child("title-header")).is_some()
+        let .Some(preview) = scene.rect_of(editor.child("brief-preview")) else { assert false; return }
+        assert preview.y >= title_area.bottom()
+        r.restore_slot(0, move slot)
+        let host = r.window_handle(1)
+        for ch in "Temp".chars() {
+            assert ui.WindowHost.post_event(host, ui.engine.EV_TEXT.to_u64(), 0, 0, ch.to_i64()) == 1
+        }
+        assert desktop_frame(mut r, mut s) && s.view.draft == "Temp"
+        task_option_click(mut r, mut s, editor.child("actions").child("cancel"))
+        assert s.view.editing == .Brief && s.view.title.is_empty() && s.view.draft == body && s.compose.focused
+        task_option_click(mut r, mut s, heading.child("title-option"))
+        for ch in "Log audit".chars() {
+            assert ui.WindowHost.post_event(host, ui.engine.EV_TEXT.to_u64(), 0, 0, ch.to_i64()) == 1
+        }
+        assert desktop_frame(mut r, mut s) && s.view.draft == "Log audit"
+        task_option_click(mut r, mut s, editor.child("actions").child("save"))
+        assert s.view.editing == .Brief && s.view.title == "Log audit" && s.view.draft == body && s.compose.focused
+        let .Some(after) = r.take_slot(0) else { assert false; return }
+        assert after.session.scene.rect_of(editor.child("brief-preview")).is_none()
+        r.restore_slot(0, move after)
+        // Clicking the muted brief preview applies the inline title and returns to the brief.
+        task_option_click(mut r, mut s, heading.child("title-option"))
+        assert s.view.editing == .Title && s.view.draft == "Log audit"
+        assert ui.WindowHost.post_event(host, ui.engine.EV_TEXT.to_u64(), 0, 0, '!') == 1
+        assert desktop_frame(mut r, mut s) && s.view.draft == "Log audit!"
+        task_option_click(mut r, mut s, editor.child("brief-preview"))
+        assert s.view.editing == .Brief && s.view.title == "Log audit!" && s.view.draft == body && s.compose.focused
+    }
+}

@@ -1,100 +1,96 @@
 namespace tuneiform
 
-priv fn appearance_rgb(c: ui.Color) -> u32 {
-    (ui.linear_to_srgb_u8(c.r).to_u32() << 16) | (ui.linear_to_srgb_u8(c.g).to_u32() << 8) |
-        ui.linear_to_srgb_u8(c.b).to_u32()
+priv const CARD_RADIUS: f32 = 10.0
+priv const PANEL_RADIUS: f32 = 14.0
+priv const CONTROL_RADIUS: f32 = 8.0
+priv const SUBTLE_RADIUS: f32 = 6.0
+
+priv fn active_palette(s: Desktop) -> AppPalette {
+    app_palette(theme_name(s.view.theme))
 }
 
-priv fn appearance_tint(base: u32, accent: u32, amount: f32) -> ui.Color {
+priv fn is_light_palette(p: AppPalette) -> bool {
+    p.base > 0x808080
+}
+
+priv fn tone_tint(base: u32, accent: u32, amount: f32) -> ui.Color {
     ui.Color.mix_srgb(ui.Color.from_rgb(base, 1.0), ui.Color.from_rgb(accent, 1.0), amount)
 }
 
-// The original styles use several intensities of each semantic colour.
-// Preserve the distinction between status ink, a quiet tint and a solid CTA.
-priv fn appearance_ink(p: AppPalette, code: u32) -> u32 {
-    let r = code >> 16
-    let g = (code >> 8) & 255
-    let b = code & 255
-    if r > g + 18 && r > b + 30 { return p.caution }
-    if g > r + 24 && g > b { return p.positive }
-    if b > g + 20 && r > g + 10 { return p.secondary }
-    if b > r + 32 && b > g + 18 { return p.accent }
-    if g < 193 { p.subtle } else { p.text }
+priv fn surface_hover(p: AppPalette) -> ui.Color {
+    tone_tint(p.tile, p.raised, 0.55)
 }
 
-priv fn appearance_foreground(p: AppPalette, source: Option<ui.Color>) -> Option<ui.Color> {
-    let .Some(c) = source else { return .None }
-    .Some(ui.Color.from_rgb(appearance_ink(p, appearance_rgb(c)), c.a))
+priv fn surface_selected(p: AppPalette) -> ui.Color {
+    tone_tint(p.tile, p.raised, 0.55)
 }
 
-priv fn appearance_button(code: u32) -> bool {
-    code == 0x2669db || code == 0x2464ce || code == 0xb43443
+priv fn control_hover(p: AppPalette) -> ui.Color {
+    tone_tint(p.raised, p.edge, 0.35)
 }
 
-priv fn appearance_fill(p: AppPalette, source: Option<ui.Color>) -> Option<ui.Color> {
-    let .Some(c) = source else { return .None }
-    let code = appearance_rgb(c)
-    if code == AGENT_CARD { return .Some(ui.Color.from_rgb(p.agent, c.a)) }
-    if code == AGENT_HIGHLIGHT { return .Some(ui.Color.from_rgb(p.agentFocus, c.a)) }
-    let r = code >> 16
-    let g = (code >> 8) & 255
-    let b = code & 255
-    if code == 0xb43443 || code == 0xcc4353 { return .Some(c) }
-    if appearance_button(code) { return .Some(ui.Color.from_rgb(p.primary, c.a)) }
-    if code == 0x3888f7 || code == 0x3878e7 {
-        return .Some(appearance_tint(p.primary, 0, 0.12).with_alpha(c.a))
+priv fn primary_hover(p: AppPalette) -> ui.Color {
+    tone_tint(p.primary, 0x000000, 0.12)
+}
+
+priv fn danger_bg() -> ui.Color {
+    ui.Color.from_rgb(0xb43443, 1.0)
+}
+
+priv fn danger_hover() -> ui.Color {
+    tone_tint(0xb43443, 0x000000, 0.14)
+}
+
+priv fn badge_bg(p: AppPalette, accent: u32) -> ui.Color {
+    tone_tint(p.tile, accent, 0.12)
+}
+
+priv fn badge_hover(p: AppPalette, accent: u32) -> ui.Color {
+    tone_tint(p.tile, accent, 0.20)
+}
+
+priv fn active_row_bg(p: AppPalette) -> ui.Color {
+    tone_tint(p.tile, p.accent, 0.12)
+}
+
+priv fn active_row_hover(p: AppPalette) -> ui.Color {
+    tone_tint(p.tile, p.accent, 0.20)
+}
+
+priv fn selection_bg(p: AppPalette) -> ui.Color {
+    tone_tint(p.tile, p.accent, 0.24)
+}
+
+priv fn border_subtle(p: AppPalette) -> ui.Color {
+    tone_tint(p.tile, p.edge, 0.72)
+}
+
+priv fn modal_backdrop(p: AppPalette, heavy: bool = true) -> ui.Color {
+    if is_light_palette(p) {
+        ui.Color.from_rgb(p.text, if heavy { 0.54 } else { 0.36 })
+    } else {
+        ui.Color.from_rgb(p.base, if heavy { 0.76 } else { 0.50 })
     }
-    if code == 0x315785 { return .Some(appearance_tint(p.tile, p.accent, 0.24).with_alpha(c.a)) }
-    // Chart bars, lane indicators, separators and muted empty samples.
-    if r > 85 || g > 85 || b > 115 { return appearance_foreground(p, source) }
-    if code == 0x333338 || code == 0x404047 { return .Some(ui.Color.from_rgb(p.edge, c.a)) }
-    let accent = if r > g + 7 { p.caution } else if g > b + 3 { p.positive }
-        else if b > g + 14 && r > g { p.secondary } else if b > r + 13 { p.accent } else { 0 }
-    if accent != 0 {
-        return .Some(appearance_tint(p.tile, accent, if g > 55 { 0.16 } else { 0.09 }).with_alpha(c.a))
-    }
-    if r <= 18 { return .Some(ui.Color.from_rgb(p.base, c.a)) }
-    if r < 28 { return .Some(ui.Color.from_rgb(p.tile, c.a)) }
-    if r < 36 { return .Some(appearance_tint(p.tile, p.raised, 0.54).with_alpha(c.a)) }
-    .Some(ui.Color.from_rgb(p.raised, c.a))
 }
 
-priv fn appearance_border(p: AppPalette, source: Option<ui.Color>) -> Option<ui.Color> {
-    let .Some(c) = source else { return .None }
-    let code = appearance_rgb(c)
-    if code & 255 > 110 { return .Some(ui.Color.from_rgb(p.accent, c.a)) }
-    .Some(appearance_tint(p.tile, p.edge, 0.72).with_alpha(c.a))
-}
-
-priv fn appearance_style(p: AppPalette, source: ui.Style) -> ui.Style {
-    // Colour samples must describe their own palettes in the picker.
-    if source.corners is .Circle { return source }
-    let button = source.bg is .Some(bg) && appearance_button(appearance_rgb(bg))
+priv fn modal_panel_style(p: AppPalette, pad: ui.Insets, overlay: bool = true, blocks_input: bool = true, snap_children: bool = false) -> ui.Style {
     ui.Style {
-        bg: appearance_fill(p, source.bg),
-        hover_bg: appearance_fill(p, source.hover_bg),
-        pressed_bg: appearance_fill(p, source.pressed_bg),
-        border: appearance_border(p, source.border),
-        hover_border: appearance_border(p, source.hover_border),
-        pressed_border: appearance_border(p, source.pressed_border),
-        color: if button { rgb(0xffffff) } else { appearance_foreground(p, source.color) },
-        hover_color: appearance_foreground(p, source.hover_color),
-        pressed_color: appearance_foreground(p, source.pressed_color),
-        ..source
+        bg: rgb(p.tile), border: .Some(border_subtle(p)), border_w: 1.0,
+        radius: PANEL_RADIUS, pad,
+        shadow_blur: 18.0, shadow_alpha: if is_light_palette(p) { 0.18 } else { 0.28 }, shadow_dy: 8.0,
+        overlay, blocks_input, snap_children
     }
 }
 
-priv fn style_window(mut v: ui.View<Event>, name: str) {
-    let p = app_palette(name)
-    // Intern each replacement once, then remap the frame's node slots. This
-    // preserves Blood's style deduplication table and leaves images intact.
-    let n = v.decl.styles.len()
-    let slots: Vec<u32> = []
-    for i in 0..n {
-        let next = appearance_style(p, v.decl.styles[i])
-        slots.push(v.decl.intern_style(ui.engine.NO_SLOT, next))
-    }
-    for slot in mut v.decl.style { slot = slots[slot.to_u64()] }
+priv fn lane_tone(p: AppPalette, lane: str) -> u32 {
+    if lane == "Waiting" { p.caution }
+    else if lane == "Running" { p.accent }
+    else if lane == "Review" { p.secondary }
+    else if lane == "Done" { p.positive }
+    else { p.subtle }
+}
+
+priv fn style_fields(mut v: ui.View<Event>, p: AppPalette) {
     // FieldSpec defaults inherit the platform theme, which can be the
     // opposite brightness from the user's selected Tuneiform palette.
     for field in v.fields {
@@ -108,9 +104,8 @@ priv fn style_window(mut v: ui.View<Event>, name: str) {
         let slot = v.decl.intern_style(ui.engine.NO_SLOT, next)
         v.decl.style[node] = slot
     }
-    // Text selections and strikethroughs are paint marks, not image data.
-    for paint in mut v.decl.paints {
-        let fill = paint.mark.fill
-        if appearance_fill(p, .Some(fill)) is .Some(color) { paint.mark.fill = color }
-    }
+}
+
+priv fn style_window(mut v: ui.View<Event>, name: str) {
+    style_fields(mut v, app_palette(name))
 }

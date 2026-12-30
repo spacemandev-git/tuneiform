@@ -1,18 +1,10 @@
 namespace tuneiform
 
-priv enum MapAction { Toggle, Fold { id: str }, Open { id: str }, Key { code: u32 }, FoldAll }
+priv enum MapAction { Fold { id: str }, Open { id: str }, Key { code: u32 }, FoldAll }
 
 priv fn map_action(mut s: Desktop, move action: MapAction) {
-    if s.projectMenu || s.view.page != .Board || s.view.editing != .None ||
+    if s.projectMenu || s.view.page != .Board || s.view.mode != .Swarm || s.view.editing != .None ||
         !s.view.reader.id.is_empty() || panel_open(s.view) || s.view.theme.open { return }
-    if action is .Toggle {
-        switch_map(mut s.view)
-        track_live(mut s)
-        s.view.message = ""
-        s.revealAgent = s.view.mapOpen
-        return
-    }
-    if !s.view.mapOpen { return }
     let nodes = swarm_tree(s.data, s.view)
     let open = action is .Open
     match move action {
@@ -52,19 +44,20 @@ priv fn map_action(mut s: Desktop, move action: MapAction) {
             }
             s.revealAgent = true
         },
-        .Toggle => {},
     }
 }
 
 priv const NODE_H: f32 = 104.0
 priv const NODE_GAP: f32 = 14.0
 priv const NODE_LINK: f32 = 58.0
+priv const SOLO_GAP: f32 = 44.0
 
 @derive(Copy)
 priv struct Placement { column: u64, x: f32, y: f32, indent: f32, lastChild: u64 = 0 }
 
 priv struct MapLayout {
-    places: Vec<Placement> = [], columns: u64, width: f32, height: f32 = 0.0
+    places: Vec<Placement> = [], columns: u64, width: f32, height: f32 = 0.0,
+    soloY: Option<f32> = .None
 }
 
 // Lay out leaves first, then center each parent between its first and last
@@ -83,6 +76,10 @@ priv fn map_layout(nodes: Vec<SwarmNode>, width: f32) -> MapLayout {
         let indent = std.num.min((node.depth - col).to_f32() * 22.0, std.num.max(w - 218.0, 24.0))
         let y = layout.height
         if node.depth == 0 && (node.children == 0 || levels == 1) {
+            if solo == 0 && levels > 1 && layout.height > 0.0 {
+                layout.soloY = .Some(layout.height)
+                layout.height += SOLO_GAP
+            }
             col = solo % columns
             if col == 0 { layout.height += NODE_H + NODE_GAP }
             y = layout.height - NODE_H - NODE_GAP
@@ -106,14 +103,14 @@ priv fn map_ink(mut v: ui.View<Event>, x: f32, y: f32, w: f32, h: f32, color: u3
         radius: std.num.min(w, h) * 0.5, fill: ui.Color.from_rgb(color, 1.0) })
 }
 
-priv fn map_edges(mut v: ui.View<Event>, nodes: Vec<SwarmNode>, layout: MapLayout, cursor: u64) {
+priv fn map_edges(mut v: ui.View<Event>, p: AppPalette, nodes: Vec<SwarmNode>, layout: MapLayout, cursor: u64) {
     // Siblings share part of their connector. Paint the selected path last.
-    map_edges_layer(mut v, nodes, layout, cursor, false)
-    map_edges_layer(mut v, nodes, layout, cursor, true)
+    map_edges_layer(mut v, p, nodes, layout, cursor, false)
+    map_edges_layer(mut v, p, nodes, layout, cursor, true)
 }
 
-priv fn map_edges_layer(mut v: ui.View<Event>, nodes: Vec<SwarmNode>, layout: MapLayout, cursor: u64, highlight: bool) {
-    let color: u32 = if highlight { 0x70baff } else { 0x404047 }
+priv fn map_edges_layer(mut v: ui.View<Event>, p: AppPalette, nodes: Vec<SwarmNode>, layout: MapLayout, cursor: u64, highlight: bool) {
+    let color: u32 = if highlight { p.accent } else { p.edge }
     for i in 0..nodes.len() {
         let .Some(parent) = nodes[i].parent else { continue }
         let active = (cursor >= i && cursor < nodes[i].end) || cursor == parent
@@ -136,23 +133,23 @@ priv fn map_edges_layer(mut v: ui.View<Event>, nodes: Vec<SwarmNode>, layout: Ma
     }
 }
 
-priv fn agent_node(mut v: ui.View<Event>, s: Desktop, node: SwarmNode, i: u64, placement: Placement, w: f32) {
+priv fn agent_node(mut v: ui.View<Event>, s: Desktop, p: AppPalette, node: SwarmNode, i: u64, placement: Placement, w: f32) {
     let c = s.data.cards[node.index]
     let main = main_agent(c)
     let current = i == s.view.cursor
     let width = w - placement.indent
-    let style = card_style(mut v, main, ui.Style {
-        bg: rgb(0x161618), hover_bg: rgb(0x212125), radius: 11.0, border_w: 1.0,
-        border: rgb(if current { 0x75baff } else { 0x303038 }), hover_border: rgb(0x75baff),
+    let style = card_style(mut v, p, main, ui.Style {
+        bg: rgb(p.tile), hover_bg: .Some(surface_hover(p)), radius: CARD_RADIUS, border_w: 1.0,
+        border: if current { rgb(p.accent) } else { .Some(border_subtle(p)) }, hover_border: rgb(p.accent),
         pad: ui.Insets.xy(12.0, 9.0), animate: true, fade_enter: true, snap_children: true
     }, current)
     let role = swarm_role(c, node)
-    let color: u32 = if main { 0xc4acfe } else if node.depth > 1 { 0x73dbb8 } else { 0x79baff }
+    let color: u32 = if main { p.secondary } else if node.depth > 1 { p.positive } else { p.accent }
     let badge = strong(mut v, color, 12.0)
     let status = if needs_decision(c) { "Needs you" } else { c.lane.clone() }
-    let accent = type_style(mut v, if needs_decision(c) { 0xffbf73 } else { lane_color(c.lane) }, 12.0)
-    let title = strong(mut v, 0xeeeeef, 14.0)
-    let detail = type_style(mut v, 0xa7a7ae, 12.0)
+    let accent = type_style(mut v, if needs_decision(c) { p.caution } else { lane_tone(p, c.lane) }, 12.0)
+    let title = strong(mut v, p.text, 14.0)
+    let detail = type_style(mut v, p.subtle, 12.0)
     let project = if c.host.is_empty() { c.group.clone() } else { "${c.group}   ·   ${c.host}" }
     let info = if node.orphan { if c.parentTitle.is_empty() { "Parent unavailable" } else { "Parent · ${c.parentTitle}" } }
         else if c.agent.is_empty() { project.clone() } else { "$project   ·   ${c.agent}" }
@@ -177,8 +174,12 @@ priv fn agent_node(mut v: ui.View<Event>, s: Desktop, node: SwarmNode, i: u64, p
                 v.text_box("context", caption, .Fill, .Fixed { pt: 16.0 }, detail)
                 if toggle {
                     let arrow = if node.end > i + 1 { "▾" } else { "▸" }
-                    let branch = v.style(ui.Style { bg: rgb(0x172940), color: rgb(0x9dcdff), hover_bg: rgb(0x1d3a5c),
-                        radius: 6.0, pad: ui.Insets.xy(8.0, 3.0), font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM } })
+                    let branch = v.style(ui.Style {
+                        bg: .Some(badge_bg(p, p.accent)), color: rgb(p.accent),
+                        hover_bg: .Some(badge_hover(p, p.accent)),
+                        radius: SUBTLE_RADIUS, pad: ui.Insets.xy(8.0, 3.0),
+                        font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM }
+                    })
                     v.button_styled("branch", "$arrow  ${node.children}", branch, .Swarm { action: .Fold { id: c.id.clone() } })
                     v.describe(if node.end > i + 1 { ui.EXPANDED } else { 0u8 }, "${node.children} delegated threads")
                 }
@@ -197,9 +198,10 @@ priv fn map_shortcuts(mut v: ui.View<Event>) {
 }
 
 priv fn native_swarm(mut v: ui.View<Event>, s: Desktop, width: f32) {
+    let p = active_palette(s)
     let nodes = swarm_tree(s.data, s.view)
-    let title = strong(mut v, 0xeef2fb, 16.0)
-    let dim = type_style(mut v, 0xa5a5ac, 13.0)
+    let title = strong(mut v, p.text, 16.0)
+    let dim = type_style(mut v, p.subtle, 13.0)
     let count: u64 = 0
     let branches = false
     let folded = false
@@ -224,9 +226,9 @@ priv fn native_swarm(mut v: ui.View<Event>, s: Desktop, width: f32) {
         } else if width > 590.0 { v.text("count", tally, dim) }
         v.spacer("gap", .Fill, .Hug)
         if branches && s.view.query.is_empty() {
-            panel_button(mut v, "fold", if folded { "Expand all" } else { "Collapse all" }, .Swarm { action: .FoldAll })
+            panel_button(mut v, p, "fold", if folded { "Expand all" } else { "Collapse all" }, .Swarm { action: .FoldAll })
         }
-        panel_button(mut v, "done", if s.view.mapDone { "Hide Done" } else { "Show Done" },
+        panel_button(mut v, p, "done", if s.view.mapDone { "Hide Done" } else { "Show Done" },
             .Swarm { action: .Key { code: 'a' } }, s.view.mapDone)
     }
     if nodes.is_empty() {
@@ -239,17 +241,31 @@ priv fn native_swarm(mut v: ui.View<Event>, s: Desktop, width: f32) {
     }
     let space = content_width(width) - 12.0
     let layout = map_layout(nodes, space)
+    let solo_label = strong(mut v, p.subtle, 12.0)
     v.scroll("map", ui.Box { h: .Fill }) { mut v =>
         v.row("plot", ui.Box { gap: NODE_LINK, h: .Fixed { pt: layout.height } }) { mut v =>
-            map_edges(mut v, nodes, layout, s.view.cursor)
+            map_edges(mut v, p, nodes, layout, s.view.cursor)
+            if layout.soloY is .Some(sep) {
+                let total = layout.columns.to_f32() * layout.width + (layout.columns - 1).to_f32() * NODE_LINK
+                map_ink(mut v, 0.0, sep + 8.0, total, 1.0, p.edge)
+            }
             for column in 0..layout.columns {
                 v.col("tier-$column", ui.Box { w: .Fixed { pt: layout.width }, h: .Fill }) { mut v =>
                     let y: f32 = 0.0
+                    let heading_drawn = false
                     for i in 0..nodes.len() {
                         let pos = layout.places[i]
                         if pos.column != column { continue }
+                        if column == 0 && !heading_drawn && layout.soloY is .Some(sep) && pos.y >= sep {
+                            if sep + 18.0 > y { v.spacer("solo-space", .Fill, .Fixed { pt: sep + 18.0 - y }) }
+                            v.row("standalone-heading", ui.Box { h: .Fixed { pt: 18.0 }, align: .Center }) { mut v =>
+                                v.text("label", "Standalone threads", solo_label)
+                            }
+                            y = sep + 36.0
+                            heading_drawn = true
+                        }
                         if pos.y > y { v.spacer("space-$i", .Fill, .Fixed { pt: pos.y - y }) }
-                        agent_node(mut v, s, nodes[i], i, pos, layout.width)
+                        agent_node(mut v, s, p, nodes[i], i, pos, layout.width)
                         y = pos.y + NODE_H
                     }
                 }
@@ -262,7 +278,7 @@ priv fn native_swarm(mut v: ui.View<Event>, s: Desktop, width: f32) {
 // scroll should leave the operator's chosen viewport alone.
 priv fn follow_agent(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) {
     if !s.revealAgent || !s.view.reader.id.is_empty() { return }
-    if s.view.page != .Board || !s.view.mapOpen { s.revealAgent = false; return }
+    if s.view.page != .Board || s.view.mode != .Swarm { s.revealAgent = false; return }
     let rows = visible(s.data, s.view)
     if s.view.cursor >= rows.len() { s.revealAgent = false; return }
     let id = s.data.cards[rows[s.view.cursor]].id

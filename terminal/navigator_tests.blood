@@ -63,8 +63,8 @@ test "top level keeps tasks and forks, family decisions and inbox reachability" 
     let hidden = test_card("hidden", "Running", "studio:atlas")
     hidden.covered = true
     s.cards.push(move hidden)
-    for live in [true, false] {
-        let v = View { live, collapsed: [] }
+    for mode in [BoardMode.Live, BoardMode.Kanban] {
+        let v = View { mode, liveDone: true, collapsed: [] }
         for expected in [Scope.Agents, Scope.Tasks, Scope.Top] {
             assert navigate(mut v, s, [], 'g') && v.scope == expected
         }

@@ -17,13 +17,15 @@ priv struct LaunchModel { instanceId: str, provider: str, model: str, label: str
 priv struct Node {
     id: str, name: str, status: str, model: str, error: str,
     cpu: i64, memory: i64, ram: u64, cores: u64, free: i64,
-    history: Vec<Vec<i64>>, slots: u64 = 0, pressure: str = "", at: u64 = 0, readonly: bool = false,
-    telemetry: Option<Telemetry> = .None, canSelectModel: bool = false, access: str = "", boardAccess: str = ""
+    diskTotal: i64 = -1, history: Vec<Vec<i64>> = [], slots: u64 = 0, pressure: str = "", at: u64 = 0, readonly: bool = false,
+    telemetry: Option<Telemetry> = .None, canSelectModel: bool = false, access: str = "", boardAccess: str = "",
+    canAddProject: bool = false, windows: bool = false
 }
 
 @derive(std.Json)
 priv struct Endpoint {
-    id: str, host: str, machine: str, name: str, transport: str, enabled: bool
+    id: str, host: str, machine: str, name: str, transport: str, enabled: bool,
+    @std.Json(omit_empty) tailscaleUrl: str = ""
 }
 
 @derive(std.Json)
@@ -79,6 +81,9 @@ priv struct Mark { type: str, id: str, version: str, action: str }
 priv enum Page { Board, Inbox, Fleet, Services, Workspace }
 
 @derive(Copy, Eq)
+priv enum BoardMode { Kanban, Live, Swarm }
+
+@derive(Copy, Eq)
 priv enum Scope { All, Agents, Tasks, Top }
 
 @derive(Copy, Eq)
@@ -86,6 +91,7 @@ priv enum Editing { None, Search, Decision, Guide, Connect, BoardTools, Disconne
 
 priv struct View {
     settings: SettingsPanel = SettingsPanel {},
+    helpOpen: bool = false, helpScroll: u64 = 0,
     mcp: BoardMcp = BoardMcp {},
     theme: ThemePicker = ThemePicker {},
     nav: Navigator = Navigator {}, queue: QueueState = QueueState {}, review: ReviewState = ReviewState {},
@@ -98,18 +104,19 @@ priv struct View {
     orchestrate: bool = true,
     models: ModelPicker = ModelPicker {}, modelSelection: Option<ModelSelection> = .None, modelLabel: str = "",
     previousProject: str = "",
-    picker: ProjectPicker = ProjectPicker {},
+    picker: ProjectPicker = ProjectPicker {}, folders: FolderPicker = FolderPicker {},
     box: str = "Open",
-    minutes: u64 = 15,
     detail: bool = false,
     across: u64 = 0,
     reader: Reader = Reader {},
     newestFirst: bool = false,
     serial: u64 = 0,
     list: bool = false,
-    live: bool = false,
-    mapOpen: bool = false, mapDone: bool = false, mapFolded: Set<str> = Set.new(),
-    collapsed: Vec<str> = ["Done"],
+    mode: BoardMode = .Kanban,
+    liveDone: bool = false,
+    mapDone: bool = false, mapFolded: Set<str> = Set.new(),
+    fleetExpanded: bool = false,
+    collapsed: Vec<str> = ["Backlog", "Done"],
     message: str = "",
     updateStatus: str = "",
     request: str = "",
@@ -132,7 +139,26 @@ priv struct View {
     choice: u64 = 0
 }
 
-priv fn lanes() -> Vec<str> { ["Backlog", "Queued", "Running", "Waiting", "Review", "Done"] }
+priv fn lanes() -> Vec<str> { ["Waiting", "Running", "Review", "Queued", "Backlog", "Done"] }
+
+priv fn board_mode_title(mode: BoardMode) -> str {
+    match mode { .Kanban => "Kanban", .Live => "Live", .Swarm => "Swarm" }
+}
+
+priv fn next_mode(mode: BoardMode) -> BoardMode {
+    match mode { .Kanban => .Live, .Live => .Swarm, .Swarm => .Kanban }
+}
+
+// Selection changes the layout, leaving project, search and each view's
+// disclosure choices intact. Selecting an active segment is a no-op.
+priv fn select_mode(mut v: View, mode: BoardMode) {
+    if v.mode == mode && !v.list { return }
+    v.mode = mode
+    v.list = false
+    v.across = 0
+    v.cursor = 0
+    v.detail = false
+}
 
 priv fn scope_name(scope: Scope) -> str {
     match scope { .All => "All work", .Agents => "Subagents", .Tasks => "Tasks", .Top => "Top level" }
@@ -212,8 +238,8 @@ priv fn on_board(c: Card, v: View) -> bool {
 }
 
 priv fn visible(s: Snapshot, v: View) -> Vec<u64> {
-    if v.page == .Board && v.mapOpen { return swarm_rows(swarm_tree(s, v)) }
-    if v.page == .Board && v.live { return live_rows(s, v) }
+    if v.page == .Board && v.mode == .Swarm { return swarm_rows(swarm_tree(s, v)) }
+    if v.page == .Board && v.mode == .Live { return live_rows(s, v) }
     let rows: Vec<u64> = []
     if v.page == .Fleet || v.page == .Services {
         let n = if v.page == .Fleet { s.hosts.len() } else { s.services.len() }
@@ -259,7 +285,7 @@ priv fn stages(s: Snapshot, v: View, rows: Vec<u64>) -> Vec<StageRow> {
             while first < rows.len() && s.cards[rows[first]].lane == name { first += 1 }
             count = first - start
         }
-        let intake = i < 2 && v.scope == .All && v.query.is_empty() && v.project.is_empty() &&
+        let intake = (name == "Backlog" || name == "Queued") && v.scope == .All && v.query.is_empty() && v.project.is_empty() &&
             (!s.cards.is_empty() || !s.hosts.is_empty()) && !loading_fleet(s)
         if count == 0 && !intake { continue }
         result.push(StageRow { name: name.clone(), first: start, count, code: '1' + i.to_u32(),

@@ -1,0 +1,150 @@
+namespace tuneiform
+
+priv fn fleet_text(d: ui.engine.Decl, id: ui.Id) -> str {
+    let .Some(node) = d.find(id) else { assert false; return "" }
+    let i = node.to_u64()
+    let start = d.text_at[i].to_u64()
+    std.text.from_utf8_slice(d.bytes.view_of()[start..start + d.text_len[i].to_u64()]) ?? ""
+}
+
+test "native fleet shows pool and machine capacity without history controls at maximum zoom" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: demo_snapshot(2_000_000_000), compact: true, view: View { page: .Fleet } }
+        let root = ui.key("root")
+        let content = root.child("body").child("content")
+        let pool = content.child("pool")
+        let host = content.child("items").child("studio")
+        assert desktop_frame(mut r, mut s)
+        for step in 1..6 { zoom_key(mut r, mut s, '=', true, 1000 + step * 100) }
+        for total in [true, false] {
+            if !total { s.data.hosts[0].diskTotal = -1; r.invalidate_all() }
+            assert desktop_frame(mut r, mut s)
+            assert desktop_frame(mut r, mut s)
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let scene = slot.session.scene
+            let d = scene.slab.v.decl
+            assert scene.rect_of(root.child("actions")).is_none()
+            assert scene.rect_of(host.child("chart")).is_none()
+            assert fleet_text(d, pool.child("heading").child("slots")) == "44 open slots"
+            assert fleet_text(d, host.child("name").child("slots")) == "7 open slots"
+            for card in [pool, host] {
+                let capacity = card.child("capacity")
+                let .Some(rect) = scene.rect_of(capacity) else { assert false; return }
+                let values = if card == pool {
+                    [("cpu", "46.6/68 cores", "69%"), ("ram", "138.6/240 GB", "58%"),
+                     ("disk", if total { "2080/4500 GB" } else { "2080/— GB" }, if total { "46%" } else { "—" })]
+                } else {
+                    [("cpu", "7.4/12 cores", "62%"), ("ram", "21.4/32 GB", "67%"),
+                     ("disk", if total { "670/1000 GB" } else { "670/— GB" }, if total { "67%" } else { "—" })]
+                }
+                for metric in values {
+                    let column = capacity.child(metric.0)
+                    assert fleet_text(d, column.child("amount")) == metric.1
+                    assert fleet_text(d, column.child("heading").child("percent")) == metric.2
+                    let .Some(amount) = scene.rect_of(column.child("amount")) else { assert false; return }
+                    assert amount.right() <= rect.right() + 1.0 && amount.bottom() <= rect.bottom() + 1.0
+                }
+            }
+        }
+    }
+}
+
+test "native fleet aligns metric columns across host cards and renders CPU and RAM history charts" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: demo_snapshot(2_000_000_000), view: View { page: .Fleet } }
+        for h in mut s.data.hosts {
+            for slot_i in 0..60 {
+                let cpu = if slot_i == 0 { 92i64 } else { 36i64 + (slot_i % 15).to_i64() }
+                let ram = if slot_i == 0 { 90i64 } else { 44i64 + (slot_i % 12).to_i64() }
+                h.history.push([slot_i.to_i64(), cpu, ram])
+            }
+        }
+        let items = ui.key("root").child("body").child("content").child("items")
+        let studio = items.child("studio")
+        let forge = items.child("forge-01")
+        for name in ["Graphite", "Paper", "Dusk", "Mist"] {
+            let p = app_palette(name)
+            s.view.theme.applied = name.clone()
+            r.invalidate_all()
+            assert desktop_frame(mut r, mut s)
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let scene = slot.session.scene
+            let d = scene.slab.v.decl
+            for col in ["cpu", "ram", "disk"] {
+                let .Some(a) = scene.rect_of(studio.child("capacity").child(col)) else { assert false; return }
+                let .Some(b) = scene.rect_of(forge.child("capacity").child(col)) else { assert false; return }
+                assert std.f32.abs(a.x - b.x) < 0.5 && std.f32.abs(a.w - b.w) < 0.5
+            }
+            let history = studio.child("history")
+            let cpu_chart = history.child("cpu-chart")
+            let ram_chart = history.child("ram-chart")
+            assert fleet_text(d, cpu_chart.child("label")) == "CPU"
+            assert fleet_text(d, ram_chart.child("label")) == "RAM"
+            let .Some(card_rect) = scene.rect_of(studio) else { assert false; return }
+            let .Some(cpu_rect) = scene.rect_of(cpu_chart) else { assert false; return }
+            let .Some(ram_rect) = scene.rect_of(ram_chart) else { assert false; return }
+            assert cpu_rect.right() < ram_rect.x && ram_rect.right() <= card_rect.right()
+            let .Some(cpu_normal) = d.find(cpu_chart.child("bars").child("sample-0")) else { assert false; return }
+            let .Some(ram_normal) = d.find(ram_chart.child("bars").child("sample-0")) else { assert false; return }
+            assert d.style_of(cpu_normal.to_u64()).bg == rgb(p.accent)
+            assert d.style_of(ram_normal.to_u64()).bg == rgb(p.secondary)
+            let cpu_high = false
+            let ram_high = false
+            for j in 0..48 {
+                if d.find(cpu_chart.child("bars").child("sample-$j")) is .Some(n) && d.style_of(n.to_u64()).bg == rgb(p.caution) {
+                    cpu_high = true
+                }
+                if d.find(ram_chart.child("bars").child("sample-$j")) is .Some(n) && d.style_of(n.to_u64()).bg == rgb(p.caution) {
+                    ram_high = true
+                }
+            }
+            assert cpu_high && ram_high
+        }
+    }
+}
+
+test "native fleet on Kanban and Live shows one row of free resources with disk GB fallback" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: demo_snapshot(2_000_000_000) }
+        s.view.fleetExpanded = true
+        s.data.hosts[1].cpu = 0
+        s.data.hosts[1].memory = 0
+        s.data.hosts[1].diskTotal = -1
+        s.data.hosts[1].free = 12345
+        let content = ui.key("root").child("body").child("content")
+        for mode in [BoardMode.Kanban, BoardMode.Live] {
+            s.view.mode = mode
+            r.invalidate_all()
+            assert desktop_frame(mut r, mut s)
+            assert desktop_frame(mut r, mut s)
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let scene = slot.session.scene
+            let d = scene.slab.v.decl
+            for item in [("studio", "CPU 62%", "RAM 67%", "Disk 67%"), ("forge-01", "CPU 100%", "RAM 100%", "Disk 12345 GB")] {
+                let card = if mode == .Live { content.child("live").child("rails").child("summary").child("host-${item.0}") }
+                    else { content.child("compute").child("machines").child(item.0) }
+                let metrics = card.child("metrics")
+                assert scene.rect_of(card.child("chart")).is_none()
+                assert fleet_text(d, metrics.child("label")) == "Free"
+                assert fleet_text(d, metrics.child("cpu")) == item.1
+                assert fleet_text(d, metrics.child("ram")) == item.2
+                assert fleet_text(d, metrics.child("disk")) == item.3
+                let .Some(stats) = scene.rect_of(metrics) else { assert false; return }
+                let .Some(bounds) = scene.rect_of(card) else { assert false; return }
+                assert stats.h < 18.0 && stats.right() <= bounds.right() && stats.bottom() <= bounds.bottom()
+            }
+        }
+    }
+}

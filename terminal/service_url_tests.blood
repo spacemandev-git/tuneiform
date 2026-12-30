@@ -1,0 +1,62 @@
+namespace tuneiform
+
+test "service URL display and copying accept only credential-free Tailscale MCP addresses" {
+    let svc = Endpoint { name: "docs", id: "one/docs", machine: "one", host: "one", transport: "HTTP", enabled: true }
+    for address in ["https://board.example.ts.net:17401/mcp", "https://archive.example.ts.net/docs/mcp",
+        "http://100.64.0.1:4000/sse", "http://100.127.255.254/", "https://[fd7a:115c:a1e0::abcd]:8443/api/v1/mcp",
+        "https://BOARD.EXAMPLE.TS.NET", "https://relay.example.ts.net/mcp/"] {
+        svc.tailscaleUrl = address.clone()
+        assert service_url(svc) == address
+    }
+    for address in ["", "public.example.ts.net", "file://box.example.ts.net/mcp", "https://whatever.example/mcp",
+        "http://127.0.0.1/mcp", "http://100.63.255.255/mcp", "https://100.128.0.0", "http://100.064.0.1",
+        "http://[fd7a:115c:a1e1::1]/mcp", "https://bad-.example.ts.net", "http://host..ts.net/mcp",
+        "https://box.example.ts.net.example.com/mcp", "https://host.ts.net/mcp", "http://box.example.ts.net:0/",
+        "https://user:pass@box.example.ts.net/mcp", "https://box.example.ts.net/mcp?key=hidden",
+        "https://box.example.ts.net/mcp#secret", "https://box.example.ts.net/secret-value/mcp",
+        "https://box.example.ts.net/%2fprivate", "https://box.example.ts.net/docs/../mcp",
+        "https://box.example.ts.net/\n", "https://box.example.ts.net\\@example.com/"] {
+        svc.tailscaleUrl = address.clone()
+        assert service_url(svc).is_empty()
+    }
+}
+
+test "only the matching local Tuneiform bridge gets the live shared board address" {
+    let e = Engine { demo: false, port: 7400, localT3: "studio" }
+    e.localServices = LocalServices { machine: "studio", port: 7400 }
+    let h = demo_snapshot(2_000_000_000).hosts[0]
+    let config = std.json.Value.parse(r#"{"command":"tuneiform","args":["--mcp"],"env":{"PORT":"7400"}}"#)?
+    let svc = service_entry(h, "tuneiform", config, mut e.localServices)
+    assert svc.tailscaleUrl.is_empty() && e.localServices.bridge
+    let s = Snapshot { connection: "connected", services: [svc], fleetSharing: true, fleetUrl: "https://laptop.example.ts.net:17401/mcp" }
+    local_service_urls(e, mut s)
+    assert s.services[0].tailscaleUrl.is_empty()
+    e.fleet.ready = true
+    local_service_urls(e, mut s)
+    assert s.services[0].tailscaleUrl == s.fleetUrl
+    let elsewhere = LocalServices { machine: "other", port: 7400 }
+    let _ = service_entry(h, "tuneiform", config, mut elsewhere)
+    assert !elsewhere.bridge
+    assert !local_bridge(config, 7401)
+    assert !local_bridge(std.json.Value.parse(r#"{"command":"tuneiform","args":["--mcp"],"env":{"PORT":{"stored":true}}}"#)?, 7400)
+    assert local_bridge(std.json.Value.parse(r#"{"command":"tuneiform","args":["--mcp"]}"#)?, 7400)
+    assert !local_bridge(std.json.Value.parse(r#"{"command":"unrelated","args":["--mcp"]}"#)?, 7400)
+    assert !local_bridge(std.json.Value.parse(r#"{"command":"tuneiform","args":["--server"]}"#)?, 7400)
+}
+
+test "Tailscale Serve addresses require a matching local target, private HTTPS handler and safe path" {
+    let host = "one.example.ts.net"
+    let proxy = LocalProxy { name: "docs", address: "http://localhost:8800/mcp" }
+    let raw = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"one.example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8800"}}}}}"#
+    let route = private_routes(std.json.Value.parse(raw)?, host, [proxy.clone()])
+    assert route.len() == 1 && route[0].url == "https://one.example.ts.net/mcp"
+    let mounted = raw.replace("\"/\"", "\"/docs\"").replace(":8800\"", ":8800/mcp\"")
+    let direct = private_routes(std.json.Value.parse(mounted)?, host, [proxy.clone()])
+    assert direct.len() == 1 && direct[0].url == "https://one.example.ts.net/docs"
+    for bad in [raw.replace("8800", "7700"), raw.replace("one.", "other."), raw.replace("127.0.0.1", "example.com"),
+        raw.replace("8800", "8800/secret"), raw.replace("true", "false"),
+        raw.replace("\"Web\":", "\"AllowFunnel\":{\"one.example.ts.net:443\":true},\"Web\":"),
+        raw.replace("\"/\":", "\"/mcp\":{\"Text\":\"other\"},\"/\":")] {
+        assert private_routes(std.json.Value.parse(bad)?, host, [proxy.clone()]).is_empty()
+    }
+}

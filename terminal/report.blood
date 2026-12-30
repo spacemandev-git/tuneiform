@@ -75,30 +75,29 @@ priv fn catch_up(mut v: View) {
     begin_read(mut v, ThreadQuery { id: v.reader.id.clone(), forReport: true, beforePosition: .Some(pos) })
 }
 
-priv fn question_note(t: Card, report: Report) -> Message {
-    let items: Vec<str> = []
-    for q in t.questions {
-        let labels: Vec<str> = []
-        for i in 0..q.options.len() { labels.push(option_label(q, i)) }
-        let choices = if labels.is_empty() { "" } else { "  (${std.text.join(labels, " / ")})" }
-        items.push("${q.title}$choices")
-    }
-    if !items.is_empty() { return Message { author: "Questions for you", text: std.text.join(items, "\n\n") } }
+priv fn question_note(t: Card, report: Report) -> Option<Message> {
+    // Omit Catch-up question summary when interactive Question cards are docked at the bottom.
+    if !t.questions.is_empty() { return .None }
     if t.reason == "Question" || t.reason == "T3 request" {
         let prompt = if t.detail.is_empty() { "Open T3 to review the pending request." } else { t.detail.clone() }
-        return Message { author: "Questions for you", text: prompt }
+        return .Some(Message { author: "Questions for you", text: prompt })
     }
     if !report.asks.is_empty() {
-        return Message { author: "Latest reply asks", text: std.text.join(report.asks, "\n\n") }
+        return .Some(Message { author: "Latest reply asks", text: std.text.join(report.asks, "\n\n") })
     }
-    Message { author: "Questions", text: "No pending questions." }
+    .None
 }
 
 priv fn briefing(t: Card, r: Reader) -> Vec<Message> {
-    let pending_note = if secret_pending(r) {
-        Message { author: "Questions for you", text: "Open the private card in T3 to enter the requested secret." }
+    let notes: Vec<Message> = []
+    let pending_note: Option<Message> = if secret_pending(r) {
+        .Some(Message { author: "Questions for you", text: "Open the private card in T3 to enter the requested secret." })
     } else { question_note(t, r.report) }
-    let notes: Vec<Message> = [pending_note]
+    let question_text = ""
+    if pending_note is .Some(note) {
+        question_text = note.text.clone()
+        notes.push(move note)
+    }
     let points = r.report.results.clone()
     for point in r.earlier.results {
         if points.len() < 5 && !points.contains(point) { points.push(point.clone()) }
@@ -106,11 +105,13 @@ priv fn briefing(t: Card, r: Reader) -> Vec<Message> {
     let pending = r.query is .Some(q) && q.forReport
     let recent = r.report.more && (!r.checkedEarlier || pending || !r.error.is_empty() || r.earlier.more)
     let label = if recent { "Recent accomplishments" } else { "Accomplishments" }
-    let body = if !points.is_empty() { "- ${std.text.join(points, "\n- ")}" }
-        else if pending || (r.query.is_some() && r.page.items.is_empty()) { "Checking messages…" }
-        else if !r.error.is_empty() { "History unavailable. Refresh to try again." }
-        else { "No completed work reported in these messages." }
-    notes.push(Message { author: label, text: body })
+    if !points.is_empty() {
+        notes.push(Message { author: label, text: "- ${std.text.join(points, "\n- ")}" })
+    } else if pending || (r.query.is_some() && r.page.items.is_empty()) {
+        notes.push(Message { author: label, text: "Checking messages…" })
+    } else if !r.error.is_empty() {
+        notes.push(Message { author: label, text: "History unavailable. Refresh to try again." })
+    }
     if points.is_empty() && !r.report.update.is_empty() && r.report.update != t.detail {
         notes.push(Message { author: "Latest update", text: r.report.update.clone() })
     }
@@ -119,7 +120,7 @@ priv fn briefing(t: Card, r: Reader) -> Vec<Message> {
         notes.push(Message { author: "Last request", text: r.report.request.clone() })
     }
     if !goal.is_empty() { notes.push(Message { author: "Goal", text: goal }) }
-    if !t.detail.is_empty() && t.detail != notes[0].text && t.questions.is_empty() && t.reason != "Question" && t.detail != t.brief {
+    if !t.detail.is_empty() && t.detail != question_text && t.questions.is_empty() && t.reason != "Question" && t.detail != t.brief {
         notes.push(Message { author: t.lane.clone(), text: excerpt(t.detail) })
     }
     notes

@@ -1,11 +1,17 @@
 namespace tuneiform
 
 priv fn switch_live(mut v: View) {
-    v.mapOpen = false
-    v.live = !v.live
-    v.list = false
-    v.across = 0
-    v.cursor = 0
+    select_mode(mut v, if v.mode == .Live { .Kanban } else { .Live })
+}
+
+priv fn live_matches(c: Card, v: View) -> bool {
+    (v.liveDone || c.lane != "Done") && on_board(c, v)
+}
+
+priv fn live_done_count(s: Snapshot, v: View) -> u64 {
+    let count: u64 = 0
+    for c in s.cards { if c.lane == "Done" && on_board(c, v) { count += 1 } }
+    count
 }
 
 @derive(Copy)
@@ -14,9 +20,16 @@ priv struct LiveStats {
     review: u64 = 0, done: u64 = 0, decisions: u64 = 0
 }
 
+// Kept for swarm_tree.blood (which pins needs_decision separately at rank 0).
 priv fn live_rank(lane: str) -> u64 {
     match lane {
         "Running" => 0, "Waiting" => 1, "Queued" => 2, "Backlog" => 3, "Review" => 4, _ => 5
+    }
+}
+
+priv fn live_order(lane: str) -> u64 {
+    match lane {
+        "Waiting" => 0, "Running" => 1, "Review" => 2, "Queued" => 3, "Backlog" => 4, _ => 5
     }
 }
 
@@ -25,13 +38,13 @@ priv fn live_rank(lane: str) -> u64 {
 priv fn live_rows(s: Snapshot, v: View) -> Vec<u64> {
     let rows: Vec<u64> = []
     for i in 0..s.cards.len() {
-        if on_board(s.cards[i], v) { rows.push(i) }
+        if live_matches(s.cards[i], v) { rows.push(i) }
     }
     rows.sort_by { i, j =>
         let a = s.cards[i]
         let b = s.cards[j]
-        let left = live_rank(a.lane)
-        let right = live_rank(b.lane)
+        let left = live_order(a.lane)
+        let right = live_order(b.lane)
         if left != right { left.cmp(right) }
         else if a.touched != b.touched { b.touched.cmp(a.touched) }
         else if a.age != b.age { a.age.cmp(b.age) }
@@ -54,10 +67,9 @@ priv fn live_stats(s: Snapshot, rows: Vec<u64>) -> LiveStats {
     stats
 }
 
-priv fn live_actor(t: Card) -> str {
-    if !t.agent.is_empty() { t.agent.clone() }
-    else if t.kind == "thread" { role_label(t) }
-    else { "Unassigned" }
+priv fn live_rail_label(t: Card) -> str {
+    let title = board_title(t)
+    if t.group.is_empty() || project_heading(t) { title } else { "${t.group} · $title" }
 }
 
 priv fn live_host(t: Card) -> str {
@@ -100,7 +112,7 @@ priv fn live_roster(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, 
             else if subagent(t) && !t.agent.is_empty() { "↳" } else { "" }
         let offset = if mark.is_empty() { 0 } else { std.text.str_width(mark) + 1 }
         if offset > 0 { label(mut g, 2, y, offset, mark, if main_agent(t) { live_ink(t.id) } else { blue() }) }
-        label(mut g, 2 + offset, y, width - 7 - offset, live_actor(t), ink())
+        label(mut g, 2 + offset, y, width - 7 - offset, live_rail_label(t), ink())
         label(mut g, width - 4, y, 5, age(t.age), muted())
         hits.push(Hit { x: 1, y, w: width, index: i })
     }
@@ -129,36 +141,128 @@ priv fn live_roster(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, 
     if pending == 0 { label(mut g, 2, queue + 1, width - 2, "No tasks queued", muted()) }
 }
 
-priv fn live_usage(mut g: terminal.Grid, s: Snapshot, minutes: u64, width: u64, top: u64,
+// The left rail avoids duplicating Running rows from the center stream while
+// still addressing the exact same row indices as the stream.
+priv fn live_rail(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, stats: LiveStats,
+        width: u64, top: u64, bottom: u64, mut hits: Vec<Hit>) {
+    shade(mut g, 1, top, width, bottom - top, panel())
+    let y = top
+    let pending = stats.queued + stats.backlog
+    if stats.waiting > 0 && y < bottom {
+        label(mut g, 2, y, width - 2, "NEEDS YOU   ${stats.waiting}", amber(), true)
+        y += 1
+        let room = std.u64.saturating_sub(bottom, y)
+        let cap = if pending == 0 { room } else { std.num.min(room, std.num.max(2, (bottom - top) / 3)) }
+        let shown: u64 = 0
+        for i in 0..rows.len() {
+            let t = s.cards[rows[i]]
+            if t.lane != "Waiting" { continue }
+            if shown >= cap || y >= bottom { break }
+            if shown + 1 == cap && stats.waiting > cap {
+                label(mut g, 2, y, width - 2, "+${stats.waiting - shown} more", muted())
+                y += 1
+                break
+            }
+            roster_surface(mut g, t, y, width, i == v.cursor)
+            label(mut g, 2, y, 1, "●", amber())
+            label(mut g, 4, y, width - 4, live_rail_label(t), ink())
+            hits.push(Hit { x: 1, y, w: width, index: i })
+            y += 1
+            shown += 1
+        }
+        if y < bottom { y += 1 }
+    }
+    if y >= bottom { return }
+    label(mut g, 2, y, width - 2, "QUEUED   ${stats.queued}", mint(), true)
+    y += 1
+    if stats.queued == 0 {
+        if y < bottom {
+            label(mut g, 2, y, width - 2, "Queue clear", muted())
+            y += 1
+        }
+    } else {
+        let reserve: u64 = if stats.backlog > 0 { 3 } else { 0 }
+        let cap = std.u64.saturating_sub(bottom, y + reserve)
+        let limit = if stats.backlog > 0 { std.num.max(1, cap) } else { std.u64.saturating_sub(bottom, y) }
+        let shown: u64 = 0
+        for i in 0..rows.len() {
+            let t = s.cards[rows[i]]
+            if t.lane != "Queued" { continue }
+            if shown >= limit || y >= bottom { break }
+            if shown + 1 == limit && stats.queued > limit {
+                label(mut g, 2, y, width - 2, "+${stats.queued - shown} more", muted())
+                y += 1
+                break
+            }
+            roster_surface(mut g, t, y, width, i == v.cursor)
+            label(mut g, 2, y, 1, if t.urgent { "▲" } else { "›" }, if t.urgent { amber() } else { muted() })
+            label(mut g, 4, y, width - 4, live_rail_label(t), ink())
+            hits.push(Hit { x: 1, y, w: width, index: i })
+            y += 1
+            shown += 1
+        }
+    }
+    if y + 1 >= bottom { return }
+    y += 1
+    label(mut g, 2, y, width - 2, "BACKLOG   ${stats.backlog}", lilac(), true)
+    y += 1
+    if stats.backlog == 0 {
+        if y < bottom { label(mut g, 2, y, width - 2, "No backlog tasks", muted()) }
+    } else {
+        let limit = std.u64.saturating_sub(bottom, y)
+        let shown: u64 = 0
+        for i in 0..rows.len() {
+            let t = s.cards[rows[i]]
+            if t.lane != "Backlog" { continue }
+            if shown >= limit || y >= bottom { break }
+            if shown + 1 == limit && stats.backlog > limit {
+                label(mut g, 2, y, width - 2, "+${stats.backlog - shown} more", muted())
+                y += 1
+                break
+            }
+            roster_surface(mut g, t, y, width, i == v.cursor)
+            label(mut g, 2, y, 1, if t.urgent { "▲" } else { "›" }, if t.urgent { amber() } else { muted() })
+            label(mut g, 4, y, width - 4, live_rail_label(t), ink())
+            hits.push(Hit { x: 1, y, w: width, index: i })
+            y += 1
+            shown += 1
+        }
+    }
+}
+
+priv fn live_usage(mut g: terminal.Grid, s: Snapshot, width: u64, top: u64,
         bottom: u64, mut hits: Vec<Hit>) {
     let x = g.cols - width
+    let room = width - 2
     let totals = fleet_totals(s)
+    let c = totals.capacity
     shade(mut g, x - 1, top, width, bottom - top, panel())
-    label(mut g, x, top, width - 2, "COMPUTE   ${totals.online}/${totals.hosts}", mint(), true)
-    label(mut g, x, top + 1, width - 2, "Cores   ${totals.cores}", ink())
-    label(mut g, x, top + 2, width - 2, "RAM     ${totals.ram}", ink())
-    label(mut g, x, top + 3, width - 2, "Slots   ${totals.slots}", ink())
-    let y = top + 5
+    label(mut g, x, top, room, "COMPUTE   ${totals.online}/${totals.hosts} online", mint(), true)
+    label(mut g, x, top + 1, room, "${totals.slots} open slots", ink())
+    label(mut g, x, top + 2, room, "CPU   ${c.cpuFree} free", blue())
+    label(mut g, x, top + 3, room, "RAM   ${c.ramFree} free", blue())
+    label(mut g, x, top + 4, room, "Disk  ${compact_disk(c)} free", blue())
+    let y = top + 6
     let shown: u64 = 0
     for h in s.hosts {
-        if y + 3 >= bottom { break }
+        if y + 2 >= bottom { break }
         let active = h.status == "live"
-        let status = if active { "● ${h.name}" } else { "○ ${h.name} · ${h.status}" }
-        label(mut g, x, y, width - 2, status, if active { ink() } else { amber() }, true)
+        let status = if active { "${h.slots} slots" } else { h.status.clone() }
+        let span = std.num.min(room / 2, std.text.str_width(status))
+        label(mut g, x, y, room - span - 1, h.name, if active { ink() } else { amber() }, true)
+        label(mut g, x + room - span, y, span, status, if active { mint() } else { amber() })
         if active {
-            for field in 1..3 {
-                let kind = if field == 1 { "CPU" } else { "RAM" }
-                let value = if field == 1 { h.cpu } else { h.memory }
-                label(mut g, x, y + field, 8, "$kind ${usage(value)}", load_color(value))
-                let chart = spark(h, field, minutes, width - 11)
-                label(mut g, x + 9, y + field, width - 11, chart, if field == 1 { blue() } else { lilac() })
-            }
-            y += 4
-        } else { y += 2 }
+            let cap = host_capacity(h)
+            let text = "Free  CPU ${cap.cpuFree}  RAM ${cap.ramFree}"
+            let disk = "  Disk ${compact_disk(cap)}"
+            if std.text.str_width(text) + std.text.str_width(disk) <= room { text.push(disk) }
+            label(mut g, x, y + 1, room, text, muted())
+        }
+        y += 3
         shown += 1
     }
-    let tail = if shown < totals.hosts { "+${totals.hosts - shown} more" } else { "$minutes min" }
-    label(mut g, x, bottom - 1, width - 2, "f Fleet   ·   $tail", muted())
+    let tail = if shown < totals.hosts { "  ·  +${totals.hosts - shown} more" } else { "" }
+    label(mut g, x, bottom - 1, room, "f Fleet$tail", muted())
     hits.push(Hit { x: x - 1, y: top, w: width, h: bottom - top, code: 'f' })
 }
 
@@ -193,17 +297,27 @@ priv fn live_card(mut g: terminal.Grid, t: Card, family: FamilyCounts, selected:
 
 priv fn draw_live(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>,
         top: u64, bottom: u64, mut hits: Vec<Hit>) {
+    if bottom <= top { return }
     let width = g.cols
     let stats = live_stats(s, rows)
-    let summary = "${stats.running} running  ·  ${stats.waiting} waiting  ·  ${stats.queued} queued"
-    let detail = if width < 77 { "" } else { "  ·  ${stats.backlog} backlog  ·  ${stats.review} review  ·  ${stats.done} done" }
-    label(mut g, 1, top, width - 2, "$summary$detail", mint())
+    let count = if v.liveDone { stats.done } else { live_done_count(s, v) }
+    let title = if v.liveDone { "a Hide Done $count" } else { "a Show Done $count" }
+    let rightEdge = width - title.len() - 3
+    let button = rightEdge
+    action(mut g, mut hits, mut button, top, 'a', title, v.liveDone)
+    let room = rightEdge - 2
+    if stats.waiting > 0 {
+        label(mut g, 1, top, room, "Needs you: ${stats.waiting}", amber(), true)
+    } else {
+        label(mut g, 1, top, room, "Active stream", muted())
+    }
+    if rows.is_empty() { return }
     let first = top + if bottom - top >= 13 { 2 } else { 1 }
     let height = bottom - first
     let left: u64 = if height >= 11 && width >= 111 { std.num.min(34, width / 5) } else { 0 }
     let right: u64 = if height >= 10 && width >= 85 && !s.hosts.is_empty() { std.num.min(38, std.num.max(26, width / 5)) } else { 0 }
-    if left > 0 { live_roster(mut g, s, v, rows, stats, left, first, bottom, mut hits) }
-    if right > 0 { live_usage(mut g, s, v.minutes, right, first, bottom, mut hits) }
+    if left > 0 { live_rail(mut g, s, v, rows, stats, left, first, bottom, mut hits) }
+    if right > 0 { live_usage(mut g, s, right, first, bottom, mut hits) }
     let x = if left > 0 { left + 2 } else { 1 }
     let center = width - x - if right > 0 { right + 2 } else { 1 }
     let step: u64 = if height < 7 { 3 } else { 4 }

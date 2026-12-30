@@ -366,9 +366,9 @@ priv fn reader_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process 
                 clear_picture(mut v)
                 open_card(mut v, parent)
             } else { v.message = "Parent thread is outside this workspace." }
-        } else if (code == 'a' && v.reader.view != "board") || (code == 'l' && !t.linked.is_empty()) {
+        } else if (code == 'a' && (v.reader.view != "board" || !t.linked.is_empty())) || (code == 'l' && !t.linked.is_empty()) {
             v.reader.view = if code == 'l' && v.reader.view != "board" { "board" }
-                else if code == 'a' && v.reader.view == "messages" { "activity" } else { "messages" }
+                else if code == 'a' && v.reader.view != "activity" { "activity" } else { "messages" }
             v.reader.positions.clear()
             v.reader.summary = false
             reset_page(mut v)

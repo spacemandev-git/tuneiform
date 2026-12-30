@@ -1,9 +1,8 @@
 namespace tuneiform
 
 priv fn swarm_strip(mut g: terminal.Grid, s: Snapshot, v: View, nodes: Vec<SwarmNode>, y: u64, mut hits: Vec<Hit>) {
-    let actions = g.cols - 26
+    let actions = g.cols - 14
     let x = actions
-    action(mut g, mut hits, mut x, y, 'G', "G Kanban")
     action(mut g, mut hits, mut x, y, 'a', if v.mapDone { "a Hide Done" } else { "a Show Done" }, v.mapDone)
     let main: u64 = 0
     let sub: u64 = 0

@@ -1,31 +1,5 @@
 namespace tuneiform
 
-priv fn lane_color(lane: str) -> u32 {
-    if lane == "Backlog" { 0xd5dae3 } else if lane == "Waiting" { 0xffbb72 } else if lane == "Review" { 0xc2a4ff }
-    else if lane == "Running" { 0x6ab4ff } else if lane == "Done" { 0x70ddba } else { 0xa6b8d2 }
-}
-
-priv fn usage_chart(mut v: ui.View<Event>, host: Node, width: u64, minutes: u64) {
-    let busy = v.style(ui.Style { bg: rgb(0x5caaff), radius: 1.0 })
-    let high = v.style(ui.Style { bg: rgb(0xffb96c), radius: 1.0 })
-    let empty = v.style(ui.Style { bg: rgb(0x333338), radius: 1.0 })
-    let levels = Vec.filled<i64>(width, -1)
-    let n = minutes * 4
-    for sample in host.history {
-        if sample.len() < 2 || sample[0] < 0 || sample[0].to_u64() >= n { continue }
-        let x = width - 1 - sample[0].to_u64() * width / n
-        levels[x] = std.num.max(levels[x], sample[1])
-    }
-    v.row("chart", ui.Box { h: .Fixed { pt: 28.0 }, align: .End, gap: 2.0 }) { mut v =>
-        for j in 0..width {
-            let value = levels[j]
-            let style = if value < 0 { empty } else if value > 84 { high } else { busy }
-            let height = if value < 0 { 2.0 } else { 3.0 + std.num.min(100, value).to_f32() * 0.25 }
-            v.rect("sample-$j", ui.Box { h: .Fixed { pt: height }, style })
-        }
-    }
-}
-
 // A long host or parent name should stay on one line at every zoom level.
 priv fn fit_caption(mut v: ui.View<Event>, name: str, width: f32, font: ui.Font) -> str {
     let text = terminal.sanitize(name).replace("\n", " ")
@@ -39,78 +13,9 @@ priv fn fit_caption(mut v: ui.View<Event>, name: str, width: f32, font: ui.Font)
     prefix
 }
 
-priv fn overview_strip(mut v: ui.View<Event>, s: Desktop, width: f32, height: f32) {
-    // Zoom changes the logical window size. Reflow every host into this
-    // independently scrollable grid and leave room below it for the board.
-    let count = s.data.hosts.len()
-    let available = content_width(width)
-    let full = std.num.max(1, ((available + 8.0) / 256.0).to_u64())
-    let compact = height < 670.0 || count > full * 2
-    let across = std.num.min(count, if compact { std.num.max(1, ((available + 8.0) / 226.0).to_u64()) } else { full })
-    let columns = Vec.filled<ui.GridTrack>(across, ui.GridTrack.fr(1.0))
-    let tile = (available + 8.0) / across.to_f32() - 8.0
-    let max_h = std.num.clamp(height * 0.27, 114.0, 232.0)
-    let label = strong(mut v, 0xebf2ff, 14.0)
-    let dim = type_style(mut v, 0xadadb5, if compact { 11.5 } else { 12.0 })
-    let live = strong(mut v, 0x68d6b0, 12.0)
-    let failed = strong(mut v, 0xffb774, 12.0)
-    let pad = if compact { ui.Insets.xy(9.0, 7.0) } else { ui.Insets.all(12.0) }
-    let style = v.style(ui.Style { bg: rgb(0x161618), hover_bg: rgb(0x1c1c20), radius: 9.0, pad })
-    v.scroll("compute", ui.Box { max_h }) { mut v =>
-        v.grid("machines", ui.Box { gap: 8.0 }, columns.view_of()) { mut v =>
-            for h in s.data.hosts {
-                v.col(h.id, ui.Box { h: .Fixed { pt: if compact { 52.0 } else { 102.0 } }, gap: if compact { 3.0 } else { 5.0 }, style }) { mut v =>
-                    v.on_click(.Key { code: 'f' })
-                    v.describe(0u8, "${h.name}, ${h.status}, ${h.slots} slots")
-                    let status = if h.status == "live" { "${h.slots} slots" } else { h.status.clone() }
-                    let color = if h.status == "live" { live } else { failed }
-                    v.row("name", ui.Box { gap: 5.0, align: .Center }) { mut v =>
-                        v.text("dot", "●", color)
-                        let title = fit_caption(mut v, h.name, tile - (if compact { 42.0 } else { 126.0 }),
-                            ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD })
-                        v.text("host", title, label)
-                        if !compact {
-                            v.spacer("gap", .Fill, .Hug)
-                            v.text("slots", status, color)
-                        }
-                    }
-                    if !compact { usage_chart(mut v, h, 42, s.view.minutes) }
-                    v.row("metrics", ui.Box { align: .Center }) { mut v =>
-                        v.text("stats", "CPU ${usage(h.cpu)}   RAM ${usage(h.memory)}", dim)
-                        v.spacer("gap", .Fill, .Hug)
-                        if compact { v.text("slots", status, color) }
-                        else { v.text("cores", "${h.cores} cores", dim) }
-                    }
-                }
-            }
-        }
-    }
-}
-
-priv fn pool_summary(mut v: ui.View<Event>, data: Snapshot, width: f32) {
-    let pool = fleet_totals(data)
-    let label = type_style(mut v, 0xb2b2bc, 12.0)
-    let value = strong(mut v, 0x75e0c1, if width < 760.0 { 15.0 } else { 19.0 })
-    let style = v.style(ui.Style { bg: rgb(0x161618), radius: 9.0, pad: ui.Insets.all(10.0) })
-    let metrics = [
-        ("Cores used", pool.cores), ("RAM used", pool.ram), ("Disk free", pool.disk),
-        ("Open slots", "${pool.slots}"), ("Online", "${pool.online} / ${pool.hosts}"), ("Running", "${pool.running}")
-    ]
-    let n: u64 = if width >= 940.0 { 6 } else if width >= 720.0 { 5 } else { 3 }
-    v.row("pool", ui.Box { gap: 8.0 }) { mut v =>
-        for i in 0..n {
-            let item = metrics[i]
-            v.col(item.0, ui.Box { gap: 4.0, style }) { mut v =>
-                v.text("label", item.0, label)
-                v.text_box("value", item.1, .Fill, .Hug, value)
-            }
-        }
-    }
-}
-
-priv fn native_role(mut v: ui.View<Event>, c: Card) {
-    let ink = if card_role(c) == "Orchestrator" { 0xc4acfe } else if subagent(c) { 0x79baff }
-        else if c.kind == "thread" { 0xe0e0e9 } else { 0xb4b4bd }
+priv fn native_role(mut v: ui.View<Event>, p: AppPalette, c: Card) {
+    let ink = if card_role(c) == "Orchestrator" { p.secondary } else if subagent(c) { p.accent }
+        else if c.kind == "thread" { p.text } else { p.subtle }
     let style = strong(mut v, ink, 12.0)
     v.text("role", role_label(c), style)
 }
@@ -118,22 +23,27 @@ priv fn native_role(mut v: ui.View<Event>, c: Card) {
 priv fn board_columns(width: f32) -> u64 { std.num.max(1, (width / 265.0).to_u64()) }
 
 priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<StageRow>, width: f32) {
+    let p = active_palette(s)
     let families = family_index(s.data)
-    let title = strong(mut v, 0xf0f4fb, 15.0)
-    let dim = type_style(mut v, 0xadadb5, 12.0)
-    let alert = strong(mut v, 0xffb96b, 12.0)
-    let rule = v.style(ui.Style { bg: rgb(0x303033) })
+    let title = strong(mut v, p.text, 15.0)
+    let dim = type_style(mut v, p.subtle, 12.0)
+    let alert = strong(mut v, p.caution, 12.0)
+    let rule = v.style(ui.Style { bg: rgb(p.edge) })
     let across = board_columns(width)
     let inner = (content_width(width) + 10.0) / across.to_f32() - 40.0
     let chars = ((inner - 8.0) / 8.2).to_u64()
-    let lane_style = v.style(ui.Style { hover_bg: rgb(0x1b1b1e), radius: 6.0, animate: true, pad: ui.Insets.xy(6.0, 4.0) })
+    let lane_style = v.style(ui.Style {
+        hover_bg: .Some(surface_hover(p)), radius: SUBTLE_RADIUS,
+        animate: true, pad: ui.Insets.xy(6.0, 4.0)
+    })
     v.scroll("board", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
         for band in groups {
             let name = band.name
             let start = band.first
             let end = start + band.count
-            let accent = strong(mut v, lane_color(name), 14.0)
-            let project = strong(mut v, lane_color(name), 12.0)
+            let tone = lane_tone(p, name)
+            let accent = strong(mut v, tone, 14.0)
+            let project = strong(mut v, tone, 12.0)
             v.row("lane-$name", ui.Box { gap: 10.0, align: .Center, style: lane_style }) { mut v =>
                 v.on_click(.Key { code: band.code })
                 v.describe(if band.folded { 0u8 } else { ui.EXPANDED }, "$name, ${band.count}")
@@ -159,7 +69,7 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
                         if i >= end { v.spacer("space-$col", .Fill, .Hug); continue }
                         let c = s.data.cards[rows[i]]
                         let main = main_agent(c)
-                        let style = tile_style(mut v, s.view.cursor == i, main)
+                        let style = tile_style(mut v, p, s.view.cursor == i, main)
                         let family = families.get_cloned(family_owner(c)) ?? FamilyCounts {}
                         let waiting = !c.waitReason.is_empty()
                         v.col(c.id, ui.Box { style, gap: 5.0, h: .Fixed { pt: height } }) { mut v =>
@@ -170,7 +80,7 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
                                 v.row("info", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
                                     if main { native_avatar(mut v, "avatar", c.id, 20.0) }
                                     if c.urgent { v.text("priority", "▲", alert) }
-                                    native_role(mut v, c)
+                                    native_role(mut v, p, c)
                                     if project_heading(c) { v.spacer("gap", .Fill, .Hug) }
                                     else { v.text_box("group", "·   ${c.group}", .Fill, .Fixed { pt: 16.0 }, dim) }
                                     if needs_decision(c) { v.text("decision", "Needs you", alert) }
@@ -181,18 +91,21 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
                                     lines_of(mut v, board_title(c), chars, 2, title)
                                 }
                                 if !waiting && family.total == 0 {
-                                    let actor = if c.agent.is_empty() { "Unassigned" } else { c.agent.clone() }
-                                    let host = if c.host.is_empty() { "" } else { "    ·    ${c.host}" }
-                                    let caption = if subagent(c) && !c.parentTitle.is_empty() { parent_caption(c) } else { "$actor$host" }
-                                    let line = fit_caption(mut v, caption, inner, ui.Font { size_pt: 12.0 })
-                                    v.text_box("worker", line, .Fill, .Fixed { pt: 16.0 }, dim)
+                                    let caption = if subagent(c) && !c.parentTitle.is_empty() { parent_caption(c) }
+                                        else if !c.agent.is_empty() && !c.host.is_empty() { "${c.agent}    ·    ${c.host}" }
+                                        else if !c.agent.is_empty() { c.agent.clone() }
+                                        else { c.host.clone() }
+                                    if !caption.is_empty() {
+                                        let line = fit_caption(mut v, caption, inner, ui.Font { size_pt: 12.0 })
+                                        v.text_box("worker", line, .Fill, .Fixed { pt: 16.0 }, dim)
+                                    }
                                 }
                             }
                             if waiting {
-                                board_action(mut v, "waiting", "› ${c.waitReason}", true, .Blocker { id: c.id.clone() })
+                                board_action(mut v, p, "waiting", "› ${c.waitReason}", true, .Blocker { id: c.id.clone() })
                             }
                             if family.total > 0 {
-                                board_action(mut v, "family", family_label(family, chars < 34), family.decisions > 0,
+                                board_action(mut v, p, "family", family_label(family, chars < 34), family.decisions > 0,
                                     .Navigate { action: .Family { id: c.id.clone() } })
                             }
                         }
@@ -203,10 +116,11 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
     }
 }
 
-priv fn board_action(mut v: ui.View<Event>, name: str, label: str, alert: bool, move event: Event) {
+priv fn board_action(mut v: ui.View<Event>, p: AppPalette, name: str, label: str, alert: bool, move event: Event) {
+    let tone = if alert { p.caution } else { p.accent }
     let style = v.style(ui.Style {
-        bg: rgb(if alert { 0x37291d } else { 0x172940 }), color: rgb(if alert { 0xffc580 } else { 0x9dcdff }),
-        hover_bg: rgb(if alert { 0x493424 } else { 0x1d3a5c }), radius: 6.0, pad: ui.Insets.xy(7.0, 3.0),
+        bg: .Some(badge_bg(p, tone)), color: rgb(tone),
+        hover_bg: .Some(badge_hover(p, tone)), radius: SUBTLE_RADIUS, pad: ui.Insets.xy(7.0, 3.0),
         font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM }, text_align: .Some(.Left)
     })
     v.button_box(name, label, .Fill, .Fixed { pt: 23.0 }, style, move event)

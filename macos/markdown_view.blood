@@ -11,15 +11,15 @@ priv fn prose_font(line: MdLine, span: MdSpan, size: f32) -> ui.Font {
     ui.Font { face, size_pt: pt, line_height: pt + 6.0 }
 }
 
-priv fn prose_color(line: MdLine, span: MdSpan) -> u32 {
-    if !span.target.is_empty() { 0x81bdff }
-    else if span.strike { 0x9c9ca5 }
-    else if line.kind == .Table { 0xc9dedc }
-    else if span.code { 0x8de7ca }
-    else if span.strong || line.kind == .Heading { 0xf8f8fa }
-    else if span.emphasis { 0xcdb8ff }
-    else if line.kind == .Quote { 0xbebec9 }
-    else { 0xdedee5 }
+priv fn prose_color(p: AppPalette, line: MdLine, span: MdSpan) -> u32 {
+    if !span.target.is_empty() { p.accent }
+    else if span.strike { p.subtle }
+    else if line.kind == .Table { p.text }
+    else if span.code { p.positive }
+    else if span.strong || line.kind == .Heading { p.text }
+    else if span.emphasis { p.secondary }
+    else if line.kind == .Quote { p.subtle }
+    else { p.text }
 }
 
 @derive(Copy)
@@ -30,15 +30,17 @@ priv struct Fragment {
 // A row of styled text needs explicit break points. Measure words in their
 // actual faces, but give the UI one node per contiguous run, not per word.
 // A single long URL/path gets a row to itself for native Unicode wrapping.
-priv fn prose_fragments(mut v: ui.View<Event>, line: MdLine, width: f32, size: f32) -> Vec<Fragment> {
+priv fn prose_fragments(mut v: ui.View<Event>, p: AppPalette, line: MdLine, width: f32, size: f32) -> Vec<Fragment> {
     let runs: Vec<Fragment> = []
     let used: f32 = 0.0
     let row: u64 = 0
     for i in 0..line.spans.len() {
         let span = line.spans[i]
         let font = prose_font(line, span, size)
-        let style = v.style(ui.Style { color: rgb(prose_color(line, span)), font,
-            hover_color: if span.target.is_empty() { .None } else { rgb(0xc1deff) } })
+        let style = v.style(ui.Style {
+            color: rgb(prose_color(p, line, span)), font,
+            hover_color: if span.target.is_empty() { .None } else { .Some(tone_tint(p.accent, p.text, 0.25)) }
+        })
         let start: u64 = 0
         while start < span.text.len() {
             let end = start
@@ -63,14 +65,14 @@ priv fn prose_fragments(mut v: ui.View<Event>, line: MdLine, width: f32, size: f
     runs
 }
 
-priv fn inline_text(mut v: ui.View<Event>, line: MdLine, width: f32, size: f32, body: ui.Id) {
+priv fn inline_text(mut v: ui.View<Event>, p: AppPalette, line: MdLine, width: f32, size: f32, body: ui.Id) {
     if line.spans.len() == 1 && !line.spans[0].strike && line.spans[0].target.is_empty() {
         let span = line.spans[0]
-        let style = v.style(ui.Style { color: rgb(prose_color(line, span)), font: prose_font(line, span, size) })
+        let style = v.style(ui.Style { color: rgb(prose_color(p, line, span)), font: prose_font(line, span, size) })
         v.text_box("body", span.text, .Fill, .Hug, style)
         return
     }
-    let runs = prose_fragments(mut v, line, width, size)
+    let runs = prose_fragments(mut v, p, line, width, size)
     let first: u64 = 0
     while first < runs.len() {
         let last = first + 1
@@ -83,7 +85,7 @@ priv fn inline_text(mut v: ui.View<Event>, line: MdLine, width: f32, size: f32, 
                 if span.strike {
                     v.col_ix(i, ui.Box { w: .Hug }) { mut v =>
                         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, std.num.min(width, part.width), 1.0),
-                            fill: ui.Color.from_rgb(0x9999a5, 1.0), pin_y: .Center })
+                            fill: ui.Color.from_rgb(p.subtle, 1.0), pin_y: .Center })
                         v.text("strike", text, part.style)
                     }
                 } else if !span.target.is_empty() { v.text("link-$i", text, part.style) }
@@ -100,24 +102,29 @@ priv fn inline_text(mut v: ui.View<Event>, line: MdLine, width: f32, size: f32, 
 }
 
 // Give each code block one native text box, even for thousands of output lines.
-priv fn monospace_block(mut v: ui.View<Event>, lines: Vec<MdLine>, start: u64, end: u64, size: f32, selection: NativeSelection) {
+priv fn monospace_block(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>, start: u64, end: u64, size: f32, selection: NativeSelection) {
     let text = ""
     for i in start..end {
         if i > start { text.push("\n") }
         text.push(lines[i].prefix)
         for span in lines[i].spans { text.push(span.text) }
     }
-    let style = v.style(ui.Style { bg: rgb(0x0c0c0f), border: rgb(0x303035), border_w: 1.0,
-        pad: ui.Insets.all(12.0), radius: 8.0 })
-    let code = v.style(ui.Style { color: rgb(0xc9dedc), font: ui.Font {
-        face: ui.FACE_MONO, size_pt: size - 1.0, line_height: size + 5.0 } })
+    let style = v.style(ui.Style {
+        bg: rgb(p.base), border: .Some(border_subtle(p)), border_w: 1.0,
+        pad: ui.Insets.all(12.0), radius: CONTROL_RADIUS
+    })
+    let code = v.style(ui.Style {
+        color: rgb(p.text), font: ui.Font {
+            face: ui.FACE_MONO, size_pt: size - 1.0, line_height: size + 5.0
+        }
+    })
     v.col_ix(start, ui.Box { style }) { mut v =>
-        paint_selection(mut v, selection)
+        paint_selection(mut v, p, selection)
         v.text_box("text", text, .Fill, .Hug, code)
     }
 }
 
-priv fn rich_body(mut v: ui.View<Event>, lines: Vec<MdLine>, width: f32, size: f32, selection: NativeSelection) {
+priv fn rich_body(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>, width: f32, size: f32, selection: NativeSelection) {
     v.col("content", ui.Box { gap: 4.0 }) { mut v =>
         let body = v.scope_id()
         select_gesture(mut v, body, "")
@@ -136,29 +143,29 @@ priv fn rich_body(mut v: ui.View<Event>, lines: Vec<MdLine>, width: f32, size: f
                     }
                 }
                 if i >= table_end {
-                    monospace_block(mut v, lines, i, end, size, selection)
+                    monospace_block(mut v, p, lines, i, end, size, selection)
                     i = end
                     continue
                 }
             }
             if line.kind == .Rule {
-                let rule = v.style(ui.Style { bg: rgb(0x404047) })
+                let rule = v.style(ui.Style { bg: rgb(p.edge) })
                 v.rect("rule-$i", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
             } else if line.kind == .Gap {
                 v.spacer("space-$i", .Fill, .Fixed { pt: 2.0 })
             } else {
                 v.row_ix(i, ui.Box { align: .Baseline }) { mut v =>
-                    paint_selection(mut v, selection)
+                    paint_selection(mut v, p, selection)
                     let inset: f32 = 0.0
                     if !line.prefix.is_empty() {
                         let font = ui.Font { size_pt: size, face: ui.FACE_SEMIBOLD }
-                        let color: u32 = if line.kind == .Quote { 0xb29ce6 } else { 0x74dbbb }
+                        let color: u32 = if line.kind == .Quote { p.secondary } else { p.positive }
                         let marker = v.style(ui.Style { color: rgb(color), font })
                         inset = v.measure_text(line.prefix, font) + 4.0
                         v.text_box("prefix", line.prefix, .Fixed { pt: inset }, .Hug, marker)
                     }
                     v.col("prose", ui.Box { gap: 3.0 }) { mut v =>
-                        inline_text(mut v, line, std.num.max(48.0, width - inset), size, body)
+                        inline_text(mut v, p, line, std.num.max(48.0, width - inset), size, body)
                     }
                 }
             }
@@ -169,9 +176,10 @@ priv fn rich_body(mut v: ui.View<Event>, lines: Vec<MdLine>, width: f32, size: f
 
 test "native rich text reflows without dropping styled text or splitting long paths into nodes" {
     let v = ui.View.new<Event>(128, 720.0, 500.0)
+    let p = app_palette("Graphite")
     let line = markdown_lines("Read **the setup guide** for `界.txt` and *more details*.")[0]
-    let wide = prose_fragments(mut v, line, 900.0, 15.0)
-    let narrow = prose_fragments(mut v, line, 105.0, 15.0)
+    let wide = prose_fragments(mut v, p, line, 900.0, 15.0)
+    let narrow = prose_fragments(mut v, p, line, 105.0, 15.0)
     assert wide[wide.len() - 1].row == 0 && narrow[narrow.len() - 1].row > 0
     for runs in [wide, narrow] {
         let result = ""
@@ -180,7 +188,7 @@ test "native rich text reflows without dropping styled text or splitting long pa
     }
     let path = std.text.repeat("abc/", 4990)
     let output = MdLine { spans: [MdSpan { text: "Path " }, MdSpan { text: path.clone(), code: true }] }
-    let pieces = prose_fragments(mut v, output, 300.0, 15.0)
+    let pieces = prose_fragments(mut v, p, output, 300.0, 15.0)
     assert pieces.len() == 2 && pieces[1].row == 1 && pieces[1].end == path.len()
 }
 
@@ -197,6 +205,7 @@ test "native reader renders both conversation Markdown and preformatted command 
         assert s.view.reader.lines.len() == 2 && s.view.reader.lines[1].len() == 1000
         assert runner.next(mut s, window, paint, apply_event)
         s.view.reader.summary = true
+        s.view.reader.report = summarize(s.view.reader.page, s.view.reader.lines)
         s.zoom = 1500
         assert runner.with_window(1, { mut win => assert win.set_ui_scale(s.zoom) })
         runner.invalidate_all()
@@ -205,12 +214,10 @@ test "native reader renders both conversation Markdown and preformatted command 
         let summary = ui.key("root").child("timeline").child(history_key(s.view)).child("summary")
         let .Some(slot) = runner.take_slot(0) else { assert false; return }
         defer runner.restore_slot(0, move slot)
-        for i in 0..2 {
-            let note = summary.child("note-$i")
-            let .Some(box) = slot.session.scene.rect_of(note) else { assert false; return }
-            let .Some(label) = slot.session.scene.rect_of(note.child("by")) else { assert false; return }
-            let .Some(content) = slot.session.scene.rect_of(note.child("content")) else { assert false; return }
-            assert label.bottom() <= content.y && label.x == content.x && content.w >= box.w - 25.0
-        }
+        let note = summary.child("note-0")
+        let .Some(box) = slot.session.scene.rect_of(note) else { assert false; return }
+        let .Some(label) = slot.session.scene.rect_of(note.child("by")) else { assert false; return }
+        let .Some(content) = slot.session.scene.rect_of(note.child("content")) else { assert false; return }
+        assert label.bottom() <= content.y && label.x == content.x && content.w >= box.w - 25.0
     }
 }

@@ -144,7 +144,8 @@ def verify(directory):
         sizes = []
         for screen, card, compact in [("board", "", "0"), ("narrow", "", "1"),
                                       ("thread", "t3:studio:run-0-1", "0"),
-                                      ("live", "", "0"), ("themes", "", "1"),
+                                      ("live", "", "0"), ("fleet", "", "0"),
+                                      ("fleet", "", "1"), ("services", "", "1"), ("themes", "", "1"),
                                       ("new", "", "0"), ("new", "", "1"),
                                       ("map-done", "", "0"), ("map", "", "1")]:
             capture = directory.parent / f"{screen}-{compact}.png"

@@ -1,0 +1,51 @@
+namespace tuneiform
+
+// Service addresses are optional. Don't copy arbitrary MCP URLs into the
+// overview: a path can be a bearer credential even with no query string.
+priv fn service_path(path: str, name: str) -> bool {
+    if path == "/" { return true }
+    if !path.starts_with("/") || path.contains("//") { return false }
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        if part == "." || part == ".." || part.len() > 64 { return false }
+        if part == name {
+            for ch in part.chars() {
+                if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' ||
+                    ch == '-' || ch == '_' || ch == '.') { return false }
+            }
+        } else {
+            match part {
+                "api" | "mcp" | "sse" | "v1" | "v2" | "rpc" | "http" | "stream" | "tools" => {},
+                _ => return false
+            }
+        }
+    }
+    true
+}
+
+priv fn service_address(raw: str, name: str) -> Option<http.Url> {
+    if raw.is_empty() || raw.len() > 512 || raw.contains("@") || raw.contains("?") || raw.contains("#") ||
+        raw.contains("%") || raw.contains("\\") || !valid_thread_title(raw) { return .None }
+    let .Ok(u) = try http.parse_url(raw) else { return .None }
+    if !service_path(u.target, name) { return .None }
+    .Some(move u)
+}
+
+priv fn tailnet_host(host: str) -> bool {
+    let name = std.text.lower(host)
+    if name.ends_with(".ts.net") {
+        return name.split(".").len() >= 4 && valid_dns_name(name)
+    }
+    let bare = if name.starts_with("[") && name.ends_with("]") { name[1..name.len() - 1].clone() } else { name.clone() }
+    let .Some(ip) = http.parse_ip(bare) else { return false }
+    match ip {
+        .V4 { addr } => (addr >> 22) == (0x64400000u32 >> 22),
+        .V6 { hi, .. } => hi >> 16 == 0xfd7a115ca1e0u64
+    }
+}
+
+priv fn service_url(svc: Endpoint) -> str {
+    let .Some(u) = service_address(svc.tailscaleUrl, svc.name) else { return "" }
+    if !tailnet_host(u.host) { return "" }
+    svc.tailscaleUrl.clone()
+}

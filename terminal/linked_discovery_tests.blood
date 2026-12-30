@@ -24,7 +24,8 @@ priv fn linked_scan(west: str, east: str) -> Snapshot {
             events.push("data: {\"id\":${(i + 1) * MCP_LANES},\"result\":{\"structuredContent\":$result}}\n\n")
         }
         http.ClientStubCtrl.on(.Post, .Url { url }, 200, events)
-        let .Some(data) = discover(mut session, Snapshot {}, true, [], 1, { _ => }) else {
+        let catalog = DiscoveryCatalog {}
+        let .Some(data) = discover(mut session, mut catalog, true, [], 1, { _ => }) else {
             assert false
             return Snapshot {}
         }

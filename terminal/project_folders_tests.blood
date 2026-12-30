@@ -1,0 +1,71 @@
+namespace tuneiform
+
+test "folder paths follow the selected machine and never default to an implicit project" {
+    assert folder_title("/home/dev/Project 1/", false) == "Project 1"
+    assert folder_title("~/Projects/新しい", false) == "新しい"
+    assert folder_title("C:\\Work\\New project", true) == "New project"
+    assert folder_title("~\\Code\\Alpha", true) == "Alpha"
+    assert folder_title("C:/Code/Alpha/", true) == "Alpha"
+    for path in ["", "relative", "bad\npath", "//", "~/", "~", "/home/../else", "/home/.", "C:\\Work"] {
+        assert folder_title(path, false).is_empty()
+    }
+    for path in ["C:", "C:foo", "C:\\", "\\Work", "/Work", "C:\\tmp\\..\\file", "C:\\aux", "C:\\abc:bad"] {
+        assert folder_title(path, true).is_empty()
+    }
+}
+
+test "folder picker keeps a draft when registration fails and only accepts a confirmed machine and project" {
+    let s = launch_options_fixture()
+    s.hosts[0].canAddProject = true
+    let v = View { draft: "Keep this", editing: .Brief, project: "scratch:studio", revision: "scratch:studio" }
+    open_folders(mut v, s)
+    choose_folder_host(mut v, s, "studio")
+    v.panelBusy = false
+    folder_response(mut v, mut s, std.json.Value.parse(r#"{"path":"","parent":"","options":[],"browse":false}"#) ?? .Null)
+    folder_path(mut v, "~/Project")
+    add_project(mut v, s)
+    assert v.panelKind == "addProject" && v.panelBusy
+    close_folders(mut v)
+    assert v.folders.open
+    v.panelBusy = false
+    folder_response(mut v, mut s, std.json.Value.parse(r#"{"error":"Existing project"}"#) ?? .Null)
+    assert v.folders.error == "Existing project" && v.folders.path == "~/Project" && v.project == "scratch:studio"
+    let p = Project { name: "t3:other:fresh", title: "Project", projectId: "fresh", machine: "other", target: true }
+    let count = s.projects.len()
+    folder_response(mut v, mut s, std.json.Value.parse("{\"project\":${std.json.encode(p)}}") ?? .Null)
+    assert s.projects.len() == count && v.folders.open && !v.folders.error.is_empty()
+    p.machine = "studio"
+    p.name = "t3:studio:fresh"
+    folder_response(mut v, mut s, std.json.Value.parse("{\"project\":${std.json.encode(p)}}") ?? .Null)
+    assert !v.folders.open && !v.panelBusy && v.project == p.name && v.revision == p.name
+    assert v.draft == "Keep this" && v.editing == .Brief && v.request.is_empty()
+    assert s.projects.len() == count + 1 && !s.projects[count].active
+}
+
+test "a stale board refresh cannot undo a new folder destination" {
+    let requests = std.sync.Channel.new<Fetch>(1)
+    defer std.sync.Channel.release(move requests)
+    let replies = std.sync.Channel.new<Received>(1)
+    defer std.sync.Channel.release(move replies)
+    let panelRequests = std.sync.Channel.new<PanelRequest>(1)
+    defer std.sync.Channel.release(move panelRequests)
+    let panelReplies = std.sync.Channel.new<PanelReply>(1)
+    defer std.sync.Channel.release(move panelReplies)
+    let link = Link { requests, replies, panelRequests, panelReplies }
+    let s = launch_options_fixture()
+    s.hosts[0].canAddProject = true
+    let v = View { folders: FolderPicker { open: true, machine: "studio", path: "/work/atlas" } }
+    let poll = Poll { next: 40 }
+    add_project(mut v, s)
+    assert !poll_board(link, mut poll, mut s, mut v, 1)
+    let .Ok(request) = panelRequests.try_recv() else { assert false; return }
+    let p = Project { name: "t3:studio:atlas", title: "Atlas", projectId: "atlas", machine: "studio", target: true }
+    let raw = std.json.Value.parse("{\"project\":${std.json.encode(p)}}") ?? .Null
+    poll.pending = true
+    assert panelReplies.try_send(PanelReply { revision: request.revision, raw: move raw }).is_ok()
+    assert !poll_board(link, mut poll, mut s, mut v, 2) && v.panelBusy
+    assert replies.try_send(Received { board: .Some(s.clone()) }).is_ok()
+    assert poll_board(link, mut poll, mut s, mut v, 3)
+    assert v.editing == .Brief && v.project == p.name && v.revision == v.project && will_queue(s, v)
+    assert !v.panelBusy && v.request.is_empty() && !v.folders.open
+}

@@ -8,8 +8,8 @@ test "terminal viewport reserves an even margin, adapts on resize and keeps the 
     let hits: Vec<Hit> = []
     let rows = visible(s, v)
     let area = draw_terminal(mut screen, mut body, s, mut v, rows, "", false, mut hits)
-    assert body.cols == 141 && body.rows == 32
-    assert terminal.cell_text(screen, 3, 1) == "π"
+    assert body.cols == 137 && body.rows == 30
+    assert terminal.cell_text(screen, 5, 2) == "π"
     let bg = terminal.hex_color(app_palette("Graphite").base)
     for y in 0..screen.rows {
         for x in 0..screen.cols {
@@ -21,11 +21,11 @@ test "terminal viewport reserves an even margin, adapts on resize and keeps the 
     v.draft = "one\ntwo\nthree\nfour\nfive\nsix\nseven"
     let _ = draw_terminal(mut screen, mut body, s, mut v, rows, "", false, mut hits)
     let input = terminal.hex_color(app_palette("Graphite").raised)
-    for y in 27..33 {
+    for y in 26..32 {
         assert terminal.cell_style(screen, 21, y).bg == bg && terminal.cell_style(screen, 22, y).bg == input
         assert terminal.cell_style(screen, 122, y).bg == input && terminal.cell_style(screen, 123, y).bg == bg
     }
-    assert terminal.cell_text(screen, 23, 27) == "t" && terminal.cell_text(screen, 23, 32) == "s"
+    assert terminal.cell_text(screen, 23, 26) == "t" && terminal.cell_text(screen, 23, 31) == "s"
     terminal.resize(mut screen, 40, 12)
     let _ = draw_terminal(mut screen, mut body, s, mut v, rows, "", false, mut hits)
     assert body.cols == 40 && body.rows == 12 && terminal.cell_text(screen, 7, 11) == "s"
@@ -40,14 +40,14 @@ test "terminal viewport maps mouse presses, ignores margin hits and keeps compos
     let _ = terminal.put_str(mut screen, 0, 0, "á", style)
     let _ = terminal.put_str(mut body, 0, 0, "b́界👩‍🔬z", style)
     place_viewport(mut screen, body, area)
-    assert terminal.cell_text(screen, 2, 1) == "b́" && terminal.cell_text(screen, 3, 1) == "界"
-    assert terminal.cell_text(screen, 5, 1) == "👩‍🔬" && terminal.cell_text(screen, 7, 1) == "z"
-    assert terminal.cell_style(screen, 5, 1).attr == terminal.ATTR_BOLD
+    assert terminal.cell_text(screen, 4, 1) == "b́" && terminal.cell_text(screen, 5, 1) == "界"
+    assert terminal.cell_text(screen, 7, 1) == "👩‍🔬" && terminal.cell_text(screen, 9, 1) == "z"
+    assert terminal.cell_style(screen, 7, 1).attr == terminal.ATTR_BOLD
     assert terminal.verify_invariants(screen)
     let event = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 17, row: 1, mods: 0 }
-    assert viewport_event(area, event) is .Mouse { col: 15, row: 0, .. }
+    assert viewport_event(area, event) is .Mouse { col: 13, row: 0, .. }
     let margin = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 17, row: 0, mods: 0 }
-    assert viewport_event(area, margin) is .Mouse { col: 136, row: 28, .. }
+    assert viewport_event(area, margin) is .Mouse { col: 132, row: 28, .. }
     let release = terminal.Event.Mouse { kind: terminal.MOUSE_RELEASE, button: 0, col: 0, row: 10, mods: 0 }
     assert viewport_event(area, release) is .Mouse { col: 0, row: 9, .. }
 }

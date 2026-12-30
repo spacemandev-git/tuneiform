@@ -196,8 +196,8 @@ priv fn composer_reply(move ev: ui.InputEvent, step: f32, limit: u64, dragging: 
     .Send(.Compose { event: move ev, step, limit })
 }
 
-priv fn composer_mark(mut v: ui.View<Event>, x: f32, y: f32, w: f32, h: f32, color: u32) {
-    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: ui.Color.from_rgb(color, 1.0) })
+priv fn composer_mark(mut v: ui.View<Event>, x: f32, y: f32, w: f32, h: f32, fill: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill })
 }
 
 // AppKit positions input-method candidates in window coordinates and uses
@@ -218,6 +218,7 @@ priv fn composer_ime(d: ui.engine.Decl, id: ui.Id, area: ui.Rect, s: Desktop) ->
 }
 
 priv fn growing_input(mut v: ui.View<Event>, s: Desktop, key: str, placeholder: str) {
+    let p = active_palette(s)
     let c = s.compose
     let font = ui.Font { face: ui.FACE_MONO, size_pt: 14.0, line_height: 20.0 }
     let step = std.num.max(7.0, v.measure_text("MMMMMMMMMM", font) / 10.0)
@@ -234,17 +235,19 @@ priv fn growing_input(mut v: ui.View<Event>, s: Desktop, key: str, placeholder: 
         caret = lo + c.marked
     }
     let page = composer_page(c, text, caret, width, step, limit)
-    let body = v.style(ui.Style { font, color: rgb(if text.is_empty() { 0xa7b0bc } else { 0xeaf1f7 }) })
-    let style = v.style(ui.Style { bg: rgb(0x242428), radius: 9.0, border_w: 1.0,
-        border: rgb(if c.focused { 0x529eee } else { 0x38383f }),
-        pad: ui.Insets { left: 10.0, top: 7.0, right: 16.0, bottom: 7.0 } })
+    let body = v.style(ui.Style { font, color: rgb(if text.is_empty() { p.subtle } else { p.text }) })
+    let style = v.style(ui.Style {
+        bg: rgb(p.raised), radius: CONTROL_RADIUS, border_w: 1.0,
+        border: if c.focused { rgb(p.accent) } else { .Some(border_subtle(p)) },
+        pad: ui.Insets { left: 10.0, top: 7.0, right: 16.0, bottom: 7.0 }
+    })
     let height = 20.0 * page.count.to_f32()
     v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: height + 14.0 }, style }) { mut v =>
         if page.maxTop > 0 {
             let thumb = composer_thumb(page)
             let y = (height - thumb) * page.top.to_f32() / page.maxTop.to_f32()
-            composer_mark(mut v, width - 10.0, 7.0, 4.0, height, 0x404047)
-            composer_mark(mut v, width - 10.0, 7.0 + y, 4.0, thumb, 0x79baff)
+            composer_mark(mut v, width - 10.0, 7.0, 4.0, height, ui.Color.from_rgb(p.edge, 1.0))
+            composer_mark(mut v, width - 10.0, 7.0 + y, 4.0, thumb, ui.Color.from_rgb(p.accent, 1.0))
         }
         for i in page.top..page.top + page.count {
             let line = page.rows[i]
@@ -253,11 +256,11 @@ priv fn growing_input(mut v: ui.View<Event>, s: Desktop, key: str, placeholder: 
             if c.focused && lo < end && lo <= line.end && end > line.start {
                 let left = draft_column(text, line, lo).to_f32() * step
                 let right = draft_column(text, line, end).to_f32() * step
-                composer_mark(mut v, 10.0 + left, y, std.num.max(2.0, right - left), 20.0, 0x315785)
+                composer_mark(mut v, 10.0 + left, y, std.num.max(2.0, right - left), 20.0, selection_bg(p))
             }
             if c.focused && (lo == hi || !c.preedit.is_empty()) && i == page.caret {
                 let x = 10.0 + step * draft_column(text, line, caret).to_f32()
-                composer_mark(mut v, x, y + 1.0, 1.5, 18.0, 0x79baff)
+                composer_mark(mut v, x, y + 1.0, 1.5, 18.0, ui.Color.from_rgb(p.accent, 1.0))
             }
         }
         // Blood only accepts marks on a container before its first child.

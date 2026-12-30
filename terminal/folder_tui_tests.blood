@@ -1,0 +1,117 @@
+namespace tuneiform
+
+test "terminal folder action follows access and keeps the task draft when cancelled" {
+    provide { std.sys.Host } {
+        let s = launch_options_fixture()
+        let v = View { editing: .Brief, draft: "What to build", query: "Board filter", project: "scratch:studio" }
+        let g = terminal.new_grid(40, 12)
+        let hits: Vec<Hit> = []
+        assert picker_key(mut v, s, 16)
+        render(mut g, s, mut v, [], "", false, mut hits)
+        for hit in hits { assert hit.code != 6 }
+        assert picker_key(mut v, s, 6) && v.picker.open && !v.folders.open
+        s.hosts[0].canAddProject = true
+        s.hosts[1].canAddProject = true
+        render(mut g, s, mut v, [], "", false, mut hits)
+        let add = for hit in hits { if hit.code == 6 { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
+        assert add.w > 0 && role_row(g, add.y).contains("Ctrl+F Add folder")
+        picker_click(mut v, s, hits, add.x, add.y)
+        assert panel_open(v) && !v.picker.open && !v.panelBusy && v.request.is_empty()
+        render(mut g, s, mut v, [], "", false, mut hits)
+        assert role_row(g, 2).contains("Choose a T3 computer") && role_row(g, 3).contains("studio")
+        // A new overview swapped the rows between drawing and clicking.
+        s.hosts = [s.hosts[1].clone(), s.hosts[0].clone()]
+        panel_click(mut v, s, hits, 3, 3)
+        assert v.panelBusy && v.panelKind == "projectFolders" && v.panelId == "studio"
+        panel_key(mut v, s, 19)
+        assert v.panelKind == "projectFolders" && v.request.is_empty()
+        panel_key(mut v, s, terminal.KEY_ESCAPE)
+        assert v.folders.machine.is_empty() && !v.panelBusy && v.panelBody.is_empty()
+        panel_key(mut v, s, terminal.KEY_ESCAPE)
+        assert !panel_open(v) && v.draft == "What to build" && v.editing == .Brief
+        assert v.query == "Board filter" && v.project == "scratch:studio" && v.request.is_empty()
+        assert picker_key(mut v, s, 16) && picker_key(mut v, s, 6)
+        assert v.folders.open && !v.picker.open && v.panelBody.is_empty()
+    }
+}
+
+test "terminal folder suggestions fill a remote path and only explicit Add registers it" {
+    provide { std.sys.Host } {
+        let s = launch_options_fixture()
+        s.hosts[1].canAddProject = true
+        let v = View {}
+        let g = terminal.new_grid(40, 12)
+        let hits: Vec<Hit> = []
+        input(mut v, s, [], 6)
+        panel_key(mut v, s, terminal.KEY_ENTER)
+        assert v.folders.machine == "forge-01" && v.panelBusy && v.panelKind == "projectFolders"
+        let reply = FolderListing { path: "", parent: "", browse: false, options: ["/src", "/code", "/home", "/opt/work"] }
+        v.panelBusy = false
+        v.panelBody = ""
+        folder_response(mut v, mut s, std.json.Value.parse(std.json.encode(reply)) ?? .Null)
+        panel_key(mut v, s, terminal.KEY_END)
+        render(mut g, s, mut v, [], "", false, mut hits)
+        assert role_row(g, 4).contains("T3 folder suggestions") && role_row(g, 4).contains("4/4")
+        assert role_row(g, 7).contains("/opt/work") && !v.folders.create
+        panel_key(mut v, s, terminal.KEY_ENTER)
+        assert v.folders.path == "/opt/work" && !v.panelBusy && v.request.is_empty()
+        panel_click(mut v, s, hits, 3, 5)
+        assert v.folders.path == "/code" && v.panelBody.is_empty()
+        for ch in "/new app".chars() { panel_key(mut v, s, ch) }
+        render(mut g, s, mut v, [], "", false, mut hits)
+        assert role_row(g, 2).contains("/code/new app") && role_row(g, 10).contains("[ ] Create if missing")
+        assert role_row(g, 11).contains("Ctrl+S Add project")
+        panel_click(mut v, s, hits, 3, 10)
+        assert v.folders.create && v.panelBody.is_empty()
+        panel_click(mut v, s, hits, 3, 11)
+        let .Ok(command) = try std.json.decode<FolderCommand>(v.panelBody) else { assert false; return }
+        assert command.type == "addProject" && command.id == "forge-01" && command.create && command.path == "/code/new app"
+        let revision = v.panelRev
+        panel_key(mut v, s, 19)
+        panel_key(mut v, s, terminal.KEY_ESCAPE)
+        folder_paste(mut v, "~/other")
+        render(mut g, s, mut v, [], "", false, mut hits)
+        assert v.panelBusy && v.panelRev == revision && hits.is_empty() && role_row(g, 10).contains("Adding project")
+        assert v.folders.path == "/code/new app" && v.request.is_empty()
+    }
+}
+
+test "terminal folder paste and editing preserve Windows paths, spaces and Unicode" {
+    let s = launch_options_fixture()
+    s.hosts[0].canAddProject = true
+    s.hosts[0].windows = true
+    let v = View { folders: FolderPicker { open: true, machine: "studio", path: "C:\\old" } }
+    folder_paste(mut v, "\"C:\\Code\\My appé\"\r\n")
+    assert v.folders.path == "C:\\Code\\My appé"
+    folder_key(mut v, s, terminal.KEY_BACKSPACE)
+    folder_paste(mut v, "bad\npath")
+    assert v.folders.path == "C:\\Code\\My app" && !v.folders.error.is_empty() && !v.panelBusy
+    folder_key(mut v, s, 21)
+    folder_key(mut v, s, 19)
+    assert v.folders.path.is_empty() && !v.panelBusy
+    folder_paste(mut v, "D:\\Code\\工具")
+    folder_key(mut v, s, terminal.KEY_ENTER)
+    assert v.panelBody.is_empty()
+    folder_key(mut v, s, 19)
+    let .Ok(cmd) = try std.json.decode<FolderCommand>(v.panelBody) else { assert false; return }
+    assert cmd.id == "studio" && cmd.path == "D:\\Code\\工具" && !cmd.create && cmd.type == "addProject"
+}
+
+test "terminal folder local browsing never adds the parent or typed path" {
+    let s = launch_options_fixture()
+    s.hosts[0].canAddProject = true
+    for code in [terminal.KEY_ENTER, 15, 16] {
+        let v = View { folders: FolderPicker { open: true, machine: "studio", name: "Studio", browse: true,
+            path: "/home/user", options: ["/home/user/test"], parent: "/home" } }
+        let g = terminal.new_grid(40, 12)
+        let hits: Vec<Hit> = []
+        draw_folders(mut g, s, mut v, mut hits)
+        assert role_row(g, 3).contains("Browse") && role_row(g, 3).contains("Parent")
+        let hit = for item in hits { if item.code == code { break item } } else { Hit { x: 0, y: 0, w: 0 } }
+        assert hit.w > 0
+        folder_click(mut v, s, hits, hit.x, hit.y)
+        let .Ok(cmd) = try std.json.decode<FolderCommand>(v.panelBody) else { assert false; return }
+        let expected = if code == 16 { "/home" } else if code == 15 { "/home/user" } else { "/home/user/test" }
+        assert cmd.type == "projectFolders" && cmd.path == expected && !cmd.create && v.request.is_empty()
+    }
+}

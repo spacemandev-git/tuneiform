@@ -1,7 +1,7 @@
 namespace tuneiform
 
 test "native theme picker responds to Shift Y, arrow preview, cancel, and explicit Apply" {
-    provide { ui.WindowHost } {
+    provide { ui.WindowHost, std.sys.Host } {
         let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
         defer r.close()
         r.set_idle_wait_ms(0)
@@ -19,7 +19,18 @@ test "native theme picker responds to Shift Y, arrow preview, cancel, and explic
         assert !s.view.theme.open && theme_name(s.view.theme) == "Graphite" && !s.view.theme.save
         let root = ui.key("root")
         let menu = root.child("appearance").child("themes").child("align").child("panel")
-        click_question_control(mut r, mut s, root.child("navigation").child("themes"))
+        click_question_control(mut r, mut s, root.child("navigation").child("settings"))
+        for code in s.actions { desktop_input(mut s.view, s.data, code) }
+        s.actions.clear()
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        assert s.view.settings.open
+        let theme_btn = root.child("settings").child("panel").child("details").child("appearance").child("theme")
+        click_question_control(mut r, mut s, theme_btn)
+        for code in s.actions { desktop_input(mut s.view, s.data, code) }
+        s.actions.clear()
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
         assert s.view.theme.open
         zoom_key(mut r, mut s, '=', true, 1100)
         zoom_key(mut r, mut s, '=', true, 1200)
@@ -58,9 +69,18 @@ test "native theme overlay owns keyboard shortcuts in an open thread" {
     }
 }
 
-priv fn contrast_luma(code: u32) -> f32 {
-    let c = ui.Color.from_rgb(code, 1.0)
+priv fn color_luma(c: ui.Color) -> f32 {
     0.05 + 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+priv fn contrast_luma(code: u32) -> f32 {
+    color_luma(ui.Color.from_rgb(code, 1.0))
+}
+
+priv fn color_contrast(fg: ui.Color, bg: ui.Color) -> f32 {
+    let a = color_luma(fg)
+    let b = color_luma(bg)
+    std.num.max(a, b) / std.num.min(a, b)
 }
 
 priv fn palette_contrast(fg: u32, bg: u32) -> f32 {
@@ -69,7 +89,8 @@ priv fn palette_contrast(fg: u32, bg: u32) -> f32 {
     std.num.max(a, b) / std.num.min(a, b)
 }
 
-test "appearance palettes keep body, status, disabled hints and primary controls legible" {
+test "appearance palettes keep body, status, disabled hints, badges and primary controls legible" {
+    let white = ui.Color.from_rgb(0xffffff, 1.0)
     for name in palette_names() {
         let p = app_palette(name)
         let chips = palette_swatches(name)
@@ -81,30 +102,72 @@ test "appearance palettes keep body, status, disabled hints and primary controls
             }
         }
         assert palette_contrast(0xffffff, p.primary) >= 4.5
+        assert color_contrast(white, primary_hover(p)) >= 4.5
+        assert color_contrast(white, danger_bg()) >= 4.5
+        assert color_contrast(white, danger_hover()) >= 4.5
+        for tone in [p.accent, p.positive, p.caution, p.secondary] {
+            assert color_contrast(ui.Color.from_rgb(tone, 1.0), badge_bg(p, tone)) >= 4.5
+        }
+        let scrim = modal_backdrop(p)
+        assert scrim.a > 0.5 && scrim.a < 1.0 && color_luma(scrim) < 0.15
     }
 }
 
-test "appearance remaps style slots, fields and selected controls while keeping preview swatches literal" {
+test "appearance constructs semantic styles directly across all palettes without RGB guessing" {
     let v = ui.View.new<Event>(64, 720.0, 510.0)
     for name in palette_names() {
         v.begin()
         let p = app_palette(name)
-        let root = v.style(ui.Style { bg: rgb(0x080809) })
+        let root = v.style(ui.Style { bg: rgb(p.base) })
         let sample = v.style(ui.Style { bg: rgb(0x171719), corners: .Circle })
-        let ink = type_style(mut v, 0x6ab4ff, 15.0)
+        let ink = type_style(mut v, p.accent, 15.0)
         v.col("root", ui.Box { style: root }) { mut v =>
             v.text("title", "Active", ink)
-            control(mut v, "queue", "Queue", 'Q', true)
+            control(mut v, p, "queue", "Queue", 'Q', true)
             v.rect("swatch", ui.Box { style: sample })
             v.field("reply", "Reply", "", ui.FieldSpec {}, { move text => Event.Text { value: move text } })
         }
-        style_window(mut v, name)
+        style_fields(mut v, p)
         assert v.decl.style_of(0).bg == rgb(p.base)
         assert v.decl.style_of(1).color == rgb(p.accent)
         assert v.decl.style_of(2).bg == rgb(p.primary) && v.decl.style_of(2).color == rgb(0xffffff)
+        assert v.decl.style_of(2).hover_bg == .Some(primary_hover(p))
         assert v.decl.style_of(3).bg == rgb(0x171719)
         let field = v.decl.style_of(v.fields[0].node.to_u64())
         assert field.color == rgb(p.subtle) && field.caret_ink == rgb(p.accent) && field.bg == rgb(p.raised)
+        assert lane_tone(p, "Waiting") == p.caution && lane_tone(p, "Running") == p.accent
+        assert lane_tone(p, "Review") == p.secondary && lane_tone(p, "Done") == p.positive
+        assert lane_tone(p, "Backlog") == p.subtle
+    }
+}
+
+test "native window renders exact semantic AppPalette colors across all dark and light themes" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: demo_snapshot(2_000_000_000) }
+        let root = ui.key("root")
+        for name in palette_names() {
+            let p = app_palette(name)
+            s.view.theme.applied = name.clone()
+            r.invalidate_all()
+            assert desktop_frame(mut r, mut s)
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let d = slot.session.scene.slab.v.decl
+            let .Some(root_node) = d.find(root) else { assert false; return }
+            assert d.style_of(root_node.to_u64()).bg == rgb(p.base)
+            let .Some(new_btn) = d.find(root.child("actions").child("new")) else { assert false; return }
+            let btn = d.style_of(new_btn.to_u64())
+            assert btn.bg == rgb(p.primary) && btn.color == rgb(0xffffff)
+            let .Some(compute) = d.find(root.child("body").child("content").child("compute")) else { assert false; return }
+            assert d.style_of(compute.to_u64()).bg == rgb(p.tile)
+            let .Some(toggle) = d.find(root.child("body").child("content").child("compute").child("toggle")) else { assert false; return }
+            assert d.style_of(toggle.to_u64()).color == rgb(p.subtle)
+            let .Some(online) = d.find(root.child("body").child("content").child("compute").child("online")) else { assert false; return }
+            assert d.style_of(online.to_u64()).color == rgb(p.text)
+        }
     }
 }
 
@@ -116,11 +179,11 @@ test "Inbox keeps main and delegated backgrounds distinct when selected and hove
     let v = ui.View.new<Event>(128, 940.0, 700.0)
     for name in palette_names() {
         let p = app_palette(name)
+        s.view.theme.applied = name.clone()
         for selected in rows {
             s.view.cursor = selected
             v.begin()
             list_page(mut v, s, rows)
-            style_window(mut v, name)
             let items = ui.key("items")
             let .Some(parent) = v.decl.find(items.child(s.data.cards[0].id)) else { assert false; return }
             let .Some(child) = v.decl.find(items.child(s.data.cards[1].id)) else { assert false; return }
@@ -128,6 +191,7 @@ test "Inbox keeps main and delegated backgrounds distinct when selected and hove
             let sub = v.decl.style_of(child.to_u64())
             assert main.bg == rgb(if selected == 0 { p.agentFocus } else { p.agent })
             assert main.hover_bg == rgb(p.agentFocus)
+            assert sub.bg == (if selected == 1 { .Some(surface_selected(p)) } else { rgb(p.tile) })
             assert main.bg != sub.bg && main.hover_bg != sub.hover_bg
             assert (main.border == rgb(p.accent)) == (selected == 0)
             assert (sub.border == rgb(p.accent)) == (selected == 1)

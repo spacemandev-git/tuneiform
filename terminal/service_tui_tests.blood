@@ -1,0 +1,78 @@
+namespace tuneiform
+
+priv fn service_tui_fixture() -> Snapshot {
+    Snapshot { connection: "connected", services: [
+        Endpoint { id: "lab/docs", host: "lab", machine: "lab", name: "docs", transport: "HTTP",
+            enabled: true, tailscaleUrl: "https://worker.example.ts.net:17401/mcp" },
+        Endpoint { id: "lab/local", host: "lab", machine: "lab", name: "local", transport: "stdio",
+            enabled: false },
+        Endpoint { id: "other/docs", host: "other", machine: "other", name: "docs", transport: "HTTP",
+            enabled: true, tailscaleUrl: "http://100.89.1.2:3000/mcp" }
+    ] }
+}
+
+test "Services fits a Tailscale address on a short terminal and copies the exact selected URL" {
+    provide { std.sys.Host } {
+        let s = service_tui_fixture()
+        let url = s.services[0].tailscaleUrl
+        for w in [40u64, 45, 46, 64, 75, 76, 89, 90, 140] {
+            let g = terminal.new_grid(w, 12)
+            let v = View { page: .Services }
+            let rows = visible(s, v)
+            let hits: Vec<Hit> = []
+            render(mut g, s, mut v, rows, "", false, mut hits)
+            let summary = role_row(g, 3)
+            assert summary.contains("docs") && summary.contains("HTTP") && summary.contains("lab")
+            if w < 90 { assert summary.contains("Tailscale") }
+            else { assert summary.contains("https://worker") }
+            if w == 140 { assert summary.contains(url) && summary.contains("Enabled") }
+            let copy = for hit in hits { if hit.code == 'y' { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
+            assert copy.w > 0 && role_row(g, copy.y).contains("y Copy URL") && role_row(g, copy.y).contains("Tailscale")
+            let printed = ""
+            for y in copy.y + 1..g.rows - 1 { printed.push(role_row(g, y).trim()) }
+            assert printed == url
+            for hit in hits { assert hit.x + hit.w <= w && hit.y + hit.h <= g.rows }
+            pointer(mut v, s, hits, copy.x + 1, copy.y)
+            assert v.mcp.copy == url && v.request.is_empty() && !v.mcp.open
+            v.mcp.copy = ""
+            input(mut v, s, rows, 'w')
+            pointer(mut v, s, hits, copy.x, copy.y)
+            assert v.page == .Workspace && v.request.is_empty() && v.mcp.copy.is_empty()
+            input(mut v, s, rows, 's')
+            assert v.settings.open && v.settings.tab == "services"
+            input(mut v, s, rows, 'j')
+            render(mut g, s, mut v, rows, "", false, mut hits)
+            for hit in hits { assert hit.code != 'y' }
+            let disabled = for y in 0..g.rows { if role_row(g, y).contains("Disabled in T3") { break true } } else { false }
+            assert disabled
+            input(mut v, s, rows, 'y')
+            assert v.mcp.copy.is_empty() && v.request.is_empty()
+            input(mut v, s, rows, 'j')
+            input(mut v, s, rows, 'y')
+            assert v.mcp.copy == s.services[2].tailscaleUrl && v.request.is_empty()
+            input(mut v, s, rows, terminal.KEY_ESCAPE)
+        }
+    }
+}
+
+test "Services omits copy for unrelated addresses and never intercepts a draft" {
+    provide { std.sys.Host } {
+        let s = service_tui_fixture()
+        s.services[0].tailscaleUrl = "https://example.test/mcp?token=hidden"
+        let g = terminal.new_grid(140, 30)
+        let v = View { page: .Services }
+        let hits: Vec<Hit> = []
+        let rows = visible(s, v)
+        render(mut g, s, mut v, rows, "", false, mut hits)
+        for hit in hits { assert hit.code != 'y' }
+        for y in 0..g.rows { assert !role_row(g, y).contains("hidden") }
+        input(mut v, s, rows, 'y')
+        assert v.mcp.copy.is_empty()
+        input(mut v, s, rows, terminal.KEY_END)
+        input(mut v, s, rows, 'n')
+        input(mut v, s, rows, 'y')
+        render(mut g, s, mut v, rows, "", false, mut hits)
+        for hit in hits { assert hit.code != 'y' }
+        assert v.mcp.copy.is_empty() && v.request.is_empty() && v.draft == "y"
+    }
+}

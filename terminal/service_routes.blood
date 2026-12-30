@@ -1,0 +1,136 @@
+namespace tuneiform
+
+// Only the machine whose T3 identity matches this installation can use
+// local Serve routes. Never carry proxy targets or process settings in a
+// serialized Endpoint.
+priv struct LocalServices {
+    machine: str = "", port: u16 = 0, bridge: bool = false, proxies: Vec<LocalProxy> = []
+}
+priv struct LocalProxy { name: str, address: str }
+priv struct ServiceRoute { target: LocalProxy, url: str }
+
+priv fn local_bridge(config: std.json.Value, port: u16) -> bool {
+    let exe = std.path.file_name_in(std.path.host_flavor(), str_field(config, "command")) ?? ""
+    let name = std.text.lower(exe)
+    let args = list_field(config, "args")
+    let value = field(field(config, "env"), "PORT")
+    (name == "tuneiform" || name == "tuneiform.exe") && args.len() == 1 &&
+        (args[0].as_str() ?? "") == "--mcp" && ((value.as_str() ?? "") == "$port" || (value.is_null() && port == 7400))
+}
+
+priv fn service_loopback(host: str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host == "::1"
+}
+
+priv fn service_entry(h: Node, name: str, config: std.json.Value, mut local: LocalServices) -> Endpoint {
+    let raw = str_field(config, "url")
+    let transport = if raw.is_empty() { "stdio" } else { "HTTP" }
+    let entry = Endpoint { id: "${h.id}/$name", name: name.clone(), host: h.name.clone(), machine: h.id.clone(),
+        transport, enabled: field(config, "enabled").as_bool() ?? true }
+    let here = !local.machine.is_empty() && h.id == local.machine
+    if raw.is_empty() {
+        if here && name == "tuneiform" && entry.enabled && local_bridge(config, local.port) { local.bridge = true }
+    } else if service_address(raw, name) is .Some(u) {
+        if tailnet_host(u.host) { entry.tailscaleUrl = raw.clone() }
+        else if here && service_loopback(u.host) {
+            local.proxies.push(LocalProxy { name: name.clone(), address: raw.clone() })
+        }
+    }
+    entry
+}
+
+priv fn local_service_urls(e: Engine, mut s: Snapshot) {
+    if e.demo || s.connection != "connected" || e.localT3.is_empty() || e.localT3 != e.localServices.machine { return }
+    for entry in mut s.services {
+        if entry.machine != e.localT3 || !entry.tailscaleUrl.is_empty() { continue }
+        if entry.transport == "stdio" {
+            if entry.name == "tuneiform" && e.localServices.bridge && s.fleetSharing && e.fleet.ready {
+                entry.tailscaleUrl = s.fleetUrl.clone()
+                entry.tailscaleUrl = service_url(entry)
+            }
+            continue
+        }
+        for route in e.serviceRoutes {
+            if route.target.name != entry.name { continue }
+            // An older Serve lookup cannot overwrite a new T3 configuration.
+            for target in e.localServices.proxies {
+                if target.name == entry.name && target.address == route.target.address {
+                    entry.tailscaleUrl = route.url.clone()
+                    break
+                }
+            }
+        }
+    }
+}
+
+// Only use HTTP(S) reverse proxies, with an explicit matching upstream.
+// A published port, a TCP forward or a similarly named machine is not a URL.
+priv fn proxy_mount(svc: http.Url, proxy: http.Url, mount: str) -> str {
+    if !service_loopback(proxy.host) || proxy.port != svc.port || proxy.scheme != svc.scheme { return "" }
+    if proxy.host != svc.host && svc.host != "localhost" && proxy.host != "localhost" { return "" }
+    if proxy.target == svc.target { return mount.clone() }
+    if proxy.target != "/" { return "" }
+    let base = if mount.ends_with("/") { mount[0..mount.len() - 1].clone() } else { mount.clone() }
+    "$base${svc.target}"
+}
+
+priv fn private_routes(config: std.json.Value, host: str, targets: Vec<LocalProxy>) -> Vec<ServiceRoute> {
+    let matches: Vec<ServiceRoute> = []
+    if !tailnet_host(host) { return matches }
+    let .Object { keys, values } = field(config, "Web") else { return matches }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if !key.starts_with("$host:") || bool_field(field(config, "AllowFunnel"), key) { continue }
+        let port = std.num.parse_u64(key[host.len() + 1..key.len()]) ?? 0
+        if port == 0 || port > 65535 || key != "$host:$port" { continue }
+        let tcp = field(field(config, "TCP"), "$port")
+        let scheme = if bool_field(tcp, "HTTPS") { "https" } else if bool_field(tcp, "HTTP") { "http" } else { continue }
+        let standard = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
+        let .Object { keys: mounts, values: handlers } = field(values[i], "Handlers") else { continue }
+        for target in targets {
+            let .Some(svc) = service_address(target.address, target.name) else { continue }
+            for j in 0..mounts.len() {
+                let mount = mounts[j]
+                if !service_path(mount, target.name) { continue }
+                let .Some(proxy) = service_address(str_field(handlers[j], "Proxy"), target.name) else { continue }
+                let path = proxy_mount(svc, proxy, mount)
+                if path.is_empty() || !service_path(path, target.name) { continue }
+                let shadowed = for k in 0..mounts.len() {
+                    let other = mounts[k]
+                    if other.len() > mount.len() && (path == other || (other.ends_with("/") && path.starts_with(other))) { break true }
+                } else { false }
+                if shadowed { continue }
+                let url = if standard { "$scheme://$host$path" } else { "$scheme://$key$path" }
+                if service_address(url, target.name).is_some() {
+                    matches.push(ServiceRoute { target: target.clone(), url })
+                    break
+                }
+            }
+        }
+    }
+    matches
+}
+
+priv fn read_service_routes(cli: str, targets: Vec<LocalProxy>) -> Vec<ServiceRoute> needs { std.sys.Process } {
+    let raw = tailscale_run(cli, ["status", "--json", "--peers=false"]) ?? ""
+    let .Ok(status) = try std.json.Value.parse(raw) else { return [] }
+    let .Ok(host) = serve_host(status, false) else { return [] }
+    let routes = tailscale_run(cli, ["serve", "status", "--json"]) ?? ""
+    let .Ok(config) = try std.json.Value.parse(routes) else { return [] }
+    private_routes(config, host, targets)
+}
+
+// The fleet worker does this read-only lookup off the board and scheduler
+// workers. No service probes, route changes or additional T3 requests.
+priv fn refresh_service_routes(store: std.sync.Mutex<Engine>, cli: str) -> bool needs { std.sys.Process } {
+    let next: Option<(u64, Vec<LocalProxy>)> = store.with { mut e =>
+        if e.data.connection != "connected" || e.localServices.proxies.is_empty() { return .None }
+        .Some((e.generation, e.localServices.proxies.clone()))
+    }
+    let .Some((generation, targets)) = next else { return false }
+    let routes = read_service_routes(cli, targets)
+    store.with { mut e =>
+        if e.generation == generation { e.serviceRoutes = move routes }
+    }
+    true
+}

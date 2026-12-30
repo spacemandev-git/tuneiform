@@ -136,7 +136,7 @@ test "task briefs stay bounded on each board and preserve the submitted text" {
         for h in [12u64, 16, 25, 44] {
             let g = terminal.new_grid(w, h)
             for page in [Page.Board, .Fleet, .Inbox, .Workspace, .Services] {
-                let v = View { page, editing: .Brief, title: "New task", draft: text.clone(), live: w == 64, mapOpen: w == 84 }
+                let v = View { page, editing: .Brief, title: "New task", draft: text.clone(), mode: if w == 64 { .Live } else if w == 84 { .Swarm } else { .Kanban } }
                 let rows = visible(s, v)
                 let hits: Vec<Hit> = []
                 render(mut g, s, mut v, rows, "", false, mut hits)
@@ -161,7 +161,7 @@ test "task controls stay clickable over a scrolling draft on compact and wide sc
     let s = launch_options_fixture()
     s.swarm = true
     let text = "Review this project\n${std.text.repeat("More context\n", 7)}Keep the last line"
-    for w in [40u64, 56, 78, 79, 119, 120, 145] {
+    for w in [40u64, 56, 78, 79, 89, 90, 119, 120, 145] {
         let g = terminal.new_grid(w, 12)
         let v = View { project: "t3:studio:p" }
         let hits: Vec<Hit> = []
@@ -169,10 +169,12 @@ test "task controls stay clickable over a scrolling draft on compact and wide sc
         paste_input(mut v, text)
         edit(mut v, s, terminal.KEY_UP)
         render(mut g, s, mut v, [], "", false, mut hits)
+        assert editor_rows(g, .Brief) == (if w < 90 { 3 } else { 2 })
         assert role_row(g, 5).contains("Enter submit") && hits.len() == 5
         assert v.title.is_empty() && task_title(v) == "Review this project"
+        let top: u64 = if w < 90 { 3 } else { 4 }
         for hit in hits {
-            assert hit.y < 5 && hit.x + hit.w <= w
+            assert hit.y >= top && hit.y < 5 && hit.x + hit.w <= w
             picker_click(mut v, s, hits, hit.x + 1, hit.y)
             if hit.code == 16 {
                 assert v.picker.open && picker_key(mut v, s, terminal.KEY_ESCAPE)
@@ -195,6 +197,59 @@ test "task controls stay clickable over a scrolling draft on compact and wide sc
         assert str_field(create, "title") == "Review this project" && str_field(create, "brief") == text
         render(mut g, s, mut v, [], "", false, mut hits)
         assert hits.is_empty() && role_row(g, 5).contains("Saving task")
+    }
+}
+
+test "board-only TUI new task hides provider and route controls and uses compact chrome" {
+    let s = launch_options_fixture()
+    s.swarm = true
+    for w in [40u64, 60, 89, 90, 120, 145] {
+        let g = terminal.new_grid(w, 12)
+        let v = View {}
+        let hits: Vec<Hit> = []
+        start_task(mut v, s)
+        paste_input(mut v, "Local board note")
+        render(mut g, s, mut v, [], "", false, mut hits)
+        let rows = editor_rows(g, .Brief)
+        assert rows == (if w < 90 { 3 } else { 2 })
+        let help = g.rows - 2
+        let top = g.rows - 1 - rows
+        assert role_row(g, help).contains("Enter submit") && role_row(g, help).contains("Board only")
+        for y in top..help {
+            assert !role_row(g, y).contains("for providers") && !role_row(g, y).contains("Board only")
+        }
+        assert hits.len() == 3
+        for hit in hits {
+            assert hit.y >= top && hit.y < help && hit.x + hit.w <= w
+            assert hit.code != 2 && hit.code != 15
+            picker_click(mut v, s, hits, hit.x + 1, hit.y)
+            if hit.code == 16 {
+                assert v.picker.open && picker_key(mut v, s, terminal.KEY_ESCAPE)
+            } else if hit.code == 20 {
+                assert v.editing == .Title
+                edit(mut v, s, terminal.KEY_ESCAPE)
+            } else {
+                assert hit.code == 7 && v.prerequisites.open
+                dependency_key(mut v, s, terminal.KEY_ESCAPE)
+            }
+            assert !panel_open(v) && v.editing == .Brief && v.draft == "Local board note"
+        }
+        // Keyboard shortcuts still work cleanly in board-only mode.
+        edit(mut v, s, 2)
+        assert !v.models.open && v.message.contains("providers")
+        edit(mut v, s, 15)
+        assert v.orchestrate
+        edit(mut v, s, 20)
+        assert v.editing == .Title && v.message.is_empty()
+        edit(mut v, s, terminal.KEY_ESCAPE)
+        assert v.editing == .Brief
+        // Choosing a writable T3 destination reveals provider and route controls.
+        assert choose_destination(mut v, s, "t3:studio:p")
+        render(mut g, s, mut v, [], "", false, mut hits)
+        assert hits.len() == 5
+        for hit in hits {
+            assert hit.y >= top && hit.y < help && hit.x + hit.w <= w
+        }
     }
 }
 
@@ -222,7 +277,7 @@ test "new task rejects empty, oversized and changed destinations without losing 
 test "new task keeps the draft through a hidden failed save and waits for an actual T3 receipt" {
     provide { std.sys.Host } {
         let s = sample_board()
-        let v = View { editing: .Brief, project: "one", title: "Index", draft: "Build an index", mapOpen: true,
+        let v = View { editing: .Brief, project: "one", title: "Index", draft: "Build an index", mode: .Swarm,
             query: "old filter", scope: .Agents, collapsed: ["Queued", "Done"] }
         let requests = std.sync.Channel.new<Fetch>(1)
         defer std.sync.Channel.release(move requests)
@@ -254,7 +309,7 @@ test "new task keeps the draft through a hidden failed save and waits for an act
         assert replies.try_send(Received { task: .Some(TaskReceipt { id: "local-one" }) }).is_ok()
         assert poll_board(link, mut p, mut s, mut v, 4)
         assert v.editing == .None && v.request.is_empty() && v.message == "Task saved to board"
-        assert v.created == "local-one" && !v.mapOpen && v.scope == .All && v.query.is_empty()
+        assert v.created == "local-one" && v.mode == .Kanban && v.scope == .All && v.query.is_empty()
         assert requests.try_recv() is .Ok(load) && load.body.is_empty()
         let board = s.clone()
         let task = work_item("local-one", "One", 1, "one", "Index")

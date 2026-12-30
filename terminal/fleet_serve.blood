@@ -29,6 +29,19 @@ priv fn tailscale_run(cli: str, move args: Vec<str>) -> Option<str> needs { std.
     .Some(move response.stdout)
 }
 
+priv fn valid_dns_name(name: str) -> bool {
+    if !name.contains(".") || name.len() > 253 { return false }
+    for label in name.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for ch in label.chars() {
+            if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '-') {
+                return false
+            }
+        }
+    }
+    true
+}
+
 priv fn serve_host(status: std.json.Value, setup: bool) -> Result<str, str> {
     if str_field(status, "BackendState") != "Running" {
         return .Err("Connect Tailscale on the board computer and retry.")
@@ -36,15 +49,7 @@ priv fn serve_host(status: std.json.Value, setup: bool) -> Result<str, str> {
     let name = str_field(field(status, "Self"), "DNSName")
     if name.ends_with(".") { name = name[0..name.len() - 1].clone() }
     let invalid = "Enable MagicDNS on the board computer and retry."
-    if !name.contains(".") || name.len() > 253 { return .Err(invalid) }
-    for label in name.split(".") {
-        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return .Err(invalid) }
-        for ch in label.chars() {
-            if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '-') {
-                return .Err(invalid)
-            }
-        }
-    }
+    if !valid_dns_name(name) { return .Err(invalid) }
     // Avoid the CLI's interactive HTTPS activation flow in a desktop app.
     if setup {
         for domain in list_field(status, "CertDomains") {

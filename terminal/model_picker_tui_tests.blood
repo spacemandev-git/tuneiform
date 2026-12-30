@@ -7,18 +7,20 @@ test "New task keeps No project direct and its provider picker clickable at ever
         Node { id: "east", name: "East", status: "live", canSelectModel: true, model: "", error: "",
             cpu: 0, memory: 0, ram: 16, cores: 4, free: 64, history: [] }
     ] }
-    for w in [40u64, 51, 52, 56, 78, 79, 119, 120, 140] {
+    for w in [40u64, 51, 52, 56, 78, 79, 89, 90, 119, 120, 140] {
         let v = View { editing: .Brief, project: "scratch:east" }
         let g = terminal.new_grid(w, 12)
         let hits: Vec<Hit> = []
         render(mut g, s, mut v, [], "", false, mut hits)
-        let project = if w < 120 { 6 } else { 8 }
-        let model = if w < 120 { 7 } else { 8 }
-        assert role_row(g, project).contains("No project · East") && role_row(g, model + 1).contains("Direct thread")
-        assert !role_row(g, model + 1).contains("Ctrl+O") && role_row(g, model).contains("T3 default")
+        let controls = if w < 90 { 8 } else { 9 }
+        assert role_row(g, controls).contains("^P") && role_row(g, 9).contains("Direct")
+        assert !role_row(g, 9).contains("^O")
+        if (w >= 56 && w < 90) || w >= 120 {
+            assert role_row(g, controls).contains("No project") && role_row(g, controls).contains("T3 default")
+        }
         let button = for hit in hits { if hit.code == 2 { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
-        assert button.x > 0 && button.y == model
-        picker_click(mut v, s, hits, button.x + 1, model)
+        assert button.x > 0 && button.y == controls
+        picker_click(mut v, s, hits, button.x + 1, controls)
         assert v.models.open && !v.picker.open
         draw_models(mut g, mut v, mut hits)
         assert role_row(g, 0).contains("Provider & model") && role_row(g, 10).contains("Loading")
@@ -27,46 +29,71 @@ test "New task keeps No project direct and its provider picker clickable at ever
     }
 }
 
-test "a project agent can keep its provider or start a direct thread from the first model row" {
+test "a project agent can keep Current agent or start a direct thread in one step across grouped accounts" {
     let s = launch_options_fixture()
     s.cards[0].project = "t3:studio:p"
     s.cards[0].orchestrator = true
     let v = View { editing: .Brief, project: "t3:studio:p" }
     let hits: Vec<Hit> = []
-    let g = terminal.new_grid(40, 12)
+    let g = terminal.new_grid(56, 12)
     render(mut g, s, mut v, [], "", false, mut hits)
-    assert role_row(g, 7).contains("^B") && role_row(g, 7).contains("Current agent")
+    assert role_row(g, 8).contains("^B") && role_row(g, 8).contains("Current agent")
     edit(mut v, s, 2)
     v.panelBusy = false
-    v.models.base.models.push(LaunchModel { instanceId: "lab-1", provider: "My lab", model: "a", label: "Test model" })
+    v.models.base.models = [
+        LaunchModel { instanceId: "codex-work", provider: "Codex", model: "gpt-5.4", label: "GPT-5.4" },
+        LaunchModel { instanceId: "codex-personal", provider: "Codex", model: "gpt-5.4", label: "GPT-5.4" },
+        LaunchModel { instanceId: "claude-team", provider: "Claude Code", model: "claude-opus-4", label: "Claude Opus 4" }
+    ]
     filter_models(mut v)
     draw_models(mut g, mut v, mut hits)
-    assert role_row(g, 1).contains("Connected providers") && role_row(g, 3).contains("starts a direct thread")
+    assert role_row(g, 0).contains("Provider & model") && role_row(g, 0).contains("Esc close")
+    assert role_row(g, 2).contains("Search providers or models")
+    assert role_row(g, 3).contains("starts a direct thread")
     assert role_row(g, 4).contains("Current agent") && role_row(g, 4).contains("✓")
-    assert role_row(g, 6).contains("My lab") && role_row(g, 6).contains("Models ›") && role_row(g, 7).contains("lab-1")
+    assert role_row(g, 5).contains("Codex · codex-work")
+    assert role_row(g, 6).contains("GPT-5.4") && role_row(g, 6).contains("gpt-5.4")
+    assert role_row(g, 7).contains("Codex · codex-personal")
+    assert role_row(g, 8).contains("GPT-5.4")
+    // Clicking a non-selectable section header does nothing.
+    model_click(mut v, s, hits, 8, 5)
+    assert v.models.open && v.orchestrate && v.modelSelection.is_none()
+    // Up/Down skips section headers and lands on selectable rows.
     model_key(mut v, s, terminal.KEY_DOWN)
-    model_key(mut v, s, terminal.KEY_ENTER)
-    draw_models(mut g, mut v, mut hits)
-    assert v.models.providerId == "lab-1" && role_row(g, 0).contains("Esc back")
-    assert role_row(g, 1).contains("My lab") && role_row(g, 1).contains("lab-1")
-    assert role_row(g, 3).contains("direct thread") && role_row(g, 4).contains("Test model")
-    assert !role_row(g, 4).contains("✓") && !role_row(g, 10).contains("No ")
-    model_click(mut v, s, hits, 35, 0)
-    assert v.models.providerId.is_empty() && v.models.open && v.orchestrate
+    assert v.models.cursor == 1
     model_key(mut v, s, terminal.KEY_HOME)
     model_key(mut v, s, terminal.KEY_ENTER)
     assert v.orchestrate && !v.models.open && v.modelSelection.is_none()
+    // Re-open and click a model row directly to select it in one step.
     edit(mut v, s, 2)
     v.panelBusy = false
-    v.models.base.models.push(LaunchModel { instanceId: "lab-1", provider: "My lab", model: "a", label: "Test model" })
+    v.models.base.models = [
+        LaunchModel { instanceId: "codex-work", provider: "Codex", model: "gpt-5.4", label: "GPT-5.4" },
+        LaunchModel { instanceId: "codex-personal", provider: "Codex", model: "gpt-5.4", label: "GPT-5.4" },
+        LaunchModel { instanceId: "claude-team", provider: "Claude Code", model: "claude-opus-4", label: "Claude Opus 4" }
+    ]
     filter_models(mut v)
     draw_models(mut g, mut v, mut hits)
-    model_click(mut v, s, hits, 8, 7)
-    draw_models(mut g, mut v, mut hits)
-    model_click(mut v, s, hits, 8, 4)
-    assert !v.orchestrate && !v.models.open && v.modelSelection is .Some(pick) && pick.instanceId == "lab-1" && pick.model == "a"
+    model_click(mut v, s, hits, 8, 8)
+    assert !v.orchestrate && !v.models.open
+    assert v.modelSelection is .Some(pick) && pick.instanceId == "codex-personal" && pick.model == "gpt-5.4"
+    assert model_label(v).contains("codex-personal")
     render(mut g, s, mut v, [], "", false, mut hits)
-    assert role_row(g, 8).contains("Direct") && role_row(g, 7).contains("My lab · Test model")
+    assert role_row(g, 9).contains("Direct") && role_row(g, 8).contains("Codex")
+    // Re-open, search by model name ("opus") to hide empty groups, and select in one step.
+    edit(mut v, s, 2)
+    v.panelBusy = false
+    v.models.base.models = [
+        LaunchModel { instanceId: "codex-work", provider: "Codex", model: "gpt-5.4", label: "GPT-5.4" },
+        LaunchModel { instanceId: "claude-team", provider: "Claude Code", model: "claude-opus-4", label: "Claude Opus 4" }
+    ]
+    model_search(mut v, "opus")
+    draw_models(mut g, mut v, mut hits)
+    assert role_row(g, 4).contains("Claude Code · claude-team")
+    assert role_row(g, 5).contains("Claude Opus 4") && role_row(g, 5).contains("›")
+    assert !role_row(g, 4).contains("Codex") && !role_row(g, 6).contains("Codex")
+    model_key(mut v, s, terminal.KEY_ENTER)
+    assert !v.models.open && v.modelSelection is .Some(pick2) && pick2.instanceId == "claude-team" && pick2.model == "claude-opus-4"
 }
 
 test "provider results preserve account identity across resize, search and a refresh before a click" {
@@ -80,12 +107,16 @@ test "provider results preserve account identity across resize, search and a ref
     }
     v.models.base.omitted = 8
     filter_models(mut v)
+    assert v.models.cursor == 5
     model_key(mut v, s, terminal.KEY_END)
+    assert v.models.cursor == 6
     let g = terminal.new_grid(40, 12)
     let hits: Vec<Hit> = []
     draw_models(mut g, mut v, mut hits)
-    assert role_row(g, 6).contains("My lab") && role_row(g, 6).contains("✓") && role_row(g, 7).contains("lab-5")
-    assert role_row(g, 8).contains("›") && !role_row(g, 8).contains("✓") && role_row(g, 9).contains("lab-6")
+    assert role_row(g, 6).contains("My lab") && role_row(g, 6).contains("lab-5")
+    assert role_row(g, 7).contains("Test model") && role_row(g, 7).contains("✓")
+    assert role_row(g, 8).contains("My lab") && role_row(g, 8).contains("lab-6")
+    assert role_row(g, 9).contains("›") && !role_row(g, 9).contains("✓") && role_row(g, 9).contains("Test model")
     assert role_row(g, 10).contains("8 more models")
     v.models.error = "Could not load models from T3."
     draw_models(mut g, mut v, mut hits)
@@ -93,20 +124,20 @@ test "provider results preserve account identity across resize, search and a ref
     v.models.error = ""
     let large = terminal.new_grid(145, 30)
     draw_models(mut large, mut v, mut hits)
-    assert role_row(large, 17).contains("lab-6") && role_row(large, 16).contains("Models ›")
+    assert role_row(large, 15).contains("My lab · lab-6") && role_row(large, 16).contains("Test model")
     draw_models(mut g, mut v, mut hits)
     // The refresh removed the account that used to be under the pointer.
     v.models.base.models.clear()
     v.models.base.models.push(LaunchModel { instanceId: "lab-a", provider: "My lab", model: "test", label: "Test model" })
     filter_models(mut v)
     model_click(mut v, s, hits, 5, 9)
-    assert v.models.open && v.models.providerId.is_empty()
+    assert v.models.open && v.modelSelection is .Some(keep) && keep.instanceId == "lab-5"
     model_search(mut v, "test")
     draw_models(mut g, mut v, mut hits)
-    assert role_row(g, 6).contains("Test model") && role_row(g, 7).contains("lab-a")
+    assert role_row(g, 4).contains("My lab · lab-a") && role_row(g, 5).contains("Test model")
     // The old model now appears after a new search result.
-    v.models.options.insert(1, LaunchModel { instanceId: "lab-b", provider: "My lab", model: "test", label: "Test model" })?
-    model_click(mut v, s, hits, 5, 7)
+    v.models.options.insert(0, LaunchModel { instanceId: "lab-b", provider: "My lab", model: "test", label: "Test model" })?
+    model_click(mut v, s, hits, 5, 5)
     assert !v.models.open && v.modelSelection is .Some(pick) && pick.instanceId == "lab-a" && pick.model == "test"
     assert picker_pair("My lab", "account-0123456789abcdef-9876543210", 34).ends_with("9876543210")
 }
@@ -116,14 +147,14 @@ test "board only and unsupported destinations explain how to access providers" {
     s.hosts[0].canSelectModel = false
     let v = View { editing: .Brief }
     let hits: Vec<Hit> = []
-    for w in [40u64, 95, 96, 140] {
+    for w in [40u64, 89, 90, 140] {
         let g = terminal.new_grid(w, 12)
         assert choose_destination(mut v, s, "")
         render(mut g, s, mut v, [], "", false, mut hits)
-        let row = if w < 120 { 7 } else { 8 }
-        assert role_row(g, row).contains("for providers")
+        for hit in hits { assert hit.code != 2 }
         assert choose_destination(mut v, s, "scratch:studio")
         render(mut g, s, mut v, [], "", false, mut hits)
+        let row = if w < 90 { 8 } else { 9 }
         assert role_row(g, row).contains("providers") && hits[0].code == 16
         for hit in hits { assert hit.code != 2 }
     }

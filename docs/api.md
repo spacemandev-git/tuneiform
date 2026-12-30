@@ -17,6 +17,8 @@ Start with `overview`. Use each host ID as a machine and each card ID as a work 
 
 For project browsing, filter `projects` by `active`. This flag includes queued, running, waiting and review threads on that environment, including subagents. For creating work, filter by `target` instead. A project can accept its first task before it has an active thread.
 
+Kanban, Live and Swarm use the same snapshot. Keep the view switch and Done visibility in client state. Live initially skips cards with `lane: "Done"`. Selecting Swarm displays the delegation map. The `swarm` command controls automatic dispatch independently of the view.
+
 An entry with `scratch: true` represents **No project** on its machine. Its `name` is a destination key and its `projectId` is empty. Use the same `target` filter. Check `hosts[].canSelectModel` for model discovery on a writable machine.
 
 | Card field | Meaning |
@@ -54,7 +56,13 @@ Use `inbox` to decide which cards need attention. A T3 thread can have `status: 
 
 An unsettled, unsnoozed completion can have both `lane: "Done"` and `inbox: "Open"`. A pending request, review, linked handoff or active background work takes precedence. T3 MCP omits the last visit time, so Tuneiform tracks acknowledgements locally by thread and run. When a run ID is unavailable it uses the update time and item count. Fetching a snapshot or transcript alone leaves the local inbox unchanged.
 
-Host CPU and memory are percentages. Optional `hosts[].telemetry` carries the original `cpuUsedPercent`, `memoryTotalGb`, `memoryAvailableGb` and `diskFreeGb` values for aggregation. Compute core usage per live host as `cores × cpuUsedPercent / 100` before summing. For RAM subtract available from total on each live host. Missing measurements are -1. History rows contain `[ageIn15SecondBuckets, cpuPercent, memoryPercent]` for the past hour. Notes begin with the current instructions, followed by decisions, newest first.
+Host `cpu` and `memory` are percentages used. The `free` and `diskTotal` fields are rounded disk GB, with `-1` for unknown values. Optional `hosts[].telemetry` provides `cpuUsedPercent`, `memoryTotalGb`, `memoryAvailableGb`, `diskFreeGb` and `diskTotalGb` for aggregation. Disk totals can come from [local or configured values](configuration.md#fleet-capacity) when T3 omits them. The legacy `history` array stays empty.
+
+For free CPU, sum `cores × (100 − cpuUsedPercent) / 100` across live machines. For each resource divide the sum of free amounts by the sum of total amounts to get the free fraction. Omit the fraction if any live machine lacks either measurement. The `slots` field estimates additional threads the scheduler can start.
+
+Each service can include an optional `tailscaleUrl` for display or copying. A [recognized address](configuration.md#service-urls) can be present even when the service is disabled. Check `enabled` for the T3 configuration state. The inventory carries no reachability guarantee.
+
+Notes begin with the current instructions, followed by decisions, newest first.
 
 ### Live updates
 
@@ -114,6 +122,15 @@ if (item) {
 - After displaying a nonempty latest page for an explicitly opened **Done** notification, send `mark` with `action: "view"` and the selected card’s `id` and `version`. This handles only an open Done item. A changed version returns 409. Leave the newer run open.
 
 Refresh before handling a 409 conflict. For a timeout or server error, inspect the source before retrying a launch, answer or message. The operation may have completed. Use the terminal or Mac window for OAuth and never copy connection credentials into a frontend.
+
+### Project folders
+
+Use `hosts[].id` as the machine ID for both commands. Offer live, writable hosts with `canAddProject: true` while connected. Linked machines require `access: "full-access"`. Use `hosts[].windows` to choose the path format.
+
+1. Send `{"type":"projectFolders","id":"<machine>","path":""}` on machine selection. The result contains `path`, `parent`, `options` (folder paths) and `browse`. When `browse` is true, an empty path opens the home directory. Repeat with a selected child or parent path to browse. Otherwise, the options are T3 project roots, tracked folders and their parent paths from the last scan. Allow manual entry even with no suggestions. See [local machine detection](configuration.md#project-folders).
+2. On confirmation send `{"type":"addProject","id":"<machine>","path":"~/Projects/Atlas","create":false}`. Use an absolute path or `~/folder` on the destination. Set `create` to true only to create a missing directory. Tuneiform reuses a known project with the exact path on that machine, or calls `t3_project_create` with the folder name as the title. Use the returned `project.name` to preselect the draft destination. Submit a separate `create` command only when the user submits the task.
+
+Either command can return a pending ticket. Poll with the original type, machine ID and ticket only, for example `{"type":"addProject","id":"<machine>","ticket":"<ticket>"}`. Check T3 Projects before retrying an unconfirmed registration.
 
 ### Provider and model selection
 

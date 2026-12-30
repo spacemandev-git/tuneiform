@@ -1,0 +1,45 @@
+namespace tuneiform
+
+// At smaller widths reserve the end of the row for a route badge. The
+// selected service always has its own full-width, wrappable URL below.
+priv fn service_row(mut g: terminal.Grid, svc: Endpoint, y: u64) {
+    let w = g.cols
+    let url = service_url(svc)
+    let transport = std.num.min(18, w - 28)
+    let name = transport + 7
+    let route = std.num.min(66, w - 10)
+    let end = if w >= 64 { route - 11 } else if !url.is_empty() { route - 1 } else { w - 1 }
+    label(mut g, 1, y, 1, "●", if svc.enabled { mint() } else { amber() })
+    label(mut g, 3, y, transport - 4, svc.host, ink())
+    label(mut g, transport, y, 6, svc.transport, blue())
+    label(mut g, name, y, end - name, svc.name, ink())
+    if w >= 64 { label(mut g, route - 10, y, 8, if svc.enabled { "Enabled" } else { "Disabled" }, muted()) }
+    if !url.is_empty() {
+        label(mut g, route, y, w - route - 1, if w >= 90 { url } else { "Tailscale" }, blue())
+    }
+}
+
+priv fn service_details(mut g: terminal.Grid, svc: Endpoint, top: u64, bottom: u64, copy: bool, mut hits: Vec<Hit>) {
+    let width = g.cols - 4
+    label(mut g, 2, top, width, "${svc.host} / ${svc.name}    ${svc.transport}", mint())
+    let status = if svc.enabled { "Enabled" } else { "Disabled" }
+    let url = service_url(svc)
+    if url.is_empty() {
+        label(mut g, 2, top + 1, width, "$status in T3", ink())
+        return
+    }
+    let caption = if g.cols < 46 { "$status · Tailscale" } else { "$status in T3 · Tailscale" }
+    label(mut g, 2, top + 1, width, caption, ink())
+    if copy {
+        let x = g.cols - 14
+        action(mut g, mut hits, mut x, top + 1, 'y', "y Copy URL", true)
+    }
+    let pos: u64 = 0
+    for y in top + 2..bottom {
+        if pos == url.len() { break }
+        // The last label ellipsizes an overlong URL, never the copied value.
+        let end = if y + 1 == bottom { url.len() } else { literal_break(url, pos, width, g.width_method).end }
+        label(mut g, 2, y, width, url[pos..end], blue())
+        pos = end
+    }
+}

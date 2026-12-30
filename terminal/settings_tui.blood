@@ -1,5 +1,70 @@
 namespace tuneiform
 
+priv fn draw_settings_services(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: Vec<Hit>, gap: u64) {
+    let w = g.cols
+    let h = g.rows
+    let top: u64 = 2 + gap
+    if !s.demo {
+        let x: u64 = 1
+        action(mut g, mut hits, mut x, top, 'M', "M Board MCP")
+        let fleet = if w >= 62 { fleet_button(s) } else if s.fleetSharing { "f Fleet On" } else { "f Fleet Off" }
+        action(mut g, mut hits, mut x, top, 'f', fleet, s.fleetSharing)
+        if s.connection == "connected" {
+            if s.boardTools == REGISTERING {
+                label(mut g, x + 1, top, w - x - 2, if w >= 62 { REGISTERING } else { "Registering" }, muted())
+            } else {
+                action(mut g, mut hits, mut x, top, 'r', if w >= 62 { "r Set up board tools" } else { "r Tools" })
+            }
+        }
+        top += 1 + gap
+    }
+    let total = s.services.len()
+    let cursor: u64 = if total == 0 { 0 } else { std.num.min(v.settings.serviceCursor, total - 1) }
+    v.settings.serviceCursor = cursor
+    let heading = if !s.boardTools.is_empty() && s.boardTools != REGISTERING && w >= 54 {
+        "T3 MCP servers   ·   Board tools ${s.boardTools}"
+    } else { "T3 MCP servers" }
+    let pos = if total == 0 { 0 } else { cursor + 1 }
+    label(mut g, 2, top, w - 14, heading, ink(), true)
+    label(mut g, w - 11, top, 10, "$pos / $total", muted())
+    top += 1
+    let footer = h - 1
+    if total == 0 {
+        let empty = if s.connection == "disconnected" && !s.demo { "Connect T3 to inspect configured MCP servers." }
+            else { "No services reported. Service telemetry is optional." }
+        wrap(mut g, top, footer, empty)
+    } else if footer > top {
+        let room = footer - top
+        let detail_h: u64 = if room >= 4 { 3 } else { 0 }
+        if detail_h > 0 {
+            let url = service_url(s.services[cursor])
+            if !url.is_empty() {
+                let width = w - 4
+                let count = (std.text.str_width(url) + width - 1) / width
+                detail_h = std.num.max(detail_h, std.num.min(2 + count, room - 1))
+            }
+        }
+        let bottom = footer - detail_h
+        let slots = bottom - top
+        let start = offset(cursor, total, slots)
+        for i in start..std.num.min(total, start + slots) {
+            let y = top + i - start
+            if i == cursor { shade(mut g, 0, y, w, 1, focus()) }
+            hits.push(Hit { x: 0, y, w, code: SERVICE_PICK_BASE + i.to_u32() })
+            service_row(mut g, s.services[i], y)
+        }
+        if detail_h > 0 {
+            shade(mut g, 0, bottom, w, detail_h, panel())
+            service_details(mut g, s.services[cursor], bottom, footer, v.request.is_empty(), mut hits)
+        }
+    }
+    let status = if !v.message.is_empty() { v.message.clone() }
+        else if total > 0 { "↑↓ select   y copy URL   Tab switch" }
+        else if !v.updateStatus.is_empty() { v.updateStatus.clone() }
+        else { "Tab switch   Esc close" }
+    label(mut g, 1, h - 1, w - 2, status, mint())
+}
+
 priv fn draw_settings(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: Vec<Hit>) {
     hits.clear()
     let w = g.cols
@@ -7,6 +72,7 @@ priv fn draw_settings(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: 
     if w < 40 || h < 12 { return }
     let gap: u64 = if h >= 16 { 1 } else { 0 }
     let wide = w >= 52
+    let services = v.settings.tab == "services"
     shade(mut g, 0, 0, w, h, canvas())
     shade(mut g, 0, 0, w, 1, panel())
     let x: u64 = 1
@@ -14,8 +80,16 @@ priv fn draw_settings(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: 
     label(mut g, x + 1, 0, 9, "Settings", mint(), true)
     label(mut g, w - 16, 0, 15, connection_label(s, false), muted())
     x = 1
-    action(mut g, mut hits, mut x, 1 + gap, 'Y', "Y Theme · ${theme_name(v.theme)}")
-    let top = 2 + 2 * gap
+    action(mut g, mut hits, mut x, 1, 'g', "g General", !services)
+    action(mut g, mut hits, mut x, 1, 's', if wide { "s Services & MCP" } else { "s Services" }, services)
+    if w >= 60 { label(mut g, x + 1, 1, w - x - 2, "Tab switch", muted()) }
+    if services {
+        draw_settings_services(mut g, s, mut v, mut hits, gap)
+        return
+    }
+    x = 1
+    action(mut g, mut hits, mut x, 2 + gap, 'Y', "Y Theme · ${theme_name(v.theme)}")
+    let top = 3 + 2 * gap
     let days = s.doneDays
     let title = if days == 0 { "Show all Done inbox items" } else { "Hide Done inbox items after $days days" }
     label(mut g, 2, top, w - 4, title, ink(), true)
@@ -26,19 +100,16 @@ priv fn draw_settings(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: 
     action(mut g, mut hits, mut x, top + 1, '0', "0 Off", days == 0)
     label(mut g, 2, top + 2, w - 4, "T3 threads stay unchanged.", muted())
     label(mut g, 1, h - 1, w - 2, if v.message.is_empty() { v.updateStatus } else { v.message }, mint())
-    let board = top + 3 + gap
+    let next = top + 3 + gap
     if s.demo {
-        label(mut g, 2, board, w - 4, "Demo · Inbox changes are temporary.", muted())
+        label(mut g, 2, next, w - 4, "Demo · Inbox changes are temporary.", muted())
         return
     }
-    x = 1
-    action(mut g, mut hits, mut x, board, 'M', "M Board MCP")
-    action(mut g, mut hits, mut x, board, 'f', fleet_button(s), s.fleetSharing)
-    if w > x + 10 { label(mut g, x + 1, board, w - x - 2, s.fleetStatus, muted()) }
-    let controls = board + 1 + gap
+    let controls = next
     if gap > 0 && w >= 51 {
         let hint = if w >= 96 { BACKLOG_HINT } else { "Empty T3 thread “Tuneiform: <task>” → Backlog" }
-        label(mut g, 2, board + 1, w - 4, hint, muted())
+        label(mut g, 2, next, w - 4, hint, muted())
+        controls = next + 1
     }
     let show = !v.panelBusy && v.settings.error.is_empty() && !v.settings.url.is_empty()
     x = 1

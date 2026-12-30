@@ -3,7 +3,7 @@ namespace tuneiform
 priv fn history_frame(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, scroll_up: bool = false) -> f32 needs { ui.WindowHost } {
     r.invalidate_all()
     assert r.next(mut s, window, paint, apply_event)
-    if follow_history(mut r, s.view, mut s.history) { assert r.next(mut s, window, paint, apply_event) }
+    while follow_history(mut r, s.view, mut s.history) { assert r.next(mut s, window, paint, apply_event) }
     let host = r.window_handle(1)
     let .Some(slot) = r.take_slot(0) else { assert false; return -1.0 }
     defer r.restore_slot(0, move slot)
@@ -17,9 +17,9 @@ priv fn history_frame(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, scroll_u
     } else if anchor.atTop && s.view.reader.summary {
         let .Some(summary) = slot.session.scene.rect_of(anchor.id.child("summary")) else { assert false; return -1.0 }
         assert std.f32.abs(summary.y - port.y) < 1.0
-    } else if anchor.atTop && s.view.newestFirst {
+    } else if anchor.atTop && s.view.newestFirst && s.view.reader.positions.is_empty() {
         assert std.f32.abs(latest.y - port.y) < 1.0
-    } else if anchor.atBottom && !s.view.newestFirst {
+    } else if anchor.atBottom && !s.view.newestFirst && s.view.reader.positions.is_empty() {
         assert std.f32.abs(latest.y + latest.h - port.y - port.h) < 1.0
     }
     if scroll_up {
@@ -128,6 +128,25 @@ priv fn check_header(mut r: ui.app.Runner<u64, Event>, s: Desktop, i: u64, has_e
     }
 }
 
+priv fn scroll_history_wheel(mut r: ui.app.Runner<u64, Event>, s: Desktop, delta_pt: i64) needs { ui.WindowHost } {
+    let host = r.window_handle(1)
+    let .Some(slot) = r.take_slot(0) else { assert false; return }
+    let found = slot.session.scene.rect_of(s.history.id)
+    r.restore_slot(0, move slot)
+    let .Some(port) = found else { assert false; return }
+    let x = ((port.x + port.w * 0.5) * 16.0).to_i64()
+    let pointer_y = ((port.y + port.h * 0.5) * 16.0).to_i64()
+    assert ui.WindowHost.post_event(host, ui.engine.EV_MOVE.to_u64(), 0, x, pointer_y) == 1
+    assert ui.WindowHost.post_event(host, ui.engine.EV_SCROLL.to_u64(), 0, 0, delta_pt * 16) == 1
+}
+
+priv fn has_node(mut r: ui.app.Runner<u64, Event>, id: ui.Id) -> bool {
+    let .Some(slot) = r.take_slot(0) else { assert false; return false }
+    let present = slot.session.scene.rect_of(id).is_some()
+    r.restore_slot(0, move slot)
+    present
+}
+
 test "native page jumps preserve drafts and label only real thread boundaries" {
     provide { ui.WindowHost, std.sys.Host } {
         let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
@@ -147,28 +166,90 @@ test "native page jumps preserve drafts and label only real thread boundaries" {
         }
         cache_lines(mut s.view.reader)
         let timeline = ui.key("root").child("timeline")
+        // At the live edge (oldest-first, bottom): no jump bars or pagination controls.
         assert history_frame(mut r, mut s) > 0.0 && s.history.atBottom && !s.history.atTop
-        for _ in 0..2 {
-            check_header(mut r, s, 0, true, true)
-            check_header(mut r, s, 3, false, true)
-            check_header(mut r, s, 4, false)
-            check_header(mut r, s, 9, true)
-            click_control(mut r, mut s, timeline.child("top"))
-            assert s.history.jump == .Some(.Top)
-            assert history_frame(mut r, mut s) == 0.0 && s.history.atTop && !s.history.atBottom
-            click_control(mut r, mut s, timeline.child("bottom"))
-            assert s.history.jump == .Some(.Bottom)
-            assert history_frame(mut r, mut s) == s.history.end && s.history.atBottom && !s.history.atTop
-            click_order(mut r, mut s)
-            let _ = history_frame(mut r, mut s)
-        }
+        assert !has_node(mut r, timeline.child("jump-top")) && !has_node(mut r, timeline.child("jump-latest"))
+        assert !has_node(mut r, s.history.id.child("load-older")) && !has_node(mut r, s.history.id.child("load-newer"))
+        check_header(mut r, s, 0, true, true)
+        check_header(mut r, s, 3, false, true)
+        check_header(mut r, s, 4, false)
+        check_header(mut r, s, 9, true)
+        // Scrolling up reveals the slim Jump to latest bar; clicking returns to bottom and keeps draft.
+        scroll_history_wheel(mut r, s, 120)
+        assert history_frame(mut r, mut s) < s.history.end && !s.history.atBottom
+        assert has_node(mut r, timeline.child("jump-latest")) && !has_node(mut r, timeline.child("jump-top"))
+        click_control(mut r, mut s, timeline.child("jump-latest"))
+        assert s.history.jump == .Some(.Bottom)
+        assert history_frame(mut r, mut s) == s.history.end && s.history.atBottom && s.view.draft == "Unsent"
+        assert !has_node(mut r, timeline.child("jump-latest"))
+        // Switching to newest-first anchors at top with no jump bars; scrolling down reveals Jump to top.
+        click_order(mut r, mut s)
+        assert history_frame(mut r, mut s) == 0.0 && s.history.atTop && !s.history.atBottom
+        assert !has_node(mut r, timeline.child("jump-top")) && !has_node(mut r, timeline.child("jump-latest"))
+        check_header(mut r, s, 0, true, true)
+        check_header(mut r, s, 9, true)
+        scroll_history_wheel(mut r, s, -120)
+        assert history_frame(mut r, mut s) > 0.0 && !s.history.atTop
+        assert has_node(mut r, timeline.child("jump-top")) && !has_node(mut r, timeline.child("jump-latest"))
+        click_control(mut r, mut s, timeline.child("jump-top"))
+        assert s.history.jump == .Some(.Top)
+        assert history_frame(mut r, mut s) == 0.0 && s.history.atTop && s.view.draft == "Unsent"
+        assert !has_node(mut r, timeline.child("jump-top"))
+        // Interior pages omit First/Latest badges and render in-list pagination controls.
         s.view.reader.positions.push(30)
         s.view.reader.page.earlierPosition = .Some(10)
         let _ = history_frame(mut r, mut s)
         check_header(mut r, s, 0, false, true)
         check_header(mut r, s, 9, false)
-        click_control(mut r, mut s, timeline.child("top"))
-        assert history_frame(mut r, mut s) == 0.0
+        assert has_node(mut r, s.history.id.child("load-newer").child("newer"))
+        assert has_node(mut r, s.history.id.child("load-newer").child("latest"))
+        assert has_node(mut r, s.history.id.child("load-older").child("older"))
         assert s.view.reader.positions.len() == 1 && s.view.reader.query.is_none() && s.view.draft == "Unsent"
+    }
+}
+
+test "native thread toolbar merges view switcher and context chips into one row and catch up omits empty sections" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: sample_board() }
+        s.data.cards[1].kind = "thread"
+        s.data.cards[1].children = 2
+        s.data.cards[1].canQueue = true
+        s.data.cards[1].prCount = 1
+        s.data.cards[1].prUrl = "https://github.com/org/repo/pull/1"
+        s.data.cards[1].canReview = true
+        s.view.reader.id = "B"
+        s.view.reader.summary = true
+        s.view.reader.page.items.push(Message { author: "Agent", text: "Checking build logs." })
+        cache_lines(mut s.view.reader)
+        let _ = history_frame(mut r, mut s)
+        let root = ui.key("root")
+        let tools = root.child("tools")
+        // Single toolbar row: no separate swarm-actions row and no redundant static mode text.
+        assert !has_node(mut r, root.child("swarm-actions"))
+        assert !has_node(mut r, tools.child("mode"))
+        assert has_node(mut r, tools.child("view-switch").child("messages"))
+        assert has_node(mut r, tools.child("view-switch").child("activity"))
+        assert has_node(mut r, tools.child("summary"))
+        assert has_node(mut r, tools.child("family"))
+        assert has_node(mut r, tools.child("queue"))
+        assert has_node(mut r, tools.child("review"))
+        assert has_node(mut r, tools.child("refresh"))
+        // Clicking Activity switches view via 'a'.
+        click_control(mut r, mut s, tools.child("view-switch").child("activity"))
+        assert s.actions.len() == 1 && s.actions[0] == 'a'
+        s.actions.clear()
+        // Concise Catch up: no empty Questions or Accomplishments placeholders, and omits Questions when interactive card is docked.
+        let notes = briefing(s.data.cards[1], s.view.reader)
+        for n in notes {
+            assert n.author != "Questions" && n.author != "Accomplishments" && n.author != "Recent accomplishments"
+        }
+        s.data.cards[1].questions = [Question { id: "q1", title: "Ship now?", options: ["yes"], labels: ["Yes"], multiple: false }]
+        let with_q = briefing(s.data.cards[1], s.view.reader)
+        for n in with_q {
+            assert n.author != "Questions for you" && n.author != "Questions"
+        }
     }
 }

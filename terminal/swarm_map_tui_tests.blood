@@ -9,7 +9,7 @@ priv fn swarm_hit(hits: Vec<Hit>, index: u64, code: u32 = 0) -> Hit {
 test "terminal swarm map connects siblings and helpers and opens their scoped threads" {
     provide { std.sys.Host } {
         let s = swarm_fixture()
-        let v = View { mapOpen: true, cursor: 2 }
+        let v = View { mode: .Swarm, cursor: 2 }
         let g = terminal.new_grid(120, 30)
         let hits: Vec<Hit> = []
         render(mut g, s, mut v, visible(s, v), "", false, mut hits)
@@ -45,7 +45,7 @@ test "terminal swarm map connects siblings and helpers and opens their scoped th
 test "terminal swarm map shows Done controls while empty and disables folding during search" {
     provide { std.sys.Host } {
         let s = swarm_fixture()
-        let v = View { mapOpen: true, query: "helper" }
+        let v = View { mode: .Swarm, query: "helper" }
         let _ = v.mapFolded.insert(s.cards[0].id.clone())
         let g = terminal.new_grid(40, 12)
         let hits: Vec<Hit> = []
@@ -64,9 +64,9 @@ test "terminal swarm map shows Done controls while empty and disables folding du
         assert v.mapDone && visible(s, v) == [0, 4]
         render(mut g, s, mut v, visible(s, v), "", false, mut hits)
         assert role_row(g, done.y).contains("Hide Done")
-        let back = swarm_hit(hits, 0, 'G')
+        let back = swarm_hit(hits, 0, 'K')
         pointer(mut v, s, hits, back.x, back.y)
-        assert !v.mapOpen
+        assert v.mode == .Kanban
     }
 }
 
@@ -78,7 +78,7 @@ test "terminal swarm map keeps deeply nested titles and selection in bounds at c
         t.title = "Node $i"
         s.cards.push(move t)
     }
-    let v = View { mapOpen: true, cursor: 159 }
+    let v = View { mode: .Swarm, cursor: 159 }
     let rows = visible(s, v)
     for width in [40u64, 57, 58, 64, 85, 86, 112, 169] {
         for height in [12u64, 13, 24] {

@@ -39,8 +39,9 @@ test "intake keeps one claimable task per sender through rediscovery and complet
     assert e.ledger.tasks.len() == 2 && candidate(e, 3).is_none()
     let s = snapshot(e, 3)
     assert s.swarm && s.queued == 0 && s.slots == 8 && s.loadedThreads == 2
-    assert visible(s, View {}) == [2, 3]
-    assert visible(s, View { scope: .Tasks, query: "east" }) == [3]
+    let open_backlog = View { collapsed: ["Done"] }
+    assert visible(s, open_backlog) == [2, 3]
+    assert visible(s, View { scope: .Tasks, query: "east", collapsed: ["Done"] }) == [3]
     assert swarm_tree(s, View {}).is_empty()
     assert live_stats(s, live_rows(s, View {})).backlog == 2
     assert s.cards[2].id != s.cards[3].id && s.cards[2].waitReason == "From West"
@@ -54,7 +55,7 @@ test "intake keeps one claimable task per sender through rediscovery and complet
     assert !collect_submissions(mut e.ledger, e.data, 5)
     let after = snapshot(e, 5)
     assert after.cards[0].covered && after.cards[2].lane == "Done"
-    assert after.cards[2].title == "Verify a release" && visible(after, View {}) == [3]
+    assert after.cards[2].title == "Verify a release" && visible(after, open_backlog) == [3]
     // If the sender later starts a real turn, it is a live thread of its own.
     e.data.cards[0].status = "running"
     e.data.cards[0].lane = "Running"

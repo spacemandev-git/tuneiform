@@ -35,7 +35,7 @@ test "swarm preorder follows covered agents and nested helpers without duplicati
 
 test "swarm project and search preserve context and temporarily expand folded paths" {
     let s = swarm_fixture()
-    let v = View { mapOpen: true, project: "west" }
+    let v = View { mode: .Swarm, project: "west" }
     assert swarm_rows(swarm_tree(s, v)) == [0, 1, 2, 3, 4]
     v.project = "east"
     let east = swarm_tree(s, v)

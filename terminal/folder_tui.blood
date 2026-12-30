@@ -1,0 +1,166 @@
+namespace tuneiform
+
+// A bracketed paste is a single path, never a sequence of picker shortcuts.
+priv fn folder_paste(mut v: View, text: str) {
+    if !v.folders.open || v.folders.machine.is_empty() || v.panelBusy { return }
+    let path = text.trim().clone()
+    if path.len() >= 2 && ((path.starts_with("\"") && path.ends_with("\"")) ||
+        (path.starts_with("'") && path.ends_with("'"))) {
+        path = path[1..path.len() - 1].clone()
+    }
+    if path.is_empty() { return }
+    if !valid_thread_title(path) {
+        v.folders.error = "Paste one folder path at a time."
+        return
+    }
+    // A full path copied from a file manager replaces the current location.
+    let full = path.starts_with("/") || path.starts_with("\\\\") || path.starts_with("~/") ||
+        path.starts_with("~\\") || std.path.parse_win_prefix(path).kind == .DriveAbs
+    if full { folder_path(mut v, path) }
+    else { folder_path(mut v, "${v.folders.path}$path") }
+}
+
+priv fn folder_key(mut v: View, s: Snapshot, code: u32) {
+    if !v.folders.open || (v.panelBusy && v.panelKind == "addProject") { return }
+    if code == terminal.KEY_ESCAPE { folder_back(mut v); return }
+    if code == 24 { close_folders(mut v); return }
+    if v.panelBusy { return }
+    let machines = v.folders.machine.is_empty()
+    let hosts = if machines { folder_hosts(s) } else { [] }
+    let count = if machines { hosts.len() } else { v.folders.options.len() }
+    let last = if count > 0 { count - 1 } else { 0 }
+    let index = std.num.min(v.folders.cursor, last)
+    if code == terminal.KEY_UP || code == terminal.KEY_PAGE_UP {
+        v.folders.cursor = index - std.num.min(index, if code == terminal.KEY_UP { 1 } else { 8 })
+    } else if code == terminal.KEY_DOWN || code == terminal.KEY_PAGE_DOWN {
+        v.folders.cursor = std.num.min(last, index + if code == terminal.KEY_DOWN { 1 } else { 8 })
+    } else if code == terminal.KEY_HOME { v.folders.cursor = 0 }
+    else if code == terminal.KEY_END { v.folders.cursor = last }
+    else if code == terminal.KEY_ENTER {
+        if count == 0 { return }
+        if machines { choose_folder_host(mut v, s, hosts[index].id) }
+        else {
+            let path = v.folders.options[index].clone()
+            visit_folder(mut v, path)
+        }
+    } else if machines { return }
+    else if code == 19 {
+        if !v.folders.path.trim().is_empty() { add_project(mut v, s) }
+    } else if code == 14 { v.folders.create = !v.folders.create }
+    else if code == 21 { folder_path(mut v, "") }
+    else if code == 15 && v.folders.browse {
+        let path = v.folders.path.clone()
+        visit_folder(mut v, path)
+    } else if code == 16 && v.folders.browse && !v.folders.parent.is_empty() {
+        let path = v.folders.parent.clone()
+        visit_folder(mut v, path)
+    } else if code == terminal.KEY_BACKSPACE && !v.folders.path.is_empty() {
+        let path = v.folders.path.clone()
+        folder_path(mut v, path[0..path.floor_char_boundary(path.len() - 1)].clone())
+    } else if code <= 0x10ffff && (code < 0xe000 || code > 0xf8ff) && !std.text.is_term_hazard(code) {
+        let path = v.folders.path.clone()
+        std.text.push_scalar(mut path, code)
+        folder_path(mut v, path)
+    }
+}
+
+priv fn folder_click(mut v: View, s: Snapshot, hits: Vec<Hit>, x: u64, y: u64) {
+    if !v.folders.open { return }
+    for hit in hits {
+        if y != hit.y || x < hit.x || x >= hit.x + hit.w { continue }
+        if hit.code != terminal.KEY_ENTER { folder_key(mut v, s, hit.code); return }
+        if v.panelBusy || hit.index >= v.folders.shown.len() { return }
+        // Use the rendered target even if a refresh reordered the fleet.
+        let key = v.folders.shown[hit.index].clone()
+        if v.folders.machine.is_empty() { choose_folder_host(mut v, s, key) }
+        else if v.folders.options.contains(key) { visit_folder(mut v, key) }
+        return
+    }
+}
+
+priv fn draw_folder_path(mut g: terminal.Grid, v: View, mut hits: Vec<Hit>) {
+    let w = g.cols
+    let h = g.rows
+    label(mut g, 2, 1, w - 4, picker_pair(v.folders.name, v.folders.machine, w - 4), ink(), true)
+    shade(mut g, 1, 2, w - 2, 1, focus())
+    label(mut g, 2, 2, 4, "Path", mint(), true)
+    let empty = v.folders.path.is_empty()
+    let path = if empty { "Absolute path or ~/folder" }
+        else { ui.tokens.fit("${v.folders.path}▏", w - 9, .Left) }
+    label(mut g, 7, 2, w - 9, path, if empty { muted() } else { ink() })
+    if v.panelBusy { return }
+    let x: u64 = 1
+    let ctrl = if w >= 50 || !v.folders.browse { "Ctrl+" } else { "^" }
+    action(mut g, mut hits, mut x, 3, 21, "${ctrl}U Clear")
+    if v.folders.browse {
+        action(mut g, mut hits, mut x, 3, 15, "${ctrl}O Browse")
+        if !v.folders.parent.is_empty() { action(mut g, mut hits, mut x, 3, 16, "${ctrl}P Parent") }
+    }
+    x = 1
+    let check = if v.folders.create { "[x]" } else { "[ ]" }
+    action(mut g, mut hits, mut x, h - 2, 14, "Ctrl+N $check Create if missing", v.folders.create)
+    if !v.folders.path.trim().is_empty() {
+        x = 1
+        action(mut g, mut hits, mut x, h - 1, 19, "Ctrl+S Add project", true)
+    }
+}
+
+priv fn draw_folders(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: Vec<Hit>) {
+    hits.clear()
+    v.folders.shown.clear()
+    let w = g.cols
+    let h = g.rows
+    if w < 40 || h < 12 { return }
+    let machines = v.folders.machine.is_empty()
+    let hosts = if machines { folder_hosts(s) } else { [] }
+    let count = if machines { hosts.len() } else { v.folders.options.len() }
+    let current = std.num.min(v.folders.cursor + 1, count)
+    let saving = v.panelBusy && v.panelKind == "addProject"
+    shade(mut g, 0, 0, w, h, canvas())
+    shade(mut g, 0, 0, w, 1, panel())
+    label(mut g, 2, 0, 18, "Add project folder", mint(), true)
+    let x = w - 12
+    if !saving {
+        action(mut g, mut hits, mut x, 0, terminal.KEY_ESCAPE, if machines { "Esc Close" } else { "Esc Back" })
+        if !machines && w >= 50 {
+            x = w - 28
+            action(mut g, mut hits, mut x, 0, 24, "Ctrl+X Close")
+        }
+    }
+    if !machines { draw_folder_path(mut g, v, mut hits) }
+    let heading = if machines { "Choose a T3 computer" } else if v.folders.browse { "Folders" }
+        else { "T3 folder suggestions" }
+    let top: u64 = if machines { 2 } else { 4 }
+    label(mut g, 2, top, w - 14, heading, blue(), true)
+    label(mut g, w - 11, top, 10, "$current/$count", muted())
+    let slots = h - top - 5
+    let start = offset(v.folders.cursor, count, slots)
+    for i in start..std.num.min(count, start + slots) {
+        let y = top + 1 + i - start
+        let active = current == i + 1
+        let caption = if machines { picker_pair(hosts[i].name, hosts[i].id, w - 6) }
+            else { ui.tokens.fit(v.folders.options[i], w - 6, .Left) }
+        if active {
+            shade(mut g, 1, y, w - 2, 1, focus())
+            label(mut g, 2, y, 1, "›", mint(), true)
+        }
+        label(mut g, 4, y, w - 6, caption, if active { mint() } else { ink() }, active)
+        if !v.panelBusy {
+            hits.push(Hit { x: 1, y, w: w - 2, code: terminal.KEY_ENTER, index: v.folders.shown.len() })
+            v.folders.shown.push(if machines { hosts[i].id.clone() } else { v.folders.options[i].clone() })
+        }
+    }
+    if v.panelBusy {
+        label(mut g, 2, h - 2, w - 4, if saving { "Adding project in T3…" } else { "Loading folders…" }, mint())
+    } else if !v.folders.error.is_empty() {
+        wrap(mut g, h - 4, h - 2, v.folders.error)
+    } else if count > 0 {
+        let hint = if machines { "↑↓ move   Enter choose computer" }
+            else if v.folders.browse { "↑↓ move   Enter open selection" } else { "↑↓ move   Enter fill path" }
+        label(mut g, 2, h - 3, w - 4, hint, muted())
+    } else if machines {
+        label(mut g, 2, h - 3, w - 4, "No available T3 computers", amber())
+    } else {
+        wrap(mut g, h - 4, h - 2, "Enter an absolute path or ~/folder on this computer.")
+    }
+}

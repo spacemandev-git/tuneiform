@@ -121,7 +121,9 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
         for h in mut s.hosts { h.canSelectModel = false }
     }
     s.boardTools = e.boardTools.clone()
+    disk_capacities(e, mut s)
     fleet_snapshot(e, mut s)
+    local_service_urls(e, mut s)
     s.swarm = !e.demo && e.ledger.enabled
     s.notes.push(Note { id: "guide", project: "", label: "Agent instructions", text: e.ledger.guidance.clone() })
     for i in 0..e.ledger.decisions.len() { s.notes.push(e.ledger.decisions[e.ledger.decisions.len() - i - 1].clone()) }
@@ -270,6 +272,9 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
         fleet_reset(mut e)
         e.boardTools = ""
         e.generation += 1
+        e.folderPaths.clear()
+        e.localServices = LocalServices {}
+        e.serviceRoutes.clear()
         e.next = 0
         e.data = Snapshot { connection: "disconnected" }
         return json_reply(200, "{}")

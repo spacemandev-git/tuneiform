@@ -3,8 +3,8 @@ namespace tuneiform
 // The outer grid belongs to the terminal. Keep a reusable inner grid so that
 // every page, popover, link and selection uses the same local coordinates.
 priv fn terminal_viewport(cols: u64, rows: u64) -> ui.tokens.Area {
-    let x: u64 = if cols >= 106 { 2 } else if cols >= 80 { 1 } else { 0 }
-    let y: u64 = if rows >= 28 { 1 } else { 0 }
+    let x: u64 = if cols >= 120 { 4 } else if cols >= 96 { 3 } else if cols >= 72 { 2 } else if cols >= 54 { 1 } else { 0 }
+    let y: u64 = if rows >= 34 { 2 } else if rows >= 22 { 1 } else { 0 }
     terminal.rect(x, y, cols - 2 * x, rows - 2 * y)
 }
 

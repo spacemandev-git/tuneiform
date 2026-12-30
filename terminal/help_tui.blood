@@ -1,0 +1,205 @@
+namespace tuneiform
+
+priv struct HelpRow {
+    key: str,
+    desc: str,
+    heading: bool = false
+}
+
+priv fn open_help(mut v: View) {
+    v.helpOpen = true
+    v.helpScroll = 0
+}
+
+priv fn close_help(mut v: View) {
+    v.helpOpen = false
+    v.helpScroll = 0
+}
+
+priv fn help_key(mut v: View, code: u32) {
+    if code == terminal.KEY_ESCAPE || code == '?' || code == 'q' || code == terminal.KEY_ENTER {
+        close_help(mut v)
+    } else if code == terminal.KEY_DOWN || code == 'j' {
+        v.helpScroll += 1
+    } else if code == terminal.KEY_UP || code == 'k' {
+        v.helpScroll = std.u64.saturating_sub(v.helpScroll, 1)
+    } else if code == terminal.KEY_PAGE_DOWN || code == ' ' {
+        v.helpScroll += 6
+    } else if code == terminal.KEY_PAGE_UP {
+        v.helpScroll = std.u64.saturating_sub(v.helpScroll, 6)
+    } else if code == terminal.KEY_HOME || code == 'g' {
+        v.helpScroll = 0
+    } else if code == terminal.KEY_END || code == 'G' {
+        v.helpScroll = 1_000_000
+    }
+}
+
+priv fn help_click(mut v: View, hits: Vec<Hit>, x: u64, y: u64) {
+    if !v.helpOpen { return }
+    for hit in hits {
+        if x < hit.x || x >= hit.x + hit.w || y < hit.y || y >= hit.y + hit.h { continue }
+        if hit.code != 0 { help_key(mut v, hit.code) }
+        return
+    }
+}
+
+priv fn push_help_group(mut out: Vec<HelpRow>, title: str, rows: Vec<HelpRow>) {
+    if !out.is_empty() { out.push(HelpRow { key: "", desc: "" }) }
+    out.push(HelpRow { key: title.clone(), desc: "", heading: true })
+    for row in rows { out.push(row.clone()) }
+}
+
+priv fn help_navigation() -> Vec<HelpRow> {
+    [
+        HelpRow { key: "↑↓←→ / j k", desc: "Move selection" },
+        HelpRow { key: "b / i", desc: "Board / Inbox" },
+        HelpRow { key: "f / w / s", desc: "Fleet, Work, Services" },
+        HelpRow { key: "J / Ctrl+K", desc: "Jump to card/thread" },
+        HelpRow { key: "p", desc: "Cycle active project" },
+        HelpRow { key: "/", desc: "Search cards" },
+        HelpRow { key: "Esc", desc: "Clear filters / back" },
+    ]
+}
+
+priv fn help_board_views() -> Vec<HelpRow> {
+    [
+        HelpRow { key: "V", desc: "Kanban / Live / Swarm" },
+        HelpRow { key: "K / L / G", desc: "Pick board view" },
+        HelpRow { key: "m", desc: "List / Kanban layout" },
+        HelpRow { key: "1–6", desc: "Fold / unfold stage" },
+        HelpRow { key: "g", desc: "Cycle scope filter" },
+        HelpRow { key: "H", desc: "Expand compute bar" },
+    ]
+}
+
+priv fn help_cards_tasks() -> Vec<HelpRow> {
+    [
+        HelpRow { key: "Enter / Space", desc: "Open thread / details" },
+        HelpRow { key: "n", desc: "New task" },
+        HelpRow { key: "e", desc: "Answer or reply" },
+        HelpRow { key: "d", desc: "Mark Done" },
+        HelpRow { key: "F / W", desc: "Family / blocker" },
+        HelpRow { key: "D", desc: "Edit prerequisites" },
+        HelpRow { key: "o / v / t", desc: "Link, stage, launch" },
+    ]
+}
+
+priv fn help_inbox_thread() -> Vec<HelpRow> {
+    [
+        HelpRow { key: "x / z / r", desc: "Handle, snooze, open" },
+        HelpRow { key: "a / T", desc: "Inbox / triage filter" },
+        HelpRow { key: "A", desc: "Batch inbox actions" },
+        HelpRow { key: "c / s", desc: "Catch up / sort order" },
+        HelpRow { key: "N / Q / V", desc: "Rename, queue, PR" },
+        HelpRow { key: "P / p", desc: "Parent / attach file" },
+        HelpRow { key: "Home / End", desc: "Top / bottom of view" },
+    ]
+}
+
+priv fn help_general() -> Vec<HelpRow> {
+    [
+        HelpRow { key: ",", desc: "Settings" },
+        HelpRow { key: "Y", desc: "Appearance / theme" },
+        HelpRow { key: "g / d / y", desc: "Guide/decision/swarm" },
+        HelpRow { key: "c / u", desc: "Connect / disconnect" },
+        HelpRow { key: "?", desc: "Toggle this help" },
+        HelpRow { key: "q", desc: "Quit Tuneiform" },
+    ]
+}
+
+priv fn draw_help_row(mut g: terminal.Grid, x: u64, y: u64, w: u64, row: HelpRow) {
+    if w == 0 { return }
+    if row.heading {
+        label(mut g, x, y, w, row.key, mint(), true)
+        return
+    }
+    if row.key.is_empty() && row.desc.is_empty() { return }
+    let key_w = std.num.min(13, w)
+    label(mut g, x, y, key_w, row.key, blue(), true)
+    if w > key_w + 2 {
+        label(mut g, x + key_w + 2, y, w - key_w - 2, row.desc, ink())
+    }
+}
+
+priv fn draw_help(mut g: terminal.Grid, mut v: View, mut hits: Vec<Hit>) {
+    hits.clear()
+    let w = g.cols
+    let h = g.rows
+    shade(mut g, 0, 0, w, h, canvas())
+    if w < 30 || h < 9 {
+        label(mut g, 0, 0, w, "Resize or Esc to close", mint())
+        return
+    }
+    shade(mut g, 0, 0, w, 1, panel())
+    let close_x = w - 12
+    label(mut g, 2, 0, std.u64.saturating_sub(close_x, 3), "Keyboard shortcuts", mint(), true)
+    action(mut g, mut hits, mut close_x, 0, terminal.KEY_ESCAPE, "Esc Close", true)
+
+    let top: u64 = 2
+    let bottom = h - 1
+    let room = std.u64.saturating_sub(bottom, top)
+    let two_col = w >= 86
+
+    let left: Vec<HelpRow> = []
+    let right: Vec<HelpRow> = []
+    if two_col {
+        push_help_group(mut left, "Navigation", help_navigation())
+        push_help_group(mut left, "Board & Views", help_board_views())
+        push_help_group(mut left, "General", help_general())
+        push_help_group(mut right, "Cards & Tasks", help_cards_tasks())
+        push_help_group(mut right, "Inbox & Thread", help_inbox_thread())
+    } else {
+        push_help_group(mut left, "Navigation", help_navigation())
+        push_help_group(mut left, "Board & Views", help_board_views())
+        push_help_group(mut left, "Cards & Tasks", help_cards_tasks())
+        push_help_group(mut left, "Inbox & Thread", help_inbox_thread())
+        push_help_group(mut left, "General", help_general())
+    }
+
+    let total = if two_col { std.num.max(left.len(), right.len()) } else { left.len() }
+    let overflow = std.u64.saturating_sub(total, room)
+    v.helpScroll = std.num.min(v.helpScroll, overflow)
+    let start = v.helpScroll
+    let shown = std.num.min(room, std.u64.saturating_sub(total, start))
+
+    let bar_w: u64 = if overflow > 0 { 2 } else { 0 }
+    if two_col {
+        let gap: u64 = 4
+        let col_w = std.u64.saturating_sub(w, 4 + gap + bar_w) / 2
+        let col2_x = 2 + col_w + gap
+        for i in 0..shown {
+            let idx = start + i
+            if idx < left.len() { draw_help_row(mut g, 2, top + i, col_w, left[idx]) }
+            if idx < right.len() { draw_help_row(mut g, col2_x, top + i, col_w, right[idx]) }
+        }
+    } else {
+        let col_w = std.u64.saturating_sub(w, 4 + bar_w)
+        for i in 0..shown {
+            draw_help_row(mut g, 2, top + i, col_w, left[start + i])
+        }
+    }
+
+    if overflow > 0 && room > 0 {
+        let thumb = std.num.max(1, room * room / total)
+        let at = start * (room - thumb) / std.num.max(1, overflow)
+        let bar_x = w - 2
+        for i in 0..room {
+            let active = i >= at && i < at + thumb
+            label(mut g, bar_x, top + i, 1, if active { "▌" } else { "│" }, if active { blue() } else { muted() })
+        }
+    }
+
+    shade(mut g, 0, h - 1, w, 1, panel())
+    if overflow > 0 {
+        let pos = "${start + 1}–${start + shown} / $total"
+        let pos_w = ui.tokens.str_width_with(pos, g.width_method)
+        let pos_x = std.u64.saturating_sub(w, pos_w + 2)
+        let hint = if pos_x >= 44 { "↑↓ scroll · PgUp/PgDn · Esc / ? / q close" }
+            else { "↑↓ scroll · Esc/?/q" }
+        label(mut g, 2, h - 1, std.u64.saturating_sub(pos_x, 3), hint, muted())
+        label(mut g, pos_x, h - 1, pos_w, pos, blue())
+    } else {
+        let hint = if w >= 46 { "Esc / ? / q / Enter close" } else { "Esc / ? / q close" }
+        label(mut g, 2, h - 1, w - 4, hint, muted())
+    }
+}

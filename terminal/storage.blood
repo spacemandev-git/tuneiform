@@ -1,0 +1,111 @@
+namespace tuneiform
+
+// T3 uses decimal GB. Some MCP versions expose free space only.
+priv struct StorageInfo {
+    directory: str = "", detected: f64 = -1.0, totals: Map<str, f64> = Map.new()
+}
+
+priv fn disk_gb(machine: std.json.Value, gb: str, bytes: str) -> f64 {
+    let value = field(machine, gb).as_f64() ?? -1.0
+    if value >= 0.0 && value < 1.0e12 { return value }
+    let size = field(machine, bytes).as_f64() ?? -1.0
+    if size >= 0.0 && size < 1.0e21 { size / 1.0e9 } else { -1.0 }
+}
+
+priv fn valid_disk_total(total: f64, free: f64) -> bool {
+    total > 0.0 && total < 1.0e12 && total >= free
+}
+
+priv fn disk_totals(config: std.json.Value) -> Map<str, f64> {
+    let totals: Map<str, f64> = Map.new()
+    if config is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let total = values[i].as_f64() ?? -1.0
+            if !keys[i].is_empty() && valid_disk_total(total, -1.0) { totals.insert(keys[i].clone(), total) }
+        }
+    }
+    totals
+}
+
+priv fn disk_capacities(e: Engine, mut s: Snapshot) {
+    if e.demo { return }
+    for host in mut s.hosts {
+        if host.status != "live" || host.id.is_empty() { continue }
+        let .Some(sample) = host.telemetry else { continue }
+        if sample.diskTotalGb > 0.0 { continue }
+        let fallback = if host.id == e.localT3 { e.storage.detected } else { -1.0 }
+        let total = e.storage.totals.get(host.id) ?? fallback
+        if !valid_disk_total(total, sample.diskFreeGb) { continue }
+        host.diskTotal = std.f64.round(total).to_i64()
+        let measured = sample
+        measured.diskTotalGb = total
+        host.telemetry = .Some(measured)
+    }
+}
+
+@derive(Copy)
+priv struct DiskReading { free: f64, total: f64 }
+
+priv fn disk_reading(output: str, windows: bool) -> Option<DiskReading> {
+    // df -Pk reports 1024-byte blocks. DriveInfo reports bytes.
+    let lines = output.trim().lines()
+    if lines.len() != 2 { return .None }
+    let total = 0u64
+    let free = 0u64
+    if windows {
+        total = std.num.parse_u64(lines[0].trim()) ?? 0
+        free = std.num.parse_u64(lines[1].trim()) ?? std.u64.MAX
+    } else {
+        let fields = lines[1].split(" ").filter { item => !item.is_empty() }
+        if fields.len() < 6 || !fields[4].ends_with("%") { return .None }
+        total = std.num.parse_u64(fields[1]) ?? 0
+        free = std.num.parse_u64(fields[3]) ?? std.u64.MAX
+    }
+    if total == 0 || total < free { return .None }
+    let scale = if windows { 1.0e-9 } else { 1024.0 / 1.0e9 }
+    .Some(DiskReading { total: total.to_f64() * scale, free: free.to_f64() * scale })
+}
+
+priv fn local_disk(directory: str) -> Option<DiskReading> needs { std.sys.Process } {
+    let windows = std.os.target() is .Windows
+    let cmd = std.sys.command(if windows { "powershell.exe" } else { "/bin/df" })
+    cmd.cwd = directory.clone()
+    cmd.timeout_ns = 2_000_000_000
+    if windows {
+        cmd.args = ["-NoProfile", "-NonInteractive", "-Command",
+            r#"$d = [System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot((Get-Location).Path)); $d.TotalSize; $d.AvailableFreeSpace"#]
+    } else { cmd.args = ["-Pk", "."] }
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = result else { return .None }
+    disk_reading(out.stdout, windows)
+}
+
+// Read only the local T3 data volume. T3 can select a different volume under
+// pressure, so require the reported free space to agree before pairing them.
+priv fn refresh_local_disk(store: std.sync.Mutex<Engine>) -> u64 needs { std.sys.Process } {
+    let directory = store.with { mut e =>
+        if !e.localT3.is_empty() && e.data.connection == "connected" && !e.storage.totals.contains(e.localT3) {
+            for host in e.data.hosts {
+                if host.id == e.localT3 && host.status == "live" && host.diskTotal < 0 && host.free >= 0 {
+                    return e.storage.directory.clone()
+                }
+            }
+        }
+        ""
+    }
+    if directory.is_empty() { return 2000 }
+    let reading = local_disk(directory)
+    store.with { mut e =>
+        e.storage.detected = -1.0
+        if reading is .Some(disk) {
+            for host in e.data.hosts {
+                if host.id != e.localT3 { continue }
+                if host.telemetry is .Some(sample) && sample.diskFreeGb >= 0.0 &&
+                    std.f64.abs(sample.diskFreeGb - disk.free) < 1.0 {
+                    e.storage.detected = std.f64.round(disk.total * 10.0) / 10.0
+                }
+            }
+        }
+    }
+    60000
+}

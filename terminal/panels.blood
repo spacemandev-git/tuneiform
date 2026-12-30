@@ -43,7 +43,7 @@ needs { http.Client, std.tasks.Tasks } {
     }
 }
 
-priv fn poll_panel(link: Link, data: Snapshot, mut v: View) -> bool {
+priv fn poll_panel(link: Link, mut data: Snapshot, mut v: View) -> bool {
     let changed = false
     if link.panelReplies.try_recv() is .Ok(result) && v.panelBusy && v.panelRev == result.revision {
         let ticket = str_field(result.raw, "ticket")
@@ -53,7 +53,10 @@ priv fn poll_panel(link: Link, data: Snapshot, mut v: View) -> bool {
             v.panelBody = "{\"type\":${quote(v.panelKind)},\"id\":${quote(v.panelId)},\"ticket\":${quote(ticket)}}"
         } else {
             v.panelBusy = false
-            if v.panelKind == "boardConfig" && v.mcp.open { board_config_response(mut v, result.raw) }
+            if v.folders.open && (v.panelKind == "projectFolders" || v.panelKind == "addProject") {
+                folder_response(mut v, mut data, result.raw)
+            }
+            else if v.panelKind == "boardConfig" && v.mcp.open { board_config_response(mut v, result.raw) }
             else if v.panelKind == "settings" && v.settings.open {
                 read_settings(mut v, result.raw)
                 if !data.providerPicker && !v.settings.error.is_empty() {
@@ -84,11 +87,13 @@ priv fn poll_panel(link: Link, data: Snapshot, mut v: View) -> bool {
 }
 
 priv fn panel_open(v: View) -> bool {
-    v.mcp.open || v.settings.open || v.models.open || v.nav.open || v.queue.open || v.review.open || v.prerequisites.open || !v.batch.is_empty()
+    v.helpOpen || v.folders.open || v.mcp.open || v.settings.open || v.models.open || v.nav.open || v.queue.open || v.review.open || v.prerequisites.open || !v.batch.is_empty()
 }
 
 priv fn panel_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process } {
-    if v.mcp.open { mcp_key(mut v, s, code) }
+    if v.helpOpen { help_key(mut v, code) }
+    else if v.folders.open { folder_key(mut v, s, code) }
+    else if v.mcp.open { mcp_key(mut v, s, code) }
     else if v.settings.open { settings_key(mut v, s, code) }
     else if v.models.open { model_key(mut v, s, code) }
     else if v.nav.open { nav_key(mut v, s, code) }
@@ -101,7 +106,9 @@ priv fn panel_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process }
 }
 
 priv fn draw_panel(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: Vec<Hit>) {
-    if v.mcp.open { draw_board_mcp(mut g, s, mut v, mut hits) }
+    if v.helpOpen { draw_help(mut g, mut v, mut hits) }
+    else if v.folders.open { draw_folders(mut g, s, mut v, mut hits) }
+    else if v.mcp.open { draw_board_mcp(mut g, s, mut v, mut hits) }
     else if v.settings.open { draw_settings(mut g, s, mut v, mut hits) }
     else if v.models.open { draw_models(mut g, mut v, mut hits) }
     else if v.nav.open { draw_navigator(mut g, s, mut v, mut hits) }
@@ -112,7 +119,9 @@ priv fn draw_panel(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: Vec
 }
 
 priv fn panel_click(mut v: View, s: Snapshot, hits: Vec<Hit>, x: u64, y: u64) needs { std.sys.Process } {
-    if v.models.open { model_click(mut v, s, hits, x, y) }
+    if v.helpOpen { help_click(mut v, hits, x, y) }
+    else if v.folders.open { folder_click(mut v, s, hits, x, y) }
+    else if v.models.open { model_click(mut v, s, hits, x, y) }
     else if v.nav.open { nav_click(mut v, s, hits, x, y) }
     else if v.queue.open { queue_click(mut v, s, hits, x, y) }
     else if v.review.open { review_click(mut v, s, hits, x, y) }

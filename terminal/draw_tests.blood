@@ -1,0 +1,56 @@
+namespace tuneiform
+
+test "fleet header keeps percentages, free amounts and totals on compact and wide screens" {
+    provide { std.sys.Host } {
+        let s = demo_snapshot(2_000_000_000)
+        s.hosts[3].pressure = "elevated"
+        s.hosts[3].readonly = true
+        for w in [40u64, 64, 101, 102, 140] {
+            for h in [12u64, 17, 32] {
+                let v = View { page: .Fleet }
+                let rows = visible(s, v)
+                let g = terminal.new_grid(w, h)
+                let hits: Vec<Hit> = []
+                render(mut g, s, mut v, rows, "", false, mut hits)
+                let body = ""
+                for y in 2..h - 1 { body.push(role_row(g, y)) }
+                assert body.contains("Fleet capacity") && body.contains("4/4 online") && body.contains("44")
+                assert body.contains("69% free") && body.contains("46.6/68 cores")
+                assert body.contains("58% free") && body.contains("138.6/240 GB")
+                assert body.contains("46% free") && body.contains("2080/4500 GB")
+                assert body.contains("7.4/12 cores") && body.contains("21.4/32 GB") && body.contains("670/1000 GB")
+                assert body.contains("7 slots") && !body.contains("history")
+                for hit in hits { assert hit.x + hit.w <= w && hit.y + hit.h <= g.rows }
+                input(mut v, s, rows, terminal.KEY_END)
+                render(mut g, s, mut v, rows, "", false, mut hits)
+                let last = for hit in hits { if hit.code == 0 && hit.index == 3 { break hit.y } } else { 0 }
+                assert last > 0 && role_row(g, last).contains("edge-02")
+                input(mut v, s, rows, terminal.KEY_ENTER)
+                render(mut g, s, mut v, rows, "", false, mut hits)
+                assert role_row(g, 4).contains("read only") && role_row(g, 8).contains("elevated")
+                input(mut v, s, rows, terminal.KEY_ESCAPE)
+                assert !v.detail && v.page == .Fleet
+            }
+        }
+    }
+}
+
+test "Board and Live show free resources when T3 only reports free disk space" {
+    let s = demo_snapshot(2_000_000_000)
+    s.hosts[0].diskTotal = -1
+    s.hosts[1].status = "offline"
+    let hits: Vec<Hit> = []
+    for w in [40u64, 64, 100, 145, 200] {
+        let g = terminal.new_grid(w, 30)
+        board_fleet(mut g, s, 2, 4)
+        let title = role_row(g, 2)
+        let machine = role_row(g, 3)
+        assert title.contains("Free") && title.contains("slots")
+        assert machine.contains("CPU 62%") && machine.contains("RAM 67%") && machine.contains("7 slots")
+        assert role_row(g, 4).contains("offline") && !role_row(g, 4).contains("slots")
+        if w >= 64 { assert title.contains("1510 GB") && machine.contains("670 GB") }
+        live_usage(mut g, s, 38, 2, 28, mut hits)
+        assert role_row(g, 6).contains("1510 GB free")
+        assert role_row(g, 8).contains("7 slots") && role_row(g, 9).contains("Free  CPU 62%")
+    }
+}

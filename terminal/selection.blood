@@ -19,10 +19,10 @@ priv fn link_under(links: Vec<TextLink>, x: u64, y: u64) -> str {
 // terminal cells, so selecting the second half of a wide glyph includes it.
 priv fn select_text(mut v: View, g: terminal.Grid, kind: u8, x: u64, y: u64) -> bool needs { std.sys.Process } {
     if v.reader.id.is_empty() || v.preview.is_some() || g.cols < 40 || g.rows < 12 || v.editing != .None { return false }
-    let pos = std.num.clamp(y, v.reader.firstRow, g.rows - 4) * g.cols + std.num.min(x, g.cols - 1)
+    let pos = std.num.clamp(y, v.reader.firstRow, g.rows - 3) * g.cols + std.num.min(x, g.cols - 1)
     if kind == terminal.MOUSE_PRESS {
         v.reader.selection = TextSelection {}
-        if y < v.reader.firstRow || y >= g.rows - 3 { return false }
+        if y < v.reader.firstRow || y >= g.rows - 2 { return false }
         v.message = ""
         v.reader.selection = TextSelection { active: true, down: true, cols: g.cols, rows: g.rows, anchor: pos, cursor: pos }
         return true

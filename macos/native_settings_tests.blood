@@ -34,7 +34,9 @@ test "native settings opens with Command comma and returns from board MCP and th
         assert settings.session.scene.motion.pref == preference
         r.restore_slot(0, move settings)
         let root = ui.key("root")
-        let details = root.child("settings").child("panel").child("details")
+        let panel = root.child("settings").child("panel")
+        let tabs = panel.child("tabs")
+        let details = panel.child("details")
         let connection = details.child("connection")
         s.view.panelBusy = false
         read_settings(mut s.view, std.json.Value.parse(r#"{"t3Url":"http://127.0.0.1:3773/mcp"}"#) ?? .Null)
@@ -43,10 +45,14 @@ test "native settings opens with Command comma and returns from board MCP and th
         desktop_click(mut r, mut s, connection.child("heading").child("copy"))
         assert s.view.mcp.copy == "http://127.0.0.1:3773/mcp" && !s.view.mcp.open
         s.view.mcp.copy = ""
-        desktop_click(mut r, mut s, details.child("board").child("mcp"))
+        desktop_click(mut r, mut s, tabs.child("services"))
+        assert s.view.settings.tab == "services"
+        desktop_click(mut r, mut s, details.child("board").child("actions").child("mcp"))
         assert s.view.mcp.open && s.view.settings.open && s.view.panelKind == "boardConfig"
         settings_chord(mut r, mut s, 0, 27)
-        assert !s.view.mcp.open && s.view.settings.open && !s.view.panelBusy
+        assert !s.view.mcp.open && s.view.settings.open && s.view.settings.tab == "services" && !s.view.panelBusy
+        desktop_click(mut r, mut s, tabs.child("general"))
+        assert s.view.settings.tab == "general"
         desktop_click(mut r, mut s, details.child("appearance").child("theme"))
         assert s.view.theme.open && s.view.settings.open
         let host = r.window_handle(1)
@@ -67,15 +73,30 @@ test "native settings demo hides live connections and keeps retention controls r
         let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
         defer r.close()
         r.set_idle_wait_ms(0)
-        let s = Desktop { compact: true, data: demo_snapshot(2_000_000_000) }
+        let s = Desktop { data: demo_snapshot(2_000_000_000) }
+        assert desktop_frame(mut r, mut s)
+        let root = ui.key("root")
+        let .Some(wide) = r.take_slot(0) else { assert false; return }
+        let nav = root.child("navigation")
+        assert wide.session.scene.rect_of(nav.child("services")).is_none()
+        assert wide.session.scene.rect_of(nav.child("themes")).is_none()
+        assert wide.session.scene.rect_of(nav.child("disconnect")).is_none()
+        assert wide.session.scene.rect_of(nav.child("status")).is_some()
+        assert wide.session.scene.rect_of(root.child("actions").child("state")).is_none()
+        r.restore_slot(0, move wide)
+        desktop_click(mut r, mut s, nav.child("status"))
+        assert s.view.settings.open && s.view.settings.tab == "general" && !s.view.panelBusy
+        desktop_click(mut r, mut s, root.child("settings").child("panel").child("heading").child("close"))
+        assert !s.view.settings.open
+        s.compact = true
+        assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_RESIZE.to_u64(), 0, 720 * 16, 500 * 16) == 1
         assert desktop_frame(mut r, mut s)
         for step in 1..6 { zoom_key(mut r, mut s, '=', true, 1000 + step * 100) }
         assert desktop_frame(mut r, mut s)
         assert desktop_frame(mut r, mut s)
-        let root = ui.key("root")
         let panel = root.child("settings").child("panel")
         let details = panel.child("details")
-        desktop_click(mut r, mut s, root.child("navigation").child("settings"))
+        desktop_click(mut r, mut s, nav.child("settings"))
         assert s.view.settings.open && !s.view.panelBusy
         let .Some(slot) = r.take_slot(0) else { assert false; return }
         assert slot.session.scene.rect_of(details.child("connection")).is_none()
@@ -107,7 +128,12 @@ test "native settings connects from a disconnected board without exposing unavai
         let s = Desktop { compact: true, data: Snapshot { connection: "disconnected" } }
         assert desktop_frame(mut r, mut s)
         let root = ui.key("root")
-        desktop_click(mut r, mut s, root.child("navigation").child("settings"))
+        let .Some(bar) = r.take_slot(0) else { assert false; return }
+        assert bar.session.scene.rect_of(root.child("navigation").child("connect")).is_some()
+        assert bar.session.scene.rect_of(root.child("navigation").child("disconnect")).is_none()
+        assert bar.session.scene.rect_of(root.child("navigation").child("status")).is_some()
+        r.restore_slot(0, move bar)
+        desktop_click(mut r, mut s, root.child("navigation").child("status"))
         s.view.panelBusy = false
         s.view.settings.error = "Cannot show this MCP URL."
         r.invalidate_all()
@@ -120,5 +146,62 @@ test "native settings connects from a disconnected board without exposing unavai
         r.restore_slot(0, move slot)
         desktop_click(mut r, mut s, connection.child("actions").child("connect"))
         assert !s.view.settings.open && s.view.editing == .Connect && s.view.draft.is_empty()
+    }
+}
+
+test "native settings Services & MCP tab copies Tailscale URLs, wraps at max zoom and triggers board tools" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let url = "https://long-compute-node-for-database-migrations.example.ts.net:17401/mcp"
+        let s = Desktop { compact: true, data: Snapshot { connection: "connected", services: [
+            Endpoint { id: "one/docs", name: "docs", host: "one", machine: "one", transport: "stdio", enabled: true },
+            Endpoint { id: "two/docs", name: "docs", host: "two", machine: "two", transport: "HTTP", enabled: true, tailscaleUrl: url.clone() },
+            Endpoint { id: "three/docs", name: "docs", host: "three", machine: "three", transport: "HTTP", enabled: false,
+                tailscaleUrl: "https://user:pass@worker.example.ts.net/mcp" }
+        ] } }
+        assert desktop_frame(mut r, mut s)
+        let root = ui.key("root")
+        let panel = root.child("settings").child("panel")
+        let tabs = panel.child("tabs")
+        let details = panel.child("details")
+        let services = details.child("services")
+        let card = services.child("two/docs")
+        desktop_click(mut r, mut s, root.child("navigation").child("status"))
+        s.view.panelBusy = false
+        desktop_click(mut r, mut s, tabs.child("services"))
+        assert s.view.settings.open && s.view.settings.tab == "services"
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        assert slot.session.scene.rect_of(details.child("board").child("actions").child("register")).is_some()
+        for svc in s.data.services {
+            let row = services.child(svc.id)
+            assert slot.session.scene.rect_of(row.child("details").child("state")).is_some()
+            assert slot.session.scene.rect_of(row.child("details").child("tailscale")).is_some() == (row == card)
+            assert slot.session.scene.rect_of(row.child("copy")).is_some() == (row == card)
+        }
+        r.restore_slot(0, move slot)
+        click_control(mut r, mut s, card.child("copy"))
+        assert s.view.mcp.copy == url && s.view.request.is_empty() && s.actions.is_empty()
+        s.view.mcp.copy = ""
+        s.data.services[1].tailscaleUrl = "http://100.89.1.2:3000/mcp"
+        let cmds = ui.Cmds.new<Event>()
+        apply_event(mut s, .CopyServiceUrl { id: "two/docs", url: url.clone() }, mut cmds)
+        assert s.view.mcp.copy.is_empty() && s.view.message.contains("changed")
+        s.data.services[1].tailscaleUrl = url.clone()
+        s.view.message = ""
+        for step in 1..6 { zoom_key(mut r, mut s, '=', true, 1000 + step * 100) }
+        assert desktop_frame(mut r, mut s) && desktop_frame(mut r, mut s)
+        let .Some(zoomed) = r.take_slot(0) else { assert false; return }
+        let row = card.child("details").child("tailscale")
+        let .Some(tile) = zoomed.session.scene.rect_of(card) else { assert false; return }
+        let .Some(label) = zoomed.session.scene.rect_of(row.child("label")) else { assert false; return }
+        let .Some(link) = zoomed.session.scene.rect_of(row.child("url")) else { assert false; return }
+        let .Some(button) = zoomed.session.scene.rect_of(card.child("copy")) else { assert false; return }
+        assert label.right() < link.x && link.right() < button.x && button.right() < tile.right()
+        assert link.h > 26.0 && link.bottom() <= tile.bottom()
+        r.restore_slot(0, move zoomed)
+        desktop_click(mut r, mut s, details.child("board").child("actions").child("register"))
+        assert !s.view.settings.open && s.view.editing == .BoardTools
     }
 }

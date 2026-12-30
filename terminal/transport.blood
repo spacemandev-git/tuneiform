@@ -207,6 +207,9 @@ needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
         return error_reply("Use the T3 HTTPS or loopback MCP URL without credentials.")
     }
     e.generation += 1
+    e.folderPaths.clear()
+    e.localServices = LocalServices {}
+    e.serviceRoutes.clear()
     fleet_reset(mut e)
     e.next = 0
     e.boardTools = if register { REGISTERING } else { "" }
@@ -255,6 +258,9 @@ priv fn authorize(mut e: Engine, query: str) -> http.Response needs { http.Clien
     }
     if e.demo || state.is_empty() || state != e.t3.nonce || code.is_empty() { return error_reply("Restart T3 sign-in.", 400) }
     e.generation += 1
+    e.folderPaths.clear()
+    e.localServices = LocalServices {}
+    e.serviceRoutes.clear()
     e.t3.nonce = ""
     if !exchange_token(mut e.t3, code, clock_ms()) || !handshake(mut e.t3) || connected(mut e).status != 200 {
         e.data.connection = "error"

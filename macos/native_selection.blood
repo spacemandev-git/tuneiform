@@ -21,14 +21,15 @@ priv struct TextPiece {
 @derive(Copy)
 priv struct TextMark { owner: ui.Id, box: ui.Rect }
 
-priv fn paint_selection(mut v: ui.View<Event>, selection: NativeSelection) {
+priv fn paint_selection(mut v: ui.View<Event>, p: AppPalette, selection: NativeSelection) {
     if selection.marks.is_empty() { return }
     let owner = v.scope_id()
     let .Some(first) = selection.first.lookup(owner) else { return }
+    let fill = selection_bg(p)
     for i in first..selection.marks.len() {
         let mark = selection.marks[i]
         if mark.owner != owner { break }
-        let _ = v.paint_rect(ui.PaintRect { at: mark.box, fill: ui.Color.from_rgb(0x315785, 1.0) })
+        let _ = v.paint_rect(ui.PaintRect { at: mark.box, fill })
     }
 }
 

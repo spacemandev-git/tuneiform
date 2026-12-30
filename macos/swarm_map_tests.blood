@@ -34,12 +34,12 @@ test "native swarm map folds a branch and opens its helper with the mouse" {
         let s = Desktop { data: swarm_fixture() }
         s.data.cards[4].lane = "Done"
         let root = ui.key("root")
-        let toggle = root.child("actions").child("map")
+        let mode = root.child("actions").child("mode")
         let heading = root.child("body").child("content").child("map-heading")
         assert desktop_frame(mut r, mut s)
-        click_control(mut r, mut s, toggle)
+        click_control(mut r, mut s, mode.child("Swarm"))
         map_frame(mut r, mut s)
-        assert s.view.mapOpen && !s.view.live
+        assert s.view.mode == .Swarm
         let .Some(visible) = r.take_slot(0) else { assert false; return }
         let .Some(child) = rendered_agent(visible.session.scene, "t3:east:child") else { assert false; return }
         assert rendered_agent(visible.session.scene, "t3:east:helper").is_some()
@@ -72,9 +72,9 @@ test "native swarm map folds a branch and opens its helper with the mouse" {
         assert s.view.reader.id == "t3:east:helper" && s.view.cursor == 2
         assert desktop_frame(mut r, mut s)
         desktop_click(mut r, mut s, root.child("navigation").child("back"))
-        assert s.view.reader.id.is_empty() && s.view.mapOpen && s.view.cursor == 2 && s.view.mapDone
-        click_control(mut r, mut s, toggle)
-        assert !s.view.mapOpen && !s.view.live
+        assert s.view.reader.id.is_empty() && s.view.mode == .Swarm && s.view.cursor == 2 && s.view.mapDone
+        click_control(mut r, mut s, mode.child("Kanban"))
+        assert s.view.mode == .Kanban
     }
 }
 
@@ -86,7 +86,7 @@ test "native swarm map Command G, arrows, Return and Escape stay within the sele
         let s = Desktop { data: swarm_fixture() }
         assert desktop_frame(mut r, mut s)
         map_press(mut r, mut s, 'g', 1)
-        assert s.view.mapOpen && s.view.cursor == 0
+        assert s.view.mode == .Swarm && s.view.cursor == 0
         map_press(mut r, mut s, 63235)
         assert s.view.cursor == 1
         map_press(mut r, mut s, 63235)
@@ -103,15 +103,15 @@ test "native swarm map Command G, arrows, Return and Escape stay within the sele
         s.actions.clear()
         r.invalidate_all()
         map_frame(mut r, mut s)
-        assert s.view.mapOpen && s.view.reader.id.is_empty()
+        assert s.view.mode == .Swarm && s.view.reader.id.is_empty()
         map_press(mut r, mut s, 27)
-        assert !s.view.mapOpen && s.view.page == .Board && s.actions.is_empty()
+        assert s.view.mode == .Kanban && s.view.page == .Board && s.actions.is_empty()
         map_press(mut r, mut s, 'l', 1)
-        assert s.view.live
+        assert s.view.mode == .Live
         map_press(mut r, mut s, 'g', 1)
-        assert s.view.mapOpen && !s.view.live
+        assert s.view.mode == .Swarm
         map_press(mut r, mut s, 'g', 1)
-        assert !s.view.mapOpen && !s.view.live
+        assert s.view.mode == .Kanban
     }
 }
 
@@ -125,7 +125,7 @@ priv fn check_map_bounds(scene: ui.Scene<Event>, s: Desktop) {
     let .Some(range) = scene.scroll_range_of(list) else { assert false; return }
     let scroll = scene.scroll_of(list)
     assert port.h > 110.0 && port.w > 400.0
-    for key in [actions.child("map"), actions.child("live"), actions.child("new"), heading.child("fold"), heading.child("done")] {
+    for key in [actions.child("mode"), actions.child("new"), heading.child("fold"), heading.child("done")] {
         let .Some(rect) = scene.rect_of(key) else { assert false; return }
         assert rect.x >= 0.0 && rect.right() <= scene.slab.v.vw + 1.0 && rect.bottom() <= port.y + 1.0
     }
@@ -180,5 +180,50 @@ test "native swarm map keeps all nodes and controls reachable through 150 percen
                 r.restore_slot(0, move slot)
             }
         }
+    }
+}
+
+test "native swarm map separates standalone root threads from delegated trees with a section divider" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: swarm_fixture() }
+        s.data.cards.push(test_card("t3:west:solo-2", "Running", "west"))
+        s.data.cards.push(test_card("t3:east:solo-3", "Running", "east"))
+        s.view.mode = .Swarm
+        map_frame(mut r, mut s)
+        let plot = ui.key("root").child("body").child("content").child("map").child("plot")
+        let sep_key = plot.child("tier-0").child("standalone-heading")
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        let scene = slot.session.scene
+        let .Some(sep) = scene.rect_of(sep_key) else { assert false; return }
+        let .Some(tree_bottom_id) = rendered_agent(scene, "t3:west:second") else { assert false; return }
+        let .Some(tree_bottom) = scene.rect_of(tree_bottom_id) else { assert false; return }
+        let .Some(solo1_id) = rendered_agent(scene, "t3:west:solo") else { assert false; return }
+        let .Some(solo1) = scene.rect_of(solo1_id) else { assert false; return }
+        let .Some(solo2_id) = rendered_agent(scene, "t3:west:solo-2") else { assert false; return }
+        let .Some(solo2) = scene.rect_of(solo2_id) else { assert false; return }
+        assert sep.y > tree_bottom.bottom()
+        assert solo1.y >= sep.bottom() && solo2.y == solo1.y
+        assert solo1.y - tree_bottom.bottom() >= NODE_GAP + SOLO_GAP - 1.0
+        r.restore_slot(0, move slot)
+        // Folding the only delegated tree removes hierarchy columns, so no separator is shown.
+        let _ = s.view.mapFolded.insert("t3:west:main")
+        r.invalidate_all()
+        map_frame(mut r, mut s)
+        let .Some(folded) = r.take_slot(0) else { assert false; return }
+        assert folded.session.scene.rect_of(sep_key).is_none()
+        r.restore_slot(0, move folded)
+        // Hiding all standalone threads also omits the standalone section separator.
+        s.view.mapFolded.clear()
+        s.data.cards[4].lane = "Done"
+        s.data.cards[5].lane = "Done"
+        s.data.cards[6].lane = "Done"
+        r.invalidate_all()
+        map_frame(mut r, mut s)
+        let .Some(trees_only) = r.take_slot(0) else { assert false; return }
+        assert trees_only.session.scene.rect_of(sep_key).is_none()
+        r.restore_slot(0, move trees_only)
     }
 }

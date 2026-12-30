@@ -30,6 +30,7 @@ titles = {}
 primary_servers = {}
 fleet_servers = {}
 fleet_links = {}
+folder_projects = {}
 challenge = ""
 answered = False
 blocked_call = ""
@@ -143,6 +144,8 @@ class T3(BaseHTTPRequestHandler):
         if method == "tools/list":
             tools = TOOLS[3:] if params.get("cursor") else TOOLS[:3]
             entries = [dict(name=n) for n in tools]
+            if self.path == "/folders" and params.get("cursor"):
+                entries.append(dict(name="t3_project_create"))
             if launch_options.is_set() and params.get("cursor"):
                 entries.append(dict(name="orchestrator_capabilities"))
                 launch = next(t for t in entries if t["name"] == "t3_thread_launch")
@@ -161,16 +164,30 @@ class T3(BaseHTTPRequestHandler):
             else:
                 result(dict(content=[dict(type="text", text=json.dumps(data))]))
 
+        if self.path == "/services":
+            if name == "t3_mcp_servers_read":
+                return value(dict(servers=self.server.service_inventory[args.get("environmentId", "west")]))
+            if name == "t3_thread_list":
+                return value(dict(threads=[]))
+            if name == "t3_environment_read":
+                disk = dict(diskFreeGb=80.4) if east else dict(diskFreeGb=42.5, diskTotalGb=250.2)
+                return value(dict(environmentId="east" if east else "west", label="Runner",
+                                  machine=dict(cpuCount=8, cpuUsedPercent=20, memoryAvailableGb=12,
+                                               memoryTotalGb=16, **disk)))
         if name == "t3_environment_read":
             if fail_read.is_set():
                 fail_read.clear()
                 return self.send({}, 503)
             machine = args.get("environmentId", "west")
+            windows = self.path == "/folders" and machine == "west" and os.name == "nt"
             return value(dict(environmentId=machine, label="Runner" if east else "Studio",
-                              platform={"os": "linux", "arch": "arm64"},
+                              platform={"os": "windows" if windows else "linux", "arch": "arm64"},
                               machine=dict(cpuCount=4, cpuUsedPercent=25, memoryAvailableGb=6,
                                            memoryTotalGb=16, pressure={"memory": "none"})))
         if name == "t3_environment_links":
+            if self.path == "/folders":
+                return value(dict(links=[dict(environmentId="east", label="Runner", status="reachable", access="full-access"),
+                                         dict(environmentId="viewer", label="Viewer", status="reachable", access="read-only")]))
             if self.path == "/fleet":
                 return value(dict(links=[dict(environmentId=k, label=k.title(), status=status, access=access)
                                          for k, (status, access) in fleet_links.copy().items()]))
@@ -207,14 +224,29 @@ class T3(BaseHTTPRequestHandler):
                 providers.extend(dict(providerInstanceId="remote-" + str(i), displayName="Account", canRunChildTask=True,
                                       models=[dict(id="base", label="Base")], omittedModels=i - 1) for i in (1, 2))
             return value(dict(providers=providers))
+        if self.path == "/folders" and name == "t3_project_create":
+            machine = args.get("environmentId", "west")
+            project = dict(id="added", title=args["title"], workspaceRoot=args["workspaceRoot"])
+            folder_projects[machine] = project
+            return value(project)
         if name == "t3_project_list":
+            if self.path == "/folders":
+                machine = args.get("environmentId", "west")
+                if not args["cursor"]:
+                    project = dict(id="p", title="Atlas", workspaceRoot=f"/srv/{machine}/Atlas")
+                    return value(dict(projects=[project], nextCursor=1))
+                projects = [dict(id="q", title="Orbit", workspaceRoot=f"/srv/{machine}/Orbit",
+                                 trackedFolders=[dict(name="Tools", path=f"/srv/{machine}/Tools")])]
+                if machine in folder_projects:
+                    projects.append(folder_projects[machine])
+                return value(dict(projects=projects))
             if east and launch_options.is_set():
                 return value(dict(projects=[dict(id="managed", title="No project", workspaceRoot="/test/scratch")]))
             if args["cursor"]:
                 return value(dict(projects=[dict(id="empty", title="Empty")]))
             return value(dict(projects=[dict(id="p", title="Atlas")], nextCursor=1))
         if name == "t3_thread_list":
-            if self.path == "/fleet":
+            if self.path in ("/fleet", "/folders"):
                 return value(dict(threads=[]))
             if self.path == "/intake":
                 assert args["allProjects"] and args["includeSubagents"]
@@ -964,6 +996,139 @@ def test_renames():
     print("Passed scoped, nonblocking thread rename, stale edits, failures and parent labels")
 
 
+def test_service_urls():
+    import select
+
+    start = len(calls)
+    dns = "https://host.example.ts.net:8443/mcp"
+    ipv4 = "http://100.90.2.5:9000/sse"
+    ipv6 = "https://[fd7a:115c:a1e0::111]:4321/mcp"
+    with tempfile.TemporaryDirectory() as temp, socket.socket() as probe:
+        # This service is a passive listener. Even a TCP probe would queue a connection.
+        probe.bind(("127.0.0.1", 0))
+        probe.listen()
+        server.service_inventory = {
+            "west": {
+                "docs": dict(url=dns, headers={"Authorization": "Bearer do-not-forward-header"}),
+                "ordinary": dict(url="https://do-not-forward.example/mcp"),
+                "spoof": dict(url="https://host.example.ts.net.do-not-forward.example/mcp"),
+                "local": dict(url=f"http://127.0.0.1:{probe.getsockname()[1]}/mcp"),
+                "process": dict(command="do-not-forward-command", args=[dns], env={"TOKEN": "do-not-forward-env"}),
+            },
+            "east": {
+                "docs": dict(url=ipv4, enabled=False),
+                "tools": dict(url=ipv6),
+                "userinfo": dict(url="https://user:do-not-forward-password@host.example.ts.net/mcp"),
+                "query": dict(url=dns + "?key=do-not-forward-query"),
+                "fragment": dict(url=dns + "#do-not-forward-fragment"),
+                "path": dict(url=dns + "/do-not-forward-secret-token-123456789"),
+            },
+        }
+        settings = dict(env, TUNEIFORM_HOME=temp, TUNEIFORM_CONFIG=str(Path(temp) / "config.json"),
+                        T3_HOME=str(Path(temp) / "t3"))
+        Path(settings["TUNEIFORM_CONFIG"]).write_text(json.dumps({
+            "t3": {"diskTotalGbByEnvironment": {"west": 900, "east": 500.5}}
+        }))
+        with runtime(settings):
+            wait_for(lambda s: s["connection"] == "disconnected")
+            command(type="connect", url=remote + "/services")
+            services = wait_for(lambda s: s["services"])
+            hosts = {h["id"]: h for h in api()["hosts"]}
+            assert hosts["west"]["telemetry"]["diskTotalGb"] == 250.2
+            assert hosts["east"]["telemetry"]["diskTotalGb"] == 500.5
+            assert hosts["east"]["telemetry"]["diskFreeGb"] == 80.4
+            assert all(not h["history"] for h in hosts.values())
+            expected = {"west/docs": dns, "east/docs": ipv4, "east/tools": ipv6}
+            ids = {f"{machine}/{name}" for machine, entries in server.service_inventory.items() for name in entries}
+            assert {row["id"] for row in services} == ids and len(services) == len(ids)
+            for row in services:
+                machine, name = row["machine"], row["name"]
+                config = server.service_inventory[machine][name]
+                assert row["id"] == f"{machine}/{name}"
+                assert row["enabled"] == config.get("enabled", True)
+                assert row["transport"] == ("HTTP" if "url" in config else "stdio")
+                assert row.get("tailscaleUrl", "") == expected.get(row["id"], ""), row["id"]
+            assert "do-not-forward" not in json.dumps([api(), api("state")])
+        assert not select.select([probe], [], [], 0)[0]
+        del server.service_inventory
+    assert {name for name, _ in calls[start:]} <= {
+        "t3_environment_read", "t3_environment_links", "t3_mcp_servers_read", "t3_project_list", "t3_thread_list",
+    }
+    print("Passed machine-scoped Tailscale service URLs, passive discovery and configured disk fallback")
+
+
+def test_project_folders():
+    start = len(calls)
+    folder_projects.clear()
+    with tempfile.TemporaryDirectory() as temp:
+        home = Path(temp).resolve()
+        identity = home / "t3" / "userdata" / "environment-id"
+        identity.parent.mkdir(parents=True)
+        identity.write_text("west\n")
+        root = home / "Projects"
+        existing = root / "Local project"
+        existing.mkdir(parents=True)
+        (root / "ignore.txt").write_text("regular file")
+        settings = dict(env, TUNEIFORM_HOME=str(home / "board"), TUNEIFORM_CONFIG=str(home / "config.json"),
+                        T3_HOME=str(home / "t3"), HOME=str(home), USERPROFILE=str(home))
+
+        def folders(machine, path=""):
+            request = command(type="projectFolders", id=machine, path=path)
+            return panel_result("projectFolders", machine, request["ticket"])
+
+        def add(machine, path, create):
+            request = command(type="addProject", id=machine, path=path, create=create)
+            ticket = request["ticket"]
+            if machine == "east":
+                def during_create():
+                    assert api()["connection"] == "connected"
+                    command(type="addProject", id="west", ticket=ticket, status=409)
+
+                while_blocked(during_create)
+            receipt = panel_result("addProject", machine, ticket)
+            assert panel_result("addProject", machine, ticket) == receipt
+            project = receipt["project"]
+            assert project["name"] == f"t3:{machine}:added" and project["machine"] == machine
+            assert project["target"] and project["projectId"] == "added"
+
+        with runtime(settings):
+            wait_for(lambda s: s["connection"] == "disconnected")
+            command(type="connect", url=remote + "/folders")
+            hosts = wait_for(lambda s: s["hosts"] if len(s["hosts"]) == 3 else None)
+            assert {h["id"] for h in hosts if h["canAddProject"]} == {"west", "east"}
+            local_folders = folders("west", str(root))
+            assert local_folders["browse"] and Path(local_folders["path"]) == root
+            assert Path(local_folders["parent"]) == home
+            assert [Path(p) for p in local_folders["options"]] == [existing]
+            linked = folders("east")
+            assert not linked["browse"]
+            assert {"/srv/east/", "/srv/east/Atlas", "/srv/east/Orbit", "/srv/east/Tools"} <= set(linked["options"])
+            assert all(p.startswith("/srv/east/") for p in linked["options"])
+
+            assert "/srv/east/" not in json.dumps(api())
+            existing_project = command(type="addProject", id="east", path="/srv/east/Orbit")
+            assert existing_project["project"]["name"] == "t3:east:q"
+            for machine, path in [("viewer", "/srv/locked"), ("missing", "/srv/new"), ("east", "relative")]:
+                code, rejected = command(type="addProject", id=machine, path=path, create=True, status=None)
+                assert code in (400, 409) and rejected.get("error")
+            assert not any(n == "t3_project_create" for n, _ in calls[start:])
+            add("west", str(existing), False)
+            hold("t3_project_create", environmentId="east")
+            add("east", "/srv/east/Design · 試験", True)
+            wait_for(lambda s: {p["machine"] for p in s["projects"] if p["projectId"] == "added"} == {"west", "east"})
+            assert not api()["cards"]
+        assert [args for name, args in calls[start:] if name == "t3_project_create"] == [
+            dict(workspaceRoot=str(existing), title=existing.name, createWorkspaceRootIfMissing=False),
+            dict(environmentId="east", workspaceRoot="/srv/east/Design · 試験", title="Design · 試験",
+                 createWorkspaceRootIfMissing=True),
+        ]
+        assert {name for name, _ in calls[start:]} <= {
+            "t3_environment_read", "t3_environment_links", "t3_mcp_servers_read", "t3_project_list",
+            "t3_thread_list", "t3_project_create",
+        }
+    print("Passed local folder browsing, scoped T3 project registration, read-only refusal and ticket replay")
+
+
 def test_thread_options():
     # A separate workspace starts on an environment with no regular projects.
     with tempfile.TemporaryDirectory() as home:
@@ -986,6 +1151,7 @@ def test_thread_options():
             assert not any(p["projectId"] == "managed" for p in current["projects"])
             assert not any(n == "orchestrator_capabilities" for n, _ in calls[start:])
             assert {h["id"] for h in current["hosts"] if h["canSelectModel"]} == {"west", "east"}
+            assert not any(h["canAddProject"] for h in current["hosts"])
             east = scratch["east"]["name"]
             west = scratch["west"]["name"]
 
@@ -1082,7 +1248,7 @@ def terminal_client(settings):
             if select.select([master], [], [], 0.05)[0]:
                 output += os.read(master, 65536)
                 if text in output:
-                    return
+                    return output
         raise AssertionError(f"Missing {text!r} in terminal output. Last bytes {output[-350:]!r}")
 
     try:
@@ -1170,14 +1336,13 @@ def test_terminal_new_task():
                 send("\x10")
                 expect(b"Search projects")
                 send("Atlas west\r")
-                expect(b"Ctrl+B provider")
+                expect(b"^B")
                 send("\x0f")  # Ctrl+O toggles between direct and orchestrated delivery.
-                expect(b"Direct thread")
-                send("\x0f\x02")  # Return to the orchestrator and choose a provider.
-                expect(b"home")
+                expect(b"Direct")
+                send("\x0f\x02")  # Return to the orchestrator and choose a provider/model.
+                models = expect(b"base")
+                assert b"home" in models
                 send("\x1b[B\r")
-                expect(b"base")
-                send("\r")
                 expect(b"List fixes")
                 hold("t3_thread_launch")
                 send("\r\r")
@@ -1188,7 +1353,7 @@ def test_terminal_new_task():
                     assert task["reserved"] and not task["linked"]
                     expect(b"q quit")
                     send("f")
-                    expect(b"min history")
+                    expect(b"Fleet capacity")
 
                 while_blocked(during_launch)
                 task = wait_for(lambda s: next((t for t in s["cards"] if t["kind"] == "local" and t["linked"]), None))
@@ -1824,6 +1989,8 @@ with tempfile.TemporaryDirectory() as temp:
         test_linked_intake()
         test_registration()
         test_fleet_sharing()
+        test_service_urls()
+        test_project_folders()
         test_thread_options()
         test_failed_startup()
         if os.name == "posix":

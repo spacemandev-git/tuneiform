@@ -13,29 +13,29 @@ test "panel polling sends only the ticket and ignores results from a closed draw
     let s = review_fixture()
     let v = View { reader: Reader { id: "B" }, queue: QueueState { id: "B", open: true } }
     send_panel(mut v, "queue", "B", r#"{"type":"queue","id":"B","action":"edit","text":"private"}"#)
-    assert !poll_panel(link, s, mut v)
+    assert !poll_panel(link, mut s, mut v)
     let .Ok(first) = panelRequests.try_recv() else { assert false; return }
     assert first.body.contains("private") && v.panelBusy && v.panelBody.is_empty()
     let raw = std.json.Value.parse(r#"{"ticket":"queue-1"}"#) ?? .Null
     assert panelReplies.try_send(PanelReply { revision: first.revision, raw: move raw }).is_ok()
-    assert !poll_panel(link, s, mut v)
+    assert !poll_panel(link, mut s, mut v)
     let .Ok(poll) = panelRequests.try_recv() else { assert false; return }
     assert poll.revision == first.revision && poll.body == r#"{"type":"queue","id":"B","ticket":"queue-1"}"#
     cancel_panel(mut v)
     v.queue = QueueState {}
     open_review(mut v, s)
     assert panelReplies.try_send(PanelReply { revision: first.revision, raw: .Null }).is_ok()
-    assert !poll_panel(link, s, mut v) && v.panelBusy && v.review.error.is_empty()
+    assert !poll_panel(link, mut s, mut v) && v.panelBusy && v.review.error.is_empty()
     let .Ok(second) = panelRequests.try_recv() else { assert false; return }
     assert second.revision != first.revision && second.body.contains("review")
     let receipt = std.json.Value.parse(r#"{"ticket":"review-1"}"#) ?? .Null
     assert panelReplies.try_send(PanelReply { revision: second.revision, raw: move receipt }).is_ok()
-    assert !poll_panel(link, s, mut v)
+    assert !poll_panel(link, mut s, mut v)
     assert panelRequests.try_recv() is .Ok(req) && req.body == r#"{"type":"review","id":"B","ticket":"review-1"}"#
     let report = demo_review("B", s.cards[1].prUrl)
     let response = std.json.Value.parse(std.json.encode(report)) ?? .Null
     assert panelReplies.try_send(PanelReply { revision: second.revision, raw: move response }).is_ok()
-    assert poll_panel(link, s, mut v) && !v.panelBusy && v.review.report.failed == 1
+    assert poll_panel(link, mut s, mut v) && !v.panelBusy && v.review.report.failed == 1
     assert panelRequests.try_recv().is_err()
 }
 

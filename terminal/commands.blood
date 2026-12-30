@@ -368,8 +368,7 @@ priv fn submitted(mut v: View, message: str) {
     if v.editing == .Brief {
         v.query = ""
         v.scope = .All
-        v.mapOpen = false
-        v.live = false
+        select_mode(mut v, .Kanban)
         turn(mut v, .Board)
     }
     finish_edit(mut v)
@@ -412,6 +411,7 @@ priv fn edit(mut v: View, s: Snapshot, code: u32) {
             v.taskBodyScroll = v.draftScroll
             v.draft = v.title.clone()
             v.draftScroll = 0
+            v.message = ""
             v.editing = .Title
             return
         }

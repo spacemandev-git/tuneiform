@@ -1,28 +1,67 @@
 namespace tuneiform
 
 priv fn settings_shortcuts(mut v: ui.View<Event>, s: Desktop) {
-    // The theme preview renders Settings underneath. Its own shortcuts take priority.
-    if s.view.theme.open { return }
+    // The theme preview and Board MCP render Settings underneath. Their own shortcuts take priority.
+    if s.view.theme.open || s.view.mcp.open { return }
     v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
     v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Key { code: ',' })
+    v.key(.Tab, ui.Mods {}, .Key { code: terminal.KEY_TAB })
+    v.key(.Char { ch: 'g' }, ui.Mods {}, .Key { code: 'g' })
+    v.key(.Char { ch: 's' }, ui.Mods {}, .Key { code: 's' })
     v.key(.Char { ch: 'y' }, ui.Mods { shift: true }, .Key { code: 'Y' })
-    for i in 0..4 {
-        let ch = '0' + i.to_u32()
-        v.key(.Char { ch }, ui.Mods {}, .Key { code: ch })
+    let services = s.view.settings.tab == "services"
+    if !services {
+        for i in 0..4 {
+            let ch = '0' + i.to_u32()
+            v.key(.Char { ch }, ui.Mods {}, .Key { code: ch })
+        }
     }
     if s.data.demo { return }
     v.key(.Char { ch: 'm' }, ui.Mods { shift: true }, .Key { code: 'M' })
     v.key(.Char { ch: 'f' }, ui.Mods {}, .Key { code: 'f' })
-    v.key(.Char { ch: 'y' }, ui.Mods {}, .Key { code: 'y' })
-    v.key(.Char { ch: 'c' }, ui.Mods {}, .Key { code: 'c' })
-    v.key(.Char { ch: 'u' }, ui.Mods {}, .Key { code: 'u' })
+    if services {
+        if s.data.connection == "connected" { v.key(.Char { ch: 'r' }, ui.Mods {}, .Key { code: 'r' }) }
+    } else {
+        v.key(.Char { ch: 'y' }, ui.Mods {}, .Key { code: 'y' })
+        v.key(.Char { ch: 'c' }, ui.Mods {}, .Key { code: 'c' })
+        v.key(.Char { ch: 'u' }, ui.Mods {}, .Key { code: 'u' })
+    }
 }
 
-priv fn settings_connection(mut v: ui.View<Event>, s: Desktop, tile: ui.StyleId) {
-    let label = strong(mut v, 0xeaf1f7, 14.0)
-    let dim = type_style(mut v, 0xb6b6bf, 13.0)
+priv fn settings_tabs(mut v: ui.View<Event>, p: AppPalette, current: str, count: u64) {
+    let services = current == "services"
+    let track = v.style(ui.Style {
+        bg: rgb(p.base), border: .Some(border_subtle(p)), border_w: 1.0,
+        radius: CONTROL_RADIUS, pad: ui.Insets.all(3.0)
+    })
+    let font = ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
+    let pad = ui.Insets.xy(12.0, 6.0)
+    let general_style = v.style(ui.Style {
+        bg: rgb(if !services { p.primary } else { p.base }),
+        hover_bg: if !services { .Some(primary_hover(p)) } else { .Some(surface_hover(p)) },
+        color: rgb(if !services { 0xffffff } else { p.text }),
+        font, pad, radius: SUBTLE_RADIUS, animate: true
+    })
+    let services_style = v.style(ui.Style {
+        bg: rgb(if services { p.primary } else { p.base }),
+        hover_bg: if services { .Some(primary_hover(p)) } else { .Some(surface_hover(p)) },
+        color: rgb(if services { 0xffffff } else { p.text }),
+        font, pad, radius: SUBTLE_RADIUS, animate: true
+    })
+    let svc_label = if count > 0 { "Services & MCP   $count" } else { "Services & MCP" }
+    v.row("tabs", ui.Box { w: .Hug, align: .Center, style: track, snap: true }) { mut v =>
+        v.button_styled("general", "General", general_style, .Key { code: 'g' })
+        v.describe(if !services { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, "General  g")
+        v.button_styled("services", svc_label, services_style, .Key { code: 's' })
+        v.describe(if services { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, "Services & MCP  s")
+    }
+}
+
+priv fn settings_connection(mut v: ui.View<Event>, s: Desktop, p: AppPalette, tile: ui.StyleId) {
+    let label = strong(mut v, p.text, 14.0)
+    let dim = type_style(mut v, p.subtle, 13.0)
     let connected = s.data.connection == "connected" && !s.offline
-    let status = type_style(mut v, if connected { 0x85e2c5 } else { 0xb6b6bf }, 13.0)
+    let status = type_style(mut v, if connected { p.positive } else { p.subtle }, 13.0)
     let url = s.view.settings.url
     v.col("connection", ui.Box { style: tile, gap: 6.0 }) { mut v =>
         v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
@@ -30,86 +69,139 @@ priv fn settings_connection(mut v: ui.View<Event>, s: Desktop, tile: ui.StyleId)
             v.text("status", connection_label(s.data, s.offline), status)
             v.spacer("gap", .Fill, .Hug)
             if !s.view.panelBusy && s.view.settings.error.is_empty() && !url.is_empty() {
-                panel_button(mut v, "copy", "Copy URL", .Key { code: 'y' })
+                panel_button(mut v, p, "copy", "Copy URL", .Key { code: 'y' })
             }
         }
         if s.view.panelBusy { v.text("loading", "Reading T3 settings…", dim) }
         else if !s.view.settings.error.is_empty() {
-            let alert = type_style(mut v, 0xffbd77, 13.0)
+            let alert = type_style(mut v, p.caution, 13.0)
             v.text_box("error", s.view.settings.error, .Fill, .Hug, alert)
         } else if url.is_empty() {
             v.text_box("empty", "Find the MCP URL in T3 under Settings → Sharing & access.", .Fill, .Hug, dim)
         } else {
-            let mono = live_type(mut v, 0x90c4ff, 13.0)
+            let mono = live_type(mut v, p.accent, 13.0)
             v.text_box("url", url, .Fill, .Hug, mono)
         }
         v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            panel_button(mut v, "connect", "Connect T3", .Key { code: 'c' }, !connected)
+            panel_button(mut v, p, "connect", "Connect T3", .Key { code: 'c' }, !connected)
             if s.data.connection != "disconnected" {
-                panel_button(mut v, "disconnect", "Disconnect", .Key { code: 'u' })
+                panel_button(mut v, p, "disconnect", "Disconnect", .Key { code: 'u' })
             }
         }
         v.text_box("intake", BACKLOG_HINT, .Fill, .Hug, dim)
     }
-    v.row("board", ui.Box { style: tile, gap: 10.0, align: .Center }) { mut v =>
-        v.col("summary", ui.Box { gap: 5.0 }) { mut v =>
-            v.text("title", "Board MCP", label)
-            v.text_box("description", "Configure local tools or linked computers.", .Fill, .Hug, dim)
+}
+
+priv fn settings_services(mut v: ui.View<Event>, s: Desktop, p: AppPalette, width: f32, tile: ui.StyleId) {
+    let label = strong(mut v, p.text, 14.0)
+    let heading = strong(mut v, p.accent, 14.0)
+    let dim = type_style(mut v, p.subtle, 13.0)
+    if !s.data.demo {
+        v.col("board", ui.Box { style: tile, gap: 8.0 }) { mut v =>
+            v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text("title", "Board MCP", label)
+                if !s.data.boardTools.is_empty() && s.data.boardTools != REGISTERING {
+                    let tone = type_style(mut v, if s.data.boardTools == ENABLED { p.positive } else { p.caution }, 13.0)
+                    v.text("tools-status", "Board tools · ${s.data.boardTools}", tone)
+                }
+            }
+            v.text_box("description", "Configure local tools, fleet access, or register board tools in T3.", .Fill, .Hug, dim)
+            v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                panel_button(mut v, p, "mcp", "Local setup   ›", .Key { code: 'M' }, true)
+                let fleet = if s.data.fleetSharing { "Fleet access · On   ›" } else { "Fleet access · Off   ›" }
+                panel_button(mut v, p, "fleet", fleet, .Key { code: 'f' }, s.data.fleetSharing)
+                if s.data.connection == "connected" {
+                    if s.data.boardTools == REGISTERING { v.text("registering", REGISTERING, dim) }
+                    else {
+                        let caption = if width < 520.0 { "Board tools" } else { "Set up board tools" }
+                        panel_button(mut v, p, "register", caption, .Key { code: 'r' })
+                    }
+                }
+            }
         }
-        panel_button(mut v, "mcp", "Local setup   ›", .Key { code: 'M' }, true)
-        let fleet = if s.data.fleetSharing { "Fleet access · On   ›" } else { "Fleet access · Off   ›" }
-        panel_button(mut v, "fleet", fleet, .Key { code: 'f' }, s.data.fleetSharing)
+    }
+    v.row("servers-header", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.text("title", "T3 MCP servers", label)
+        if !s.data.services.is_empty() { v.text("count", "${s.data.services.len()}", dim) }
+    }
+    if s.data.services.is_empty() {
+        let empty = if s.data.connection == "disconnected" && !s.data.demo {
+            "Connect T3 to inspect configured MCP servers."
+        } else { "No services reported. Service telemetry is optional." }
+        v.text_box("empty", empty, .Fill, .Hug, dim)
+    } else {
+        let service_tile = v.style(ui.Style {
+            bg: rgb(p.base), border: .Some(border_subtle(p)), border_w: 1.0,
+            radius: CARD_RADIUS, pad: ui.Insets.xy(12.0, 11.0), snap_children: true
+        })
+        v.col("services", ui.Box { gap: 8.0 }) { mut v =>
+            for i in 0..s.data.services.len() {
+                native_service(mut v, p, s.data.services[i], i, service_tile, heading, dim, false)
+            }
+        }
     }
 }
 
 priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
+    let p = active_palette(s)
+    let services = s.view.settings.tab == "services"
+    let active_modal = !s.view.theme.open && !s.view.mcp.open
     let width = std.num.min(640.0, content_width(v.width()))
-    let panel = v.style(ui.Style { bg: rgb(0x19191c), border: rgb(0x39393e), border_w: 1.0,
-        radius: 14.0, pad: ui.Insets.all(16.0) })
-    let tile = v.style(ui.Style { bg: rgb(0x212125), radius: 9.0, pad: ui.Insets.xy(12.0, 11.0) })
-    let title = strong(mut v, 0xf2f2f7, 18.0)
-    let label = strong(mut v, 0xeaf1f7, 14.0)
-    let dim = type_style(mut v, 0xb6b6bf, 13.0)
-    settings_shortcuts(mut v, s)
-    v.row("settings", ui.Box { justify: .Center, align: .Center, h: .Fill }) { mut v =>
+    let panel = v.style(modal_panel_style(p, ui.Insets.all(16.0), active_modal, active_modal, true))
+    let tile = v.style(ui.Style {
+        bg: rgb(p.base), border: .Some(border_subtle(p)), border_w: 1.0,
+        radius: CARD_RADIUS, pad: ui.Insets.xy(12.0, 11.0)
+    })
+    let title = strong(mut v, p.text, 18.0)
+    let label = strong(mut v, p.text, 14.0)
+    let dim = type_style(mut v, p.subtle, 13.0)
+    let max_h: f32 = if services { 540.0 } else if s.data.demo { 324.0 } else { 444.0 }
+    let layer = v.style(ui.Style { overlay: active_modal, blocks_input: false })
+    v.row("settings", ui.Box { justify: .Center, align: .Center, h: .Fill, style: layer }) { mut v =>
+        settings_shortcuts(mut v, s)
         v.col("panel", ui.Box { style: panel, w: .Fixed { pt: width }, h: .Fill,
-            max_h: if s.data.demo { 282.0 } else { 444.0 }, gap: 12.0 }) { mut v =>
+            max_h, gap: 12.0 }) { mut v =>
             v.row("heading", ui.Box { gap: 10.0, align: .Center }) { mut v =>
                 v.text("title", "Settings", title)
                 if s.data.demo { v.text("demo", "Demo only", dim) }
                 v.spacer("gap", .Fill, .Hug)
-                panel_button(mut v, "close", "Esc   Close", .Key { code: terminal.KEY_ESCAPE })
+                panel_button(mut v, p, "close", "Esc   Close", .Key { code: terminal.KEY_ESCAPE })
             }
+            settings_tabs(mut v, p, s.view.settings.tab, s.data.services.len())
             v.scroll("details", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
-                v.col("inbox", ui.Box { style: tile, gap: 6.0 }) { mut v =>
-                    v.row("retention", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                        v.text("title", "Hide Done after", label)
-                        v.spacer("gap", .Fill, .Hug)
-                        let days = [7u64, 30, 90, 0]
-                        for i in 0..days.len() {
-                            let d = days[i]
-                            let caption = if d == 0 { "Off" } else { "$d days" }
-                            let code = if d == 0 { '0' } else { '1' + i.to_u32() }
-                            let active = s.data.doneDays == d
-                            panel_button(mut v, "days-$d", caption, .Key { code }, active)
-                            v.describe(if active { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, caption)
+                if services {
+                    settings_services(mut v, s, p, width, tile)
+                } else {
+                    v.col("inbox", ui.Box { style: tile, gap: 6.0 }) { mut v =>
+                        v.row("retention", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            v.text("title", "Hide Done after", label)
+                            v.spacer("gap", .Fill, .Hug)
+                            let days = [7u64, 30, 90, 0]
+                            for i in 0..days.len() {
+                                let d = days[i]
+                                let caption = if d == 0 { "Off" } else { "$d days" }
+                                let code = if d == 0 { '0' } else { '1' + i.to_u32() }
+                                let active = s.data.doneDays == d
+                                panel_button(mut v, p, "days-$d", caption, .Key { code }, active)
+                                v.describe(if active { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, caption)
+                            }
                         }
+                        v.text_box("help", "Hide older Done items from Inbox. Board cards and T3 threads stay unchanged.", .Fill, .Hug, dim)
                     }
-                    v.text_box("help", "Hide older Done items from Inbox. Board cards and T3 threads stay unchanged.", .Fill, .Hug, dim)
-                }
-                v.row("appearance", ui.Box { style: tile, gap: 6.0, align: .Center }) { mut v =>
-                    v.text("title", "Theme", label)
-                    v.spacer("gap", .Fill, .Hug)
-                    let name = theme_name(s.view.theme)
-                    let dots = palette_swatches(name)
-                    for i in 0..dots.len() {
-                        let style = v.style(ui.Style { bg: rgb(dots[i]), corners: .Circle,
-                            border_w: 1.0, border: .Some(ui.Color.from_rgb(0x84848d, 0.38)) })
-                        v.rect("color-$i", ui.Box { style, w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 } })
+                    v.row("appearance", ui.Box { style: tile, gap: 6.0, align: .Center }) { mut v =>
+                        v.text("title", "Theme", label)
+                        v.spacer("gap", .Fill, .Hug)
+                        let name = theme_name(s.view.theme)
+                        let dots = palette_swatches(name)
+                        for i in 0..dots.len() {
+                            let style = v.style(ui.Style { bg: rgb(dots[i]), corners: .Circle,
+                                border_w: 1.0, border: .Some(ui.Color.from_rgb(p.edge, 0.45)) })
+                            v.rect("color-$i", ui.Box { style, w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 } })
+                        }
+                        panel_button(mut v, p, "theme", "$name   ▾", .Key { code: 'Y' })
                     }
-                    panel_button(mut v, "theme", "$name   ▾", .Key { code: 'Y' })
+                    if !s.data.demo { settings_connection(mut v, s, p, tile) }
                 }
-                if !s.data.demo { settings_connection(mut v, s, tile) }
             }
             if !s.view.updateStatus.is_empty() { v.text_box("updates", s.view.updateStatus, .Fill, .Hug, dim) }
             if !s.view.message.is_empty() { v.text_box("notice", s.view.message, .Fill, .Hug, dim) }

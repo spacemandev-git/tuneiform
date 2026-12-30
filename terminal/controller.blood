@@ -12,6 +12,7 @@ priv fn load_board(base: str) -> Option<Snapshot> needs { http.Client } {
 priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.sys.Process } {
     if v.theme.open { theme_key(mut v, code); return }
     if panel_open(v) { panel_key(mut v, s, code); return }
+    if code == '?' && v.editing == .None { open_help(mut v); return }
     if code == ',' && v.editing == .None { open_settings(mut v, s); return }
     if code == 'Y' && v.editing == .None { open_theme(mut v); return }
     if sending(v.reader) { return }
@@ -53,9 +54,14 @@ priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.s
         }
         return
     }
-    if v.page == .Board && code == 'L' { switch_live(mut v); return }
-    if v.page == .Board && code == 'G' { switch_map(mut v); return }
-    if v.page == .Board && v.mapOpen && swarm_key(mut v, s, rows, code) { return }
+    if v.page == .Board {
+        if code == 6 { open_folders(mut v, s); return }
+        if code == 'V' { select_mode(mut v, next_mode(v.mode)); return }
+        if code == 'K' { select_mode(mut v, .Kanban); return }
+        if code == 'L' { switch_live(mut v); return }
+        if code == 'G' { switch_map(mut v); return }
+        if v.mode == .Swarm && swarm_key(mut v, s, rows, code) { return }
+    }
     if v.page == .Inbox && v.request.is_empty() {
         if code == 'A' { prepare_batch(mut v, s, rows); return }
         if code == 'T' { cycle_triage(mut v); return }
@@ -69,6 +75,10 @@ priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.s
     if navigate(mut v, s, rows, code) || !v.request.is_empty() { return }
     if code == 'c' && !s.demo { v.editing = .Connect }
     else if code == 'M' && v.page == .Services { open_board_mcp(mut v, s) }
+    else if code == 'y' && v.page == .Services && v.cursor < rows.len() {
+        let url = service_url(s.services[rows[v.cursor]])
+        if !url.is_empty() { v.mcp.copy = url }
+    }
     else if code == 'r' && v.page == .Services && s.connection == "connected" && !s.demo {
         v.editing = .BoardTools
     }
@@ -90,7 +100,7 @@ priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.s
     } else if code == 'd' && v.page == .Workspace { v.editing = .Decision }
     else if !rows.is_empty() && (v.page == .Board || v.page == .Inbox) {
         let c = s.cards[rows[v.cursor]]
-        if code == 'd' && v.page == .Inbox { finish_inbox(mut v, c); return }
+        if code == 'd' && (v.page == .Inbox || (v.page == .Board && can_finish(c))) { finish_inbox(mut v, c); return }
         if code == 'e' && requires_t3(c) {
             v.message = if c.link.is_empty() { "Complete the pending request in T3." } else { open_target(c.link) }
             return
@@ -122,25 +132,31 @@ priv fn navigate(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) -> bool {
     else if code == 'b' { turn(mut v, .Board) }
     else if code == 'i' { turn(mut v, .Inbox) }
     else if code == 'f' { turn(mut v, .Fleet) }
-    else if code == 's' { turn(mut v, .Services) }
+    else if code == 's' { open_settings_tab(mut v, s, "services") }
     else if code == 'm' {
-        if v.mapOpen && v.page == .Board { switch_map(mut v) }
-        if v.live && v.page == .Board { switch_live(mut v) }
+        if v.page == .Board && v.mode != .Kanban { select_mode(mut v, .Kanban) }
         v.list = !v.list
     }
     else if code == 'g' && v.page == .Board {
         v.scope = match v.scope { .All => .Agents, .Agents => .Tasks, .Tasks => .Top, .Top => .All }
         v.cursor = 0
     }
-    else if v.page == .Board && !v.live && (code == 'a' || (code >= '1' && code <= '6')) {
+    else if v.page == .Board && v.mode == .Live && code == 'a' {
+        let selected = if v.cursor < rows.len() { s.cards[rows[v.cursor]].id.clone() } else { "" }
+        v.liveDone = !v.liveDone
+        let updated = visible(s, v)
+        relocate(mut v, s, updated, selected)
+    }
+    else if v.page == .Board && v.mode == .Kanban && code == 'H' {
+        v.fleetExpanded = !v.fleetExpanded
+    }
+    else if v.page == .Board && v.mode == .Kanban && (code == 'a' || (code >= '1' && code <= '6')) {
         let index = if code == 'a' { 5 } else { (code - '1').to_u64() }
         toggle_stage(mut v, s, rows, lanes()[index])
     }
     else if code == 'a' && v.page == .Inbox {
         v.box = if v.box == "Open" { "Snoozed" } else if v.box == "Snoozed" { "Handled" } else { "Open" }
         v.cursor = 0
-    } else if code == 'h' {
-        v.minutes = if v.minutes == 5 { 15 } else if v.minutes == 15 { 60 } else { 5 }
     } else if code == terminal.KEY_ESCAPE {
         if v.detail { v.detail = false }
         else {

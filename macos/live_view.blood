@@ -4,10 +4,10 @@ namespace tuneiform
 // cards changing stage in the foreground until the shared transition settles.
 priv fn track_live(mut s: Desktop) {
     let stages: Map<str, u64> = Map.new()
-    if s.view.live && s.view.page == .Board && s.view.reader.id.is_empty() && !panel_open(s.view) {
+    if s.view.mode == .Live && s.view.page == .Board && s.view.reader.id.is_empty() && !panel_open(s.view) {
         for c in s.data.cards {
-            if !on_board(c, s.view) { continue }
-            let lane = live_rank(c.lane)
+            if !live_matches(c, s.view) { continue }
+            let lane = live_order(c.lane)
             if s.liveStages.get_cloned(c.id) is .Some(previous) && previous != lane {
                 let _ = s.moving.insert(c.id.clone())
             }
@@ -21,10 +21,10 @@ priv fn live_type(mut v: ui.View<Event>, color: u32, size: f32) -> ui.StyleId {
     v.style(ui.Style { color: rgb(color), font: ui.Font { face: ui.FACE_MONO, size_pt: size } })
 }
 
-priv fn live_section(mut v: ui.View<Event>, key: str, title: str, label: str, color: u32) {
-    let heading = strong(mut v, 0xe7e5ed, 15.0)
+priv fn live_section(mut v: ui.View<Event>, p: AppPalette, key: str, title: str, label: str, color: u32) {
+    let heading = strong(mut v, p.text, 15.0)
     let count = live_type(mut v, color, 13.0)
-    let rule = v.style(ui.Style { bg: rgb(0x303033) })
+    let rule = v.style(ui.Style { bg: rgb(p.edge) })
     let style = v.style(ui.Style { animate: true, pad: ui.Insets.xy(1.0, 5.0) })
     v.row(key, ui.Box { align: .Center, gap: 10.0, style }) { mut v =>
         v.text("name", title, heading)
@@ -34,16 +34,18 @@ priv fn live_section(mut v: ui.View<Event>, key: str, title: str, label: str, co
 }
 
 // Share a tag across stages so each task travels as one card.
-priv fn live_tile(mut v: ui.View<Event>, c: Card, family: FamilyCounts, narrow: bool, moving: bool) {
-    let tint = lane_color(c.lane)
+priv fn live_tile(mut v: ui.View<Event>, p: AppPalette, c: Card, family: FamilyCounts, narrow: bool, moving: bool) {
+    let tint = lane_tone(p, c.lane)
     let accent = live_type(mut v, tint, 12.0)
-    let heading = strong(mut v, 0xf2eef6, 16.0)
-    let dim = live_type(mut v, 0xadaeb8, 12.0)
-    let detail = type_style(mut v, 0xb4b4bd, 13.0)
+    let heading = strong(mut v, p.text, 16.0)
+    let dim = live_type(mut v, p.subtle, 12.0)
+    let detail = type_style(mut v, p.subtle, 13.0)
     let main = main_agent(c)
-    let style = card_style(mut v, main, ui.Style {
-        bg: rgb(0x161618), hover_bg: rgb(0x202025), radius: 10.0, pad: ui.Insets.xy(14.0, 12.0),
-        border_w: if moving { 1.0 } else { 0.0 }, border: rgb(0x72aaf8), overlay: moving, blocks_input: false,
+    let style = card_style(mut v, p, main, ui.Style {
+        bg: rgb(p.tile), hover_bg: .Some(surface_hover(p)), radius: CARD_RADIUS,
+        pad: ui.Insets.xy(14.0, 12.0), border_w: 1.0,
+        border: if moving { rgb(p.accent) } else { .Some(border_subtle(p)) },
+        overlay: moving, blocks_input: false,
         animate: true, fade_enter: true, snap_children: true, enter_dy: 9.0
     })
     let blocked = !c.waitReason.is_empty()
@@ -55,7 +57,7 @@ priv fn live_tile(mut v: ui.View<Event>, c: Card, family: FamilyCounts, narrow: 
             if main { native_avatar(mut v, "avatar", c.id, if narrow || moving { 40.0 } else { 60.0 }) }
             v.col("info", ui.Box { gap: 5.0, min_h: 60.0 }) { mut v =>
                 v.row("meta", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                    native_role(mut v, c)
+                    native_role(mut v, p, c)
                     if !project_heading(c) { v.text("project", shortened(c.group, if moving { 9 } else if narrow { 13 } else { 22 }), accent) }
                     if !moving && !c.agent.is_empty() { v.text_box("agent", c.agent, .Fill, .Fixed { pt: 16.0 }, dim) }
                     else { v.spacer("gap", .Fill, .Hug) }
@@ -73,9 +75,9 @@ priv fn live_tile(mut v: ui.View<Event>, c: Card, family: FamilyCounts, narrow: 
         if moving && (blocked || family.total > 0) { v.spacer("reserve", .Fill, .Fixed { pt: 23.0 }) }
         else if blocked || family.total > 0 {
             v.row("actions", ui.Box { gap: 6.0 }) { mut v =>
-                if blocked { board_action(mut v, "waiting", "› ${c.waitReason}", true, .Blocker { id: c.id.clone() }) }
+                if blocked { board_action(mut v, p, "waiting", "› ${c.waitReason}", true, .Blocker { id: c.id.clone() }) }
                 if family.total > 0 {
-                    board_action(mut v, "family", family_label(family, narrow || blocked), family.decisions > 0,
+                    board_action(mut v, p, "family", family_label(family, narrow || blocked), family.decisions > 0,
                         .Navigate { action: .Family { id: c.id.clone() } })
                 }
             }
@@ -83,14 +85,17 @@ priv fn live_tile(mut v: ui.View<Event>, c: Card, family: FamilyCounts, narrow: 
     }
 }
 
-priv fn live_short(mut v: ui.View<Event>, c: Card, moving: bool, families: Map<str, FamilyCounts>, earlier: bool = false) {
-    let dim = live_type(mut v, lane_color(c.lane), 11.5)
-    let title = strong(mut v, 0xe0e0e9, 13.0)
+priv fn live_short(mut v: ui.View<Event>, p: AppPalette, c: Card, moving: bool, families: Map<str, FamilyCounts>, earlier: bool = false) {
+    let dim = live_type(mut v, lane_tone(p, c.lane), 11.5)
+    let title = strong(mut v, p.text, 13.0)
     let main = main_agent(c)
-    let style = card_style(mut v, main, ui.Style { bg: rgb(0x161618), hover_bg: rgb(0x202025), radius: 8.0,
-        pad: ui.Insets.xy(9.0, 8.0),
-        border_w: if moving { 1.0 } else { 0.0 }, border: rgb(0x72aaf8), overlay: moving, blocks_input: false,
-        animate: true, fade_enter: true, snap_children: true, enter_dy: 5.0 })
+    let style = card_style(mut v, p, main, ui.Style {
+        bg: rgb(p.tile), hover_bg: .Some(surface_hover(p)), radius: CONTROL_RADIUS,
+        pad: ui.Insets.xy(9.0, 8.0), border_w: 1.0,
+        border: if moving { rgb(p.accent) } else { .Some(border_subtle(p)) },
+        overlay: moving, blocks_input: false,
+        animate: true, fade_enter: true, snap_children: true, enter_dy: 5.0
+    })
     v.col(c.id, ui.Box { gap: 6.0, style }) { mut v =>
         // A fourth completion drops out of the sidebar as a new one arrives.
         // Its stage hasn't changed. Don't fly it across the fleet a second time.
@@ -101,7 +106,7 @@ priv fn live_short(mut v: ui.View<Event>, c: Card, moving: bool, families: Map<s
             if main { native_avatar(mut v, "avatar", c.id, 20.0) }
             v.col("item", ui.Box { gap: 3.0 }) { mut v =>
                 v.row("meta", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
-                    if c.kind == "thread" { native_role(mut v, c) }
+                    if c.kind == "thread" { native_role(mut v, p, c) }
                     if project_heading(c) { v.spacer("gap", .Fill, .Hug) }
                     else { v.text_box("group", c.group, .Fill, .Fixed { pt: 16.0 }, dim) }
                     v.text("age", age(c.age), dim)
@@ -112,43 +117,98 @@ priv fn live_short(mut v: ui.View<Event>, c: Card, moving: bool, families: Map<s
         if families.get_cloned(family_owner(c)) is .Some(family) {
             if moving { v.spacer("reserve", .Fill, .Fixed { pt: 23.0 }) }
             else {
-                board_action(mut v, "family", family_label(family, true), family.decisions > 0,
+                board_action(mut v, p, "family", family_label(family, true), family.decisions > 0,
                     .Navigate { action: .Family { id: c.id.clone() } })
             }
         }
     }
 }
 
-priv fn live_agents(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, stats: LiveStats) {
-    let text = live_type(mut v, 0xd4d4db, 12.0)
-    let dim = live_type(mut v, 0xadaeba, 11.5)
-    live_section(mut v, "workers", "Active work", "${stats.running} running", 0x71dfbc)
+priv struct ProjectSummary {
+    group: str, running: u64 = 0, waiting: u64 = 0, review: u64 = 0, firstId: str = ""
+}
+
+priv fn project_summary_parts(p: ProjectSummary) -> Vec<str> {
+    let parts: Vec<str> = []
+    if p.waiting > 0 { parts.push("${p.waiting} waiting") }
+    if p.running > 0 { parts.push("${p.running} running") }
+    if p.review > 0 { parts.push("${p.review} review") }
+    parts
+}
+
+priv fn join_summary(parts: Vec<str>) -> str {
+    if parts.is_empty() { return "" }
+    let text = parts[0].clone()
+    for i in 1..parts.len() {
+        text.push(" · ")
+        text.push(parts[i])
+    }
+    text
+}
+
+priv fn live_projects(mut v: ui.View<Event>, p: AppPalette, s: Desktop, rows: Vec<u64>) {
+    let index: Map<str, u64> = Map.new()
+    let summaries: Vec<ProjectSummary> = []
     for i in rows {
         let c = s.data.cards[i]
-        if c.lane != "Running" { continue }
-        // Reserve the new row immediately, then reveal its label after the
-        // previous occupant has moved aside and the card has landed.
-        let main = main_agent(c)
-        let style = card_style(mut v, main, ui.Style { hover_bg: rgb(0x1b1b1f), radius: 5.0, pad: ui.Insets.xy(5.0, 4.0),
-            opacity: if s.moving.contains(c.id) { 0.0 } else { 1.0 }, animate: true, fade_enter: true })
-        v.row("worker-${c.id}", ui.Box { gap: 8.0, align: .Center, style }) { mut v =>
-            v.on_click(.OpenCard { id: c.id.clone() })
-            v.describe(0u8, "${role_label(c)} · ${c.group} · ${c.title}")
-            if main { native_avatar(mut v, "avatar", c.id, 20.0) }
-            else if subagent(c) { v.text("branch", "↳", dim) }
-            let title = if project_heading(c) { "Orchestrator" } else { c.title.clone() }
-            v.text_box("who", shortened(title, 42), .Fill, .Hug, text)
-            v.text("project", shortened(c.group, 8), dim)
+        if c.lane != "Waiting" && c.lane != "Running" && c.lane != "Review" { continue }
+        let name = if c.group.is_empty() { "Workspace" } else { c.group.clone() }
+        let slot = if index.get_cloned(name) is .Some(existing) { existing } else {
+            let next = summaries.len()
+            index.insert(name.clone(), next)
+            summaries.push(ProjectSummary { group: name.clone(), firstId: c.id.clone() })
+            next
+        }
+        if c.lane == "Waiting" { summaries[slot].waiting += 1 }
+        else if c.lane == "Running" { summaries[slot].running += 1 }
+        else if c.lane == "Review" { summaries[slot].review += 1 }
+    }
+    summaries.sort_by { a, b =>
+        if a.waiting != b.waiting { b.waiting.cmp(a.waiting) }
+        else if a.running != b.running { b.running.cmp(a.running) }
+        else if a.review != b.review { b.review.cmp(a.review) }
+        else { a.group.cmp(b.group) }
+    }
+    let name_style = strong(mut v, p.text, 12.5)
+    let dim = type_style(mut v, p.subtle, 12.0)
+    let row_style = v.style(ui.Style {
+        hover_bg: .Some(surface_hover(p)), radius: SUBTLE_RADIUS,
+        pad: ui.Insets.xy(6.0, 5.0), animate: true, fade_enter: true
+    })
+    live_section(mut v, p, "projects", "By project", "${summaries.len()}", p.positive)
+    if summaries.is_empty() {
+        v.text("projects-empty", "No active projects", dim)
+        return
+    }
+    for item in summaries {
+        let parts = project_summary_parts(item)
+        let summary = join_summary(parts)
+        let tone: u32 = if item.waiting > 0 { p.caution } else if item.running > 0 { p.positive } else { p.secondary }
+        let status_style = type_style(mut v, tone, 11.5)
+        if parts.len() <= 2 {
+            v.row("project-${item.group}", ui.Box { gap: 8.0, align: .Center, style: row_style }) { mut v =>
+                v.on_click(.OpenCard { id: item.firstId.clone() })
+                v.describe(0u8, "${item.group} · $summary")
+                v.text_box("name", shortened(item.group, 14), .Fill, .Hug, name_style)
+                v.text("status", summary, status_style)
+            }
+        } else {
+            v.col("project-${item.group}", ui.Box { gap: 2.0, style: row_style }) { mut v =>
+                v.on_click(.OpenCard { id: item.firstId.clone() })
+                v.describe(0u8, "${item.group} · $summary")
+                v.text_box("name", shortened(item.group, 22), .Fill, .Hug, name_style)
+                v.text_box("status", summary, .Fill, .Hug, status_style)
+            }
         }
     }
 }
 
-priv fn live_fleet(mut v: ui.View<Event>, s: Desktop) {
+priv fn live_fleet(mut v: ui.View<Event>, p: AppPalette, s: Desktop) {
     let pool = fleet_totals(s.data)
-    let dim = live_type(mut v, 0xadaebb, 11.0)
-    let title = strong(mut v, 0xeeeeef, 13.0)
-    let style = v.style(ui.Style { hover_bg: rgb(0x1b1b1f), radius: 6.0, pad: ui.Insets.xy(4.0, 4.0) })
-    live_section(mut v, "pool", "Fleet", "${pool.slots} open slots", 0x70ddba)
+    let dim = live_type(mut v, p.subtle, 11.0)
+    let title = strong(mut v, p.text, 13.0)
+    let style = v.style(ui.Style { hover_bg: .Some(surface_hover(p)), radius: SUBTLE_RADIUS, pad: ui.Insets.xy(4.0, 4.0) })
+    live_section(mut v, p, "pool", "Fleet", "${pool.slots} open slots", p.positive)
     for h in s.data.hosts {
         v.col("host-${h.id}", ui.Box { gap: 4.0, style }) { mut v =>
             v.on_click(.Key { code: 'f' })
@@ -156,45 +216,71 @@ priv fn live_fleet(mut v: ui.View<Event>, s: Desktop) {
                 v.text_box("host", h.name, .Fill, .Hug, title)
                 v.text("status", if h.status == "live" { "${h.slots} slots" } else { h.status.clone() }, dim)
             }
-            if !h.history.is_empty() { usage_chart(mut v, h, 32, s.view.minutes) }
-            v.text("metrics", "CPU ${usage(h.cpu)}   RAM ${usage(h.memory)}", dim)
+            free_percentages(mut v, p, h)
         }
     }
 }
 
-priv fn live_done(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, stats: LiveStats, families: Map<str, FamilyCounts>) {
-    live_section(mut v, "score", "Completed", "${stats.done}", 0x70ddba)
+priv fn live_done(mut v: ui.View<Event>, p: AppPalette, s: Desktop, rows: Vec<u64>, stats: LiveStats, families: Map<str, FamilyCounts>) {
+    if stats.done == 0 { return }
+    live_section(mut v, p, "score", "Recent completions", "${std.num.min(3, stats.done)}", p.positive)
     let seen: u64 = 0
     for i in rows {
         let c = s.data.cards[i]
         if c.lane != "Done" { continue }
         if seen == 3 { break }
-        live_short(mut v, c, s.moving.contains(c.id), families)
+        live_short(mut v, p, c, s.moving.contains(c.id), families)
         seen += 1
     }
 }
 
 priv fn native_live(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, width: f32) {
+    let p = active_palette(s)
     let stats = live_stats(s.data, rows)
     let families = family_index(s.data)
     let left = width >= 815.0
     let right = width >= 1080.0
     let narrow = width < 640.0 || (left && width < 940.0) || (right && width < 1180.0)
-    let dim = type_style(mut v, 0xb6b5c1, 14.0)
+    let dim = type_style(mut v, p.subtle, 14.0)
+    let quiet = type_style(mut v, p.subtle, 12.0)
+    // Keep the filter in reach even when the feed is empty or scrolled.
+    let completed = if s.view.liveDone { stats.done } else { live_done_count(s.data, s.view) }
+    v.row("live-heading", ui.Box { align: .Center, gap: 10.0, snap: true }) { mut v =>
+        if stats.waiting > 0 {
+            let badge = v.style(ui.Style {
+                bg: .Some(badge_bg(p, p.caution)), color: rgb(p.caution), radius: SUBTLE_RADIUS,
+                pad: ui.Insets.xy(9.0, 4.0), font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM }
+            })
+            v.text("waiting-badge", "●  Needs you · ${stats.waiting}", badge)
+        }
+        v.spacer("gap", .Fill, .Hug)
+        let label = if s.view.liveDone { "Hide Done" } else { "Show Done" }
+        panel_button(mut v, p, "done", "$label   ·   $completed", .Key { code: 'a' }, s.view.liveDone)
+    }
     v.scroll("live", ui.Box { h: .Fill }) { mut v =>
         v.row("rails", ui.Box { gap: 18.0, align: .Start }) { mut v =>
             if left {
                 v.col("agents", ui.Box { w: .Fixed { pt: 236.0 }, h: .Hug, gap: 7.0 }) { mut v =>
-                    live_agents(mut v, s, rows, stats)
-                    live_section(mut v, "queue", "Queue", "${stats.queued}", 0xc4acfe)
-                    for i in rows { if s.data.cards[i].lane == "Queued" { live_short(mut v, s.data.cards[i], s.moving.contains(s.data.cards[i].id), families) } }
-                    live_section(mut v, "backlog", "Backlog", "${stats.backlog}", 0xb2b2bb)
-                    for i in rows { if s.data.cards[i].lane == "Backlog" { live_short(mut v, s.data.cards[i], s.moving.contains(s.data.cards[i].id), families) } }
-                    if !right { live_fleet(mut v, s) }
+                    live_projects(mut v, p, s, rows)
+                    live_section(mut v, p, "queue", "Queue", "${stats.queued}", p.secondary)
+                    if stats.queued == 0 {
+                        v.text("queue-empty", "Queue clear", quiet)
+                    } else {
+                        for i in rows { if s.data.cards[i].lane == "Queued" { live_short(mut v, p, s.data.cards[i], s.moving.contains(s.data.cards[i].id), families) } }
+                    }
+                    live_section(mut v, p, "backlog", "Backlog", "${stats.backlog}", p.subtle)
+                    if stats.backlog == 0 {
+                        v.text("backlog-empty", "No backlog tasks", quiet)
+                    } else {
+                        for i in rows { if s.data.cards[i].lane == "Backlog" { live_short(mut v, p, s.data.cards[i], s.moving.contains(s.data.cards[i].id), families) } }
+                    }
+                    if !right { live_fleet(mut v, p, s) }
                 }
             }
             v.col("feed", ui.Box { h: .Hug, gap: 9.0 }) { mut v =>
-                if rows.is_empty() { v.text("empty", "No matching tasks.", dim) }
+                if rows.is_empty() {
+                    v.text("empty", if completed > 0 { "No active tasks." } else { "No matching tasks." }, dim)
+                }
                 let previous = ""
                 let done: u64 = 0
                 for i in rows {
@@ -207,18 +293,18 @@ priv fn native_live(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, width: f3
                             "Queued" => stats.queued, "Backlog" => stats.backlog, _ => stats.done - done
                         }
                         let title = if c.lane == "Done" && right { "Earlier completions" } else { c.lane.clone() }
-                        live_section(mut v, "lane-${c.lane}", title, "$n", lane_color(c.lane))
+                        live_section(mut v, p, "lane-${c.lane}", title, "$n", lane_tone(p, c.lane))
                         previous = c.lane.clone()
                     }
-                    if c.lane == "Done" { live_short(mut v, c, !right && s.moving.contains(c.id), families, right) }
-                    else { live_tile(mut v, c, families.get_cloned(family_owner(c)) ?? FamilyCounts {}, narrow, s.moving.contains(c.id)) }
+                    if c.lane == "Done" { live_short(mut v, p, c, !right && s.moving.contains(c.id), families, right) }
+                    else { live_tile(mut v, p, c, families.get_cloned(family_owner(c)) ?? FamilyCounts {}, narrow, s.moving.contains(c.id)) }
                 }
-                if !left { live_fleet(mut v, s) }
+                if !left { live_fleet(mut v, p, s) }
             }
             if right {
                 v.col("summary", ui.Box { w: .Fixed { pt: 244.0 }, h: .Hug, gap: 9.0 }) { mut v =>
-                    live_done(mut v, s, rows, stats, families)
-                    live_fleet(mut v, s)
+                    live_done(mut v, p, s, rows, stats, families)
+                    live_fleet(mut v, p, s)
                 }
             }
         }
