@@ -150,14 +150,24 @@ test "API state JSON and MCP fleet_status include hosts[].disks when present and
     }
 }
 
-test "Fleet TUI renders Disks row, >=90% warning and summary, no probe, and detail view across widths" {
+test "Fleet TUI shows high-volume warnings inside the Disk column without a repeated Disks row, keeping all volumes in detail" {
     provide { std.sys.Host } {
         let s = demo_snapshot(2_000_000_000)
         // Demo has 1 volume >= 90% (/data on forge-01 at 93%).
         assert fleet_totals(s).diskHigh == 1
         assert disk_fleet_summary(fleet_totals(s)) == "! 1 volume over 90 %"
+        assert host_disk_warning(s.hosts[1]) == "! /data 93%"
+        assert host_disk_warning(s.hosts[0]).is_empty()
 
-        // Add a second >= 90% volume on studio to verify plural summary, and remove disks on edge-02 for "no probe".
+        // Read-only volumes >= 90% must not trigger host_disk_warning or fleet_totals.diskHigh.
+        let ro_host = s.hosts[0].clone()
+        ro_host.disks = .Some(DiskHost {
+            sampledAt: "2026-12-30T20:31:00Z", ageSeconds: 10, stale: false, source: "macos-df", error: "",
+            disks: [DiskVolume { mount: "/Volumes/Image", fsType: "apfs", totalGb: 20.0, usedGb: 19.6, freeGb: 0.4, readOnly: true, network: false }]
+        })
+        assert host_disk_warning(ro_host).is_empty()
+
+        // Add a second >= 90% volume on studio to verify plural summary, and remove disks on edge-02.
         s.hosts[0].disks = .Some(DiskHost {
             sampledAt: "2026-12-30T20:31:00Z", ageSeconds: 10, stale: false, source: "statvfs", error: "",
             disks: [
@@ -170,6 +180,7 @@ test "Fleet TUI renders Disks row, >=90% warning and summary, no probe, and deta
         s.hosts[3].disks = .None
         assert fleet_totals(s).diskHigh == 2
         assert disk_fleet_summary(fleet_totals(s)) == "! 2 volumes over 90 %"
+        assert host_disk_warning(s.hosts[0]) == "! /scratch 94%"
 
         for w in [40u64, 64, 101, 102, 140] {
             for h in [12u64, 17, 32] {
@@ -180,22 +191,19 @@ test "Fleet TUI renders Disks row, >=90% warning and summary, no probe, and deta
                 render(mut g, s, mut v, rows, "", false, mut hits)
                 let body = ""
                 for y in 2..h - 1 { body.push(role_row(g, y)) }
-                if w >= 102 || h >= 17 {
-                    assert body.contains("2 volumes over 90 %")
-                    assert body.contains("Disks")
+                assert !body.contains("Disks")
+                if w >= 64 && (w >= 102 || h >= 17) {
+                    assert body.contains("! 2 volumes over 90 %")
                 }
                 if w >= 102 && h >= 32 {
-                    assert body.contains("/ 14% used 503/3725 GB")
-                    assert body.contains("D: 61%")
                     assert body.contains("! /scratch 94%")
-                    assert body.contains("+1")
-                    assert body.contains("no probe")
+                    assert body.contains("! /data 93%")
                 }
                 for hit in hits { assert hit.x + hit.w <= w && hit.y + hit.h <= g.rows }
             }
         }
 
-        // Detail view on studio lists all 4 volumes including fsType and network tag.
+        // Detail view on studio lists all 4 volumes including fsType and network tag, without repeating columns.
         let detail = View { page: .Fleet, cursor: 0, detail: true }
         let dg = terminal.new_grid(120, 26)
         let dhits: Vec<Hit> = []
@@ -204,8 +212,9 @@ test "Fleet TUI renders Disks row, >=90% warning and summary, no probe, and deta
         for y in 2..25 { dtext.push(role_row(dg, y)) }
         assert dtext.contains("Disks · statvfs") && dtext.contains("ext4") && dtext.contains("ntfs")
         assert dtext.contains("/mnt/nas") && dtext.contains("nfs") && dtext.contains("network")
+        assert !dtext.contains("Disk free") && !dtext.contains("CPU free")
 
-        // When no volume is >= 90%, summary line omits "over 90 %".
+        // When no volume is >= 90%, summary omits "over 90 %".
         let calm = demo_snapshot(2_000_000_000)
         calm.hosts[1].disks = .Some(DiskHost {
             sampledAt: "2026-12-30T20:31:00Z", ageSeconds: 10, stale: false, source: "statvfs", error: "",

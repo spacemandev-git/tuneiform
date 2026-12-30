@@ -174,22 +174,26 @@ test "overview and state API JSON include hosts[].gpu when present and omit it w
     assert list_field(gpus[0], "processes").len() == 2
 }
 
-test "Fleet TUI renders GPU summary, unified memory, top process, no-processes, stale and no-probe across widths" {
+test "Fleet TUI renders GPU as fourth column with unified, busy, multi-GPU, stale, no-probe and detail view across widths" {
     provide { std.sys.Host } {
         let s = demo_snapshot(2_000_000_000)
-        // Verify demo fleet summary: 4 online, 2 busy (forge-01 >= 50% + proc, nova >= 50% + proc).
+        // Verify demo fleet summary: 4 online, 2 busy, 58% mean free.
         let totals = fleet_totals(s)
-        assert totals.gpuOnline == 4 && totals.gpuBusy == 2 && totals.gpuStale == 0
-        assert gpu_fleet_summary(totals) == "GPU 4 online, 2 busy"
+        assert totals.gpuOnline == 4 && totals.gpuBusy == 2 && totals.gpuStale == 0 && totals.gpuFree == "58%"
+        let pool_gpu = pool_gpu_column(totals)
+        assert pool_gpu.label == "GPU free" && pool_gpu.percent == "58%" && pool_gpu.value == "4 online · 2 busy" && pool_gpu.alert
 
-        // Customize hosts to test: discrete busy+proc, unified idle+no-processes, stale, no probe, offline.
+        // Customize hosts to test: unified idle, discrete busy+proc with 2 GPUs combined, stale, no probe.
         s.hosts[0].gpu = .Some(GpuHost {
             sampledAt: "2026-12-30T20:31:00Z", ageSeconds: 4, stale: false, source: "macos-ioreg", error: "",
             gpus: [GpuDevice { index: 0, vendor: "apple", name: "Apple M4", utilPercent: 24.0, memUsedMb: 12288, memTotalMb: -1, unifiedMemory: true, tempC: 54.0, powerW: -1.0, processes: [] }]
         })
         s.hosts[1].gpu = .Some(GpuHost {
             sampledAt: "2026-12-30T20:31:00Z", ageSeconds: 3, stale: false, source: "nvidia-smi", error: "",
-            gpus: [GpuDevice { index: 0, vendor: "nvidia", name: "NVIDIA GeForce RTX 4090", utilPercent: 37.0, memUsedMb: 10240, memTotalMb: 16303, unifiedMemory: false, tempC: 61.0, powerW: 212.5, processes: [GpuProcess { pid: 4242, name: "python3", memMb: 9800 }] }]
+            gpus: [
+                GpuDevice { index: 0, vendor: "nvidia", name: "NVIDIA GeForce RTX 4090", utilPercent: 37.0, memUsedMb: 10240, memTotalMb: 16384, unifiedMemory: false, tempC: 61.0, powerW: 212.5, processes: [GpuProcess { pid: 4242, name: "python3", memMb: 9800 }] },
+                GpuDevice { index: 1, vendor: "nvidia", name: "NVIDIA GeForce RTX 4080", utilPercent: 11.0, memUsedMb: 2048, memTotalMb: 16384, unifiedMemory: false, tempC: 45.0, powerW: 40.0, processes: [] }
+            ]
         })
         s.hosts[2].gpu = .Some(GpuHost {
             sampledAt: "2026-12-30T20:30:00Z", ageSeconds: 45, stale: true, source: "amd-sysfs", error: "",
@@ -197,10 +201,11 @@ test "Fleet TUI renders GPU summary, unified memory, top process, no-processes, 
         })
         s.hosts[3].gpu = .None
 
-        // forge-01 is busy because it has a compute process even at 37% util; nova is stale (not online).
+        // forge-01 has 2 online GPUs (1 busy because of python3 even at 37% util); studio has 1 idle; nova is stale.
         let custom = fleet_totals(s)
-        assert custom.gpuOnline == 2 && custom.gpuBusy == 1 && custom.gpuStale == 1
-        assert gpu_fleet_summary(custom) == "GPU 2 online, 1 busy · 1 stale"
+        assert custom.gpuOnline == 3 && custom.gpuBusy == 1 && custom.gpuStale == 1 && custom.gpuFree == "76%"
+        let custom_pool = pool_gpu_column(custom)
+        assert custom_pool.value == "3 online · 1 busy · 1 stale" && custom_pool.alert
 
         for w in [40u64, 64, 101, 102, 140] {
             for h in [12u64, 17, 32] {
@@ -211,21 +216,24 @@ test "Fleet TUI renders GPU summary, unified memory, top process, no-processes, 
                 render(mut g, s, mut v, rows, "", false, mut hits)
                 let body = ""
                 for y in 2..h - 1 { body.push(role_row(g, y)) }
-                assert body.contains("GPU")
-                if ! (w < 102 && h < 14) {
-                    assert body.contains("GPU 2 online, 1 busy")
+                assert body.contains("GPU free 76%") && body.contains("3 online · 1 busy")
+                if !(w < 102 && h < 15) {
+                    assert body.contains("1 stale")
                 }
+                assert !body.contains("Disks")
                 if w >= 102 && h >= 32 {
-                    assert body.contains("unified, 12 GB in use") && body.contains("54°C")
-                    assert body.contains("python3 9.6 GB") && body.contains("10/15.9 GB")
-                    assert body.contains("STALE 45s")
-                    assert body.contains("no probe")
+                    assert body.contains("studio  Apple M4 Pro") && !body.contains("Apple M4 Pro · Apple M4")
+                    assert body.contains("12 GB in use")
+                    assert body.contains("AMD Ryzen 9 · NVIDIA GeForce RTX 4090, NVIDIA GeForce RTX 4080")
+                    assert body.contains("12/32 GB") && !body.contains("2 GPUs")
+                    assert body.contains("STALE 45s") && !body.contains("STALE 45s · ")
+                    assert body.contains("edge-02  Intel Core i7") && body.contains("GPU —") && body.contains("no probe")
                 }
                 for hit in hits { assert hit.x + hit.w <= w && hit.y + hit.h <= g.rows }
             }
         }
 
-        // Detail view on forge-01 shows GPU source, power, and compute process.
+        // Detail view on forge-01 shows every GPU, source, power, and compute process without repeating column figures.
         let detail = View { page: .Fleet, cursor: 1, detail: true }
         let g = terminal.new_grid(120, 24)
         let hits: Vec<Hit> = []
@@ -233,6 +241,7 @@ test "Fleet TUI renders GPU summary, unified memory, top process, no-processes, 
         let out = ""
         for y in 2..23 { out.push(role_row(g, y)) }
         assert out.contains("nvidia-smi") && out.contains("212.5 W") && out.contains("python3 9.6 GB")
+        assert out.contains("NVIDIA GeForce RTX 4080") && !out.contains("CPU free") && !out.contains("GPU free")
     }
 }
 
@@ -284,6 +293,68 @@ test "GPU busy threshold treats 50 percent util or any compute process as busy" 
     assert gpu_device_busy(at_50)
     let low_with_proc = GpuDevice { index: 0, vendor: "nvidia", name: "NVIDIA GeForce RTX 4090", utilPercent: 5.0, memUsedMb: 2048, memTotalMb: 24576, unifiedMemory: false, tempC: 46.0, powerW: 60.0, processes: [GpuProcess { pid: 100, name: "python3", memMb: 1500 }] }
     assert gpu_device_busy(low_with_proc)
+}
+
+test "host_hardware_label combines CPU and GPU cleanly and host_gpu_column omits GPU name line" {
+    let s = demo_snapshot(2_000_000_000)
+    // Apple chip: GPU name equals CPU model -> shown once, no name line in GPU column.
+    assert host_hardware_label(s.hosts[0]) == "Apple M4 Pro"
+    assert host_gpu_column(s.hosts[0]).subtitle.is_empty()
+
+    // Contained match (case-insensitive): e.g. OS prefix or APU model containing GPU name -> shown once.
+    let contained = s.hosts[0].clone()
+    contained.model = "darwin · arm64 · Apple M4 Pro"
+    assert host_hardware_label(contained) == "darwin · arm64 · Apple M4 Pro"
+    let apu = s.hosts[3].clone()
+    apu.model = "AMD Ryzen AI w/ AMD Radeon 780M"
+    assert host_hardware_label(apu) == "AMD Ryzen AI w/ AMD Radeon 780M"
+
+    // Different CPU and GPU -> joined with middle dot; GPU column has no subtitle.
+    assert host_hardware_label(s.hosts[1]) == "AMD Ryzen 9 · NVIDIA GeForce RTX 4090"
+    assert host_gpu_column(s.hosts[1]).subtitle.is_empty()
+
+    // Several identical GPUs -> "2× <name>".
+    let dual_same = s.hosts[1].clone()
+    if dual_same.gpu is .Some(g) {
+        let next = g.clone()
+        let copy = next.gpus[0].clone()
+        copy.index = 1
+        next.gpus.push(copy)
+        dual_same.gpu = .Some(next)
+    }
+    assert host_hardware_label(dual_same) == "AMD Ryzen 9 · 2× NVIDIA GeForce RTX 4090"
+    assert host_gpu_column(dual_same).subtitle.is_empty()
+
+    // Several distinct GPUs -> names joined.
+    let dual_diff = s.hosts[1].clone()
+    if dual_diff.gpu is .Some(g) {
+        let next = g.clone()
+        let second = next.gpus[0].clone()
+        second.index = 1
+        second.name = "NVIDIA GeForce RTX 4080"
+        next.gpus.push(second)
+        dual_diff.gpu = .Some(next)
+    }
+    assert host_hardware_label(dual_diff) == "AMD Ryzen 9 · NVIDIA GeForce RTX 4090, NVIDIA GeForce RTX 4080"
+
+    // No probe -> CPU model alone; empty CPU model -> GPU name alone.
+    let no_probe = s.hosts[3].clone()
+    no_probe.gpu = .None
+    assert host_hardware_label(no_probe) == "Intel Core i7"
+    let no_cpu = s.hosts[1].clone()
+    no_cpu.model = ""
+    assert host_hardware_label(no_cpu) == "NVIDIA GeForce RTX 4090"
+
+    // Stale GPU column keeps only the STALE marker, never repeating the GPU name.
+    let stale_host = s.hosts[1].clone()
+    if stale_host.gpu is .Some(g) {
+        let next = g.clone()
+        next.stale = true
+        next.ageSeconds = 300
+        stale_host.gpu = .Some(next)
+    }
+    let stale_col = host_gpu_column(stale_host)
+    assert stale_col.subtitle == "STALE 5m" && stale_col.subtitleAlert
 }
 
 test "fleet HTTP MCP listener serves fleet_status to authorized peers" {

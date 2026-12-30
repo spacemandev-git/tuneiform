@@ -101,54 +101,93 @@ priv fn board_fleet(mut g: terminal.Grid, s: Snapshot, y: u64, hosts: u64) {
     }
 }
 
-// Reuse the same columns for the entire pool and each machine. On narrow
-// screens stack resources vertically to keep free and total amounts together.
-priv fn capacity_rows(mut g: terminal.Grid, c: Capacity, top: u64, stacked: bool) {
-    let names = ["CPU", "RAM", "Disk"]
-    let percents = [c.cpuFree.clone(), c.ramFree.clone(), c.diskFree.clone()]
-    let cores = if c.cores == "—" { "—" } else { "${c.cores} cores" }
-    let amounts = [cores, c.ram.clone(), c.disk.clone()]
-    let width = if stacked { g.cols - 3 } else { (g.cols - 3) / 3 }
-    for i in 0..3 {
-        let x = 2 + if stacked { 0 } else { width * i }
-        let y = top + if stacked { i } else { 0 }
-        label(mut g, x, y, 4, names[i], muted())
-        label(mut g, x + 5, y, 9, "${percents[i]} free", blue())
-        label(mut g, x + 15, y, width - 16, amounts[i], ink())
+// Split trailing " · k stale" onto the note line when the value exceeds the column width.
+priv fn split_stale_value(c: CapacityColumn, col_w: u64) -> (str, str, bool) {
+    if !c.note.is_empty() || std.text.str_width(c.value) <= col_w || !c.value.ends_with(" stale") {
+        return (c.value.clone(), c.note.clone(), c.noteAlert)
+    }
+    let parts = c.value.split(" · ")
+    if parts.len() < 2 { return (c.value.clone(), c.note.clone(), c.noteAlert) }
+    let head: Vec<str> = []
+    for i in 0..parts.len() - 1 { head.push(parts[i].clone()) }
+    (std.text.join(head, " · "), "· ${parts[parts.len() - 1]}", true)
+}
+
+priv fn capacity_needs_note(cols: Vec<CapacityColumn>, col_w: u64) -> bool {
+    for c in cols {
+        let (_, note, _) = split_stale_value(c, col_w)
+        if !note.is_empty() { return true }
+    }
+    false
+}
+
+priv fn draw_capacity_cell(mut g: terminal.Grid, c: CapacityColumn, x: u64, y: u64, w: u64, show_note: bool) {
+    let pct_color = if c.muted { muted() } else if c.caution { amber() } else { mint() }
+    let val_color = if c.muted { muted() } else if c.caution { amber() } else { ink() }
+    let lw = std.text.str_width(c.label)
+    label(mut g, x, y, std.num.min(lw, w), c.label, muted())
+    if lw + 1 < w {
+        label(mut g, x + lw + 1, y, w - lw - 1, c.percent, pct_color, !c.muted)
+    }
+    let (val, note, note_alert) = if show_note { split_stale_value(c, w) } else { (c.value.clone(), c.note.clone(), c.noteAlert) }
+    label(mut g, x, y + 1, w, val, val_color)
+    if show_note && !note.is_empty() {
+        label(mut g, x, y + 2, w, note, if note_alert { amber() } else { muted() }, note_alert)
     }
 }
 
-priv fn fleet_header(mut g: terminal.Grid, s: Snapshot, top: u64, stacked: bool, gpu_row: bool, disk_row: bool) {
-    let pool = fleet_totals(s)
+priv fn draw_compact_cell(mut g: terminal.Grid, c: CapacityColumn, short_tag: str, x: u64, y: u64, w: u64) {
+    let pct_color = if c.muted { muted() } else if c.caution { amber() } else { mint() }
+    let val_color = if c.muted { muted() } else if c.caution { amber() } else { ink() }
+    let tag = if w >= 24 { if c.key == "disk" { "Disk" } else { "GPU" } } else { short_tag }
+    let tw = std.text.str_width(tag)
+    label(mut g, x, y, std.num.min(tw, w), tag, muted())
+    let px = x + tw + 1
+    let pw = std.text.str_width(c.percent)
+    if px < x + w {
+        label(mut g, px, y, std.num.min(pw, x + w - px), c.percent, pct_color, !c.muted)
+    }
+    let vx = px + pw + 1
+    if vx < x + w {
+        label(mut g, vx, y, x + w - vx, c.value, val_color)
+    }
+}
+
+// Reuse the same four columns (CPU, RAM, Disk, GPU) for the pool summary and
+// each machine, wrapping cleanly to 2x2 on narrow terminals.
+priv fn capacity_grid(mut g: terminal.Grid, cols: Vec<CapacityColumn>, top: u64, two_by_two: bool, show_notes: bool, compact_bottom: bool = false) {
+    if !two_by_two {
+        let step = (g.cols - 3) / 4
+        let w = std.u64.saturating_sub(step, 1)
+        for i in 0..4 {
+            draw_capacity_cell(mut g, cols[i], 2 + step * i, top, w, show_notes)
+        }
+        return
+    }
+    let step = (g.cols - 3) / 2
+    let w = std.u64.saturating_sub(step, 1)
+    let right_w = std.u64.saturating_sub(g.cols, 3 + step)
+    draw_capacity_cell(mut g, cols[0], 2, top, w, false)
+    draw_capacity_cell(mut g, cols[1], 2 + step, top, right_w, false)
+    if compact_bottom {
+        draw_compact_cell(mut g, cols[2], "D", 2, top + 2, w)
+        draw_compact_cell(mut g, cols[3], "G", 2 + step, top + 2, right_w)
+    } else {
+        draw_capacity_cell(mut g, cols[2], 2, top + 2, w, show_notes)
+        draw_capacity_cell(mut g, cols[3], 2 + step, top + 2, right_w, show_notes)
+    }
+}
+
+priv fn fleet_header(mut g: terminal.Grid, pool: FleetTotals, cols: Vec<CapacityColumn>, top: u64, two_by_two: bool, show_notes: bool) {
     let slots = if g.cols < 52 { "${pool.slots} slots" } else { "${pool.slots} open slots" }
     let online = "${pool.online}/${pool.hosts} online"
     let title = "Fleet capacity  $online  $slots"
     let more = "   ${pool.running} running"
     if title.len() + more.len() <= g.cols - 2 { title.push(more) }
-    let gpu_line = gpu_fleet_summary(pool)
-    let disk_warn = disk_fleet_summary(pool)
-    if !gpu_row && title.len() + 3 + gpu_line.len() <= g.cols - 2 { title.push("   $gpu_line") }
-    if g.cols >= 106 { title.push("     Free / total") }
-    let rows_h: u64 = (if stacked { 4 } else { 2 }) + (if gpu_row { 1 } else { 0 }) + (if disk_row { 1 } else { 0 })
+    let rows_h: u64 = (if two_by_two { 5 } else { 3 }) + (if show_notes { 1 } else { 0 })
     shade(mut g, 0, top, g.cols, rows_h, panel())
     label(mut g, 1, top, g.cols - 2, title, mint(), true)
-    capacity_rows(mut g, pool.capacity, top + 1, stacked)
-    if gpu_row {
-        let gy = top + if stacked { 4 } else { 2 }
-        let gpu_color = if pool.gpuStale > 0 || pool.gpuBusy > 0 { amber() }
-            else if pool.gpuOnline > 0 { mint() } else { muted() }
-        label(mut g, 2, gy, g.cols - 4, gpu_line, gpu_color, pool.gpuOnline > 0)
-        if !disk_row && !disk_warn.is_empty() {
-            let x = 2 + std.text.str_width(gpu_line) + 3
-            if x + 4 + std.text.str_width(disk_warn) <= g.cols - 2 {
-                label(mut g, x, gy, 1, "·", muted())
-                label(mut g, x + 3, gy, g.cols - x - 4, disk_warn, amber(), true)
-            }
-        }
-        if disk_row && !disk_warn.is_empty() {
-            label(mut g, 2, gy + 1, g.cols - 4, disk_warn, amber(), true)
-        }
-    }
+    capacity_grid(mut g, cols, top + 1, two_by_two, show_notes)
 }
 
 priv fn fleet_gpu_detail(mut g: terminal.Grid, host: Node, mut y: u64, bottom: u64) {
@@ -245,7 +284,7 @@ priv fn fleet_disk_detail(mut g: terminal.Grid, host: Node, mut y: u64, bottom: 
 
 priv fn fleet_machines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>,
         top: u64, bottom: u64, mut hits: Vec<Hit>) {
-    let room = bottom - top
+    let room = std.u64.saturating_sub(bottom, top)
     if v.detail {
         let host = s.hosts[rows[v.cursor]]
         shade(mut g, 0, top, g.cols, 2, panel())
@@ -256,10 +295,6 @@ priv fn fleet_machines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64
         let access = if host.readonly { " · read only" } else { "" }
         label(mut g, 2, top + 1, g.cols - 4, "${host.status}$access   ${host.model}", muted())
         let y = top + 2
-        if host.status == "live" {
-            capacity_rows(mut g, host_capacity(host), y, true)
-            y += 3
-        }
         if !host.pressure.is_empty() {
             label(mut g, 2, y, g.cols - 4, "Resource pressure · ${host.pressure}", amber())
             y += 1
@@ -270,9 +305,15 @@ priv fn fleet_machines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64
         hits.push(Hit { x: 0, y: top, w: g.cols, h: room, index: v.cursor })
         return
     }
-    let stacked = g.cols < 102
-    let show_disks = !stacked || room >= 6
-    let height: u64 = if stacked { if show_disks { 6 } else { 5 } } else { 4 }
+    let two_by_two = g.cols < 102
+    let compact_bottom = two_by_two && room < 5
+    let show_notes = if two_by_two { room >= 6 } else { room >= 4 }
+    let height: u64 = if two_by_two {
+        if compact_bottom { 4 } else if show_notes { 6 } else { 5 }
+    } else {
+        if show_notes { 4 } else { 3 }
+    }
+    if room < height { return }
     let gap: u64 = if room >= 2 * height + 1 { 1 } else { 0 }
     let slots = (room + gap) / (height + gap)
     let start = offset(v.cursor, rows.len(), slots)
@@ -285,25 +326,18 @@ priv fn fleet_machines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64
         let end = g.cols - 2 - status
         if i == v.cursor { shade(mut g, 0, y, g.cols, height, focus()) }
         label(mut g, 2, y, 1, "●", if live { mint() } else { amber() })
-        let name = "${host.name}    ${host.model}"
-        label(mut g, 4, y, end - 5, name, ink(), true)
+        let title_w = std.u64.saturating_sub(end, 5)
+        let name_safe = terminal.sanitize_visible(host.name)
+        let name_w = std.num.min(title_w, std.text.str_width(name_safe))
+        label(mut g, 4, y, name_w, host.name, ink(), true)
+        let hw = host_hardware_label(host)
+        let hw_x = 4 + name_w + 2
+        if !hw.is_empty() && hw_x + 1 < end {
+            label(mut g, hw_x, y, end - 1 - hw_x, hw, muted())
+        }
         label(mut g, end, y, status, info, if live { mint() } else { amber() }, true)
         if live {
-            capacity_rows(mut g, host_capacity(host), y + 1, stacked)
-            let gy = y + if stacked { 4 } else { 2 }
-            let gpu_w = std.u64.saturating_sub(g.cols, 8)
-            let summary = gpu_row_summary(host, gpu_w)
-            let color = if summary.muted { muted() } else if summary.alert { amber() } else { blue() }
-            label(mut g, 2, gy, 4, "GPU", muted())
-            label(mut g, 7, gy, gpu_w, summary.text, color)
-            if show_disks {
-                let dy = gy + 1
-                let disk_w = std.u64.saturating_sub(g.cols, 10)
-                let dsum = disk_row_summary(host, disk_w)
-                let dcolor = if dsum.muted { muted() } else if dsum.alert { amber() } else { blue() }
-                label(mut g, 2, dy, 6, "Disks", muted())
-                label(mut g, 9, dy, disk_w, dsum.text, dcolor)
-            }
+            capacity_grid(mut g, host_capacity_columns(host), y + 1, two_by_two, show_notes, compact_bottom)
         } else { label(mut g, 4, y + 1, g.cols - 6, host.error, amber()) }
         hits.push(Hit { x: 0, y, w: g.cols, h: height, index: i })
     }
@@ -532,12 +566,16 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
     let board = false
     if v.page == .Fleet {
         if !rows.is_empty() && v.editing == .None {
-            let stacked = w < 102
-            let gpu_row = !stacked || footer >= top + 10
-            let disk_row = stacked && gpu_row && fleet_totals(s).diskHigh > 0 && footer >= top + 12
-            if !v.detail { fleet_header(mut g, s, top - 1, stacked, gpu_row, disk_row) }
-            let extra: u64 = (if stacked { 3 } else { 1 }) + (if gpu_row { 1 } else { 0 }) + (if disk_row { 1 } else { 0 })
-            let first = if v.detail { top } else { top + extra }
+            let two_by_two = w < 102
+            let pool = fleet_totals(s)
+            let cols = pool_capacity_columns(pool)
+            let col_w = if two_by_two { std.u64.saturating_sub((w - 3) / 2, 1) } else { std.u64.saturating_sub((w - 3) / 4, 1) }
+            let has_note = capacity_needs_note(cols, col_w)
+            let total_room = std.u64.saturating_sub(footer, top - 1)
+            let header_notes = has_note && (!two_by_two || total_room >= 12)
+            let header_h: u64 = (if two_by_two { 5 } else { 3 }) + (if header_notes { 1 } else { 0 })
+            if !v.detail { fleet_header(mut g, pool, cols, top - 1, two_by_two, header_notes) }
+            let first = if v.detail { top } else { (top - 1) + header_h + (if total_room >= header_h + 6 { 1 } else { 0 }) }
             fleet_machines(mut g, s, v, rows, first, footer, mut hits)
         }
         board = !rows.is_empty()

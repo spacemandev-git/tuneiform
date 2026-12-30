@@ -131,79 +131,25 @@ priv fn disk_volume_high(v: DiskVolume) -> bool {
     !v.readOnly && disk_used_percent(v) >= 90.0
 }
 
-priv fn disk_gb_short(gb: f64) -> str {
-    if gb < 0.0 { return "—" }
-    if gb >= 100.0 { "${std.f64.round(gb).to_u64()}" } else { fleet_amount(gb) }
-}
-
-priv fn disk_volume_chip(v: DiskVolume, with_ratio: bool, compact: bool) -> str {
-    let pct = disk_used_percent(v)
-    let pct_str = if pct >= 0.0 { "${std.f64.round(pct).to_u64()}%" } else { "—%" }
-    let mark = if disk_volume_high(v) { "! " } else { "" }
-    if !with_ratio {
-        return "$mark${v.mount} $pct_str"
-    }
-    let used = if v.usedGb >= 0.0 { disk_gb_short(v.usedGb) }
-        else if v.totalGb > 0.0 && v.freeGb >= 0.0 && v.freeGb <= v.totalGb { disk_gb_short(v.totalGb - v.freeGb) }
-        else { "—" }
-    let total = disk_gb_short(v.totalGb)
-    if compact {
-        "$mark${v.mount} $pct_str $used/${total}G"
-    } else {
-        "$mark${v.mount} $pct_str used $used/$total GB"
-    }
-}
-
-priv struct DiskRowSummary {
-    text: str,
-    alert: bool = false,
-    muted: bool = false
-}
-
-priv fn disk_row_summary(h: Node, width: u64) -> DiskRowSummary {
-    let .Some(dh) = h.disks else { return DiskRowSummary { text: "no probe", muted: true } }
-    if dh.disks.is_empty() {
-        let base = if !dh.error.is_empty() { dh.error.clone() } else { "no disks" }
-        if dh.stale {
-            return DiskRowSummary { text: "STALE · $base", alert: true }
+priv fn host_disk_warning(h: Node) -> str {
+    let .Some(dh) = h.disks else { return "" }
+    let best_idx: i64 = -1
+    let best_pct = -1.0
+    let count: u64 = 0
+    for i in 0..dh.disks.len() {
+        if disk_volume_high(dh.disks[i]) {
+            let pct = disk_used_percent(dh.disks[i])
+            count += 1
+            if pct > best_pct {
+                best_pct = pct
+                best_idx = i.to_i64()
+            }
         }
-        return DiskRowSummary { text: base, alert: !dh.error.is_empty(), muted: dh.error.is_empty() }
     }
-    let compact = width < 56
-    let any_high = for v in dh.disks {
-        if disk_volume_high(v) { break true }
-    } else { false }
-    // Show up to 3 volumes: always include the first volume (root), and if a
-    // later volume is >= 90% used surface it within the 3 shown slots.
-    let picks: Vec<u64> = []
-    picks.push(0)
-    for i in 1..dh.disks.len() {
-        if picks.len() >= 3 { break }
-        if disk_volume_high(dh.disks[i]) { picks.push(i) }
-    }
-    for i in 1..dh.disks.len() {
-        if picks.len() >= 3 { break }
-        if !picks.contains(i) { picks.push(i) }
-    }
-    picks.sort()
-
-    let full_parts: Vec<str> = []
-    let brief_parts: Vec<str> = []
-    for k in 0..picks.len() {
-        let v = dh.disks[picks[k]]
-        full_parts.push(disk_volume_chip(v, true, compact))
-        brief_parts.push(disk_volume_chip(v, k == 0, compact))
-    }
-    let extra = if dh.disks.len() > 3 { " · +${dh.disks.len() - 3}" } else { "" }
-    let full_line = "${std.text.join(full_parts, " · ")}$extra"
-    let brief_line = "${std.text.join(brief_parts, " · ")}$extra"
-    let prefix = if dh.stale {
-        if compact { "STALE · " } else { "STALE ${gpu_age_text(dh.ageSeconds)} · " }
-    } else { "" }
-    let full_with_prefix = "$prefix$full_line"
-    let line = if std.text.str_width(full_with_prefix) <= width { full_with_prefix }
-        else { "$prefix$brief_line" }
-    DiskRowSummary { text: move line, alert: dh.stale || !dh.error.is_empty() || any_high }
+    if best_idx < 0 { return "" }
+    let v = dh.disks[best_idx.to_u64()]
+    let pct_str = "${std.f64.round(best_pct).to_u64()}%"
+    if count > 1 { "! ${v.mount} $pct_str +${count - 1}" } else { "! ${v.mount} $pct_str" }
 }
 
 priv fn disk_fleet_summary(pool: FleetTotals) -> str {

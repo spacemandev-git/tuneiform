@@ -111,32 +111,48 @@ priv fn overview_strip(mut v: ui.View<Event>, s: Desktop, width: f32, height: f3
     }
 }
 
-// Keep ratios and their percentages together, with matching columns on
-// the pinned pool summary and every machine. Unknown totals stay unknown.
-priv fn native_capacity(mut v: ui.View<Event>, p: AppPalette, cap: Capacity, summary: bool) {
+// Keep ratios and their percentages together, with four matching columns
+// (CPU, RAM, Disk, GPU) on the pinned pool summary and every machine. Wrap
+// cleanly to 2x2 on narrow or zoomed windows.
+priv fn native_capacity(mut v: ui.View<Event>, p: AppPalette, cols: Vec<CapacityColumn>, summary: bool) {
+    let two_by_two = v.width() < 900.0
     let compact = v.width() < 720.0
-    let dim = type_style(mut v, p.subtle, if compact { 11.5 } else { 13.0 })
-    let percent = strong(mut v, p.positive, if compact { 12.0 } else { 14.0 })
-    let scale: f32 = if summary { if compact { 15.0 } else { 21.0 } } else if compact { 13.0 } else { 15.0 }
-    let value = strong(mut v, p.text, scale)
+    let label_size: f32 = if compact { 11.5 } else { 13.0 }
+    let pct_size: f32 = if compact { 12.0 } else { 14.0 }
+    let scale: f32 = if summary {
+        if compact { 15.0 } else if v.width() < 1060.0 { 17.0 } else { 19.0 }
+    } else if compact { 13.0 } else { 15.0 }
+    let note_size: f32 = if compact { 10.5 } else { 11.5 }
+    let dim = type_style(mut v, p.subtle, label_size)
+    let tracks = Vec.filled<ui.GridTrack>(if two_by_two { 2 } else { 4 }, ui.GridTrack.fr(1.0))
+    let count: f32 = if two_by_two { 2.0 } else { 4.0 }
+    let outer_pad: f32 = if summary { 0.0 } else { 28.0 }
+    let inner_pad: f32 = if summary { if compact { 18.0 } else { 28.0 } } else { 0.0 }
+    let col_w = std.num.max(80.0, (content_width(v.width()) - outer_pad - 8.0 * (count - 1.0)) / count - inner_pad)
     let style = if summary {
         v.style(ui.Style {
             bg: rgb(p.tile), border: .Some(border_subtle(p)), border_w: 1.0,
             radius: CARD_RADIUS, pad: ui.Insets.all(if compact { 9.0 } else { 14.0 })
         })
     } else { v.style(ui.Style {}) }
-    let cores = if cap.cores == "—" { "—" } else { "${cap.cores} cores" }
-    let items = [("cpu", "CPU free", cap.cpuFree.clone(), cores),
-        ("ram", "RAM free", cap.ramFree.clone(), cap.ram.clone()),
-        ("disk", "Disk free", cap.diskFree.clone(), cap.disk.clone())]
-    v.row("capacity", ui.Box { gap: 8.0 }) { mut v =>
-        for item in items {
-            v.col(item.0, ui.Box { gap: 4.0, style }) { mut v =>
+    v.grid("capacity", ui.Box { gap: 8.0 }, tracks.view_of()) { mut v =>
+        for col in cols {
+            let pct_tone = if col.muted { p.subtle } else if col.caution { p.caution } else { p.positive }
+            let pct_style = if col.muted { type_style(mut v, pct_tone, pct_size) } else { strong(mut v, pct_tone, pct_size) }
+            let val_tone = if col.muted { p.subtle } else if col.caution { p.caution } else { p.text }
+            let val_style = if col.muted { type_style(mut v, val_tone, scale) } else { strong(mut v, val_tone, scale) }
+            v.col(col.key, ui.Box { h: if summary { .Fill } else { .Hug }, gap: 4.0, style }) { mut v =>
                 v.row("heading", ui.Box { gap: 7.0, align: .Center }) { mut v =>
-                    v.text("label", item.1, dim)
-                    v.text("percent", item.2, percent)
+                    v.text("label", col.label, dim)
+                    v.text("percent", col.percent, pct_style)
                 }
-                v.text_box("amount", item.3, .Fill, .Hug, value)
+                v.text_box("amount", col.value, .Fill, .Hug, val_style)
+                if !col.note.is_empty() {
+                    let note_font = if col.noteAlert { ui.Font { size_pt: note_size, face: ui.FACE_SEMIBOLD } } else { ui.Font { size_pt: note_size } }
+                    let note_style = if col.noteAlert { strong(mut v, p.caution, note_size) } else { type_style(mut v, p.subtle, note_size) }
+                    let fitted = fit_caption(mut v, col.note, col_w - 2.0, note_font)
+                    v.text_box("note", fitted, .Fill, .Hug, note_style)
+                }
             }
         }
     }
@@ -170,38 +186,6 @@ priv fn usage_history_chart(mut v: ui.View<Event>, p: AppPalette, key: str, labe
                 v.rect("sample-$j", ui.Box { h: .Fixed { pt: height }, style })
             }
         }
-    }
-}
-
-priv fn fleet_probe_cols(width: f32, minimum: u64) -> u64 {
-    let available = content_width(width) - 96.0
-    let estimated = if available > 0.0 { (available / 7.5).to_u64() } else { 0 }
-    std.num.max(minimum, estimated)
-}
-
-priv fn fleet_gpu_row(mut v: ui.View<Event>, p: AppPalette, h: Node) {
-    let compact = v.width() < 720.0
-    let size: f32 = if compact { 11.5 } else { 13.0 }
-    let label_style = type_style(mut v, p.subtle, size)
-    let summary = gpu_row_summary(h, fleet_probe_cols(v.width(), 72))
-    let tone = if summary.muted { p.subtle } else if summary.alert { p.caution } else { p.text }
-    let val_style = type_style(mut v, tone, size)
-    v.row("gpu", ui.Box { gap: 10.0, align: .Start }) { mut v =>
-        v.text_box("label", "GPU", .Fixed { pt: 40.0 }, .Hug, label_style)
-        v.text_box("value", summary.text, .Fill, .Hug, val_style)
-    }
-}
-
-priv fn fleet_disk_row(mut v: ui.View<Event>, p: AppPalette, h: Node) {
-    let compact = v.width() < 720.0
-    let size: f32 = if compact { 11.5 } else { 13.0 }
-    let label_style = type_style(mut v, p.subtle, size)
-    let summary = disk_row_summary(h, fleet_probe_cols(v.width(), 56))
-    let tone = if summary.muted { p.subtle } else if summary.alert { p.caution } else { p.text }
-    let val_style = type_style(mut v, tone, size)
-    v.row("disks", ui.Box { gap: 10.0, align: .Start }) { mut v =>
-        v.text_box("label", "Disks", .Fixed { pt: 40.0 }, .Hug, label_style)
-        v.text_box("value", summary.text, .Fill, .Hug, val_style)
     }
 }
 
@@ -319,15 +303,6 @@ priv fn pool_summary(mut v: ui.View<Event>, p: AppPalette, data: Snapshot, width
     let title = strong(mut v, p.text, if width < 620.0 { 14.0 } else { 17.0 })
     let dim = type_style(mut v, p.subtle, if width < 620.0 { 12.0 } else { 14.0 })
     let slots = strong(mut v, p.positive, if width < 620.0 { 12.0 } else { 14.0 })
-    let probe_size: f32 = if width < 620.0 { 11.5 } else { 13.0 }
-    let gpu_line = gpu_fleet_summary(pool)
-    let disk_warn = disk_fleet_summary(pool)
-    let gpu_tone = if pool.gpuStale > 0 || pool.gpuBusy > 0 { p.caution }
-        else if pool.gpuOnline > 0 { p.positive } else { p.subtle }
-    let gpu_style = if pool.gpuOnline > 0 || pool.gpuStale > 0 { strong(mut v, gpu_tone, probe_size) }
-        else { type_style(mut v, gpu_tone, probe_size) }
-    let warn_style = strong(mut v, p.caution, probe_size)
-    let sep_style = type_style(mut v, p.subtle, probe_size)
     v.col("pool", ui.Box { gap: 9.0 }) { mut v =>
         v.row("heading", ui.Box { gap: 12.0, align: .Center }) { mut v =>
             v.text("title", "Fleet capacity", title)
@@ -336,21 +311,7 @@ priv fn pool_summary(mut v: ui.View<Event>, p: AppPalette, data: Snapshot, width
             v.text("running", "${pool.running} running", dim)
             v.text("slots", "${pool.slots} open slots", slots)
         }
-        native_capacity(mut v, p, pool.capacity, true)
-        if width < 520.0 && !disk_warn.is_empty() {
-            v.col("probe-summary", ui.Box { gap: 3.0 }) { mut v =>
-                v.text_box("gpu", gpu_line, .Fill, .Hug, gpu_style)
-                v.text_box("disk-warn", disk_warn, .Fill, .Hug, warn_style)
-            }
-        } else {
-            v.row("probe-summary", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                v.text("gpu", gpu_line, gpu_style)
-                if !disk_warn.is_empty() {
-                    v.text("sep", "·", sep_style)
-                    v.text("disk-warn", disk_warn, warn_style)
-                }
-            }
-        }
+        native_capacity(mut v, p, pool_capacity_columns(pool), true)
     }
 }
 
@@ -359,21 +320,21 @@ priv fn fleet_machine(mut v: ui.View<Event>, p: AppPalette, h: Node, expanded: b
     let title = strong(mut v, p.accent, 15.0)
     let label = type_style(mut v, p.subtle, 13.0)
     let status = strong(mut v, if live { p.positive } else { p.caution }, 13.0)
+    let hw = host_hardware_label(h)
     v.row("name", ui.Box { gap: 9.0, align: .Center }) { mut v =>
         v.text("dot", "●", status)
-        v.text_box("host", h.name, .Fill, .Hug, title)
-        if !h.model.is_empty() { v.text_box("model", h.model, .Fill, .Hug, label) }
+        v.text("host", h.name, title)
+        if !hw.is_empty() {
+            v.text_box("model", hw, .Fill, .Hug, label)
+        } else {
+            v.spacer("gap", .Fill, .Hug)
+        }
         v.text("slots", if live { "${h.slots} open slots" } else { h.status.clone() }, status)
         if live { v.text("toggle", if expanded { "▾" } else { "▸" }, label) }
     }
     if live {
-        native_capacity(mut v, p, host_capacity(h), false)
-        if expanded {
-            fleet_machine_detail(mut v, p, h)
-        } else {
-            fleet_gpu_row(mut v, p, h)
-            fleet_disk_row(mut v, p, h)
-        }
+        native_capacity(mut v, p, host_capacity_columns(h), false)
+        if expanded { fleet_machine_detail(mut v, p, h) }
         if !h.history.is_empty() {
             let bars = std.num.clamp(((content_width(v.width()) - 64.0) / 14.0).to_u64(), 16, 42)
             v.row("history", ui.Box { gap: 14.0 }) { mut v =>

@@ -832,8 +832,7 @@ test "macOS mount + df parser skips CoreSimulator images, Recovery nobrowse and 
     let snap = Snapshot { hosts: [host.clone()] }
     assert fleet_totals(snap).diskHigh == 0
     assert disk_fleet_summary(fleet_totals(snap)).is_empty()
-    let row = disk_row_summary(host, 120)
-    assert !row.alert && !row.text.contains("! ")
+    assert host_disk_warning(host).is_empty()
 }
 
 test "Immutable Linux composefs + btrfs layout names volume /var/home or /, never /etc" {
