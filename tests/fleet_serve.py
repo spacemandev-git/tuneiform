@@ -112,7 +112,7 @@ def run(binary, home, remote, server):
             return json.load(response)
 
     def wait(check):
-        deadline = time.monotonic() + 12
+        deadline = time.monotonic() + 20
         snapshot = {}
         while time.monotonic() < deadline:
             assert process.poll() is None, "Tuneiform exited"
@@ -123,7 +123,7 @@ def run(binary, home, remote, server):
             except OSError:
                 pass
             time.sleep(0.1)
-        raise AssertionError((snapshot.get("connection"), snapshot.get("fleetStatus")))
+        raise AssertionError((snapshot.get("connection"), snapshot.get("fleetStatus"), snapshot.get("hosts")))
 
     @contextmanager
     def runtime():

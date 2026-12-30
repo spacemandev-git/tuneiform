@@ -70,10 +70,10 @@ priv fn local_disk(directory: str) -> Option<DiskReading> needs { std.sys.Proces
     let windows = std.os.target() is .Windows
     let cmd = std.sys.command(if windows { "powershell.exe" } else { "/bin/df" })
     cmd.cwd = directory.clone()
-    cmd.timeout_ns = 2_000_000_000
+    cmd.timeout_ns = if windows { 10_000_000_000 } else { 2_000_000_000 }
     if windows {
         cmd.args = ["-NoProfile", "-NonInteractive", "-Command",
-            r#"$d = [System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot((Get-Location).Path)); $d.TotalSize; $d.AvailableFreeSpace"#]
+            r#"$d = [System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot((Get-Location).ProviderPath)); $d.TotalSize; $d.AvailableFreeSpace"#]
     } else { cmd.args = ["-Pk", "."] }
     let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
     let .Some(out) = result else { return .None }
@@ -95,7 +95,7 @@ priv fn refresh_local_disk(store: std.sync.Mutex<Engine>) -> u64 needs { std.sys
     }
     if directory.is_empty() { return 2000 }
     let reading = local_disk(directory)
-    store.with { mut e =>
+    let detected = store.with { mut e =>
         e.storage.detected = -1.0
         if reading is .Some(disk) {
             for host in e.data.hosts {
@@ -103,9 +103,11 @@ priv fn refresh_local_disk(store: std.sync.Mutex<Engine>) -> u64 needs { std.sys
                 if host.telemetry is .Some(sample) && sample.diskFreeGb >= 0.0 &&
                     std.f64.abs(sample.diskFreeGb - disk.free) < 1.0 {
                     e.storage.detected = std.f64.round(disk.total * 10.0) / 10.0
+                    return true
                 }
             }
         }
+        false
     }
-    60000
+    if detected { 60000 } else { 2000 }
 }
