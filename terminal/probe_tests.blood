@@ -1,0 +1,467 @@
+namespace tuneiform
+
+test "NVIDIA nvidia-smi parser handles standard GPUs, processes, base names and capping" {
+    let gpu_csv = """
+        0, GPU-aaaa-1111, NVIDIA GeForce RTX 4090, 37, 10240, 24564, 61, 212.50
+        1, GPU-bbbb-2222, NVIDIA GeForce RTX 4070, [N/A], [Not Supported], 12282, 42, [N/A]
+        """
+    let apps_csv = """
+        GPU-aaaa-1111, 1001, /usr/bin/python3 -m train --epochs 5, 4096
+        GPU-aaaa-1111, 1002, /opt/inference/llama-server /var/models/model.gguf, 8192
+        GPU-aaaa-1111, 1003, C:\\Program Files\\Studio\\render.exe --gpu 0, 2048
+        GPU-aaaa-1111, 1004, /usr/local/bin/worker-a, 1024
+        GPU-aaaa-1111, 1005, /usr/local/bin/worker-b, 512
+        GPU-aaaa-1111, 1006, /usr/local/bin/worker-c, 256
+        GPU-aaaa-1111, 1007, /usr/local/bin/worker-d, 128
+        GPU-aaaa-1111, 1008, /usr/local/bin/worker-e, 64
+        GPU-aaaa-1111, 1009, /usr/local/bin/worker-f, 32
+        GPU-aaaa-1111, 1001, /usr/bin/python3, 100
+        """
+    let gpus: Vec<ProbeGpu> = match probe_parse_nvidia_smi(gpu_csv, apps_csv, true) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; [] }
+    }
+    assert gpus.len() == 2
+    let g0 = gpus[0]
+    assert g0.index == 0
+    assert g0.vendor == "nvidia"
+    assert g0.name == "NVIDIA GeForce RTX 4090"
+    assert g0.utilPercent == 37.0
+    assert g0.memUsedMb == 10240
+    assert g0.memTotalMb == 24564
+    assert !g0.unifiedMemory
+    assert g0.tempC == 61.0
+    assert g0.powerW == 212.5
+    assert g0.processes.len() == 8
+    // Highest memory first; PID 1001 merged (4096 + 100 = 4196); worker-f (32 MiB) truncated.
+    assert g0.processes[0].pid == 1002 && g0.processes[0].name == "llama-server" && g0.processes[0].memMb == 8192
+    assert g0.processes[1].pid == 1001 && g0.processes[1].name == "python3" && g0.processes[1].memMb == 4196
+    assert g0.processes[2].pid == 1003 && g0.processes[2].name == "render.exe" && g0.processes[2].memMb == 2048
+    assert g0.processes[7].pid == 1008 && g0.processes[7].name == "worker-e" && g0.processes[7].memMb == 64
+
+    let g1 = gpus[1]
+    assert g1.index == 1
+    assert g1.utilPercent == -1.0
+    assert g1.memUsedMb == -1
+    assert g1.memTotalMb == 12282
+    assert !g1.unifiedMemory
+    assert g1.tempC == 42.0
+    assert g1.powerW == -1.0
+    assert g1.processes.is_empty()
+
+    // --no-processes leaves processes empty even when app rows are supplied.
+    let no_proc: Vec<ProbeGpu> = match probe_parse_nvidia_smi(gpu_csv, apps_csv, false) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; [] }
+    }
+    assert no_proc[0].processes.is_empty()
+}
+
+test "NVIDIA unified-memory GPU sets unifiedMemory true when memory.total is N/A" {
+    let gpu_csv = "0, GPU-cccc-3333, NVIDIA Unified Memory GPU, 52, [N/A], [N/A], 54, 48.20\n"
+    let apps_csv = "GPU-cccc-3333, 4242, /usr/bin/python3, [N/A]\n"
+    let gpus: Vec<ProbeGpu> = match probe_parse_nvidia_smi(gpu_csv, apps_csv, true) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; [] }
+    }
+    assert gpus.len() == 1
+    assert gpus[0].vendor == "nvidia"
+    assert gpus[0].name == "NVIDIA Unified Memory GPU"
+    assert gpus[0].utilPercent == 52.0
+    assert gpus[0].memUsedMb == -1
+    assert gpus[0].memTotalMb == -1
+    assert gpus[0].unifiedMemory
+    assert gpus[0].tempC == 54.0
+    assert gpus[0].powerW == 48.2
+    assert gpus[0].processes.len() == 1
+    assert gpus[0].processes[0].pid == 4242
+    assert gpus[0].processes[0].name == "python3"
+    assert gpus[0].processes[0].memMb == -1
+}
+
+test "AMD and Intel Linux sysfs scanner reads temp dir tree and skips connectors and render nodes" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("tuneiform-gpu-sysfs-")?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let root = tmp.path()
+
+    // card0: AMD APU without product_name, with power1_input (microwatts) and temp1_input (millidegC).
+    let c0_dev = std.path.join(std.path.join(root, "card0"), "device")
+    let c0_hw = std.path.join(std.path.join(c0_dev, "hwmon"), "hwmon2")
+    std.sys.Fs.make_dir_all(c0_hw)?
+    std.sys.write_text(std.path.join(c0_dev, "vendor"), "0x1002\n")?
+    std.sys.write_text(std.path.join(c0_dev, "device"), "0x15bf\n")?
+    std.sys.write_text(std.path.join(c0_dev, "gpu_busy_percent"), "23\n")?
+    std.sys.write_text(std.path.join(c0_dev, "mem_info_vram_used"), "536870912\n")?
+    std.sys.write_text(std.path.join(c0_dev, "mem_info_vram_total"), "2147483648\n")?
+    std.sys.write_text(std.path.join(c0_hw, "temp1_input"), "51500\n")?
+    std.sys.write_text(std.path.join(c0_hw, "power1_input"), "14250000\n")?
+
+    // Connector and render node entries should be ignored.
+    std.sys.Fs.make_dir_all(std.path.join(root, "card0-DP-1"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "renderD128"))?
+
+    // card1: Intel GPU with product_name and power1_average taking precedence over power1_input.
+    let c1_dev = std.path.join(std.path.join(root, "card1"), "device")
+    let c1_hw = std.path.join(std.path.join(c1_dev, "hwmon"), "hwmon3")
+    std.sys.Fs.make_dir_all(c1_hw)?
+    std.sys.write_text(std.path.join(c1_dev, "vendor"), "0x8086\n")?
+    std.sys.write_text(std.path.join(c1_dev, "device"), "0x56a0\n")?
+    std.sys.write_text(std.path.join(c1_dev, "product_name"), "Intel Arc Graphics\n")?
+    std.sys.write_text(std.path.join(c1_dev, "gpu_busy_percent"), "11\n")?
+    std.sys.write_text(std.path.join(c1_hw, "temp1_input"), "46000\n")?
+    std.sys.write_text(std.path.join(c1_hw, "power1_average"), "18500000\n")?
+    std.sys.write_text(std.path.join(c1_hw, "power1_input"), "99000000\n")?
+
+    let (source, gpus) = probe_scan_sysfs_dir(root)
+    assert source == "amd-sysfs"
+    assert gpus.len() == 2
+
+    assert gpus[0].index == 0
+    assert gpus[0].vendor == "amd"
+    assert gpus[0].name == "AMD GPU 0x15bf"
+    assert gpus[0].utilPercent == 23.0
+    assert gpus[0].memUsedMb == 512
+    assert gpus[0].memTotalMb == 2048
+    assert !gpus[0].unifiedMemory
+    assert gpus[0].tempC == 51.5
+    assert gpus[0].powerW == 14.25
+    assert gpus[0].processes.is_empty()
+
+    assert gpus[1].index == 1
+    assert gpus[1].vendor == "intel"
+    assert gpus[1].name == "Intel Arc Graphics"
+    assert gpus[1].utilPercent == 11.0
+    assert gpus[1].memUsedMb == -1
+    assert gpus[1].memTotalMb == -1
+    assert gpus[1].tempC == 46.0
+    assert gpus[1].powerW == 18.5
+    }
+}
+
+test "macOS ioreg IOAccelerator parser reads Apple Silicon GPU stats and falls back to cpu brand" {
+    let ioreg_dump = """
+        +-o AGXAcceleratorG16G  <class AGXAcceleratorG16G, id 0x100000412, registered, matched, active, busy 0 (1234 ms), retain 34>
+            {
+              "IOClass" = "AGXAcceleratorG16G"
+              "model" = "Apple M4"
+              "gpu-core-count" = 10
+              "PerformanceStatistics" = {"Alloc system memory"=2147483648,"Device Utilization %"=28,"In use system memory"=1610612736,"Renderer Utilization %"=25,"Tiler Utilization %"=7,"recoveryCount"=0}
+            }
+        """
+    let gpus: Vec<ProbeGpu> = match probe_parse_macos_ioreg(ioreg_dump, "Apple M4 Pro", 32768) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; [] }
+    }
+    assert gpus.len() == 1
+    assert gpus[0].index == 0
+    assert gpus[0].vendor == "apple"
+    assert gpus[0].name == "Apple M4"
+    assert gpus[0].utilPercent == 28.0
+    assert gpus[0].memUsedMb == 1536
+    assert gpus[0].memTotalMb == 32768
+    assert gpus[0].unifiedMemory
+    assert gpus[0].tempC == -1.0
+    assert gpus[0].powerW == -1.0
+    assert gpus[0].processes.is_empty()
+
+    let without_model = ioreg_dump.replace("\"model\" = \"Apple M4\"", "\"gpu-id\" = 1")
+    let fallback: Vec<ProbeGpu> = match probe_parse_macos_ioreg(without_model, "Apple M4 Pro", 32768) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; [] }
+    }
+    assert fallback.len() == 1
+    assert fallback[0].name == "Apple M4 Pro"
+}
+
+test "Windows performance counter parser sums 3D engine utilization, caps at 100 and reads 64-bit VRAM" {
+    let dump = """
+        ADAPTER|Microsoft Basic Display Adapter|PCI\\VEN_1414&DEV_008C|0
+        ADAPTER|AMD Radeon RX 6600M|PCI\\VEN_1002&DEV_73FF&SUBSYS_0000|8589934592
+        ENGINE|pid_1200_luid_0x00000000_0x00010a2b_phys_0_eng_0_engtype_3D|62.4
+        ENGINE|pid_2400_luid_0x00000000_0x00010a2b_phys_0_eng_1_engtype_3D|51.8
+        MEM|luid_0x00000000_0x00010a2b_phys_0|3221225472
+        """
+    let gpus: Vec<ProbeGpu> = match probe_parse_windows_counters(dump) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; [] }
+    }
+    assert gpus.len() == 1
+    assert gpus[0].index == 0
+    assert gpus[0].vendor == "amd"
+    assert gpus[0].name == "AMD Radeon RX 6600M"
+    assert gpus[0].utilPercent == 100.0
+    assert gpus[0].memUsedMb == 3072
+    assert gpus[0].memTotalMb == 8192
+    assert !gpus[0].unifiedMemory
+    assert gpus[0].tempC == -1.0
+    assert gpus[0].powerW == -1.0
+    assert gpus[0].processes.is_empty()
+}
+
+test "JSON encoding matches the exact v1 GPU probe contract" {
+    let sample = ProbeSample {
+        version: 1,
+        host: "workstation",
+        os: "linux",
+        sampledAt: "2026-12-30T20:31:00Z",
+        intervalSeconds: 10,
+        source: "nvidia-smi",
+        error: "",
+        gpus: [
+            ProbeGpu {
+                index: 0,
+                vendor: "nvidia",
+                name: "NVIDIA GeForce RTX 4090",
+                utilPercent: 37.0,
+                memUsedMb: 10240,
+                memTotalMb: 24564,
+                unifiedMemory: false,
+                tempC: 61.0,
+                powerW: 212.5,
+                processes: [
+                    ProbeProcess { pid: 4242, name: "python3", memMb: 9800 }
+                ]
+            }
+        ]
+    }
+    let raw = std.json.encode(sample)
+    let v = std.json.Value.parse(raw)?
+    assert uint_field(v, "version") == 1
+    assert str_field(v, "host") == "workstation"
+    assert str_field(v, "os") == "linux"
+    assert str_field(v, "sampledAt") == "2026-12-30T20:31:00Z"
+    assert uint_field(v, "intervalSeconds") == 10
+    assert str_field(v, "source") == "nvidia-smi"
+    assert str_field(v, "error") == ""
+
+    let gpus = list_field(v, "gpus")
+    assert gpus.len() == 1
+    let g = gpus[0]
+    assert uint_field(g, "index") == 0
+    assert str_field(g, "vendor") == "nvidia"
+    assert str_field(g, "name") == "NVIDIA GeForce RTX 4090"
+    assert (field(g, "utilPercent").as_f64() ?? -99.0) == 37.0
+    assert (field(g, "memUsedMb").as_i64() ?? -99) == 10240
+    assert (field(g, "memTotalMb").as_i64() ?? -99) == 24564
+    assert !bool_field(g, "unifiedMemory")
+    assert (field(g, "tempC").as_f64() ?? -99.0) == 61.0
+    assert (field(g, "powerW").as_f64() ?? -99.0) == 212.5
+
+    let procs = list_field(g, "processes")
+    assert procs.len() == 1
+    assert (field(procs[0], "pid").as_i64() ?? 0) == 4242
+    assert str_field(procs[0], "name") == "python3"
+    assert (field(procs[0], "memMb").as_i64() ?? -99) == 9800
+}
+
+test "Probe CLI and env parsing enforces defaults, clamps interval, rejects 0.0.0.0 and supports --no-processes" {
+    let def_cfg = match probe_parse_config(["--probe"], ProbeEnv {}) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; ProbeConfig {} }
+    }
+    assert def_cfg.port == 17403
+    assert !def_cfg.explicitListen
+    assert def_cfg.listenAddrs.is_empty()
+    assert def_cfg.allowIps.is_empty()
+    assert def_cfg.intervalSeconds == 10
+    assert def_cfg.includeProcesses
+
+    // Env defaults + interval clamping + TUNEIFORM_PROBE_PROCESSES=0.
+    let env_cfg = match probe_parse_config(
+        ["--probe"],
+        ProbeEnv {
+            port: "18000",
+            listen: "127.0.0.1,192.0.2.10",
+            allow: "100.64.0.10,192.0.2.20",
+            interval: "1",
+            processes: "0"
+        }
+    ) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; ProbeConfig {} }
+    }
+    assert env_cfg.port == 18000
+    assert env_cfg.explicitListen
+    assert env_cfg.listenAddrs.len() == 2
+    assert env_cfg.allowIps.len() == 2
+    assert env_cfg.intervalSeconds == 2
+    assert !env_cfg.includeProcesses
+
+    // CLI overrides env; interval upper clamp; --no-processes.
+    let cli_cfg = match probe_parse_config(
+        ["--probe", "--port", "17450", "--listen", "127.0.0.1", "--allow=100.64.0.25", "--interval", "999", "--no-processes"],
+        ProbeEnv {
+            port: "18000",
+            listen: "192.0.2.10",
+            allow: "192.0.2.20",
+            interval: "5",
+            processes: "1"
+        }
+    ) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; ProbeConfig {} }
+    }
+    assert cli_cfg.port == 17450
+    assert cli_cfg.listenAddrs.len() == 1
+    assert cli_cfg.listenAddrs[0] == http.LOOPBACK
+    assert cli_cfg.allowIps.len() == 1
+    assert probe_format_ipv4(cli_cfg.allowIps[0]) == "100.64.0.25"
+    assert cli_cfg.intervalSeconds == 300
+    assert !cli_cfg.includeProcesses
+
+    // 0.0.0.0 is strictly rejected in both --listen and --allow.
+    assert probe_parse_config(["--probe", "--listen", "0.0.0.0"], ProbeEnv {}).is_err()
+    assert probe_parse_config(["--probe", "--allow", "0.0.0.0"], ProbeEnv {}).is_err()
+    assert probe_parse_config(["--probe"], ProbeEnv { listen: "0.0.0.0" }).is_err()
+
+    // Tailscale ip -4 parser ignores loopback and picks the first valid IPv4.
+    let ts_ip = probe_parse_tailscale_ipv4("\n127.0.0.1\n100.64.0.42\n")
+    assert ts_ip is .Some(addr) && probe_format_ipv4(addr) == "100.64.0.42"
+    assert probe_parse_tailscale_ipv4("127.0.0.1\n").is_none()
+}
+
+test "Probe access control and HTTP routing enforce 403 empty body, 404, 405 and 200 JSON" {
+    let allow: Vec<u32> = match probe_parse_ip_list("100.64.0.10", "--allow") {
+        .Ok(v) => v,
+        .Err(_) => { assert false; [] }
+    }
+    let allowed_peer = allow[0]
+    let other_peer = probe_parse_ipv4_strict("100.64.0.99") ?? 0u32
+    assert probe_peer_allowed(http.LOOPBACK, allow.view_of())
+    assert probe_peer_allowed(allowed_peer, allow.view_of())
+    assert !probe_peer_allowed(other_peer, allow.view_of())
+
+    let cached = "{\"version\":1,\"gpus\":[]}"
+
+    // Disallowed peer ALWAYS gets 403 with empty body.
+    let req_get = "GET /v1/gpu HTTP/1.1\r\nHost: 127.0.0.1:17403\r\n\r\n"
+    let r403 = probe_route_request(false, bytes_of(req_get).view_of(), req_get.len(), cached)
+    assert r403.status == 403
+    let wire403 = probe_encode_http_response(move r403).to_str() ?? ""
+    assert wire403.starts_with("HTTP/1.1 403 Forbidden\r\n")
+    assert wire403.contains("Content-Length: 0\r\n")
+    assert wire403.ends_with("\r\n\r\n")
+
+    // Allowed peer GET /v1/gpu -> 200 application/json.
+    let r200 = probe_route_request(true, bytes_of(req_get).view_of(), req_get.len(), cached)
+    assert r200.status == 200
+    assert r200.content_type == "application/json"
+    let wire200 = probe_encode_http_response(move r200).to_str() ?? ""
+    assert wire200.starts_with("HTTP/1.1 200 OK\r\n")
+    assert wire200.contains("Content-Type: application/json\r\n")
+    assert wire200.ends_with(cached)
+
+    // Allowed peer wrong path -> 404.
+    let req_404 = "GET /other HTTP/1.1\r\nHost: 127.0.0.1:17403\r\n\r\n"
+    let r404 = probe_route_request(true, bytes_of(req_404).view_of(), req_404.len(), cached)
+    assert r404.status == 404
+
+    // Allowed peer wrong method on /v1/gpu -> 405 with Allow: GET.
+    let req_405 = "POST /v1/gpu HTTP/1.1\r\nHost: 127.0.0.1:17403\r\nContent-Length: 5\r\n\r\n"
+    let r405 = probe_route_request(true, bytes_of(req_405).view_of(), req_405.len(), cached)
+    assert r405.status == 405
+    let wire405 = probe_encode_http_response(move r405).to_str() ?? ""
+    assert wire405.starts_with("HTTP/1.1 405 Method Not Allowed\r\n")
+    assert wire405.contains("Allow: GET\r\n")
+    assert wire405.contains("Content-Length: 0\r\n")
+
+    // HEAD /v1/gpu -> 405 (only GET is permitted).
+    let req_head = "HEAD /v1/gpu HTTP/1.1\r\nHost: 127.0.0.1:17403\r\n\r\n"
+    assert probe_route_request(true, bytes_of(req_head).view_of(), req_head.len(), cached).status == 405
+
+    // Oversized head -> 431 for allowed peer, 403 for disallowed peer.
+    assert probe_route_request(true, bytes_of(req_get).view_of(), PROBE_MAX_HEAD + 1, cached).status == 431
+    assert probe_route_request(false, bytes_of(req_get).view_of(), PROBE_MAX_HEAD + 1, cached).status == 403
+
+    // Helper checks: short hostname, base name stripping, malformed nvidia-smi error.
+    assert probe_short_hostname("gpu-host.example.ts.net") == "gpu-host"
+    assert probe_short_hostname("  ") == "unknown"
+    assert probe_base_name("\"/opt/app dir/worker\" --flag") == "worker"
+    assert probe_base_name("[Not Found]") == ""
+    assert probe_parse_nvidia_smi("bad,row\n", "", true).is_err()
+}
+
+priv fn probe_test_roundtrip(port: u16, raw_request: str) -> str needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let .Ok(fd) = try std.sys.Net.connect(addr, .None) else { return "" }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.send(fd, bytes_of(raw_request).view_of())
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let .Ok(n) = try std.sys.Net.recv_upto(fd, mut buf, 4096) else { break }
+        if n == 0 { break }
+    }
+    buf.to_str() ?? ""
+}
+
+test "Live probe listener serves 200 JSON, 404, 405 and enforces 403 empty body for disallowed peer" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    let cached = "{\"version\":1,\"host\":\"example-host\",\"os\":\"linux\",\"sampledAt\":\"2026-12-30T20:31:00Z\",\"intervalSeconds\":10,\"source\":\"none\",\"error\":\"\",\"gpus\":[]}"
+
+    // Case 1: allowed loopback peer -> 200, 404, 405.
+    let lfd1 = match probe_bind_nonblocking(http.LOOPBACK, 0) {
+        .Ok(fd) => move fd,
+        .Err(_) => { assert false; return }
+    }
+    let port1 = std.sys.Net.local_port(lfd1) ?? 0
+    let raw1 = std.os.into_raw(move lfd1)
+    assert port1 > 0
+    let cache1 = std.sync.Mutex.new<str>(cached.clone())
+    defer { let _ = cache1.into_inner() }
+    let stop1 = std.sync.Atomic.new(false)
+    defer { let _ = stop1.into_inner() }
+
+    scope {
+        let srv = fork {
+            let listeners1: Vec<ProbeListenerSlot> = [ProbeListenerSlot { addr: http.LOOPBACK, rawFd: raw1 }]
+            let allow_empty: Vec<u32> = []
+            let _ = probe_serve_loop(mut listeners1, allow_empty.view_of(), cache1, stop1, "", false, port1, move .None, false)
+        }
+        let ok_wire = probe_test_roundtrip(port1, "GET /v1/gpu HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        assert ok_wire.starts_with("HTTP/1.1 200 OK\r\n")
+        assert ok_wire.contains("Content-Type: application/json\r\n")
+        assert ok_wire.ends_with(cached)
+
+        let nf_wire = probe_test_roundtrip(port1, "GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        assert nf_wire.starts_with("HTTP/1.1 404 Not Found\r\n")
+
+        let na_wire = probe_test_roundtrip(port1, "POST /v1/gpu HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        assert na_wire.starts_with("HTTP/1.1 405 Method Not Allowed\r\n")
+        assert na_wire.contains("Allow: GET\r\n")
+
+        stop1.store(true, .Release)
+        let _ = probe_test_roundtrip(port1, "GET /v1/gpu HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        std.tasks.Task.cancel(move srv)
+    }
+
+    // Case 2: simulate non-allowlisted peer (deny_loopback_for_test = true, empty allow list) -> 403 empty body.
+    let lfd2 = match probe_bind_nonblocking(http.LOOPBACK, 0) {
+        .Ok(fd) => move fd,
+        .Err(_) => { assert false; return }
+    }
+    let port2 = std.sys.Net.local_port(lfd2) ?? 0
+    let raw2 = std.os.into_raw(move lfd2)
+    assert port2 > 0
+    let cache2 = std.sync.Mutex.new<str>(cached.clone())
+    defer { let _ = cache2.into_inner() }
+    let stop2 = std.sync.Atomic.new(false)
+    defer { let _ = stop2.into_inner() }
+
+    scope {
+        let srv = fork {
+            let listeners2: Vec<ProbeListenerSlot> = [ProbeListenerSlot { addr: http.LOOPBACK, rawFd: raw2 }]
+            let allow_empty: Vec<u32> = []
+            let _ = probe_serve_loop(mut listeners2, allow_empty.view_of(), cache2, stop2, "", false, port2, move .None, true)
+        }
+        let f403 = probe_test_roundtrip(port2, "GET /v1/gpu HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        assert f403.starts_with("HTTP/1.1 403 Forbidden\r\n")
+        assert f403.contains("Content-Length: 0\r\n")
+        assert f403.ends_with("\r\n\r\n")
+
+        stop2.store(true, .Release)
+        let _ = probe_test_roundtrip(port2, "GET /v1/gpu HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        std.tasks.Task.cancel(move srv)
+    }
+    }
+}

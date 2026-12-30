@@ -1,0 +1,854 @@
+namespace tuneiform
+
+priv const PROBE_CMD_TIMEOUT_NS: u64 = 5_000_000_000
+priv const PROBE_MAX_PROCESSES: u64 = 8
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct ProbeProcess {
+    pid: i64 = 0,
+    name: str = "",
+    memMb: i64 = -1
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct ProbeGpu {
+    index: u32 = 0,
+    vendor: str = "unknown",
+    name: str = "",
+    utilPercent: f64 = -1.0,
+    memUsedMb: i64 = -1,
+    memTotalMb: i64 = -1,
+    unifiedMemory: bool = false,
+    tempC: f64 = -1.0,
+    powerW: f64 = -1.0,
+    processes: Vec<ProbeProcess> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct ProbeSample {
+    version: u32 = 1,
+    host: str = "",
+    os: str = "linux",
+    sampledAt: str = "",
+    intervalSeconds: u64 = 10,
+    source: str = "none",
+    error: str = "",
+    gpus: Vec<ProbeGpu> = []
+}
+
+priv struct ProbeStaticInfo {
+    host: str = "unknown",
+    os: str = "linux",
+    macBrand: str = "",
+    macMemTotalMb: i64 = -1
+}
+
+priv fn probe_os_name() -> str {
+    match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "macos",
+        .Windows => "windows",
+        .Wasm => "unknown"
+    }
+}
+
+priv fn probe_short_hostname(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() { return "unknown" }
+    let dot = s.find(".") ?? s.len()
+    let short = s[0..dot].trim()
+    if short.is_empty() { "unknown" } else { short }
+}
+
+priv fn probe_now_rfc3339() -> str needs { std.sys.Clock } {
+    let secs = std.sys.Clock.wall().ns / 1_000_000_000
+    std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1_000_000_000 })
+}
+
+priv fn probe_is_na(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() { return true }
+    let lower = std.text.lower(s)
+    lower == "[n/a]" || lower == "n/a" || lower == "[not supported]" ||
+        lower == "not supported" || lower == "[not found]" || lower == "not found"
+}
+
+priv fn probe_parse_f64_opt(raw: str) -> Option<f64> {
+    if probe_is_na(raw) { return .None }
+    let s = raw.trim()
+    let .Ok(v) = try std.num.parse_f64(s) else { return .None }
+    if v != v { return .None }
+    .Some(v)
+}
+
+priv fn probe_parse_i64_mb(raw: str) -> i64 {
+    if probe_is_na(raw) { return -1 }
+    let s = raw.trim()
+    let parsed: Option<i64> = try std.num.parse_i64(s)
+    if parsed is .Some(v) { return if v < 0 { -1 } else { v } }
+    let .Ok(fv) = try std.num.parse_f64(s) else { return -1 }
+    if fv != fv || fv < 0.0 { return -1 }
+    (fv + 0.5).to_i64()
+}
+
+priv fn probe_bytes_to_mib(raw: str) -> i64 {
+    if probe_is_na(raw) { return -1 }
+    let s = raw.trim()
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    if parsed is .Some(b) { return (b / 1_048_576u64).to_i64() }
+    let .Ok(fv) = try std.num.parse_f64(s) else { return -1 }
+    if fv != fv || fv < 0.0 { return -1 }
+    (fv / 1_048_576.0).to_i64()
+}
+
+priv fn probe_round_tenths(v: f64) -> f64 {
+    if v < 0.0 { return -1.0 }
+    ((v * 10.0) + 0.5).to_i64().to_f64() / 10.0
+}
+
+priv fn probe_round_thousandths(v: f64) -> f64 {
+    if v < 0.0 { return -1.0 }
+    ((v * 1000.0) + 0.5).to_i64().to_f64() / 1000.0
+}
+
+// Strip directory components and command arguments, keeping only the base name.
+priv fn probe_base_name(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() || probe_is_na(s) { return "" }
+    if s.starts_with("\"") && s.len() >= 2 {
+        let rest = s[1..s.len()].clone()
+        let end = rest.find("\"") ?? rest.len()
+        s = rest[0..end].trim()
+    } else if s.starts_with("'") && s.len() >= 2 {
+        let rest = s[1..s.len()].clone()
+        let end = rest.find("'") ?? rest.len()
+        s = rest[0..end].trim()
+    }
+    if s.is_empty() { return "" }
+    let lower = std.text.lower(s)
+    if (try lower.find(".exe ")) is .Ok(pos) {
+        s = s[0..pos + 4].clone()
+    } else if (try lower.find(".exe\t")) is .Ok(pos) {
+        s = s[0..pos + 4].clone()
+    } else {
+        let cut = s.len()
+        for pat in [" -", " /", " \\", " ~", "\t"] {
+            if (try s.find(pat)) is .Ok(pos) && pos < cut { cut = pos }
+        }
+        if cut < s.len() { s = s[0..cut].trim() }
+    }
+    let last_sep: i64 = -1
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 47u8 || b == 92u8 { last_sep = i.to_i64() }
+    }
+    if last_sep >= 0 {
+        let start = (last_sep + 1).to_u64()
+        if start >= s.len() { return "" }
+        s = s[start..s.len()].trim()
+    }
+    let sp = s.find(" ") ?? s.len()
+    if sp < s.len() { s = s[0..sp].trim() }
+    let tab = s.find("\t") ?? s.len()
+    if tab < s.len() { s = s[0..tab].trim() }
+    s
+}
+
+priv fn probe_normalize_processes(move raw: Vec<ProbeProcess>) -> Vec<ProbeProcess> {
+    let merged: Vec<ProbeProcess> = []
+    for item in raw {
+        if item.pid <= 0 || item.name.is_empty() { continue }
+        let found = for existing in mut merged {
+            if existing.pid == item.pid {
+                if item.memMb >= 0 {
+                    if existing.memMb < 0 { existing.memMb = item.memMb }
+                    else { existing.memMb += item.memMb }
+                }
+                break true
+            }
+        } else { false }
+        if !found { merged.push(item.clone()) }
+    }
+    merged.sort_by { a, b =>
+        if a.memMb != b.memMb {
+            if a.memMb > b.memMb { .Less } else { .Greater }
+        } else if a.pid != b.pid {
+            if a.pid < b.pid { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+    if merged.len() > PROBE_MAX_PROCESSES {
+        return merged.slice(0, PROBE_MAX_PROCESSES)
+    }
+    merged
+}
+
+// ---------------------------------------------------------------------------
+// Source 1: NVIDIA (nvidia-smi, Linux and Windows)
+// ---------------------------------------------------------------------------
+
+priv fn probe_parse_nvidia_smi(gpu_csv: str, apps_csv: str, include_processes: bool) -> Result<Vec<ProbeGpu>, str> {
+    let gpus: Vec<ProbeGpu> = []
+    let uuids: Vec<str> = []
+    for line in gpu_csv.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let parts = trimmed.split(",")
+        if parts.len() < 8 {
+            return .Err("Unexpected nvidia-smi GPU output format.")
+        }
+        let n = parts.len()
+        let idx_str = parts[0].trim()
+        let uuid = parts[1].trim()
+        let name_parts = parts.slice(2, n - 5)
+        let name = std.text.join(name_parts, ",").trim()
+        let util_str = parts[n - 5].trim()
+        let used_str = parts[n - 4].trim()
+        let total_str = parts[n - 3].trim()
+        let temp_str = parts[n - 2].trim()
+        let power_str = parts[n - 1].trim()
+
+        let idx = (std.num.parse_u32(idx_str) ?? gpus.len().to_u32())
+        let util = probe_parse_f64_opt(util_str) ?? -1.0
+        let mem_used = probe_parse_i64_mb(used_str)
+        let mem_total = probe_parse_i64_mb(total_str)
+        let unified = mem_total < 0
+        let temp = probe_parse_f64_opt(temp_str) ?? -1.0
+        let power = probe_parse_f64_opt(power_str) ?? -1.0
+        let gpu_name = if probe_is_na(name) { "NVIDIA GPU" } else { name }
+
+        gpus.push(ProbeGpu {
+            index: idx,
+            vendor: "nvidia",
+            name: gpu_name,
+            utilPercent: util,
+            memUsedMb: mem_used,
+            memTotalMb: mem_total,
+            unifiedMemory: unified,
+            tempC: temp,
+            powerW: power,
+            processes: []
+        })
+        uuids.push(uuid)
+    }
+    if gpus.is_empty() {
+        return .Err("nvidia-smi returned no GPU rows.")
+    }
+    if include_processes && !apps_csv.trim().is_empty() {
+        for line in apps_csv.lines() {
+            let trimmed = line.trim()
+            if trimmed.is_empty() { continue }
+            let parts = trimmed.split(",")
+            if parts.len() < 4 { continue }
+            let n = parts.len()
+            let gpu_uuid = parts[0].trim()
+            let pid_str = parts[1].trim()
+            let mem_str = parts[n - 1].trim()
+            let proc_parts = parts.slice(2, n - 1)
+            let proc_raw = std.text.join(proc_parts, ",").trim()
+            let parsed_pid: Option<i64> = try std.num.parse_i64(pid_str)
+            let .Some(pid) = parsed_pid else { continue }
+            if pid <= 0 { continue }
+            let proc_name = probe_base_name(proc_raw)
+            if proc_name.is_empty() { continue }
+            let mem_mb = probe_parse_i64_mb(mem_str)
+            for i in 0..uuids.len() {
+                if uuids[i] == gpu_uuid {
+                    gpus[i].processes.push(ProbeProcess { pid, name: proc_name.clone(), memMb: mem_mb })
+                    break
+                }
+            }
+        }
+        for i in 0..gpus.len() {
+            let raw_procs = std.mem.take(mut gpus[i].processes)
+            gpus[i].processes = probe_normalize_processes(move raw_procs)
+        }
+    }
+    .Ok(move gpus)
+}
+
+// ---------------------------------------------------------------------------
+// Source 2: AMD / Intel on Linux (/sys/class/drm)
+// ---------------------------------------------------------------------------
+
+priv fn probe_parse_card_index(name: str) -> Option<u32> {
+    if !name.starts_with("card") || name.len() <= 4 { return .None }
+    let suffix = name[4..name.len()].clone()
+    for i in 0..suffix.len() {
+        let b = suffix.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+    }
+    let parsed_idx: Option<u32> = try std.num.parse_u32(suffix)
+    parsed_idx
+}
+
+priv fn probe_hex_id(raw: str) -> str {
+    let s = std.text.lower(raw.trim())
+    if s.is_empty() { return "" }
+    if s.starts_with("0x") { s } else { "0x$s" }
+}
+
+priv fn probe_sysfs_vendor(raw: str) -> str {
+    let id = probe_hex_id(raw)
+    if id == "0x1002" { return "amd" }
+    if id == "0x8086" { return "intel" }
+    ""
+}
+
+priv fn probe_sysfs_gpu_name(vendor: str, product_name: str, device_id: str) -> str {
+    let prod = product_name.trim()
+    if !prod.is_empty() { return prod }
+    let hex = probe_hex_id(device_id)
+    let prefix = if vendor == "amd" { "AMD GPU" } else if vendor == "intel" { "Intel GPU" } else { "GPU" }
+    if hex.is_empty() { prefix } else { "$prefix $hex" }
+}
+
+priv fn probe_parse_sysfs_millideg(raw: str) -> f64 {
+    let parsed: Option<i64> = try std.num.parse_i64(raw.trim())
+    let .Some(v) = parsed else { return -1.0 }
+    if v < 0 { return -1.0 }
+    probe_round_tenths(v.to_f64() / 1000.0)
+}
+
+priv fn probe_parse_sysfs_microwatts(raw: str) -> f64 {
+    let parsed: Option<i64> = try std.num.parse_i64(raw.trim())
+    let .Some(v) = parsed else { return -1.0 }
+    if v < 0 { return -1.0 }
+    probe_round_thousandths(v.to_f64() / 1_000_000.0)
+}
+
+priv fn probe_read_sysfs_trimmed(path: str) -> str needs { std.sys.Fs } {
+    (std.sys.Fs.read_text(path) ?? "").trim()
+}
+
+priv fn probe_scan_sysfs_dir(drm_root: str) -> (str, Vec<ProbeGpu>) needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(drm_root) else { return ("", []) }
+    let cards: Vec<(u32, str)> = []
+    for entry in entries {
+        if probe_parse_card_index(entry.name) is .Some(num) {
+            cards.push((num, entry.name.clone()))
+        }
+    }
+    cards.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+    let gpus: Vec<ProbeGpu> = []
+    let saw_amd = false
+    let saw_intel = false
+    for card in cards {
+        let dev_dir = std.path.join(std.path.join(drm_root, card.1), "device")
+        let vendor_raw = probe_read_sysfs_trimmed(std.path.join(dev_dir, "vendor"))
+        let vendor = probe_sysfs_vendor(vendor_raw)
+        if vendor.is_empty() { continue }
+        if vendor == "amd" { saw_amd = true }
+        if vendor == "intel" { saw_intel = true }
+        let dev_id = probe_read_sysfs_trimmed(std.path.join(dev_dir, "device"))
+        let prod_name = probe_read_sysfs_trimmed(std.path.join(dev_dir, "product_name"))
+        let name = probe_sysfs_gpu_name(vendor, prod_name, dev_id)
+        let busy_raw = probe_read_sysfs_trimmed(std.path.join(dev_dir, "gpu_busy_percent"))
+        let util = probe_parse_f64_opt(busy_raw) ?? -1.0
+        let vram_used = probe_bytes_to_mib(probe_read_sysfs_trimmed(std.path.join(dev_dir, "mem_info_vram_used")))
+        let vram_total = probe_bytes_to_mib(probe_read_sysfs_trimmed(std.path.join(dev_dir, "mem_info_vram_total")))
+
+        let temp_c: f64 = -1.0
+        let power_w: f64 = -1.0
+        let hwmon_root = std.path.join(dev_dir, "hwmon")
+        if (try std.sys.Fs.list(hwmon_root)) is .Ok(hwmons) {
+            let names: Vec<str> = []
+            for h in hwmons {
+                if h.name.starts_with("hwmon") { names.push(h.name.clone()) }
+            }
+            names.sort()
+            for hname in names {
+                let hdir = std.path.join(hwmon_root, hname)
+                if temp_c < 0.0 {
+                    let t_raw = probe_read_sysfs_trimmed(std.path.join(hdir, "temp1_input"))
+                    if !t_raw.is_empty() { temp_c = probe_parse_sysfs_millideg(t_raw) }
+                }
+                if power_w < 0.0 {
+                    let p_avg = probe_read_sysfs_trimmed(std.path.join(hdir, "power1_average"))
+                    if !p_avg.is_empty() { power_w = probe_parse_sysfs_microwatts(p_avg) }
+                }
+                if power_w < 0.0 {
+                    let p_in = probe_read_sysfs_trimmed(std.path.join(hdir, "power1_input"))
+                    if !p_in.is_empty() { power_w = probe_parse_sysfs_microwatts(p_in) }
+                }
+            }
+        }
+
+        gpus.push(ProbeGpu {
+            index: gpus.len().to_u32(),
+            vendor,
+            name,
+            utilPercent: util,
+            memUsedMb: vram_used,
+            memTotalMb: vram_total,
+            unifiedMemory: false,
+            tempC: temp_c,
+            powerW: power_w,
+            processes: []
+        })
+    }
+    if gpus.is_empty() { return ("", []) }
+    let src = if saw_amd { "amd-sysfs" } else if saw_intel { "intel-sysfs" } else { "amd-sysfs" }
+    (src, move gpus)
+}
+
+// ---------------------------------------------------------------------------
+// Source 3: Windows performance counters (non-NVIDIA, e.g. AMD / Intel)
+// ---------------------------------------------------------------------------
+
+priv fn probe_win_vendor(pnp_id: str, name: str) -> str {
+    let up_id = std.text.upper(pnp_id)
+    if up_id.contains("VEN_1002") { return "amd" }
+    if up_id.contains("VEN_8086") { return "intel" }
+    if up_id.contains("VEN_10DE") { return "nvidia" }
+    let low_name = std.text.lower(name)
+    if low_name.contains("amd") || low_name.contains("radeon") { return "amd" }
+    if low_name.contains("intel") { return "intel" }
+    if low_name.contains("nvidia") || low_name.contains("geforce") { return "nvidia" }
+    "unknown"
+}
+
+priv fn probe_win_is_virtual_adapter(pnp_id: str, name: str) -> bool {
+    let up_id = std.text.upper(pnp_id)
+    if up_id.contains("VEN_1414") { return true }
+    let low = std.text.lower(name)
+    low.contains("microsoft basic display") || low.contains("microsoft remote display")
+}
+
+priv fn probe_extract_luid(instance: str) -> str {
+    let lower = std.text.lower(instance)
+    let .Ok(start) = try lower.find("luid_") else { return "" }
+    let rest = lower[start..lower.len()].clone()
+    let parts = rest.split("_")
+    if parts.len() >= 3 {
+        return "${parts[0]}_${parts[1]}_${parts[2]}"
+    }
+    rest
+}
+
+priv struct ProbeWinAdapter {
+    name: str,
+    vendor: str,
+    memTotalMb: i64
+}
+
+priv fn probe_parse_windows_counters(text: str) -> Result<Vec<ProbeGpu>, str> {
+    let adapters: Vec<ProbeWinAdapter> = []
+    let luid_keys: Vec<str> = []
+    let luid_util: Vec<f64> = []
+    let luid_util_seen: Vec<bool> = []
+    let luid_mem_used: Vec<i64> = []
+
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let parts = trimmed.split("|")
+        if parts.len() < 3 { continue }
+        let tag = parts[0].trim()
+        if tag == "ADAPTER" && parts.len() >= 4 {
+            let name = parts[1].trim()
+            let pnp = parts[2].trim()
+            let mem_total = probe_bytes_to_mib(parts[3].trim())
+            if name.is_empty() || probe_win_is_virtual_adapter(pnp, name) { continue }
+            let vendor = probe_win_vendor(pnp, name)
+            adapters.push(ProbeWinAdapter { name, vendor, memTotalMb: mem_total })
+        } else if tag == "ENGINE" {
+            let inst = parts[1].trim()
+            let luid = probe_extract_luid(inst)
+            if luid.is_empty() { continue }
+            let .Some(val) = probe_parse_f64_opt(parts[2].trim().replace(",", ".")) else { continue }
+            let slot: i64 = -1
+            for i in 0..luid_keys.len() {
+                if luid_keys[i] == luid { slot = i.to_i64(); break }
+            }
+            if slot < 0 {
+                luid_keys.push(luid)
+                luid_util.push(if val < 0.0 { 0.0 } else { val })
+                luid_util_seen.push(true)
+                luid_mem_used.push(-1)
+            } else {
+                let idx = slot.to_u64()
+                if val > 0.0 { luid_util[idx] = luid_util[idx] + val }
+                luid_util_seen[idx] = true
+            }
+        } else if tag == "MEM" {
+            let inst = parts[1].trim()
+            let luid = probe_extract_luid(inst)
+            if luid.is_empty() { continue }
+            let used = probe_bytes_to_mib(parts[2].trim().replace(",", "."))
+            if used < 0 { continue }
+            let slot: i64 = -1
+            for i in 0..luid_keys.len() {
+                if luid_keys[i] == luid { slot = i.to_i64(); break }
+            }
+            if slot < 0 {
+                luid_keys.push(luid)
+                luid_util.push(0.0)
+                luid_util_seen.push(false)
+                luid_mem_used.push(used)
+            } else {
+                let idx = slot.to_u64()
+                if used > luid_mem_used[idx] { luid_mem_used[idx] = used }
+            }
+        }
+    }
+
+    if adapters.is_empty() && luid_keys.is_empty() {
+        return .Ok([])
+    }
+    let count = if !adapters.is_empty() { adapters.len() } else { luid_keys.len() }
+    let gpus: Vec<ProbeGpu> = []
+    for i in 0..count {
+        let name = if i < adapters.len() { adapters[i].name.clone() } else { "Windows GPU" }
+        let vendor = if i < adapters.len() { adapters[i].vendor.clone() } else { "unknown" }
+        let mem_total = if i < adapters.len() { adapters[i].memTotalMb } else { -1 }
+        let util = if i < luid_keys.len() && luid_util_seen[i] {
+            let capped = if luid_util[i] > 100.0 { 100.0 } else { luid_util[i] }
+            probe_round_tenths(capped)
+        } else { -1.0 }
+        let mem_used = if i < luid_keys.len() { luid_mem_used[i] } else { -1 }
+        gpus.push(ProbeGpu {
+            index: i.to_u32(),
+            vendor,
+            name,
+            utilPercent: util,
+            memUsedMb: mem_used,
+            memTotalMb: mem_total,
+            unifiedMemory: false,
+            tempC: -1.0,
+            powerW: -1.0,
+            processes: []
+        })
+    }
+    .Ok(move gpus)
+}
+
+// Single PowerShell script querying Win32_VideoController + 64-bit registry VRAM
+// and GPU Engine / Adapter Memory performance counters.
+priv const PROBE_WINDOWS_PS_SCRIPT: str = r"$ic=[System.Globalization.CultureInfo]::InvariantCulture;$reg=@{};Get-ItemProperty -Path 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue | ForEach-Object {$d=$_.DriverDesc;$q=$_.'HardwareInformation.qwMemorySize';if($d -and $q){$reg[$d]=[uint64]$q}};Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object {$n=$_.Name;$p=$_.PNPDeviceID;$m=0;if($n -and $reg.ContainsKey($n)){$m=$reg[$n]}elseif($_.AdapterRAM){$m=[uint64]$_.AdapterRAM};Write-Output ('ADAPTER|'+$n+'|'+$p+'|'+$m)};try{(Get-Counter '\GPU Engine(*engtype_3D)\Utilization Percentage' -ErrorAction Stop).CounterSamples | ForEach-Object {Write-Output ('ENGINE|'+$_.InstanceName+'|'+$_.CookedValue.ToString($ic))}}catch{};try{(Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage' -ErrorAction Stop).CounterSamples | ForEach-Object {Write-Output ('MEM|'+$_.InstanceName+'|'+$_.CookedValue.ToString($ic))}}catch{}"
+
+// ---------------------------------------------------------------------------
+// Source 4: macOS Apple Silicon (ioreg IOAccelerator)
+// ---------------------------------------------------------------------------
+
+priv fn probe_ioreg_string_field(text: str, key: str) -> Option<str> {
+    let needle = "\"$key\""
+    let pos: u64 = 0
+    while pos < text.len() {
+        let .Ok(hit) = try text.find_from(needle, pos) else { return .None }
+        let at = hit + needle.len()
+        while at < text.len() && (text.byte(at) == 32u8 || text.byte(at) == 9u8) { at += 1 }
+        if at < text.len() && text.byte(at) == 61u8 {
+            at += 1
+            while at < text.len() && (text.byte(at) == 32u8 || text.byte(at) == 9u8) { at += 1 }
+            if at < text.len() && text.byte(at) == 34u8 {
+                let start = at + 1
+                let .Ok(end) = try text.find_from("\"", start) else { return .None }
+                return .Some(text[start..end].trim())
+            }
+        }
+        pos = hit + needle.len()
+    }
+    .None
+}
+
+priv fn probe_ioreg_number_field(text: str, key: str) -> Option<str> {
+    let needle = "\"$key\""
+    let pos: u64 = 0
+    while pos < text.len() {
+        let .Ok(hit) = try text.find_from(needle, pos) else { return .None }
+        let at = hit + needle.len()
+        while at < text.len() && (text.byte(at) == 32u8 || text.byte(at) == 9u8) { at += 1 }
+        if at < text.len() && text.byte(at) == 61u8 {
+            at += 1
+            while at < text.len() && (text.byte(at) == 32u8 || text.byte(at) == 9u8) { at += 1 }
+            let start = at
+            while at < text.len() {
+                let b = text.byte(at)
+                if (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 45u8 { at += 1 }
+                else { break }
+            }
+            if at > start { return .Some(text[start..at].clone()) }
+        }
+        pos = hit + needle.len()
+    }
+    .None
+}
+
+priv fn probe_extract_perf_stats(block: str) -> Option<str> {
+    let needle = "\"PerformanceStatistics\""
+    let .Ok(hit) = try block.find(needle) else { return .None }
+    let .Ok(open) = try block.find_from("{", hit + needle.len()) else { return .None }
+    let .Ok(close) = try block.find_from("}", open + 1) else { return .None }
+    .Some(block[open + 1..close].clone())
+}
+
+priv fn probe_parse_macos_ioreg(ioreg_text: str, cpu_brand: str, mem_total_mb: i64) -> Result<Vec<ProbeGpu>, str> {
+    let blocks: Vec<str> = []
+    let current = std.bytes.Bytes.new()
+    let has_entry = false
+    for line in ioreg_text.lines() {
+        if line.contains("+-o ") {
+            if has_entry && current.len() > 0 {
+                blocks.push(current.to_str() ?? "")
+                current.clear()
+            }
+            has_entry = true
+        }
+        if has_entry {
+            current.push_str(line)
+            current.push_byte(10u8)
+        }
+    }
+    if has_entry && current.len() > 0 {
+        blocks.push(current.to_str() ?? "")
+    }
+    if blocks.is_empty() && ioreg_text.contains("\"PerformanceStatistics\"") {
+        blocks.push(ioreg_text.clone())
+    }
+
+    let gpus: Vec<ProbeGpu> = []
+    for block in blocks {
+        let .Some(stats) = probe_extract_perf_stats(block) else { continue }
+        let model = probe_ioreg_string_field(block, "model") ?? ""
+        let brand = cpu_brand.trim()
+        let name = if !model.is_empty() { model } else if !brand.is_empty() { brand } else { "Apple GPU" }
+        let low = std.text.lower(name)
+        let vendor = if low.contains("amd") || low.contains("radeon") { "amd" }
+            else if low.contains("intel") { "intel" }
+            else { "apple" }
+        let util_raw = probe_ioreg_number_field(stats, "Device Utilization %") ?? ""
+        let util = probe_parse_f64_opt(util_raw) ?? -1.0
+        let mem_raw = probe_ioreg_number_field(stats, "In use system memory") ?? ""
+        let mem_used = probe_bytes_to_mib(mem_raw)
+        gpus.push(ProbeGpu {
+            index: gpus.len().to_u32(),
+            vendor,
+            name,
+            utilPercent: util,
+            memUsedMb: mem_used,
+            memTotalMb: mem_total_mb,
+            unifiedMemory: true,
+            tempC: -1.0,
+            powerW: -1.0,
+            processes: []
+        })
+    }
+    .Ok(move gpus)
+}
+
+// ---------------------------------------------------------------------------
+// External command execution (5 s timeout) and live source auto-selection
+// ---------------------------------------------------------------------------
+
+priv enum ProbeCmdResult {
+    Ok { stdout: str },
+    NotFound,
+    Failed { message: str }
+}
+
+priv fn probe_run_cmd(program: str, move args: Vec<str>) -> ProbeCmdResult needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.timeout_ns = PROBE_CMD_TIMEOUT_NS
+    try {
+        let output = std.sys.Process.run(cmd)?
+        ProbeCmdResult.Ok { stdout: move output.stdout }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { ProbeCmdResult.NotFound }
+            else if kind is .TimedOut { ProbeCmdResult.Failed { message: "$program timed out after 5s" } }
+            else { ProbeCmdResult.Failed { message: "$program failed to execute" } }
+        },
+        std.sys.Nonzero { output } => {
+            let detail = output.stderr.trim()
+            let first = if detail.is_empty() { "" } else { detail.lines()[0].trim() }
+            if output.timed_out {
+                ProbeCmdResult.Failed { message: "$program timed out after 5s" }
+            } else if first.is_empty() {
+                ProbeCmdResult.Failed { message: "$program exited nonzero" }
+            } else {
+                ProbeCmdResult.Failed { message: "$program failed: $first" }
+            }
+        }
+    }
+}
+
+priv fn probe_nvidia_program() -> str needs { std.sys.Fs } {
+    if std.os.target() is .Windows {
+        let sys32 = "C:\\Windows\\System32\\nvidia-smi.exe"
+        if std.sys.Fs.exists(sys32) ?? false { return sys32 }
+        return "nvidia-smi.exe"
+    }
+    "nvidia-smi"
+}
+
+priv fn probe_try_nvidia(include_processes: bool) -> (bool, Result<Vec<ProbeGpu>, str>)
+needs { std.sys.Process, std.sys.Fs } {
+    let gpu_args: Vec<str> = [
+        "--query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
+        "--format=csv,noheader,nounits"
+    ]
+    let prog = "nvidia-smi"
+    let first_res = if std.os.target() is .Windows {
+        let r = probe_run_cmd("nvidia-smi.exe", gpu_args.clone())
+        if r is .NotFound {
+            prog = probe_nvidia_program()
+            if prog != "nvidia-smi.exe" { probe_run_cmd(prog, gpu_args.clone()) } else { r }
+        } else {
+            prog = "nvidia-smi.exe"
+            r
+        }
+    } else {
+        probe_run_cmd(prog, gpu_args.clone())
+    }
+    let gpu_csv = match first_res {
+        .Ok { stdout } => stdout,
+        .NotFound => return (false, .Ok([])),
+        .Failed { message } => return (true, .Err(message))
+    }
+    let apps_csv = ""
+    if include_processes {
+        let app_args: Vec<str> = [
+            "--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
+            "--format=csv,noheader,nounits"
+        ]
+        if probe_run_cmd(prog, move app_args) is .Ok { stdout } {
+            apps_csv = stdout
+        }
+    }
+    (true, probe_parse_nvidia_smi(gpu_csv, apps_csv, include_processes))
+}
+
+priv fn probe_try_windows_counters() -> (bool, Result<Vec<ProbeGpu>, str>) needs { std.sys.Process } {
+    let args: Vec<str> = ["-NoProfile", "-NonInteractive", "-Command", PROBE_WINDOWS_PS_SCRIPT]
+    match probe_run_cmd("powershell", move args) {
+        .Ok { stdout } => (true, probe_parse_windows_counters(stdout)),
+        .NotFound => (false, .Ok([])),
+        .Failed { message } => (true, .Err(message))
+    }
+}
+
+priv fn probe_try_macos_ioreg(info: ProbeStaticInfo) -> (bool, Result<Vec<ProbeGpu>, str>) needs { std.sys.Process } {
+    let args: Vec<str> = ["-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"]
+    match probe_run_cmd("ioreg", move args) {
+        .Ok { stdout } => (true, probe_parse_macos_ioreg(stdout, info.macBrand, info.macMemTotalMb)),
+        .NotFound => (false, .Ok([])),
+        .Failed { message } => (true, .Err(message))
+    }
+}
+
+priv fn probe_collect_static_info() -> ProbeStaticInfo needs { std.sys.Env, std.sys.Process } {
+    let raw_host = std.sys.Env.hostname() ?? ""
+    let info = ProbeStaticInfo {
+        host: probe_short_hostname(raw_host),
+        os: probe_os_name()
+    }
+    if std.os.target() is .MacOs {
+        if probe_run_cmd("sysctl", ["-n", "machdep.cpu.brand_string"]) is .Ok { stdout } {
+            info.macBrand = stdout.trim()
+        }
+        if probe_run_cmd("sysctl", ["-n", "hw.memsize"]) is .Ok { stdout } {
+            info.macMemTotalMb = probe_bytes_to_mib(stdout.trim())
+        }
+    }
+    info
+}
+
+priv fn probe_sample_once(info: ProbeStaticInfo, interval_seconds: u64, include_processes: bool) -> ProbeSample
+needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let sample = ProbeSample {
+        version: 1,
+        host: info.host.clone(),
+        os: info.os.clone(),
+        sampledAt: probe_now_rfc3339(),
+        intervalSeconds: interval_seconds,
+        source: "none",
+        error: "",
+        gpus: []
+    }
+    let failed_source = ""
+    let failed_error = ""
+
+    match std.os.target() {
+        .Linux => {
+            let (found, res) = probe_try_nvidia(include_processes)
+            if found {
+                match res {
+                    .Ok(gpus) => {
+                        if !gpus.is_empty() {
+                            sample.source = "nvidia-smi"
+                            sample.gpus = move gpus
+                            return sample
+                        }
+                    },
+                    .Err(msg) => { failed_source = "nvidia-smi"; failed_error = msg }
+                }
+            }
+            let (sysfs_src, sysfs_gpus) = probe_scan_sysfs_dir("/sys/class/drm")
+            if !sysfs_gpus.is_empty() {
+                sample.source = sysfs_src
+                sample.gpus = move sysfs_gpus
+                return sample
+            }
+        },
+        .Windows => {
+            let (found, res) = probe_try_nvidia(include_processes)
+            if found {
+                match res {
+                    .Ok(gpus) => {
+                        if !gpus.is_empty() {
+                            sample.source = "nvidia-smi"
+                            sample.gpus = move gpus
+                            return sample
+                        }
+                    },
+                    .Err(msg) => { failed_source = "nvidia-smi"; failed_error = msg }
+                }
+            }
+            let (wfound, wres) = probe_try_windows_counters()
+            if wfound {
+                match wres {
+                    .Ok(gpus) => {
+                        if !gpus.is_empty() {
+                            sample.source = "windows-counters"
+                            sample.gpus = move gpus
+                            return sample
+                        }
+                    },
+                    .Err(msg) => {
+                        if failed_source.is_empty() {
+                            failed_source = "windows-counters"
+                            failed_error = msg
+                        }
+                    }
+                }
+            }
+        },
+        .MacOs => {
+            let (mfound, mres) = probe_try_macos_ioreg(info)
+            if mfound {
+                match mres {
+                    .Ok(gpus) => {
+                        if !gpus.is_empty() {
+                            sample.source = "macos-ioreg"
+                            sample.gpus = move gpus
+                            return sample
+                        }
+                    },
+                    .Err(msg) => { failed_source = "macos-ioreg"; failed_error = msg }
+                }
+            }
+        },
+        .Wasm => {}
+    }
+
+    if !failed_source.is_empty() {
+        sample.source = failed_source
+        sample.error = failed_error
+    }
+    sample
+}
