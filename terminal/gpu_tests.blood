@@ -385,6 +385,28 @@ test "host_hardware_label combines CPU and GPU cleanly and host_gpu_column omits
     assert stale_col.subtitle == "STALE 5m" && stale_col.subtitleAlert
 }
 
+test "gpu_decode_probe strips trademark marks from GPU and CPU names and produces clean Fleet headers" {
+    let raw = r#"{"version":1,"host":"win-box","os":"windows","sampledAt":"2026-12-30T20:31:00Z","intervalSeconds":10,"source":"windows-counters","error":"","cpu":{"model":"AMD Ryzen(TM) 7 6800H","cores":8,"threads":16},"gpus":[{"index":0,"vendor":"amd","name":"AMD Radeon(TM) Graphics","utilPercent":5.0,"memUsedMb":512,"memTotalMb":2048},{"index":1,"vendor":"intel","name":"Intel(R) Arc(TM) A770 Graphics","utilPercent":10.0,"memUsedMb":1024,"memTotalMb":16384},{"index":2,"vendor":"nvidia","name":"NVIDIA GeForce RTX 5080","utilPercent":20.0,"memUsedMb":2048,"memTotalMb":16384},{"index":3,"vendor":"intel","name":"Intel®   UHD™  Graphics 770","utilPercent":0.0,"memUsedMb":128,"memTotalMb":2048}]}"#
+    let .Some(sample) = gpu_decode_probe(bytes_of(raw)) else { assert false; return }
+    assert sample.cpu == .Some(CpuInfo { model: "AMD Ryzen 7 6800H", cores: 8, threads: 16 })
+    assert sample.gpus.len() == 4
+    assert sample.gpus[0].name == "AMD Radeon Graphics"
+    assert sample.gpus[1].name == "Intel Arc A770 Graphics"
+    assert sample.gpus[2].name == "NVIDIA GeForce RTX 5080"
+    assert sample.gpus[3].name == "Intel UHD Graphics 770"
+
+    // Header test: live host with cpu "AMD Ryzen 7 6800H" and gpus ["AMD Radeon(TM) Graphics", "AMD Radeon RX 6600M"].
+    let header_raw = r#"{"version":1,"host":"win-box","os":"windows","sampledAt":"2026-12-30T20:31:00Z","intervalSeconds":10,"source":"windows-counters","error":"","cpu":{"model":"AMD Ryzen 7 6800H","cores":8,"threads":16},"gpus":[{"index":0,"vendor":"amd","name":"AMD Radeon(TM) Graphics","utilPercent":5.0,"memUsedMb":512,"memTotalMb":2048},{"index":1,"vendor":"amd","name":"AMD Radeon RX 6600M","utilPercent":12.0,"memUsedMb":1024,"memTotalMb":8192}]}"#
+    let .Some(hsample) = gpu_decode_probe(bytes_of(header_raw)) else { assert false; return }
+    let host = Node {
+        id: "win-box", name: "win-box", status: "live", model: "windows · x64", error: "",
+        cpu: 10, memory: 20, ram: 32, cores: 16, free: 400, slots: 8,
+        cpuInfo: hsample.cpu.clone(),
+        gpu: .Some(GpuHost { sampledAt: hsample.sampledAt.clone(), ageSeconds: 2, stale: false, source: hsample.source.clone(), error: "", gpus: hsample.gpus.clone() })
+    }
+    assert host_hardware_label(host) == "AMD Ryzen 7 6800H · AMD Radeon Graphics + AMD Radeon RX 6600M"
+}
+
 test "fleet HTTP MCP listener serves fleet_status to authorized peers" {
     let tok = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
     let auth_val = "Bearer $tok"

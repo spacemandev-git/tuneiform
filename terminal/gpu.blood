@@ -288,6 +288,19 @@ priv fn gpu_base_name(raw: str) -> str {
     terminal.sanitize_visible(last)
 }
 
+priv fn gpu_strip_trademarks(raw: str) -> str {
+    let cleaned = raw.replace("\t", " ")
+        .replace("(R)", "").replace("(r)", "")
+        .replace("(TM)", "").replace("(tm)", "")
+        .replace("®", "").replace("™", "")
+    let parts: Vec<str> = []
+    for tok in cleaned.split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() { parts.push(t) }
+    }
+    terminal.sanitize_visible(std.text.join(parts, " "))
+}
+
 priv fn gpu_decode_probe(raw: [u8]) -> Option<GpuSample> {
     if raw.len == 0 || raw.len > GPU_PROBE_MAX_BYTES { return .None }
     let .Ok(doc) = try std.json.Value.parse_bytes(raw) else { return .None }
@@ -300,7 +313,7 @@ priv fn gpu_decode_probe(raw: [u8]) -> Option<GpuSample> {
     let cpu_opt: Option<CpuInfo> = .None
     let cpu_val = field(doc, "cpu")
     if cpu_val.is_object() {
-        let cmodel = terminal.sanitize_visible(str_field(cpu_val, "model").trim())
+        let cmodel = gpu_strip_trademarks(str_field(cpu_val, "model"))
         let ccores = uint_field(cpu_val, "cores")
         let cthreads = uint_field(cpu_val, "threads")
         if !cmodel.is_empty() || ccores > 0 || cthreads > 0 {
@@ -346,7 +359,7 @@ priv fn gpu_decode_probe(raw: [u8]) -> Option<GpuSample> {
         sample.gpus.push(GpuDevice {
             index: field(item, "index").as_u64() ?? i,
             vendor: gpu_vendor(str_field(item, "vendor")),
-            name: terminal.sanitize_visible(str_field(item, "name").trim()),
+            name: gpu_strip_trademarks(str_field(item, "name")),
             utilPercent: util,
             memUsedMb: gpu_int(item, "memUsedMb"),
             memTotalMb: gpu_int(item, "memTotalMb"),
@@ -585,7 +598,7 @@ priv fn gpu_column_memory(gpus: Vec<GpuDevice>) -> str {
 }
 
 priv fn gpu_device_label(d: GpuDevice) -> str {
-    let n = d.name.trim()
+    let n = gpu_strip_trademarks(d.name)
     if !n.is_empty() { return n }
     if !d.vendor.is_empty() && d.vendor != "unknown" { return d.vendor.clone() }
     ""
