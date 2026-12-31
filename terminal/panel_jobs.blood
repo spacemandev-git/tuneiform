@@ -20,7 +20,7 @@ priv fn panel_ticket(ticket: str) -> http.Response {
     json_reply(200, "{\"ticket\":${quote(ticket)}}")
 }
 
-priv fn panel_command(mut e: Engine, kind: str, cmd: std.json.Value, now: u64) -> http.Response needs { std.sys.Random } {
+priv fn panel_command(mut e: Engine, kind: str, cmd: std.json.Value, now: u64) -> http.Response needs { std.sys.Random, std.sys.Fs } {
     let id = str_field(cmd, "id")
     // Even a malformed ticket is a poll. Never treat it as a new write.
     if (try cmd.get("ticket")).is_ok() {

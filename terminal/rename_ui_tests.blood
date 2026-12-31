@@ -95,3 +95,68 @@ test "a rename goes only to the panel worker, polls by receipt and refreshes aft
     assert v.editing == .None && v.request.is_empty() && v.reader.id == "C" && v.reader.scroll == 4
     assert !v.panelBusy && !sending(v.reader) && v.draft.is_empty()
 }
+
+test "TUI renames a local task in board view, checks stale version and reports task confirmation" {
+    provide { std.sys.Host } {
+        let requests = std.sync.Channel.new<Fetch>(1)
+        defer std.sync.Channel.release(move requests)
+        let replies = std.sync.Channel.new<Received>(1)
+        defer std.sync.Channel.release(move replies)
+        let panelRequests = std.sync.Channel.new<PanelRequest>(1)
+        defer std.sync.Channel.release(move panelRequests)
+        let panelReplies = std.sync.Channel.new<PanelReply>(1)
+        defer std.sync.Channel.release(move panelReplies)
+        let link = Link { requests, replies, panelRequests, panelReplies }
+
+        let s = sample_board()
+        s.demo = false
+        s.cards[0].kind = "local"
+        s.cards[0].linked = "B"
+        s.cards[0].orchestrated = true
+        s.cards[0].canRename = true
+        s.cards[0].version = "v1"
+        s.cards[0].title = "Original task"
+        s.cards[1].canRename = true
+        let v = View {}
+        open_card(mut v, s.cards[0])
+        assert v.reader.view == "messages"
+        // Switch to Task log (board view) and verify N Rename is shown for local task with canRename = true.
+        reader_key(mut v, s, 'l')
+        assert v.reader.view == "board"
+        let g = terminal.new_grid(50, 12)
+        let hits: Vec<Hit> = []
+        draw_reader(mut g, s, mut v, false, mut hits)
+        assert role_row(g, 1).contains("Original task") && role_row(g, 1).contains("N Rename")
+        reader_key(mut v, s, 'N')
+        assert v.editing == .Rename && v.selected == "C" && v.revision == "v1" && v.draft == "Original task"
+        assert editor_title(s, v) == "Rename task · Ctrl+U clears"
+
+        // Stale local task version rejects submit.
+        v.draft = "Updated task"
+        s.cards[0].version = "v2"
+        submit(mut v, s)
+        assert v.message.contains("changed") && v.request.is_empty() && v.editing == .Rename
+        s.cards[0].version = "v1"
+
+        // Overlong local task title rejects submit.
+        v.draft = std.text.repeat("a", TASK_TITLE_BYTES + 1)
+        submit(mut v, s)
+        assert v.request.is_empty() && v.editing == .Rename && v.message.contains("bytes")
+
+        // Valid submit sends rename payload and finishes with "Task renamed".
+        v.draft = "Updated task"
+        submit(mut v, s)
+        assert v.message == "Renaming task…"
+        let p = Poll { next: 80 }
+        assert !poll_board(link, mut p, mut s, mut v, 1)
+        let .Ok(req) = panelRequests.try_recv() else { assert false; return }
+        let cmd = std.json.Value.parse(req.body) ?? .Null
+        assert str_field(cmd, "type") == "rename" && str_field(cmd, "id") == "C"
+        assert str_field(cmd, "version") == "v1" && str_field(cmd, "previousTitle") == "Original task"
+        assert str_field(cmd, "title") == "Updated task"
+        let ok = std.json.Value.parse(r#"{"ok":true}"#) ?? .Null
+        assert panelReplies.try_send(PanelReply { revision: req.revision, raw: move ok }).is_ok()
+        assert poll_board(link, mut p, mut s, mut v, 2)
+        assert v.editing == .None && v.request.is_empty() && v.message == "Task renamed"
+    }
+}

@@ -110,7 +110,11 @@ priv fn editor_title(s: Snapshot, v: View) -> str {
         .Update => "Select stage",
         .Reply => "Write a reply",
         .Remove => "Remove task from board",
-        .Rename => "Rename thread · Ctrl+U clears",
+        .Rename => if card_by_id(s, v.selected) is .Some(t) && t.kind == "local" {
+            "Rename task · Ctrl+U clears"
+        } else {
+            "Rename thread · Ctrl+U clears"
+        },
         .Message => if s.demo { "Demo message · stays in memory" } else { "Message T3 · may start paid work" },
         .Attach => "Image or video · paste a local file path, then Enter to add",
         .Answer => "Answer and record decision",
@@ -280,9 +284,15 @@ priv fn submit(mut v: View, s: Snapshot) {
     if v.editing == .Rename {
         if !v.request.is_empty() || v.panelBusy { return }
         if !valid_thread_title(v.draft) { v.message = "Enter a title on one line."; return }
-        let .Some(t) = recipient(s, v.reader) else { v.message = "Thread unavailable."; return }
-        if t.kind != "thread" || !t.canRename || t.id != v.selected || t.threadId != v.revision || t.title != v.title {
-            v.message = "Thread changed. Cancel and reopen Rename."
+        let .Some(t) = recipient(s, v.reader) else { v.message = "Item unavailable."; return }
+        let same_ref = if t.kind == "local" { t.version == v.revision } else { t.threadId == v.revision }
+        if (t.kind != "thread" && t.kind != "local") || !t.canRename || t.id != v.selected || !same_ref || t.title != v.title {
+            v.message = if t.kind == "local" { "Task changed. Cancel and reopen Rename." }
+                else { "Thread changed. Cancel and reopen Rename." }
+            return
+        }
+        if t.kind == "local" && value.len() > TASK_TITLE_BYTES {
+            v.message = "Title exceeds $TASK_TITLE_BYTES bytes. Shorten it."
             return
         }
         if value == t.title { finish_edit(mut v); return }
@@ -290,7 +300,7 @@ priv fn submit(mut v: View, s: Snapshot) {
         if data.len() > 64000 { v.message = "Title too long. Shorten it or use T3."; return }
         v.request = move data
         send_panel(mut v, "rename", t.id, v.request.clone())
-        v.message = "Renaming thread…"
+        v.message = if t.kind == "local" { "Renaming task…" } else { "Renaming thread…" }
         return
     }
     if v.editing == .Title {

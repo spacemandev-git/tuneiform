@@ -1,0 +1,198 @@
+namespace tuneiform
+
+priv fn rename_scene(width: f32 = 1200.0, height: f32 = 820.0) -> ui.Scene<Event> {
+    let scene = ui.Scene.open<Event>(4096, width, height)
+    scene.prefer(.Instant)
+    scene
+}
+
+priv fn rename_frame(mut scene: ui.Scene<Event>, s: Desktop) {
+    let shell = ui.FakeShell {}
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, { s, mut v => paint(1, s, mut v) })
+}
+
+priv fn rename_click(mut scene: ui.Scene<Event>, mut s: Desktop, id: ui.Id) {
+    let .Some(rect) = scene.rect_of(id) else { assert false; return }
+    let x = rect.x + rect.w * 0.5
+    let y = rect.y + rect.h * 0.5
+    for input in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] {
+        scene.input_with(mut s, input, { s, mut v => paint(1, s, mut v) }, { mut s, move event, move cmds =>
+            apply_event(mut s, move event, mut cmds)
+            cmds
+        })
+    }
+}
+
+priv fn scene_has_text(d: ui.engine.Decl, needle: str) -> bool {
+    for i in 0..d.text_at.len() {
+        let len = d.text_len[i].to_u64()
+        if len == 0 { continue }
+        let start = d.text_at[i].to_u64()
+        let text = std.text.from_utf8_slice(d.bytes.view_of()[start..start + len]) ?? ""
+        if text.contains(needle) { return true }
+    }
+    false
+}
+
+test "native Rename works on local tasks in Task log and updates Messages breadcrumb immediately" {
+    provide { std.sys.Host } {
+        let now: u64 = 5_000_000_000
+        let orch = test_card("t3:west:orch", "Running", "t3:west:atlas")
+        orch.group = "Atlas"
+        orch.machine = "west"
+        orch.threadId = "orch"
+        orch.orchestrator = true
+        orch.title = "Project orchestrator · Atlas"
+        orch.canRename = true
+
+        let orch_task = work_item("local-orch", "Atlas", now, "t3:west:atlas", "Initial orchestrated task")
+        orch_task.linked = orch.id.clone()
+        orch_task.orchestrated = true
+        orch_task.lane = "Running"
+        orch_task.status = "doing"
+
+        let e = Engine {
+            demo: true, port: 1,
+            data: Snapshot {
+                demo: true, connection: "connected",
+                projects: [Project { name: "t3:west:atlas", title: "Atlas", group: "Atlas", active: true }],
+                cards: [orch]
+            }
+        }
+        e.ledger.tasks = [orch_task]
+        let s = Desktop { data: snapshot(e, now) }
+        let scene = rename_scene()
+
+        let .Some(card) = card_by_id(s.data, "local-orch") else { assert false; return }
+        assert card.canRename
+        open_card(mut s.view, card)
+        // Switch from Messages to Task log (board view) so recipient() is the local task.
+        s.view.reader.view = "board"
+        rename_frame(mut scene, s)
+
+        let root = thread_root()
+        let heading = root.child("heading")
+        assert scene.rect_of(heading.child("rename")).is_some()
+        rename_click(mut scene, mut s, heading.child("rename"))
+        assert s.view.editing == .Rename && s.view.selected == "local-orch" && s.view.draft == "Initial orchestrated task"
+
+        rename_frame(mut scene, s)
+        assert fleet_text(scene.slab.v.decl, root.child("rename-label")) == "Rename task"
+
+        // Edit the title and submit.
+        s.view.draft = "Renamed orchestrated task"
+        submit(mut s.view, s.data)
+        let .Ok(cmd) = try std.json.Value.parse(s.view.request) else { assert false; return }
+        assert str_field(cmd, "type") == "rename" && str_field(cmd, "id") == "local-orch"
+        assert str_field(cmd, "title") == "Renamed orchestrated task"
+        assert str_field(cmd, "previousTitle") == "Initial orchestrated task"
+
+        // Apply on backend engine and refresh snapshot.
+        assert panel_command(mut e, "rename", cmd, now + 10).status == 200
+        finish_edit(mut s.view)
+        s.view.request = ""
+        s.view.panelBusy = false
+        s.data = snapshot(e, now + 20)
+
+        // Task log shows the renamed title; Messages view breadcrumb immediately shows Task / <renamed title>.
+        rename_frame(mut scene, s)
+        assert fleet_text(scene.slab.v.decl, root.child("heading").child("subject")) == "Renamed orchestrated task"
+
+        s.view.reader.view = "messages"
+        rename_frame(mut scene, s)
+        let breadcrumb = fleet_text(scene.slab.v.decl, root.child("navigation").child("project"))
+        assert breadcrumb.contains("Task   /   Renamed orchestrated task")
+        assert fleet_text(scene.slab.v.decl, root.child("heading").child("subject")) == "Project orchestrator · Atlas"
+    }
+}
+
+test "covered direct task card displays renamed title across Kanban, Live, Inbox, List, Swarm and Task log" {
+    provide { std.sys.Host } {
+        let now: u64 = 6_000_000_000
+        let direct = test_card("t3:west:direct", "Running", "t3:west:atlas")
+        direct.group = "Atlas"
+        direct.machine = "west"
+        direct.threadId = "direct"
+        direct.title = "Old direct title"
+        direct.canRename = true
+
+        let orch = test_card("t3:west:orch", "Running", "t3:west:atlas")
+        orch.group = "Atlas"
+        orch.machine = "west"
+        orch.threadId = "orch"
+        orch.orchestrator = true
+        orch.title = "Project orchestrator · Atlas"
+        orch.canRename = true
+
+        let task = work_item("local-direct", "Atlas", now, "t3:west:atlas", "Old direct title")
+        task.linked = direct.id.clone()
+        task.lane = "Waiting"
+        task.status = "waiting"
+        task.reason = "Blocked"
+        task.detail = "Waiting on CI"
+
+        let e = Engine {
+            demo: true, port: 1,
+            data: Snapshot {
+                demo: true, connection: "connected",
+                projects: [Project { name: "t3:west:atlas", title: "Atlas", group: "Atlas", active: true }],
+                cards: [direct.clone(), orch]
+            }
+        }
+        e.ledger.tasks = [task]
+
+        let rename_cmd = std.json.Value.parse(std.json.encode(Rename {
+            id: direct.id.clone(), version: direct.version.clone(),
+            previousTitle: "Old direct title", title: "Shiny renamed title"
+        })) ?? .Null
+        assert panel_command(mut e, "rename", rename_cmd, now + 10).status == 200
+
+        let snap = snapshot(e, now + 20)
+        link_children(mut snap)
+        let s = Desktop { data: move snap }
+        let scene = rename_scene()
+
+        // 1. Kanban
+        s.view.page = .Board
+        s.view.mode = .Kanban
+        s.view.list = false
+        rename_frame(mut scene, s)
+        assert scene_has_text(scene.slab.v.decl, "Shiny renamed title")
+        assert !scene_has_text(scene.slab.v.decl, "Old direct title")
+
+        // 2. Live
+        s.view.mode = .Live
+        rename_frame(mut scene, s)
+        assert scene_has_text(scene.slab.v.decl, "Shiny renamed title")
+        assert !scene_has_text(scene.slab.v.decl, "Old direct title")
+
+        // 3. Swarm
+        s.view.mode = .Swarm
+        rename_frame(mut scene, s)
+        assert scene_has_text(scene.slab.v.decl, "Shiny renamed title")
+        assert !scene_has_text(scene.slab.v.decl, "Old direct title")
+
+        // 4. List (Board list_page uses board_title)
+        s.view.mode = .Kanban
+        s.view.list = true
+        rename_frame(mut scene, s)
+        assert scene_has_text(scene.slab.v.decl, "Shiny renamed title")
+        assert !scene_has_text(scene.slab.v.decl, "Old direct title")
+        assert !scene_has_text(scene.slab.v.decl, "Project orchestrator · Atlas")
+
+        // 5. Inbox (list_page)
+        s.view.page = .Inbox
+        s.view.list = false
+        rename_frame(mut scene, s)
+        assert scene_has_text(scene.slab.v.decl, "Shiny renamed title")
+        assert !scene_has_text(scene.slab.v.decl, "Old direct title")
+
+        // 6. Task log
+        let .Some(local_card) = card_by_id(s.data, "local-direct") else { assert false; return }
+        open_card(mut s.view, local_card)
+        s.view.reader.view = "board"
+        rename_frame(mut scene, s)
+        assert fleet_text(scene.slab.v.decl, thread_root().child("heading").child("subject")) == "Shiny renamed title"
+    }
+}

@@ -102,11 +102,13 @@ priv fn summary_panel(mut v: ui.View<Event>, p: AppPalette, s: Desktop, t: Card,
     }
 }
 
-priv fn thread_title_editor(mut v: ui.View<Event>, s: Desktop, p: AppPalette) {
+priv fn thread_title_editor(mut v: ui.View<Event>, s: Desktop, p: AppPalette, target: Card) {
     let label = strong(mut v, p.subtle, 13.0)
     let title = strong(mut v, p.text, 17.0)
     let busy = !s.view.request.is_empty()
-    v.text("rename-label", if s.data.demo { "Rename thread    ·    Demo only" } else { "Rename thread in T3" }, label)
+    let heading_label = if target.kind == "local" { "Rename task" }
+        else if s.data.demo { "Rename thread    ·    Demo only" } else { "Rename thread in T3" }
+    v.text("rename-label", heading_label, label)
     v.row("heading", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
         if busy {
             v.text_box("subject", s.view.draft, .Fill, .Hug, title)
@@ -118,7 +120,7 @@ priv fn thread_title_editor(mut v: ui.View<Event>, s: Desktop, p: AppPalette) {
             radius: CONTROL_RADIUS, pad: ui.Insets.xy(10.0, 6.0),
             font: ui.Font { size_pt: 17.0, face: ui.FACE_MEDIUM }
         })
-        v.text_field("thread-title", "Thread title", s.threadTitle, ui.FieldSpec { style },
+        v.text_field("thread-title", if target.kind == "local" { "Task title" } else { "Thread title" }, s.threadTitle, ui.FieldSpec { style },
             { move change => Event.EditThreadTitle { change: move change } })
         v.on_key(.Enter, ui.Mods {}, .Key { code: terminal.KEY_ENTER })
         control(mut v, p, "cancel", "Cancel", terminal.KEY_ESCAPE, false)
@@ -234,9 +236,9 @@ priv fn thread_actions(mut v: ui.View<Event>, p: AppPalette, t: Card, target: Ca
             let compact = v.width() < 760.0
             thinking_pill(mut v, p, "thinking", s.view.pulse, compact)
         }
-        if target.kind == "thread" && target.canRename && (s.view.editing == .None || stage_menu_open(s.view)) && s.view.request.is_empty() {
+        if (target.kind == "thread" || target.kind == "local") && target.canRename && (s.view.editing == .None || stage_menu_open(s.view)) && s.view.request.is_empty() {
             panel_button(mut v, p, "rename", "Rename", .RenameThread { id: target.id.clone() })
-            v.describe(0u8, "Rename thread")
+            v.describe(0u8, if target.kind == "local" { "Rename task" } else { "Rename thread" })
         }
         if can_finish(t) { finish_control(mut v, p, t) }
         control(mut v, p, "order", "${order_label(s.view.newestFirst)}   ↕", 's', s.view.newestFirst)
@@ -337,7 +339,7 @@ priv fn thread_view(mut v: ui.View<Event>, s: Desktop) {
     let target = recipient(s.data, r) ?? t.clone()
     let thinking = reader_thinking(s.data, r, t, target)
     let renaming = s.view.editing == .Rename
-    if renaming { thread_title_editor(mut v, s, p) }
+    if renaming { thread_title_editor(mut v, s, p, target) }
     else { thread_actions(mut v, p, t, target, s, thinking) }
     let media = available_media(r)
     if !renaming && !media.is_empty() {

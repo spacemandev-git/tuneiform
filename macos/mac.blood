@@ -130,7 +130,7 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
         .RenameThread { id } => {
             if state.view.editing != .None || !state.view.request.is_empty() || sending(state.view.reader) { return }
             let .Some(target) = recipient(state.data, state.view.reader) else { return }
-            if target.id != id { return }
+            if (target.kind != "thread" && target.kind != "local") || !target.canRename || target.id != id { return }
             start_rename(mut state.view, state.data)
             if state.view.editing == .Rename {
                 state.selection = NativeSelection {}
@@ -309,7 +309,7 @@ priv fn list_page(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
                         let host_name = card_host(s.data, c)
                         let host = if host_name.is_empty() { "" } else { "   ·   $host_name" }
                         v.text_box("heading", "$activity$reason$role${c.group}$host   ·   ${age(c.age)}", .Fill, .Hug, heading)
-                        v.text_box("title", c.title, .Fill, .Hug, body)
+                        v.text_box("title", board_title(c), .Fill, .Hug, body)
                         lines_of(mut v, c.detail, text_cols, 3, muted_text)
                     }
                     if s.view.page == .Inbox { inbox_decision_link(mut v, p, s, c) }
