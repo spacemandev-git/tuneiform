@@ -68,7 +68,9 @@ priv fn draw_models(mut g: terminal.Grid, mut v: View, mut hits: Vec<Hit>) {
 
     // Group selectable models under non-selectable provider/account headers.
     let reasoning = highlighted_reasoning(v)
-    let slots = if reasoning.is_some() { h - 7 } else { h - 6 }
+    let on_default = m.cursor < m.options.len() && m.options[m.cursor].instanceId.is_empty()
+    let show_hint = reasoning.is_none() && on_default && picker_has_reasoning_models(v)
+    let slots = if reasoning.is_some() || show_hint { h - 7 } else { h - 6 }
     let rows = visible_model_rows(m.options, m.cursor, slots)
     let detail = if m.defaultInfo.is_empty() { default_detail(m.direct) } else { m.defaultInfo.clone() }
     let shown: Vec<ModelSelection> = []
@@ -118,23 +120,93 @@ priv fn draw_models(mut g: terminal.Grid, mut v: View, mut hits: Vec<Hit>) {
         let ry = h - 3
         shade(mut g, 1, ry, w - 2, 1, panel())
         let pos: u64 = 2
-        let prefix = if w >= 48 { "Reasoning:" } else { "Reason:" }
+        let prefix = if w >= 48 { "Thinking:" } else { "Think:" }
         label(mut g, pos, ry, std.num.min(prefix.len(), std.u64.saturating_sub(w, pos + 1)), prefix, blue(), true)
         pos += prefix.len() + 1
         let choices: Vec<str> = [""]
         for val in r.values { choices.push(val.clone()) }
+        let pills: Vec<str> = []
+        let widths: Vec<u64> = []
+        let active_idx: u64 = 0
         for idx in 0..choices.len() {
             let val = choices[idx]
             let active = m.reasoningChoice == val
+            if active { active_idx = idx }
             let text = if val.is_empty() { "Default" } else { reasoning_label(val) }
             let pill = if active { "[$text]" } else { text }
+            widths.push(std.text.str_width(pill))
+            pills.push(move pill)
+        }
+        let avail = std.u64.saturating_sub(w - 1, pos)
+        let n = choices.len()
+        let start: u64 = 0
+        let end: u64 = 0
+        let total: u64 = 0
+        for i in 0..n { total += widths[i] + (if i > 0 { 1 } else { 0 }) }
+        if total <= avail {
+            end = n
+        } else if n > 0 {
+            // Check whether [0..=active_idx] fits with an optional trailing " ›".
+            let prefix_w: u64 = 0
+            for i in 0..active_idx + 1 { prefix_w += widths[i] + (if i > 0 { 1 } else { 0 }) }
+            let trail_after_active: u64 = if active_idx + 1 < n { 2 } else { 0 }
+            if prefix_w + trail_after_active <= avail {
+                start = 0
+                end = active_idx + 1
+                let used = prefix_w
+                while end < n {
+                    let tail: u64 = if end + 1 < n { 2 } else { 0 }
+                    if used + 1 + widths[end] + tail > avail { break }
+                    used += 1 + widths[end]
+                    end += 1
+                }
+            } else {
+                // Keep the active choice centered/visible and add "‹ " / " ›" as needed.
+                start = active_idx
+                end = active_idx + 1
+                let used = widths[active_idx]
+                let budget = std.u64.saturating_sub(avail, 2)
+                while end < n {
+                    let tail: u64 = if end + 1 < n { 2 } else { 0 }
+                    if used + 1 + widths[end] + tail > budget { break }
+                    used += 1 + widths[end]
+                    end += 1
+                }
+                let tail: u64 = if end < n { 2 } else { 0 }
+                while start > 0 {
+                    let lead: u64 = if start - 1 > 0 { 2 } else { 0 }
+                    if used + 1 + widths[start - 1] + lead + tail > avail { break }
+                    used += 1 + widths[start - 1]
+                    start -= 1
+                }
+            }
+        }
+        if start > 0 && pos + 2 <= w - 1 {
+            label(mut g, pos, ry, 1, "‹", muted())
+            hits.push(Hit { x: pos, y: ry, w: 1, h: 1, code: terminal.KEY_LEFT })
+            pos += 2
+        }
+        for idx in start..end {
+            let active = idx == active_idx
+            let room = std.u64.saturating_sub(w - 1, pos)
+            if room == 0 { break }
+            let pill = if widths[idx] > room { ui.tokens.fit(pills[idx], room, .Right) } else { pills[idx].clone() }
             let pw = std.text.str_width(pill)
-            if pos + pw > w - 1 { break }
             if active { shade(mut g, pos, ry, pw, 1, focus()) }
             label(mut g, pos, ry, pw, pill, if active { mint() } else { ink() }, active)
             hits.push(Hit { x: pos, y: ry, w: pw, h: 1, index: idx, code: terminal.KEY_TAB })
             pos += pw + 1
         }
+        if end < n && pos < w - 1 {
+            label(mut g, pos, ry, 1, "›", muted())
+            hits.push(Hit { x: pos, y: ry, w: 1, h: 1, code: terminal.KEY_RIGHT })
+        }
+    } else if show_hint {
+        let ry = h - 3
+        shade(mut g, 1, ry, w - 2, 1, panel())
+        let hint = if w >= 46 { "↑↓ Highlight a model to set thinking level" }
+            else { "↑↓ Highlight model for thinking" }
+        label(mut g, 2, ry, w - 4, hint, muted())
     }
     let has_models = for item in m.options { if !item.instanceId.is_empty() { break true } } else { false }
     let empty = count == 0 || (!has_models && m.query.trim().is_empty())
@@ -146,8 +218,8 @@ priv fn draw_models(mut g: terminal.Grid, mut v: View, mut hits: Vec<Hit>) {
         else { "" }
     label(mut g, 2, h - 2, w - 4, status, if m.error.is_empty() { muted() } else { amber() })
     let footer = if reasoning.is_some() {
-        if w >= 56 { "↑↓ move   ←→ reasoning   Enter choose   Ctrl+U clear" }
-        else { "↑↓ move  ←→ reason  Enter pick" }
+        if w >= 56 { "↑↓ move   ←→ thinking   Enter choose   Ctrl+U clear" }
+        else { "↑↓ move  ←→ think  Enter pick" }
     } else { "↑↓ move   Enter choose  Ctrl+U clear" }
     label(mut g, 2, h - 1, w - 4, footer, ink())
     v.models.shown = move shown

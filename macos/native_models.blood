@@ -12,7 +12,7 @@ priv fn model_event(mut s: Desktop, move action: ModelAction, mut cmds: ui.Cmds<
     if s.projectMenu || s.view.editing != .Brief || !s.view.request.is_empty() { return }
     if action is .SetTaskReasoning { value } {
         if !s.view.models.open && model_available(s.data, s.view) && !using_existing_agent(s.data, s.view) {
-            set_selected_reasoning(mut s.view, value)
+            set_task_reasoning(mut s.view, s.data, value)
         }
         return
     }
@@ -44,9 +44,9 @@ priv fn model_event(mut s: Desktop, move action: ModelAction, mut cmds: ui.Cmds<
     }
 }
 
-priv fn reasoning_pill(mut v: ui.View<Event>, p: AppPalette, key: str, text: str, selected: bool, enabled: bool, move event: Event) {
+priv fn reasoning_pill(mut v: ui.View<Event>, p: AppPalette, key: str, text: str, selected: bool, enabled: bool, move event: Event, tight: bool = false) {
     let font = ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM }
-    let pad = ui.Insets.xy(9.0, 4.0)
+    let pad = if tight { ui.Insets.xy(8.0, 2.0) } else { ui.Insets.xy(9.0, 4.0) }
     if !enabled {
         let style = v.style(ui.Style {
             bg: if selected { .Some(badge_bg(p, p.accent)) } else { rgb(p.tile) },
@@ -66,6 +66,67 @@ priv fn reasoning_pill(mut v: ui.View<Event>, p: AppPalette, key: str, text: str
     })
     v.button_styled(key, text, style, move event)
     v.describe(if selected { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, text)
+}
+
+priv fn reasoning_pills_per_row(width: f32) -> u64 {
+    if width >= 520.0 { 5 } else { 4 }
+}
+
+priv fn reasoning_row_count(r: ReasoningOption, width: f32) -> u64 {
+    let total = 1 + r.values.len()
+    let per_row = reasoning_pills_per_row(width)
+    (total + per_row - 1) / per_row
+}
+
+priv fn reasoning_event(picker: bool, value: str) -> Event {
+    if picker { .Models { action: .Reasoning { value: value.clone() } } }
+    else { .Models { action: .SetTaskReasoning { value: value.clone() } } }
+}
+
+priv fn reasoning_pill_rows(mut v: ui.View<Event>, p: AppPalette, r: ReasoningOption, current: str, width: f32, enabled: bool, picker: bool, tight: bool = false) {
+    let rlabel = strong(mut v, p.subtle, 12.0)
+    let title = if picker { "Thinking" } else { "Thinking level" }
+    let def_label = if !r.defaultValue.is_empty() && width >= 510.0 {
+        "Default (${reasoning_label(r.defaultValue)})"
+    } else { "Default" }
+    let per_row = reasoning_pills_per_row(width)
+    let total = 1 + r.values.len()
+    if total <= per_row {
+        v.row("reasoning", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text("label", title, rlabel)
+            reasoning_pill(mut v, p, "default-option", def_label, current.is_empty(), enabled,
+                reasoning_event(picker, ""), tight)
+            for val in r.values {
+                reasoning_pill(mut v, p, "level-$val", reasoning_label(val), current == val, enabled,
+                    reasoning_event(picker, val), tight)
+            }
+        }
+        return
+    }
+    let items: Vec<str> = [""]
+    for val in r.values { items.push(val.clone()) }
+    v.col("reasoning", ui.Box { gap: if tight { 3.0 } else { 5.0 } }) { mut v =>
+        v.text("label", title, rlabel)
+        let row_idx: u64 = 0
+        let start: u64 = 0
+        while start < items.len() {
+            let end = std.num.min(items.len(), start + per_row)
+            v.row("row-$row_idx", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                for i in start..end {
+                    let val = items[i]
+                    if i == 0 {
+                        reasoning_pill(mut v, p, "default-option", def_label, current.is_empty(), enabled,
+                            reasoning_event(picker, ""), tight)
+                    } else {
+                        reasoning_pill(mut v, p, "level-$val", reasoning_label(val), current == val, enabled,
+                            reasoning_event(picker, val), tight)
+                    }
+                }
+            }
+            start = end
+            row_idx += 1
+        }
+    }
 }
 
 priv fn model_choice(item: LaunchModel) -> Event {
@@ -195,8 +256,13 @@ priv fn native_models(mut v: ui.View<Event>, s: Desktop) {
     let models = s.view.models
     let count = models.options.len()
     let reasoning = highlighted_reasoning(s.view)
+    let has_reasoning_hint = reasoning.is_none() && picker_has_reasoning_models(s.view)
     let width = std.num.min(660.0, content_width(v.width()))
-    let rows_height = content_height(v.height()) - (if reasoning.is_some() { 210.0 } else { 172.0 })
+    let reasoning_reserve: f32 = if reasoning is .Some(r) {
+        let pill_rows = reasoning_row_count(r, width)
+        if pill_rows <= 1 { 38.0 } else { 26.0 + pill_rows.to_f32() * 32.0 }
+    } else if has_reasoning_hint { 28.0 } else { 0.0 }
+    let rows_height = content_height(v.height()) - (172.0 + reasoning_reserve)
     let budget = std.num.min(520.0, std.num.max(52.0, rows_height))
     let visible = native_visible_rows(models.options, models.cursor, budget)
     let title = strong(mut v, p.text, 18.0)
@@ -252,18 +318,13 @@ priv fn native_models(mut v: ui.View<Event>, s: Desktop) {
                 }
             }
             if reasoning is .Some(r) {
+                reasoning_pill_rows(mut v, p, r, models.reasoningChoice, width, true, true)
+            } else if has_reasoning_hint {
                 let rlabel = strong(mut v, p.subtle, 12.0)
-                let def_label = if !r.defaultValue.is_empty() && width >= 510.0 {
-                    "Default (${reasoning_label(r.defaultValue)})"
-                } else { "Default" }
-                v.row("reasoning", ui.Box { align: .Center, gap: 6.0, h: .Fixed { pt: 28.0 } }) { mut v =>
-                    v.text("label", "Reasoning", rlabel)
-                    reasoning_pill(mut v, p, "default-option", def_label, models.reasoningChoice.is_empty(), true,
-                        .Models { action: .Reasoning { value: "" } })
-                    for val in r.values {
-                        reasoning_pill(mut v, p, "level-$val", reasoning_label(val), models.reasoningChoice == val, true,
-                            .Models { action: .Reasoning { value: val.clone() } })
-                    }
+                let hint_style = type_style(mut v, p.subtle, 12.0)
+                v.row("reasoning-hint", ui.Box { align: .Center, gap: 6.0, h: .Fixed { pt: 22.0 } }) { mut v =>
+                    v.text("label", "Thinking", rlabel)
+                    v.text("hint", "Highlight a model (↑↓) to set thinking level", hint_style)
                 }
             }
             v.row("footer", ui.Box { align: .Center, gap: 8.0, h: .Fixed { pt: 30.0 } }) { mut v =>
@@ -277,7 +338,7 @@ priv fn native_models(mut v: ui.View<Event>, s: Desktop) {
                         else if models.omitted > 0 { "Search to find more models" }
                         else if empty && models.query.trim().is_empty() { "No connected providers available" }
                         else if empty { "No matching providers or models" }
-                        else if reasoning.is_some() { "↑↓  Move     Tab  Reasoning     Return  Select" }
+                        else if reasoning.is_some() { "↑↓  Move     Tab  Thinking     Return  Select" }
                         else { "↑↓  Move     Return  Select" }
                     v.text("help", help, dim)
                     v.spacer("gap", .Fill, .Hug)

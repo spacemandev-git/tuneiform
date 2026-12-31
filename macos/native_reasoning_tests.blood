@@ -7,11 +7,13 @@ test "native model picker and task editor render and update reasoning level pill
     let input = root.child("body").child("content").child("editor").child("input")
     let picker = root.child("models").child("catalog")
     let rows = picker.child("results")
-    // Before picking a model with reasoning, the task editor hides the reasoning row.
+    // Opening New task immediately shows Thinking level with choose-model prompt before any catalog load.
     media_frame(mut scene, s)
-    assert scene.rect_of(input.child("reasoning")).is_none()
-    // Open the model picker and load one model with reasoning and one without.
-    media_click(mut scene, mut s, input.child("options").child("provider").child("model").child("toggle"))
+    assert scene.rect_of(input.child("reasoning")).is_some()
+    assert media_text(scene, input.child("reasoning").child("label")) == "Thinking level"
+    assert media_text(scene, input.child("reasoning").child("choose-model")) == "Choose model to set thinking level ▾"
+    // Clicking choose-model opens the Provider & model picker directly.
+    media_click(mut scene, mut s, input.child("reasoning").child("choose-model"))
     assert s.view.models.open
     s.view.panelBusy = false
     s.view.models.base.models = [
@@ -25,13 +27,17 @@ test "native model picker and task editor render and update reasoning level pill
     ]
     filter_models(mut s.view)
     media_frame(mut scene, s)
-    // On row 0 (T3 default), the reasoning row is hidden in the picker.
+    // On row 0 (T3 default without cached defaultModel), pills are hidden and a subtle thinking hint is shown.
     assert scene.rect_of(picker.child("reasoning")).is_none()
-    // Move cursor down to GPT-5.4; reasoning pills appear in the picker.
+    assert scene.rect_of(picker.child("reasoning-hint")).is_some()
+    assert media_text(scene, picker.child("reasoning-hint").child("hint")) == "Highlight a model (↑↓) to set thinking level"
+    // Move cursor down to GPT-5.4; thinking pills appear in the picker.
     let cmds = ui.Cmds.new<Event>()
     apply_event(mut s, .Models { action: .Move { code: terminal.KEY_DOWN } }, mut cmds)
     assert s.view.models.cursor == 1
     media_frame(mut scene, s)
+    assert scene.rect_of(picker.child("reasoning-hint")).is_none()
+    assert media_text(scene, picker.child("reasoning").child("label")) == "Thinking"
     assert scene.rect_of(picker.child("reasoning").child("default-option")).is_some()
     assert scene.rect_of(picker.child("reasoning").child("level-high")).is_some()
     assert media_text(scene, picker.child("reasoning").child("default-option")) == "Default (Medium)"
@@ -51,10 +57,11 @@ test "native model picker and task editor render and update reasoning level pill
     assert selected_reasoning(s.view) == "high"
     assert provider_button_label(s.data, s.view) == "Codex · GPT-5.4 · High"
     media_frame(mut scene, s)
-    // New task editor now displays the reasoning row directly below workspace/provider options.
+    // New task editor now displays the Thinking level pills directly below workspace/provider options.
     let .Some(opts_rect) = scene.rect_of(input.child("options")) else { assert false; return }
     let .Some(reason_rect) = scene.rect_of(input.child("reasoning")) else { assert false; return }
     assert reason_rect.y >= opts_rect.bottom()
+    assert media_text(scene, input.child("reasoning").child("label")) == "Thinking level"
     assert scene.rect_of(input.child("reasoning").child("level-low")).is_some()
     assert scene.rect_of(input.child("reasoning").child("default-option")).is_some()
     // Change reasoning directly on the New task form to "low", then back to Default.
@@ -66,7 +73,7 @@ test "native model picker and task editor render and update reasoning level pill
     assert selected_reasoning(s.view).is_empty()
     assert s.view.modelSelection is .Some(cleared) && cleared.options.is_none()
     assert provider_button_label(s.data, s.view) == "Codex · GPT-5.4"
-    // Picking a model without reasoning hides the task editor reasoning row.
+    // Picking a model without reasoning shows "Not configurable for this model".
     media_frame(mut scene, s)
     media_click(mut scene, mut s, input.child("options").child("provider").child("model").child("toggle"))
     s.view.panelBusy = false
@@ -80,11 +87,110 @@ test "native model picker and task editor render and update reasoning level pill
     media_click(mut scene, mut s, rows.child("model-1"))
     assert !s.view.models.open && s.view.modelReasoning.is_none()
     media_frame(mut scene, s)
-    assert scene.rect_of(input.child("reasoning")).is_none()
+    assert scene.rect_of(input.child("reasoning")).is_some()
+    assert media_text(scene, input.child("reasoning").child("status")) == "Not configurable for this model"
     // Even if a provider exposes a reasoning value literally named "default", keys remain distinct.
     s.view.modelSelection = .Some(ModelSelection { instanceId: "codex-work", model: "gpt-5.4" })
     s.view.modelReasoning = .Some(ReasoningOption { id: "reasoningEffort", values: ["default", "high"], defaultValue: "default" })
     media_frame(mut scene, s)
     assert scene.rect_of(input.child("reasoning").child("default-option")).is_some()
     assert scene.rect_of(input.child("reasoning").child("level-default")).is_some()
+}
+
+test "native new task reasoning one-clicks cached default thinking and opens picker for existing orchestrator" {
+    let scene = media_scene()
+    let s = model_desktop()
+    let neon = LaunchModel {
+        instanceId: "ag-work", provider: "Antigravity", model: "gemini-4-neon", label: "Gemini Neon",
+        reasoning: .Some(ReasoningOption { id: "thought_level", values: ["low", "medium", "high"], defaultValue: "medium" })
+    }
+    s.view.machineCatalogs.insert("studio", ModelCatalog { defaultModel: .Some(neon.clone()), models: [neon] })
+    let root = ui.key("root")
+    let input = root.child("body").child("content").child("editor").child("input")
+    // Cached selectable defaultModel immediately renders clickable thinking pills on New task.
+    media_frame(mut scene, s)
+    assert s.view.modelSelection.is_none()
+    assert scene.rect_of(input.child("reasoning").child("default-option")).is_some()
+    assert scene.rect_of(input.child("reasoning").child("level-high")).is_some()
+    // 1-clicking High locks modelSelection to the default model with thought_level=high.
+    media_click(mut scene, mut s, input.child("reasoning").child("level-high"))
+    assert !s.view.models.open
+    let .Some(locked) = s.view.modelSelection else { assert false; return }
+    assert locked.instanceId == "ag-work" && locked.model == "gemini-4-neon"
+    assert locked.options is .Some(opts) && opts.get_cloned("thought_level") is .Some(val) && val == "high"
+    assert provider_button_label(s.data, s.view) == "Antigravity · Gemini Neon · High"
+    // When using an existing project orchestrator, Thinking level shows a Switch to Direct button that opens the picker.
+    let s2 = model_desktop()
+    s2.view.project = "Atlas"
+    s2.data.projects[0].target = true
+    s2.data.projects[0].machine = "studio"
+    assert using_existing_agent(s2.data, s2.view)
+    media_frame(mut scene, s2)
+    assert media_text(scene, input.child("reasoning").child("choose-model")) == "Switch to Direct / choose model ▾"
+    media_click(mut scene, mut s2, input.child("reasoning").child("choose-model"))
+    assert s2.view.models.open && s2.view.models.direct
+}
+
+test "native eight-level reasoning pills wrap cleanly onto two rows on 720px compact window and 660px modal" {
+    let scene = ui.Scene.open<Event>(1024, 720.0, 560.0)
+    scene.prefer(.Instant)
+    let s = model_desktop()
+    let astra = LaunchModel {
+        instanceId: "codex-work", provider: "Codex", model: "gpt-6.3-astra", label: "GPT-6.3 Astra",
+        reasoning: .Some(ReasoningOption {
+            id: "reasoningEffort",
+            values: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+            defaultValue: "medium"
+        })
+    }
+    s.view.machineCatalogs.insert("studio", ModelCatalog { defaultModel: .Some(astra.clone()), models: [astra.clone()] })
+    let root = ui.key("root")
+    let input = root.child("body").child("content").child("editor").child("input")
+    let picker = root.child("models").child("catalog")
+    // On a 720px compact window, 8 pills wrap onto row-0 and row-1 inside the task form without overflowing.
+    media_frame(mut scene, s)
+    let .Some(panel_rect) = scene.rect_of(input) else { assert false; return }
+    let .Some(row0) = scene.rect_of(input.child("reasoning").child("row-0")) else { assert false; return }
+    let .Some(row1) = scene.rect_of(input.child("reasoning").child("row-1")) else { assert false; return }
+    let .Some(first_pill) = scene.rect_of(input.child("reasoning").child("row-0").child("default-option")) else { assert false; return }
+    let .Some(last_pill) = scene.rect_of(input.child("reasoning").child("row-1").child("level-persistent")) else { assert false; return }
+    assert row1.y >= row0.bottom()
+    assert first_pill.x >= panel_rect.x && row0.right() <= panel_rect.right()
+    assert last_pill.x >= panel_rect.x && last_pill.right() <= panel_rect.right()
+    // Clicking the wrapped Persistent pill on row-1 locks reasoningEffort=persistent.
+    media_click(mut scene, mut s, input.child("reasoning").child("row-1").child("level-persistent"))
+    assert selected_reasoning(s.view) == "persistent"
+    // Open the 660px modal and verify row-0 and row-1 wrap cleanly inside catalog bounds.
+    media_frame(mut scene, s)
+    media_click(mut scene, mut s, input.child("options").child("provider").child("model").child("toggle"))
+    assert s.view.models.open
+    s.view.panelBusy = false
+    s.view.models.base = ModelCatalog { defaultModel: .Some(astra.clone()), models: [astra] }
+    filter_models(mut s.view)
+    media_frame(mut scene, s)
+    let .Some(cat_rect) = scene.rect_of(picker) else { assert false; return }
+    let .Some(m_row0) = scene.rect_of(picker.child("reasoning").child("row-0")) else { assert false; return }
+    let .Some(m_row1) = scene.rect_of(picker.child("reasoning").child("row-1")) else { assert false; return }
+    let .Some(m_last) = scene.rect_of(picker.child("reasoning").child("row-1").child("level-persistent")) else { assert false; return }
+    let .Some(m_foot) = scene.rect_of(picker.child("footer")) else { assert false; return }
+    assert m_row1.y >= m_row0.bottom()
+    assert m_row0.right() <= cat_rect.right() && m_last.right() <= cat_rect.right()
+    assert m_foot.bottom() <= cat_rect.bottom() && cat_rect.bottom() <= 560.0
+    // At tight compact zoom (480x333) with a 7-line brief and wrapped error, the Thinking level row and Save button still fit inside 333pt.
+    let tight_scene = ui.Scene.open<Event>(1024, 480.0, 333.0)
+    tight_scene.prefer(.Instant)
+    let st = model_desktop()
+    st.data.projects[0].target = true
+    st.data.projects[0].machine = "studio"
+    st.view = View { editing: .Brief, project: "Atlas", revision: "Atlas",
+        title: "An extensively long title for the small task editor",
+        draft: "One\nTwo\nThree\nFour\nFive\nSix\nSeven",
+        message: "This project already has an orchestrator. Choose Direct thread to select a model." }
+    media_frame(mut tight_scene, st)
+    let .Some(t_title) = tight_scene.rect_of(input.child("heading").child("title")) else { assert false; return }
+    let .Some(t_reason) = tight_scene.rect_of(input.child("reasoning")) else { assert false; return }
+    let .Some(t_error) = tight_scene.rect_of(input.child("error")) else { assert false; return }
+    let .Some(t_save) = tight_scene.rect_of(input.child("actions").child("save")) else { assert false; return }
+    assert t_title.h < 25.0 && t_title.y >= 0.0
+    assert t_reason.h > 0.0 && t_error.bottom() <= t_save.y && t_save.bottom() <= 333.0
 }
