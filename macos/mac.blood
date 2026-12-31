@@ -10,7 +10,7 @@ priv enum Event {
     AnswerQuestion { key: str, action: AnswerAction },
     Compose { event: ui.InputEvent, step: f32, limit: u64 },
     Key { code: u32 }, Pick { index: u64 }, Text { value: str }, ZoomIn, ZoomOut, ZoomReset,
-    Project { name: str }, DismissProjects, SearchDestinations { query: str },
+    ChooseStage { stage: str }, Project { name: str }, DismissProjects, SearchDestinations { query: str },
     HighlightDestination { name: str, offset: f32 }, ScrollDestinations { offset: f32 },
     Models { action: ModelAction }, Folders { action: NativeFolderAction },
     Remote { action: RemoteAction },
@@ -139,6 +139,7 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
         .CopyServiceUrl { id, url } => copy_service_url(mut state, id, url),
         .SelectText { body, drag, target } => drag_text(mut state, body, drag, target),
         .CopySelection => state.selection.copy = true,
+        .ChooseStage { stage } => choose_stage(mut state.view, state.data, stage),
         .Project { name } => choose_project(mut state, name),
         .Models { action } => model_event(mut state, move action, mut cmds),
         .Folders { action } => native_folder_event(mut state, move action, mut cmds),
@@ -159,7 +160,7 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
                 return
             }
             sync_board_across(mut state)
-            if state.view.editing == .None || state.view.editing == .BoardTools || state.view.editing == .Remove ||
+            if state.view.editing == .None || state.view.editing == .BoardTools || state.view.editing == .Remove || state.view.editing == .Update ||
                 ((code == 7 || code == 15 || code == 20) && state.view.editing == .Brief) ||
                 (code == 's' && !state.view.reader.id.is_empty()) ||
                 code == terminal.KEY_ENTER || code == terminal.KEY_ESCAPE {
@@ -173,7 +174,7 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
         },
         .Pick { index } => pick(mut state, index),
         .Text { value } => {
-            if state.view.editing == .Rename { return }
+            if state.view.editing == .Rename || state.view.editing == .Update { return }
             state.selection = NativeSelection {}
             if state.view.request.is_empty() && !sending(state.view.reader) {
                 if state.view.editing == .None && !state.view.reader.id.is_empty() { start_reply(mut state.view, state.data) }
@@ -413,8 +414,52 @@ priv fn toolbar(mut v: ui.View<Event>, s: Desktop) {
     }
 }
 
+priv fn stage_menu(mut v: ui.View<Event>, s: Desktop) {
+    let p = active_palette(s)
+    let overlay = v.style(ui.Style { overlay: true, blocks_input: true })
+    let task = card_by_id(s.data, s.view.selected)
+    let current = if task is .Some(t) { t.status.clone() } else { "" }
+    let stages = local_stages()
+    v.stack("stages", ui.Box { h: .Fill, style: overlay }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
+        v.key(.Up, ui.Mods {}, .Key { code: terminal.KEY_UP })
+        v.key(.Down, ui.Mods {}, .Key { code: terminal.KEY_DOWN })
+        v.key(.Left, ui.Mods {}, .Key { code: terminal.KEY_LEFT })
+        v.key(.Right, ui.Mods {}, .Key { code: terminal.KEY_RIGHT })
+        v.key(.Enter, ui.Mods {}, .Key { code: terminal.KEY_ENTER })
+        v.rect("backdrop", ui.Box.fill())
+        v.on_click(.Key { code: terminal.KEY_ESCAPE })
+        v.decorative()
+        let panel = menu_panel(mut v, p)
+        let top: f32 = if s.view.reader.id.is_empty() { 56.0 } else { 40.0 }
+        let pad = ui.Insets { top: vertical_padding(v.height()) + top, right: horizontal_padding(v.width()) }
+        v.row("anchor", ui.Box { justify: .End, pad }) { mut v =>
+            v.col("choices", ui.Box { w: .Fixed { pt: 180.0 }, style: panel }) { mut v =>
+                for i in 0..stages.len() {
+                    let stage = stages[i]
+                    let code = '1' + i.to_u32()
+                    v.key(.Char { ch: code }, ui.Mods {}, .Key { code })
+                    menu_option(mut v, p, "stage-$stage", stage_label(stage), stage == current, s.view.choice == i,
+                        .ChooseStage { stage: stage.clone() })
+                }
+            }
+        }
+    }
+}
+
 priv fn inspector(mut v: ui.View<Event>, s: Desktop) {
     if s.view.editing == .None { return }
+    if s.view.editing == .Update {
+        if s.view.request.is_empty() { return }
+        let p = active_palette(s)
+        let dim = type_style(mut v, p.subtle, 13.0)
+        v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
+        v.row("saving", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text_box("status", s.view.message, .Fill, .Hug, dim)
+            control(mut v, p, "hide", "Hide", terminal.KEY_ESCAPE, false)
+        }
+        return
+    }
     if !s.projectMenu && !panel_open(s.view) && !s.view.theme.open {
         v.key(.Enter, ui.Mods {}, .Key { code: terminal.KEY_ENTER })
         v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
@@ -560,6 +605,7 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
         if s.view.reader.id.is_empty() {
             v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Key { code: ',' })
             if s.view.page == .Board || s.view.page == .Inbox {
+                v.key(.Char { ch: 'v' }, ui.Mods {}, .Key { code: 'v' })
                 v.key(.Char { ch: 'x' }, ui.Mods { shift: true }, .Key { code: 'X' })
                 v.key(.Delete, ui.Mods {}, .Key { code: 'X' })
                 v.key(.Backspace, ui.Mods { cmd: true }, .Key { code: 'X' })
@@ -599,6 +645,16 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
     let compact_setup = s.view.editing == .BoardTools && height < 470.0
     let overlay_modal = !s.view.theme.open && (s.view.mcp.open || s.view.settings.open ||
         (!compact_setup && !s.view.folders.open && (s.view.models.open || s.view.nav.open)))
+    if s.view.editing == .Update && s.view.request.is_empty() {
+        v.stack("root", ui.Box.fill()) { mut v =>
+            v.col("behind", ui.Box { style: root, h: .Fill, gap }) { mut v =>
+                if !s.view.reader.id.is_empty() { thread_view(mut v, s) }
+                else { toolbar(mut v, s); content(mut v, s, width, height) }
+            }
+            stage_menu(mut v, s)
+        }
+        return
+    }
     if overlay_modal {
         v.stack("root", ui.Box { style: root, h: .Fill }) { mut v =>
             if s.view.mcp.open {
@@ -711,7 +767,7 @@ priv fn content(mut v: ui.View<Event>, s: Desktop, width: f32, height: f32) {
     } else { list_page(mut v, s, rows) }
     if task_input(s.view.editing) { return }
     inspector(mut v, s)
-    if s.view.editing != .Remove && !s.view.message.is_empty() && !(s.view.page == .Services && s.view.message.starts_with("Board tools")) {
+    if s.view.editing != .Remove && s.view.editing != .Update && !s.view.message.is_empty() && !(s.view.page == .Services && s.view.message.starts_with("Board tools")) {
         v.text_box("notice", s.view.message, .Fill, .Hug, notice)
     }
     else if !s.data.error.is_empty() { v.text("error", s.data.error, notice) }

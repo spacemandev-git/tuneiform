@@ -90,6 +90,8 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
                 if kind == terminal.MOUSE_PRESS && button == 0 {
                     if v.editing == .Answer {
                         let _ = question_click(mut v, data, hits, col.to_u64(), row.to_u64())
+                    } else if v.editing == .Update {
+                        stage_click(mut v, data, hits, col.to_u64(), row.to_u64())
                     } else if v.editing == .Brief {
                         picker_click(mut v, data, hits, col.to_u64(), row.to_u64())
                     } else { pointer(mut v, data, hits, col.to_u64(), row.to_u64()) }
