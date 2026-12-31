@@ -359,6 +359,9 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
             let .Ok(pick) = try std.json.decode<ModelSelection>(raw.encode()) else {
                 return error_reply("Select a provider and a model.", 400)
             }
+            if pick.options is .Some(opts) && opts.is_empty() {
+                pick.options = .None
+            }
             if e.data.connection != "connected" || !supports_models(e.data, p.machine) ||
                 pick.instanceId.is_empty() || pick.model.is_empty() || !offered_model(e, p.machine, pick) {
                 return error_reply("Model unavailable on this machine. Refresh the model list.")

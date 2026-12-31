@@ -4,6 +4,13 @@ priv fn model_click(mut v: View, s: Snapshot, hits: Vec<Hit>, x: u64, y: u64) {
     if !v.models.open { return }
     for hit in hits {
         if x < hit.x || x >= hit.x + hit.w || y < hit.y || y >= hit.y + hit.h { continue }
+        if hit.code == terminal.KEY_TAB {
+            if highlighted_reasoning(v) is .Some(r) {
+                if hit.index == 0 { set_picker_reasoning(mut v, "") }
+                else if hit.index - 1 < r.values.len() { set_picker_reasoning(mut v, r.values[hit.index - 1]) }
+            }
+            return
+        }
         if hit.code != terminal.KEY_ENTER { model_key(mut v, s, hit.code); return }
         // A catalog refresh can replace or reorder results before the next
         // frame. Resolve the exact account and model that the user saw.
@@ -60,7 +67,8 @@ priv fn draw_models(mut g: terminal.Grid, mut v: View, mut hits: Vec<Hit>) {
     if m.direct { label(mut g, 1, 3, w - 2, "Picking a model starts a direct thread", amber()) }
 
     // Group selectable models under non-selectable provider/account headers.
-    let slots = h - 6
+    let reasoning = highlighted_reasoning(v)
+    let slots = if reasoning.is_some() { h - 7 } else { h - 6 }
     let rows = visible_model_rows(m.options, m.cursor, slots)
     let detail = if m.defaultInfo.is_empty() { default_detail(m.direct) } else { m.defaultInfo.clone() }
     let shown: Vec<ModelSelection> = []
@@ -106,6 +114,28 @@ priv fn draw_models(mut g: terminal.Grid, mut v: View, mut hits: Vec<Hit>) {
             }
         }
     }
+    if reasoning is .Some(r) {
+        let ry = h - 3
+        shade(mut g, 1, ry, w - 2, 1, panel())
+        let pos: u64 = 2
+        let prefix = if w >= 48 { "Reasoning:" } else { "Reason:" }
+        label(mut g, pos, ry, std.num.min(prefix.len(), std.u64.saturating_sub(w, pos + 1)), prefix, blue(), true)
+        pos += prefix.len() + 1
+        let choices: Vec<str> = [""]
+        for val in r.values { choices.push(val.clone()) }
+        for idx in 0..choices.len() {
+            let val = choices[idx]
+            let active = m.reasoningChoice == val
+            let text = if val.is_empty() { "Default" } else { reasoning_label(val) }
+            let pill = if active { "[$text]" } else { text }
+            let pw = std.text.str_width(pill)
+            if pos + pw > w - 1 { break }
+            if active { shade(mut g, pos, ry, pw, 1, focus()) }
+            label(mut g, pos, ry, pw, pill, if active { mint() } else { ink() }, active)
+            hits.push(Hit { x: pos, y: ry, w: pw, h: 1, index: idx, code: terminal.KEY_TAB })
+            pos += pw + 1
+        }
+    }
     let has_models = for item in m.options { if !item.instanceId.is_empty() { break true } } else { false }
     let empty = count == 0 || (!has_models && m.query.trim().is_empty())
     let status = if !m.error.is_empty() { m.error.clone() }
@@ -115,6 +145,10 @@ priv fn draw_models(mut g: terminal.Grid, mut v: View, mut hits: Vec<Hit>) {
         else if empty { "No connected providers available" }
         else { "" }
     label(mut g, 2, h - 2, w - 4, status, if m.error.is_empty() { muted() } else { amber() })
-    label(mut g, 2, h - 1, w - 4, "↑↓ move   Enter choose  Ctrl+U clear", ink())
+    let footer = if reasoning.is_some() {
+        if w >= 56 { "↑↓ move   ←→ reasoning   Enter choose   Ctrl+U clear" }
+        else { "↑↓ move  ←→ reason  Enter pick" }
+    } else { "↑↓ move   Enter choose  Ctrl+U clear" }
+    label(mut g, 2, h - 1, w - 4, footer, ink())
     v.models.shown = move shown
 }

@@ -26,6 +26,7 @@ calls = []
 uploads = []
 runs = {}
 launch_options = threading.Event()
+reasoning_options = threading.Event()
 titles = {}
 primary_servers = {}
 fleet_servers = {}
@@ -215,6 +216,21 @@ class T3(BaseHTTPRequestHandler):
                 servers.update(primary_servers)
             return value(dict(servers=servers))
         if name == "orchestrator_capabilities":
+            if reasoning_options.is_set():
+                providers = [
+                    dict(providerInstanceId="codex", displayName="Codex", canRunChildTask=True,
+                         models=[dict(id="gpt-5.4", label="GPT-5.4",
+                                      options=[dict(id="reasoningEffort",
+                                                    values=["low", "medium", "high", "xhigh"],
+                                                    default="medium")])]),
+                    dict(providerInstanceId="claude", displayName="Claude Code", canRunChildTask=True,
+                         models=[dict(id="claude-opus-4", label="Claude Opus 4",
+                                      options=[dict(id="effort",
+                                                    values=["low", "medium", "high", "max"],
+                                                    default="high")]),
+                                 dict(id="claude-haiku-4", label="Claude Haiku 4")]),
+                ]
+                return value(dict(providers=providers, inheritedProviderInstanceId="codex", inheritedModel="gpt-5.4"))
             providers = [dict(providerInstanceId="unavailable", canRunChildTask=False, models=[dict(id="other")])]
             if not east:
                 providers.append(dict(providerInstanceId="home", driverKind="example", canRunChildTask=True,
@@ -1272,6 +1288,77 @@ def test_thread_options():
     print("Passed projectless threads, scoped provider search, defaults and queued model choices across restart")
 
 
+def test_reasoning_options():
+    with tempfile.TemporaryDirectory() as home:
+        settings = dict(env, TUNEIFORM_HOME=home)
+        runs.clear()
+        titles.clear()
+        launch_options.set()
+        reasoning_options.set()
+        start = len(calls)
+        try:
+            with runtime(settings):
+                wait_for(lambda s: s)
+                command(type="swarm", enabled=False)
+                command(type="connect", url=remote + "/direct")
+                wait_for(lambda s: s if len(s["hosts"]) == 3 else None)
+                dest = "t3:west:p"
+                catalog = panel_result("models", dest, command(type="models", id=dest)["ticket"])
+                by_model = {m["model"]: m for m in catalog["models"]}
+                assert by_model["gpt-5.4"]["reasoning"] == {
+                    "id": "reasoningEffort",
+                    "values": ["low", "medium", "high", "xhigh"],
+                    "defaultValue": "medium",
+                }
+                assert by_model["claude-opus-4"]["reasoning"] == {
+                    "id": "effort",
+                    "values": ["low", "medium", "high", "max"],
+                    "defaultValue": "high",
+                }
+                assert "reasoning" not in by_model["claude-haiku-4"]
+                assert catalog["defaultModel"]["reasoning"] == by_model["gpt-5.4"]["reasoning"]
+
+                # Reject invalid reasoning values, wrong option keys, and options on models without reasoning.
+                def create(title, **kwargs):
+                    return command(type="create", target=dest, project=dest, title=title, brief="Check reasoning", **kwargs)
+
+                create("Bad value", modelSelection={"instanceId": "codex", "model": "gpt-5.4",
+                                                    "options": {"reasoningEffort": "extreme"}}, status=409)
+                create("Wrong key", modelSelection={"instanceId": "codex", "model": "gpt-5.4",
+                                                    "options": {"effort": "high"}}, status=409)
+                create("Unsupported model", modelSelection={"instanceId": "claude", "model": "claude-haiku-4",
+                                                            "options": {"effort": "high"}}, status=409)
+
+                # Valid reasoning option passes through to t3_thread_launch; empty options map is omitted.
+                chosen = {"instanceId": "codex", "model": "gpt-5.4", "options": {"reasoningEffort": "high"}}
+                a = create("High reasoning", modelSelection=chosen)["id"]
+                b = create("Empty options", modelSelection={"instanceId": "claude", "model": "claude-opus-4",
+                                                            "options": {}})["id"]
+                c = command(type="create", target="t3:west:empty", project="t3:west:empty", title="Orch reasoning",
+                            brief="Check orchestrator prompt", orchestrate=True, modelSelection=chosen)["id"]
+                command(type="swarm", enabled=True)
+
+                def launched(snapshot):
+                    items = {t["id"]: t for t in snapshot["cards"]}
+                    if all(ident in items and items[ident]["linked"] in items for ident in [a, b, c]):
+                        return items
+
+                wait_for(launched)
+                launches = {args["clientRequestId"]: args for name, args in calls[start:] if name == "t3_thread_launch"}
+                assert launches[a]["modelSelection"] == chosen
+                assert launches[b]["modelSelection"] == {"instanceId": "claude", "model": "claude-opus-4"}
+                assert "options" not in launches[b]["modelSelection"]
+                assert launches[c]["modelSelection"] == chosen
+                assert ("Always inherit your own provider and model when delegating "
+                        "(omit target provider and model) unless the user explicitly specifies another agent."
+                        in launches[c]["message"])
+                command(type="swarm", enabled=False)
+        finally:
+            reasoning_options.clear()
+            launch_options.clear()
+    print("Passed reasoning option discovery, validation, launch passthrough and orchestrator prompt rule")
+
+
 def test_failed_startup():
     with tempfile.TemporaryDirectory() as home:
         invalid = Path(home) / "config.json"
@@ -2182,6 +2269,7 @@ with tempfile.TemporaryDirectory() as temp:
         test_service_urls()
         test_project_folders()
         test_thread_options()
+        test_reasoning_options()
         test_failed_startup()
         if os.name == "posix":
             test_terminal_new_task()

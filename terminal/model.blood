@@ -8,10 +8,27 @@ priv struct Project {
 }
 
 @derive(std.Json)
-priv struct ModelSelection { instanceId: str, model: str }
+priv struct ReasoningOption {
+    id: str,
+    values: Vec<str> = [],
+    @std.Json(omit_empty) defaultValue: str = ""
+}
 
 @derive(std.Json)
-priv struct LaunchModel { instanceId: str, provider: str, model: str, label: str }
+priv struct ModelSelection {
+    instanceId: str,
+    model: str,
+    @std.Json(omit_empty) options: Option<Map<str, str>> = .None
+}
+
+@derive(std.Json)
+priv struct LaunchModel {
+    instanceId: str,
+    provider: str,
+    model: str,
+    label: str,
+    @std.Json(omit_empty) reasoning: Option<ReasoningOption> = .None
+}
 
 @derive(std.Json)
 priv struct Node {
@@ -113,6 +130,7 @@ priv struct View {
     orchestrate: bool = true,
     machineCatalogs: Map<str, ModelCatalog> = Map.new(),
     models: ModelPicker = ModelPicker {}, modelSelection: Option<ModelSelection> = .None, modelLabel: str = "",
+    modelReasoning: Option<ReasoningOption> = .None,
     previousProject: str = "",
     picker: ProjectPicker = ProjectPicker {}, folders: FolderPicker = FolderPicker {},
     box: str = "Open",

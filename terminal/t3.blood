@@ -29,7 +29,7 @@ priv fn project_thread(board: Ledger, t: Card) -> Option<Card> {
 }
 
 priv fn orchestrator_prompt(message: str) -> str {
-    "You are the persistent project orchestrator. Each Tuneiform task has its own board ID. Automatically delegate the following task to the T3 swarm using delegate_task. Split independent work across available agents and use isolated worktrees for concurrent edits. Coordinate dependencies, verify the results, and record progress and decisions on the correct task. Never recursively create another orchestrator. If delegation is unavailable, report the blocker. Keep unrelated tasks moving while you wait.\n\n$message"
+    "You are the persistent project orchestrator. Each Tuneiform task has its own board ID. Automatically delegate the following task to the T3 swarm using delegate_task. Always inherit your own provider and model when delegating (omit target provider and model) unless the user explicitly specifies another agent. Split independent work across available agents and use isolated worktrees for concurrent edits. Coordinate dependencies, verify the results, and record progress and decisions on the correct task. Never recursively create another orchestrator. If delegation is unavailable, report the blocker. Keep unrelated tasks moving while you wait.\n\n$message"
 }
 
 priv fn reserve_launch(mut e: Engine, i: u64) -> Result<Launch, http.Response> needs { std.sys.Fs, std.sys.Clock } {
