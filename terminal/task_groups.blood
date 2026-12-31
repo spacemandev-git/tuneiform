@@ -27,67 +27,143 @@ priv fn card_group_owners(s: Snapshot, rows: Vec<u64>) -> Map<str, u64> {
     owners
 }
 
+priv fn has_parent_edge(c: Card) -> bool { !c.parent.is_empty() && !c.forked }
+
+priv fn same_task_project(owner: Card, task: Card) -> bool {
+    if !task.project.is_empty() && !owner.project.is_empty() && owner.project == task.project {
+        return true
+    }
+    !task.group.is_empty() && !owner.group.is_empty() && owner.group == task.group &&
+        (task.project == task.group || owner.project == owner.group)
+}
+
+priv fn is_project_main_container(s: Snapshot, c: Card) -> bool {
+    if c.lane == "Done" { return false }
+    if main_agent(c) { return true }
+    c.kind == "local" && !c.orchestrated && !c.linked.is_empty() && c.parent.is_empty() &&
+        card_by_id(s, c.linked) is .Some(th) && th.covered && main_agent(th)
+}
+
+priv fn group_cards_label(children: Vec<Card>) -> str {
+    let count = children.len()
+    let all_subagents = true
+    let all_local = true
+    for child in children {
+        if !subagent(child) { all_subagents = false }
+        if child.kind != "local" { all_local = false }
+    }
+    if all_subagents {
+        return if count == 1 { "↳ 1 subagent" } else { "↳ $count subagents" }
+    }
+    if all_local {
+        return if count == 1 { "↳ 1 task" } else { "↳ $count tasks" }
+    }
+    "↳ $count tasks & subagents"
+}
+
+priv fn group_children_label(s: Snapshot, rows: Vec<u64>, children: Vec<u64>) -> str {
+    let items: Vec<Card> = []
+    for child_row in children { items.push(s.cards[rows[child_row]].clone()) }
+    group_cards_label(items)
+}
+
 priv fn grouped_parent_with_map(s: Snapshot, rows: Vec<u64>, owners: Map<str, u64>, pos: u64) -> Option<u64> {
     if pos >= rows.len() { return .None }
     let c = s.cards[rows[pos]]
-    if !subagent(c) { return .None }
-    let found: Option<u64> = .None
-    let visited: Set<str> = Set.new()
-    let walk_ids: Vec<str> = []
-    let walk_pos: Vec<Option<u64>> = []
-    if !c.id.is_empty() {
-        let _ = visited.insert(c.id.clone())
-        walk_ids.push(c.id.clone())
-        walk_pos.push(.Some(pos))
-    }
-    let cur = c.parent.clone()
-    for _ in 0..16 {
-        if cur.is_empty() { break }
-        if visited.contains(cur) {
-            let cycle_start = for k in 0..walk_ids.len() {
-                if walk_ids[k] == cur { break k }
-            } else { walk_ids.len() }
-            let min_pos: Option<u64> = .None
-            for k in cycle_start..walk_pos.len() {
-                if walk_pos[k] is .Some(p) {
-                    min_pos = match min_pos {
-                        .Some(prev) => .Some(std.num.min(prev, p)),
-                        .None => .Some(p)
+    if has_parent_edge(c) {
+        let found: Option<u64> = .None
+        let visited: Set<str> = Set.new()
+        let walk_ids: Vec<str> = []
+        let walk_pos: Vec<Option<u64>> = []
+        if !c.id.is_empty() {
+            let _ = visited.insert(c.id.clone())
+            walk_ids.push(c.id.clone())
+            walk_pos.push(.Some(pos))
+        }
+        let cur = c.parent.clone()
+        for _ in 0..16 {
+            if cur.is_empty() { break }
+            if visited.contains(cur) {
+                let cycle_start = for k in 0..walk_ids.len() {
+                    if walk_ids[k] == cur { break k }
+                } else { walk_ids.len() }
+                let min_pos: Option<u64> = .None
+                for k in cycle_start..walk_pos.len() {
+                    if walk_pos[k] is .Some(p) {
+                        min_pos = match min_pos {
+                            .Some(prev) => .Some(std.num.min(prev, p)),
+                            .None => .Some(p)
+                        }
                     }
                 }
+                if min_pos is .Some(anchor) {
+                    if anchor == pos { return .None }
+                    return .Some(anchor)
+                }
+                break
             }
-            if min_pos is .Some(anchor) {
-                if anchor == pos { return .None }
-                return .Some(anchor)
-            }
-            break
-        }
-        let _ = visited.insert(cur.clone())
-        if owners.get_cloned(cur) is .Some(parent_pos) {
-            if parent_pos == pos { return .None }
-            let parent_card = s.cards[rows[parent_pos]]
-            // Never pull an active/waiting/review/queued child down into a Done parent.
-            if parent_card.lane == "Done" && c.lane != "Done" { break }
-            found = .Some(parent_pos)
-            walk_ids.push(cur.clone())
-            walk_pos.push(.Some(parent_pos))
-            if subagent(parent_card) {
-                cur = parent_card.parent.clone()
-                continue
-            }
-            break
-        }
-        if card_by_id(s, cur) is .Some(mid) {
-            if subagent(mid) && !mid.parent.is_empty() {
+            let _ = visited.insert(cur.clone())
+            if owners.get_cloned(cur) is .Some(parent_pos) {
+                if parent_pos == pos { return .None }
+                let parent_card = s.cards[rows[parent_pos]]
+                // Never pull an active/waiting/review/queued child down into a Done parent.
+                if parent_card.lane == "Done" && c.lane != "Done" { break }
+                found = .Some(parent_pos)
                 walk_ids.push(cur.clone())
-                walk_pos.push(.None)
-                cur = mid.parent.clone()
-                continue
+                walk_pos.push(.Some(parent_pos))
+                if has_parent_edge(parent_card) {
+                    cur = parent_card.parent.clone()
+                    continue
+                }
+                break
+            }
+            if card_by_id(s, cur) is .Some(mid) {
+                if has_parent_edge(mid) {
+                    walk_ids.push(cur.clone())
+                    walk_pos.push(.None)
+                    cur = mid.parent.clone()
+                    continue
+                }
+            }
+            break
+        }
+        return found
+    }
+    if c.kind == "local" && c.orchestrated && !c.linked.is_empty() && c.lane != "Backlog" && c.lane != "Queued" {
+        if owners.get_cloned(c.linked) is .Some(parent_pos) && parent_pos != pos {
+            if !(s.cards[rows[parent_pos]].lane == "Done" && c.lane != "Done") {
+                return .Some(parent_pos)
             }
         }
-        break
+        return .None
     }
-    found
+    if c.kind == "local" && c.parent.is_empty() && c.linked.is_empty() && !c.orchestrator &&
+        (c.lane == "Running" || c.lane == "Waiting" || c.lane == "Review") {
+        let orch_pos: Option<u64> = .None
+        let orch_count: u64 = 0
+        for j in 0..rows.len() {
+            if j == pos { continue }
+            let owner = s.cards[rows[j]]
+            if owner.kind == "thread" && owner.orchestrator && owner.lane != "Done" && same_task_project(owner, c) {
+                orch_pos = .Some(j)
+                orch_count += 1
+            }
+        }
+        if orch_count == 1 { return orch_pos }
+        if orch_count > 1 { return .None }
+        let main_pos: Option<u64> = .None
+        let main_count: u64 = 0
+        for j in 0..rows.len() {
+            if j == pos { continue }
+            let owner = s.cards[rows[j]]
+            if is_project_main_container(s, owner) && same_task_project(owner, c) {
+                main_pos = .Some(j)
+                main_count += 1
+            }
+        }
+        if main_count == 1 { return main_pos }
+    }
+    .None
 }
 
 priv fn grouped_parent(s: Snapshot, rows: Vec<u64>, pos: u64) -> Option<u64> {

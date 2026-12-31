@@ -178,3 +178,63 @@ test "native Kanban keeps consistent band header counts when collapsing and expa
     media_frame(mut folded, s)
     assert host_text(folded, running_count) == "2"
 }
+
+test "native Kanban and Live render grouped local tasks, mixed tasks and subagents, and claimed subagent tasks cleanly" {
+    // 1. Orchestrator with 2 active unlinked local tasks + 1 Backlog task (must stay in Backlog).
+    let orch = test_card("t3:studio:boneyard-orch", "Running", "t3:studio:boneyard")
+    orch.group = "Boneyard"
+    orch.orchestrator = true
+    orch.title = "Project orchestrator · Boneyard"
+    orch.host = "Studio"
+    let t1 = local_card("local-parity-1", "Running")
+    t1.project = "Boneyard"
+    t1.group = "Boneyard"
+    t1.title = "Parity check one"
+    t1.agent = "Worker"
+    let t2 = local_card("local-parity-2", "Review")
+    t2.project = "Boneyard"
+    t2.group = "Boneyard"
+    t2.title = "Parity check two"
+    t2.agent = "Worker"
+    let backlog = local_card("local-backlog", "Backlog")
+    backlog.project = "Boneyard"
+    backlog.group = "Boneyard"
+    backlog.title = "Intake item"
+
+    let s = Desktop {
+        data: Snapshot { cards: [orch, t1, t2, backlog] },
+        view: View { collapsed: [] }
+    }
+    let scene = task_group_scene(1340.0)
+    media_frame(mut scene, s)
+    let board = ui.key("root").child("body").child("content").child("board")
+    let parent_tile = board.child("Running-0").child("t3:studio:boneyard-orch")
+    let sub_list = parent_tile.child("subagents")
+    assert host_text(scene, sub_list.child("header").child("label")) == "↳ 2 tasks"
+    assert scene.rect_of(sub_list.child("local-parity-1")).is_some()
+    assert scene.rect_of(sub_list.child("local-parity-2")).is_some()
+    assert scene.rect_of(board.child("Backlog-0").child("local-backlog")).is_some()
+    media_click(mut scene, mut s, sub_list.child("local-parity-2").child("open"))
+    assert s.view.reader.id == "local-parity-2"
+    s.view.reader = Reader {}
+
+    // 2. Adding a spawned subagent thread switches header to "↳ 3 tasks & subagents" on both Kanban and Live.
+    let sub = test_card("t3:studio:boneyard-sub", "Running", "t3:studio:boneyard")
+    sub.group = "Boneyard"
+    sub.parent = "t3:studio:boneyard-orch"
+    sub.title = "Audit diff"
+    sub.host = "Studio"
+    s.data.cards.push(move sub)
+
+    let mixed_scene = task_group_scene(1340.0)
+    media_frame(mut mixed_scene, s)
+    assert host_text(mixed_scene, sub_list.child("header").child("label")) == "↳ 3 tasks & subagents"
+
+    s.view.mode = .Live
+    let live_scene = task_group_scene(1340.0)
+    media_frame(mut live_scene, s)
+    let live_parent = ui.key("root").child("body").child("content").child("live").child("rails").child("feed").child("t3:studio:boneyard-orch")
+    assert host_text(live_scene, live_parent.child("subagents").child("header").child("label")) == "↳ 3 tasks & subagents"
+    assert live_scene.rect_of(live_parent.child("subagents").child("local-parity-1")).is_some()
+    assert live_scene.rect_of(live_parent.child("subagents").child("t3:studio:boneyard-sub")).is_some()
+}

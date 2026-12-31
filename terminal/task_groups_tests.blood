@@ -266,3 +266,238 @@ test "Kanban keyboard navigation follows grouped container stacks across columns
     assert navigate(mut v, s, rows, terminal.KEY_LEFT) && s.cards[rows[v.cursor]].id == "c0"
     assert navigate(mut v, s, rows, terminal.KEY_LEFT) && s.cards[rows[v.cursor]].id == "p0"
 }
+
+test "task_claim with threadId links and covers subagent threads, preserves title, inherits thinking, avoids double-counting, and never covers orchestrators" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let orch = test_card("t3:studio:orch", "Running", "t3:studio:atlas")
+        orch.group = "Atlas"
+        orch.threadId = "orch"
+        orch.machine = "studio"
+        orch.host = "Studio"
+        orch.orchestrator = true
+        orch.status = "running"
+        orch.activeRunId = "run-orch"
+        orch.title = "Project orchestrator · Atlas"
+
+        let sub = test_card("t3:studio:sub-1", "Running", "t3:studio:atlas")
+        sub.group = "Atlas"
+        sub.threadId = "sub-1"
+        sub.machine = "studio"
+        sub.host = "Studio"
+        sub.agent = "Claude Opus"
+        sub.provider = "claude"
+        sub.parent = orch.id.clone()
+        sub.parentTitle = orch.title.clone()
+        sub.title = "Delegated raw thread title"
+        sub.status = "running"
+        sub.activeRunId = "run-sub"
+        sub.link = "https://t3.example/sub-1"
+
+        let dup_west = test_card("t3:studio:dup", "Running", "t3:studio:atlas")
+        dup_west.group = "Atlas"
+        dup_west.threadId = "dup"
+        dup_west.machine = "studio"
+        dup_west.parent = orch.id.clone()
+        let dup_east = test_card("t3:nova:dup", "Running", "t3:nova:atlas")
+        dup_east.group = "Atlas"
+        dup_east.threadId = "dup"
+        dup_east.machine = "nova"
+        dup_east.parent = orch.id.clone()
+
+        let task_sub = work_item("local-sub", "Atlas", 1000, "t3:studio:atlas", "Implement retry backoff")
+        let task_hijack = work_item("local-hijack", "Atlas", 1000, "t3:studio:atlas", "Second claim same thread")
+        let task_orch = work_item("local-orch", "Atlas", 1000, "t3:studio:atlas", "Attempt claim on orchestrator")
+        let task_ambig = work_item("local-ambig", "Atlas", 1000, "t3:studio:atlas", "Ambiguous claim")
+        let task_deferred = work_item("local-deferred", "Atlas", 1000, "t3:studio:atlas", "Deferred thread claim")
+        let task_plain = work_item("local-plain", "Atlas", 1000, "t3:studio:atlas", "Plain claim without threadId")
+
+        let e = Engine {
+            demo: true,
+            port: 1,
+            data: Snapshot {
+                demo: true,
+                hosts: [Node { id: "studio", name: "Studio", status: "live", model: "M4", error: "", cpu: 10, memory: 20, ram: 32, cores: 12, free: 500, slots: 8 }],
+                cards: [orch, sub, dup_west, dup_east]
+            },
+            ledger: Ledger { tasks: [task_sub, task_hijack, task_orch, task_ambig, task_deferred, task_plain] }
+        }
+
+        // 1. Claim with threadId + environmentId matching a live subagent thread.
+        let claim1 = std.json.Value.parse(r#"{"type":"claim","id":"local-sub","version":"1000","agent":"Worker","threadId":"sub-1","environmentId":"studio"}"#) ?? .Null
+        assert change(mut e, claim1).status == 200
+
+        // 2. Second claim targeting the already-claimed subagent must not hijack it.
+        let claim2 = std.json.Value.parse(r#"{"type":"claim","id":"local-hijack","version":"1000","agent":"Worker2","threadId":"sub-1","environmentId":"studio"}"#) ?? .Null
+        assert change(mut e, claim2).status == 200
+
+        // 3. Claim targeting the orchestrator thread must refuse to link/cover the orchestrator.
+        let claim3 = std.json.Value.parse(r#"{"type":"claim","id":"local-orch","version":"1000","agent":"Orch","threadId":"orch","environmentId":"studio"}"#) ?? .Null
+        assert change(mut e, claim3).status == 200
+
+        // 4. Claim targeting an ambiguous threadId across two machines (without environmentId) leaves unlinked.
+        let claim4 = std.json.Value.parse(r#"{"type":"claim","id":"local-ambig","version":"1000","agent":"Worker4","threadId":"dup"}"#) ?? .Null
+        assert change(mut e, claim4).status == 200
+
+        // 5. Claim targeting a not-yet-discovered thread stores threadId + machine for deferred linking.
+        let claim5 = std.json.Value.parse(r#"{"type":"claim","id":"local-deferred","version":"1000","agent":"Worker5","threadId":"late-sub","environmentId":"studio"}"#) ?? .Null
+        assert change(mut e, claim5).status == 200
+
+        // 6. Plain claim without threadId stays backward compatible.
+        let claim6 = std.json.Value.parse(r#"{"type":"claim","id":"local-plain","version":"1000","agent":"Reviewer"}"#) ?? .Null
+        assert change(mut e, claim6).status == 200
+
+        let snap = snapshot(e, 2000)
+        let .Some(c_sub_raw) = card_by_id(snap, "t3:studio:sub-1") else { assert false; return }
+        let .Some(c_orch_raw) = card_by_id(snap, "t3:studio:orch") else { assert false; return }
+        let .Some(c_local_sub) = card_by_id(snap, "local-sub") else { assert false; return }
+        let .Some(c_local_hijack) = card_by_id(snap, "local-hijack") else { assert false; return }
+        let .Some(c_local_orch) = card_by_id(snap, "local-orch") else { assert false; return }
+        let .Some(c_local_ambig) = card_by_id(snap, "local-ambig") else { assert false; return }
+        let .Some(c_local_plain) = card_by_id(snap, "local-plain") else { assert false; return }
+
+        assert c_sub_raw.covered
+        assert !c_orch_raw.covered
+        assert c_local_sub.linked == "t3:studio:sub-1" && c_local_sub.threadId == "sub-1"
+        assert c_local_sub.title == "Implement retry backoff"
+        assert c_local_sub.agent == "Claude Opus" && c_local_sub.provider == "claude"
+        assert c_local_sub.host == "Studio" && c_local_sub.machine == "studio"
+        assert c_local_sub.parent == "t3:studio:orch" && c_local_sub.parentTitle == "Project orchestrator · Atlas"
+        assert c_local_sub.link == "https://t3.example/sub-1"
+        assert card_thinking(snap, c_local_sub)
+        assert c_local_hijack.linked.is_empty() && c_local_orch.linked.is_empty() && c_local_ambig.linked.is_empty()
+        assert c_local_plain.linked.is_empty() && c_local_plain.agent == "Reviewer" && c_local_plain.lane == "Running"
+
+        // Fleet slots on studio: orch (1) + sub-1 (1) + dup_west (1) + deferred unlinked on studio (1) = 4.
+        // local-sub does NOT double-count sub-1!
+        assert host_used_slots(snap, "studio") == 4
+
+        // Visible board hides covered sub-1 and groups local-sub under orch on Kanban & Live.
+        let v = View { collapsed: [] }
+        let rows = visible(snap, v)
+        for i in rows { assert snap.cards[i].id != "t3:studio:sub-1" }
+        let groups = build_card_groups(snap, rows)
+        assert groups.len() == 1 && snap.cards[rows[groups[0].row]].id == "t3:studio:orch"
+        let has_local_sub = for child in groups[0].children { if snap.cards[rows[child]].id == "local-sub" { break true } } else { false }
+        assert has_local_sub
+
+        // Deferred thread arrives on next discovery scan: snapshot resolves and covers it automatically.
+        let late = test_card("t3:studio:late-sub", "Running", "t3:studio:atlas")
+        late.group = "Atlas"
+        late.threadId = "late-sub"
+        late.machine = "studio"
+        late.host = "Studio"
+        late.agent = "GPT-5.4"
+        late.parent = "t3:studio:orch"
+        late.status = "running"
+        e.data.cards.push(move late)
+        let snap2 = snapshot(e, 3000)
+        let .Some(c_late_raw) = card_by_id(snap2, "t3:studio:late-sub") else { assert false; return }
+        let .Some(c_late_local) = card_by_id(snap2, "local-deferred") else { assert false; return }
+        assert c_late_raw.covered
+        assert c_late_local.linked == "t3:studio:late-sub" && c_late_local.parent == "t3:studio:orch"
+        assert c_late_local.agent == "GPT-5.4" && c_late_local.title == "Deferred thread claim"
+        assert card_thinking(snap2, c_late_local)
+        // Still 4 used slots on studio (late-sub replaced the unlinked deferred count without double-counting).
+        assert host_used_slots(snap2, "studio") == 4
+    }
+}
+
+test "orchestrated and active unlinked local tasks group under orchestrator or unique main agent while keeping intake and ambiguous cards standalone" {
+    // 1. Orchestrated active local tasks group under visible non-Done orchestrator, stay standalone when orchestrator is Done.
+    let orch = test_card("t3:studio:orch-boneyard", "Running", "t3:studio:boneyard")
+    orch.group = "Boneyard"
+    orch.orchestrator = true
+    let orch_running = local_card("local-orch-run", "Running")
+    orch_running.project = "t3:studio:boneyard"
+    orch_running.group = "Boneyard"
+    orch_running.orchestrated = true
+    orch_running.linked = orch.id.clone()
+    let orch_queued = local_card("local-orch-queued", "Queued")
+    orch_queued.project = "t3:studio:boneyard"
+    orch_queued.group = "Boneyard"
+    orch_queued.orchestrated = true
+    orch_queued.linked = orch.id.clone()
+
+    // 2. Four active unlinked local tasks matching by group (project == group == "Boneyard") plus Backlog/Queued/Done local tasks.
+    let b1 = local_card("local-b1", "Running")
+    b1.project = "Boneyard"
+    b1.group = "Boneyard"
+    let b2 = local_card("local-b2", "Waiting")
+    b2.project = "Boneyard"
+    b2.group = "Boneyard"
+    let b3 = local_card("local-b3", "Review")
+    b3.project = "Boneyard"
+    b3.group = "Boneyard"
+    let b_backlog = local_card("local-b-backlog", "Backlog")
+    b_backlog.project = "Boneyard"
+    b_backlog.group = "Boneyard"
+    let b_queued = local_card("local-b-queued", "Queued")
+    b_queued.project = "Boneyard"
+    b_queued.group = "Boneyard"
+    let b_done = local_card("local-b-done", "Done")
+    b_done.project = "Boneyard"
+    b_done.group = "Boneyard"
+
+    // 3. Unique covered direct main-agent container in Orbit groups active unlinked local task.
+    let orbit_raw = test_card("t3:studio:orbit-main", "Running", "t3:studio:orbit")
+    orbit_raw.group = "Orbit"
+    orbit_raw.covered = true
+    let orbit_cover = local_card("local-orbit-main", "Running")
+    orbit_cover.project = "t3:studio:orbit"
+    orbit_cover.group = "Orbit"
+    orbit_cover.linked = orbit_raw.id.clone()
+    let orbit_task = local_card("local-orbit-task", "Running")
+    orbit_task.project = "Orbit"
+    orbit_task.group = "Orbit"
+
+    // 4. Ambiguous project (2 main agents, no orchestrator) keeps active unlinked local task standalone.
+    let prism_m1 = test_card("t3:studio:prism-1", "Running", "t3:studio:prism")
+    prism_m1.group = "Prism"
+    let prism_m2 = test_card("t3:studio:prism-2", "Running", "t3:studio:prism")
+    prism_m2.group = "Prism"
+    let prism_task = local_card("local-prism-task", "Running")
+    prism_task.project = "Prism"
+    prism_task.group = "Prism"
+
+    let s = Snapshot {
+        cards: [orch, orch_running, orch_queued, b1, b2, b3, b_backlog, b_queued, b_done,
+            orbit_raw, orbit_cover, orbit_task, prism_m1, prism_m2, prism_task]
+    }
+    let v = View { collapsed: [] }
+    let rows = visible(s, v)
+    let groups = build_card_groups(s, rows)
+
+    // Boneyard orchestrator owns orch_running, b1, b2, b3 (4 tasks); Backlog, Queued, and Done stay standalone.
+    let b_group = for g in groups { if s.cards[rows[g.row]].id == "t3:studio:orch-boneyard" { break g } } else { CardGroup { row: 99 } }
+    assert b_group.row != 99 && b_group.children.len() == 4
+    assert group_children_label(s, rows, b_group.children) == "↳ 4 tasks"
+
+    // Orbit covered main agent owns orbit_task.
+    let o_group = for g in groups { if s.cards[rows[g.row]].id == "local-orbit-main" { break g } } else { CardGroup { row: 99 } }
+    assert o_group.row != 99 && o_group.children.len() == 1
+    assert s.cards[rows[o_group.children[0]]].id == "local-orbit-task"
+    assert group_children_label(s, rows, o_group.children) == "↳ 1 task"
+
+    // Ambiguous Prism task, intake Backlog/Queued tasks, and Done local task stay top-level standalone.
+    for standalone_id in ["local-orch-queued", "local-b-backlog", "local-b-queued", "local-b-done", "local-prism-task"] {
+        let pos = for idx in 0..rows.len() { if s.cards[rows[idx]].id == standalone_id { break idx } } else { 99 }
+        assert pos != 99 && grouped_parent(s, rows, pos).is_none()
+    }
+
+    // When the Boneyard orchestrator moves to Done, active orchestrated and unlinked local tasks stay standalone.
+    s.cards[0].lane = "Done"
+    let rows_done = visible(s, v)
+    for active_id in ["local-orch-run", "local-b1", "local-b2", "local-b3"] {
+        let pos = for idx in 0..rows_done.len() { if s.cards[rows_done[idx]].id == active_id { break idx } } else { 99 }
+        assert pos != 99 && grouped_parent(s, rows_done, pos).is_none()
+    }
+
+    // Label helper covers pure subagents, pure tasks, and mixed tasks & subagents.
+    let sub_card = test_card("t3:studio:sub", "Running", "Atlas")
+    sub_card.parent = "t3:studio:orch"
+    let loc_card = local_card("local-1", "Running")
+    assert group_cards_label([sub_card.clone()]) == "↳ 1 subagent"
+    assert group_cards_label([sub_card.clone(), sub_card.clone()]) == "↳ 2 subagents"
+    assert group_cards_label([loc_card.clone()]) == "↳ 1 task"
+    assert group_cards_label([sub_card, loc_card]) == "↳ 2 tasks & subagents"
+}

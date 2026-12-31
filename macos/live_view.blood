@@ -156,8 +156,7 @@ priv fn live_tile(mut v: ui.View<Event>, p: AppPalette, s: Desktop, c: Card, fam
         }
         if !children.is_empty() {
             v.col("subagents", ui.Box { gap: 6.0, pad: ui.Insets { left: 14.0, top: 4.0 } }) { mut v =>
-                let count = children.len()
-                let caption = if count == 1 { "↳ 1 subagent" } else { "↳ $count subagents" }
+                let caption = group_cards_label(children)
                 v.row("header", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
                     v.text("label", caption, sub_head)
                     v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
