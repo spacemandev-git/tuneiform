@@ -101,7 +101,7 @@ Cards move with T3 status and agent reports. The default scan includes settled s
 - Choose **Submit** or press **Enter** in the brief. **Task saved** confirms that Tuneiform recorded the card on the board. The card shows the reason for any wait. **T3 accepted** or **Queued in T3** means T3 returned a thread ID. If a save is unconfirmed, check the board before retrying to avoid starting duplicate work.
 - By default, Tuneiform waits five seconds between completed fleet scans and the next poll. When a slot opens, it offers queued work to that project's T3 environment. Urgent work goes first, then the oldest tasks. Projects with the same title on different machines stay distinct.
 - T3 enforces permissions. The queue uses CPU and memory availability without a token budget. [Scheduling details](docs/configuration.md#scheduling) explain how slots are estimated. The demo never dispatches.
-- If a thread finishes without an explicit completion report, its linked task goes to **Review**. Failures and uncertain launches go to **Waiting**. Check T3 before requeuing an uncertain launch. Operators resolve decisions and can reopen or drop work.
+- If a thread finishes without an explicit completion report, its linked task goes to **Review**. Failures and uncertain launches go to **Waiting**. Check T3 before requeuing an uncertain launch. Operators resolve decisions and can reopen, drop or remove local tasks from the board; removing a task leaves any linked T3 thread open in T3.
 
 | New task in the terminal | New task on macOS |
 | --- | --- |
@@ -266,6 +266,7 @@ Open **Settings** with **⌘,** on Mac or **,** in the terminal.
 | Ctrl+N · Ctrl+S in folder picker | Toggle creation of a missing folder · add the project |
 | Ctrl+B in New task · Ctrl+R | Choose a provider and model for the selected machine · refresh the catalog |
 | `n` · `v` · `t` | New task · change local stage · manually launch eligible work after confirmation |
+| `X` (and `Del` / `⌘⌫` on Mac) | Remove a local task from the board after confirmation |
 | `e` · `o` | Reply or answer · open the source |
 | Ctrl+N · ↑ ↓ · Enter in a draft | Insert a line break · scroll the draft · submit |
 | `a` in inbox | Cycle open, snoozed and handled items |

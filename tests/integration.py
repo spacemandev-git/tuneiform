@@ -1398,18 +1398,32 @@ def test_linked_intake():
             command(**draft, target="t3:west:p", status=400)
             receipt = command(**draft)
         with runtime(settings):
-            current = wait_for(lambda s: s if s["hosts"] else None)
+            current = wait_for(lambda s: s if s["hosts"] and not s["refreshing"] else None)
             assert command(**draft) == receipt
             assert current["swarm"] and current["queued"] == 0
+            existing = {t["id"]: t for t in current["cards"] if t["kind"] == "local"}
+            assert set(existing) == {tasks[0]["id"], tasks[1]["id"], receipt["id"]}
+            assert existing[tasks[0]["id"]]["lane"] == "Backlog"
+            assert existing[tasks[1]["id"]]["agent"] == "Reviewer"
+            # Remove one T3 intake submission and confirm its idle source stays covered.
+            command(type="remove", **ref(existing[tasks[0]["id"]]))
+            after_remove = {t["id"]: t for t in api()["cards"]}
+            assert tasks[0]["id"] not in after_remove
+            assert after_remove["t3:west:transfer"]["covered"]
+        with runtime(settings):
+            rescanned = wait_for(lambda s: s if s["hosts"] and not s["refreshing"] else None)
+            cards_after_scan = {t["id"]: t for t in rescanned["cards"]}
+            assert tasks[0]["id"] not in cards_after_scan
+            assert cards_after_scan["t3:west:transfer"]["covered"]
+            assert cards_after_scan["t3:east:transfer"]["covered"]
             command(type="disconnect")
             remaining = {t["id"]: t for t in api()["cards"]}
-            assert set(remaining) == {tasks[0]["id"], tasks[1]["id"], receipt["id"]}
-            assert remaining[tasks[0]["id"]]["lane"] == "Backlog"
+            assert set(remaining) == {tasks[1]["id"], receipt["id"]}
             assert remaining[tasks[1]["id"]]["agent"] == "Reviewer"
             command(**draft, status=409)
         assert not any(name in ("t3_thread_launch", "t3_thread_send", "t3_thread_read",
-                                "t3_mcp_server_update") for name, _ in calls[start:])
-    print("Passed linked Backlog intake, machine isolation, claim, restart and disconnect")
+                                "t3_mcp_server_update", "t3_thread_organize") for name, _ in calls[start:])
+    print("Passed linked Backlog intake, machine isolation, claim, dismiss, restart and disconnect")
 
 
 def test_fleet_sharing():
@@ -1720,6 +1734,9 @@ def test_board():
         assert not board["swarm"]
         states = {t["title"]: t["lane"] for t in board["cards"]}
         assert states["Board only"] == "Backlog" and states["Priority"] == states["Job 0"] == "Queued"
+        reserved = next(t for t in board["cards"] if t["title"] == "Priority")
+        assert reserved["reserved"]
+        command(type="remove", **ref(reserved), status=409)
     while_blocked(during_launch)
     wait_for(lambda s: any(c["title"] == "Priority" and c["linked"] for c in s["cards"]))
     assert not api()["swarm"] and len(runs) == 1
@@ -1761,7 +1778,81 @@ def test_board():
     test_agent(local_id)
     test_orchestrators()
     test_renames()
+    removed_ids = test_remove()
     print("Passed T3 OAuth, discovery, answers, scoped decisions, automatic refill and board MCP")
+    return removed_ids
+
+
+def test_remove():
+    start = len(calls)
+
+    def card_by_id(task_id):
+        return next((c for c in api()["cards"] if c["id"] == task_id), None)
+
+    # Local task removal: stale version rejected, valid ref removes it.
+    removed_id = command(type="create", title="Disposable task", project="Board", brief="Remove me")["id"]
+    created = card_by_id(removed_id)
+    assert created and created["kind"] == "local" and not created["reserved"]
+    command(type="remove", id=removed_id, version="stale", status=409)
+    assert card_by_id(removed_id) is not None
+    command(type="remove", **ref(created))
+    assert card_by_id(removed_id) is None
+    command(type="remove", **ref(created), status=409)
+
+    # Non-local cards (T3 thread and external) cannot be removed.
+    thread_card = card_by_id("t3:west:a")
+    external_card = card_by_id("abc")
+    assert thread_card and thread_card["kind"] == "thread"
+    assert external_card and external_card["kind"] == "external"
+    command(type="remove", **ref(thread_card), status=409)
+    command(type="remove", **ref(external_card), status=409)
+    assert card_by_id(thread_card["id"]) is not None and card_by_id(external_card["id"]) is not None
+
+    # Prerequisite handling: Done prerequisite strips edge; unfinished leaves Missing prerequisite.
+    done_prereq = command(type="create", title="Done prereq", project="Board", brief="Finish then remove")["id"]
+    open_prereq = command(type="create", title="Open prereq", project="Board", brief="Remove while open")["id"]
+    dependent = command(type="create", title="Dependent task", project="Board", brief="Wait on prereqs",
+                        dependsOn=[done_prereq, open_prereq])["id"]
+    command(type="update", **ref(card_by_id(done_prereq)), state="done", text="Completed")
+    command(type="remove", **ref(card_by_id(done_prereq)))
+    assert card_by_id(done_prereq) is None
+    dep_after_done = card_by_id(dependent)
+    assert dep_after_done["dependsOn"] == [open_prereq] and done_prereq not in dep_after_done["dependsOn"]
+    assert dep_after_done["lane"] == "Waiting"
+
+    command(type="remove", **ref(card_by_id(open_prereq)))
+    assert card_by_id(open_prereq) is None
+    dep_missing = card_by_id(dependent)
+    assert dep_missing["lane"] == "Waiting" and "Missing prerequisite" in dep_missing["waitReason"]
+    assert dep_missing["dependsOn"] == [open_prereq]
+
+    command(type="dependencies", **ref(dep_missing), dependsOn=[])
+    dep_cleared = card_by_id(dependent)
+    assert dep_cleared["dependsOn"] == [] and dep_cleared["lane"] == "Backlog"
+    command(type="remove", **ref(dep_cleared))
+    assert card_by_id(dependent) is None
+
+    assert not any(n in ("t3_thread_organize", "t3_thread_update", "t3_thread_send", "t3_thread_launch")
+                   for n, _ in calls[start:])
+
+    # Board MCP must expose only the 7 existing tools and no remove/delete tool.
+    child = subprocess.Popen([BINARY, "--mcp"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             text=True, encoding="utf-8")
+    try:
+        for method, params in [("initialize", dict(protocolVersion="2025-06-18")), ("tools/list", {})]:
+            print(json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params)), file=child.stdin, flush=True)
+            reply = json.loads(child.stdout.readline())["result"]
+        tool_names = {t["name"] for t in reply["tools"]}
+        assert tool_names == {"tasks_list", "task_show", "task_update", "board_overview",
+                              "task_claim", "task_create", "fleet_status"}
+        assert not any("remove" in n or "delete" in n for n in tool_names)
+    finally:
+        child.stdin.close()
+        child.stdout.close()
+        child.wait(timeout=6)
+
+    print("Passed manual local task removal, guards, prerequisites and MCP tool surface")
+    return {removed_id, done_prereq, open_prereq, dependent}
 
 
 def test_prerequisites(rpc, tool):
@@ -1946,14 +2037,16 @@ with tempfile.TemporaryDirectory() as temp:
     env = dict(os.environ, TUNEIFORM_HOME=temp, TUNEIFORM_CONFIG=str(cfg), PORT=str(port),
                TUNEIFORM_AUTO_UPDATE="0")
     try:
+        removed_ids = set()
         for attempt in range(2):
             with runtime(env):
                 if attempt == 0:
-                    test_board()
+                    removed_ids = test_board()
                 else:
                     s = wait_for(lambda s: s if s["connection"] == "connected" and s["hosts"] else None)
                     assert not s["swarm"] and len(s["notes"]) == 3
                     assert any(t["inbox"] == "Snoozed" for t in s["cards"])
+                    assert removed_ids and not ({c["id"] for c in s["cards"]} & removed_ids)
                     test_senders(s, restarted=True)
                     prior = next(c["linked"] for c in s["cards"] if c["title"] == "Prepare tests")
                     assert any(c["id"] == prior and c["orchestrator"] and c["title"] == "Atlas coordinator"
