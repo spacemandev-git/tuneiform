@@ -211,6 +211,7 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
         if s.cards[i].orchestrated { continue }
         if subagent(s.cards[source]) || s.cards[source].orchestrator { continue }
         if s.cards[i].lane == "Done" && active_thread(s.cards[source]) { continue }
+        let title = s.cards[source].title.clone()
         let agent = s.cards[source].agent.clone()
         let provider = s.cards[source].provider.clone()
         let kids = s.cards[source].children
@@ -220,6 +221,7 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
         s.cards[i].children = kids
         s.cards[i].activeChildren = active
         s.cards[i].pendingChildren = s.cards[i].pendingChildren || pending
+        if !title.is_empty() { s.cards[i].title = title }
         if !agent.is_empty() { s.cards[i].agent = agent }
         if !provider.is_empty() { s.cards[i].provider = provider }
         if s.cards[i].lane == "Running" {
@@ -234,6 +236,9 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
     // activity, including covered direct threads and read-only subagents.
     let active: Set<str> = Set.new()
     for t in mut s.cards {
+        if t.kind == "local" {
+            t.canRename = !t.reserved && (t.linked.is_empty() || t.orchestrated)
+        }
         if !e.demo && s.connection != "connected" { t.canRename = false }
         if active_thread(t) { let _ = active.insert(t.project.clone()) }
         if now >= t.touched { t.age = (now - t.touched) / 60000 }

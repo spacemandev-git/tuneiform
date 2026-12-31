@@ -411,7 +411,7 @@ class T3(BaseHTTPRequestHandler):
             run_id = "run-" + str(len(runs))
             project = ("managed" if east else None) if args.get("scratch") else args["projectId"]
             runs[args["clientRequestId"]] = dict(id=run_id, project=project, status="running", east=east)
-            if args["title"].startswith("Project orchestrator"):
+            if args.get("title"):
                 titles[east, run_id] = args["title"]
             return value(dict(threadId=run_id, runId=run_id + "-first", link=f"[Open](https://t3.example/{run_id})"))
         if name == "t3_attachment_prepare_upload":
@@ -1025,10 +1025,24 @@ def test_renames():
     cards = {c["id"]: c for c in api()["cards"]}
     east = cards["t3:east:a"]
     west = next(t for t in cards.values() if t["kind"] == "thread" and t["orchestrator"] and t["machine"] == "west")
+    covered_local = next(c for c in cards.values() if c["kind"] == "local" and c["linked"] and not c["orchestrated"])
+    solo_local = next(c for c in cards.values() if c["kind"] == "local" and not c["linked"] and not c["reserved"])
+    orch_local = next(c for c in cards.values()
+                      if c["kind"] == "local" and c["orchestrated"] and c["title"] == "Run checks")
     assert east["canRename"] and west["canRename"] and west["title"] == "Project orchestrator · Atlas"
-    for denied in (cards["abc"], cards["t3:east:b"], next(c for c in cards.values() if c["kind"] == "local")):
+    assert solo_local["canRename"] and orch_local["canRename"]
+    for denied in (cards["abc"], cards["t3:east:b"], covered_local):
         assert not denied["canRename"]
         command(**request(denied, "Forbidden"), status=409)
+    # Direct local task rename: standalone & orchestrated succeed immediately without calling T3.
+    local_edit = request(solo_local, "Board only renamed")
+    assert command(**local_edit)["ok"]
+    command(**local_edit, status=409)
+    assert next(c for c in api()["cards"] if c["id"] == solo_local["id"])["title"] == "Board only renamed"
+    orch_edit = request(orch_local, "Orchestrated task renamed")
+    assert command(**orch_edit)["ok"]
+    assert next(c for c in api()["cards"] if c["id"] == orch_local["id"])["title"] == "Orchestrated task renamed"
+    assert not any(n == "t3_thread_update" for n, _ in calls[start:])
     for invalid in ("", "  ", "Two\nlines", "Escape\x1b"):
         command(**request(east, invalid), status=400)
     command(**dict(request(east, "Stale"), version="invalid"), status=409)
@@ -1891,7 +1905,7 @@ def test_board():
     wait_for(lambda s: active_projects(s) == {"t3:west:p", "t3:east:p", "t3:west:empty"})
     command(type="swarm", enabled=True)
     def card(s, title):
-        return next(t for t in s["cards"] if t["title"] == title)
+        return next(t for t in s["cards"] if t["kind"] == "local" and t["title"] == title)
     wait_for(lambda s: card(s, "Unconfirmed")["lane"] == "Waiting" and len(runs) == 4)
     launches = [args for name, args in calls if name == "t3_thread_launch"]
     assert launches[0]["title"] == "Priority" and launches[0]["workspaceStrategy"] == {"type": "worktree"}
@@ -2100,7 +2114,7 @@ def test_prerequisites(rpc, tool):
 
 
 def test_dispatch_attempt(rpc, tool):
-    task = next(c for c in api()["cards"] if c["title"] == "East")
+    task = next(c for c in api()["cards"] if c["kind"] == "local" and c["title"] == "East")
     attempt = task["attempt"]
     assert task["linked"] and task["lane"] == "Running" and attempt == 1
     launches = [a for n, a in calls if n == "t3_thread_launch" and a["clientRequestId"] == task["id"]]
@@ -2215,7 +2229,7 @@ def test_agent(task_id):
         test_prerequisites(rpc, tool)
         test_dispatch_attempt(rpc, tool)
         # Replying via type="message" with taskId clears a linked local task's Question -> Running.
-        east_task = next(c for c in api()["cards"] if c["title"] == "East")
+        east_task = next(c for c in api()["cards"] if c["kind"] == "local" and c["title"] == "East")
         tool("task_update", id=east_task["id"], kind="ask", text="Ship east build?", attempt=east_task["attempt"])
         east_q = tool("task_show", id=east_task["id"])["task"]
         assert east_q["lane"] == "Waiting" and east_q["reason"] == "Question"

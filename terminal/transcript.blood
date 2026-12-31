@@ -74,7 +74,7 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
     let context = if target.id == t.id { t.group.clone() } else { "${target.group}  /  Task · ${t.title}" }
     label(mut g, x + 1, 0, w - x - 19, "$name  /  $context", blue(), true)
     label(mut g, w - 16, 0, 16, "● ${connection_label(s, offline, v.target.remote, v.authError)}", if offline { amber() } else { mint() })
-    let rename = target.kind == "thread" && target.canRename && v.editing == .None && v.request.is_empty()
+    let rename = (target.kind == "thread" || target.kind == "local") && target.canRename && v.editing == .None && v.request.is_empty()
     label(mut g, 2, 1, w - if rename { 15 } else { 4 }, target.title, ink(), true)
     if rename {
         let right = w - 11

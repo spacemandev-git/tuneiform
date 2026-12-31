@@ -31,7 +31,7 @@ test "demo renames only a thread and its parent labels, leaving tasks and histor
 }
 
 test "rename permissions are separate from replies and an old login cannot submit a pending rename" {
-    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
         let data = demo_snapshot(2_000_000_000)
         let host = data.hosts[0].clone()
         let raw = std.json.Value.parse(r#"{"threadId":"a","title":"Build","status":"running"}"#) ?? .Null
@@ -51,5 +51,263 @@ test "rename permissions are separate from replies and an old login cannot submi
         store.with { mut board => board.data.cards[0].title = "Edited in T3" }
         assert execute_rename(store, request, 2).status == 409
         assert http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "renaming a covered direct thread syncs and persists the local task title while keeping orchestrated tasks independent" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-rename-direct") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let now: u64 = 2_000_000_000
+        let endpoint = "http://127.0.0.1:9991/mcp"
+        let direct_thread = test_card("t3:west:direct-1", "Running", "t3:west:atlas")
+        direct_thread.group = "Atlas"
+        direct_thread.machine = "west"
+        direct_thread.threadId = "direct-1"
+        direct_thread.title = "Original direct title"
+        direct_thread.canRename = true
+
+        let orch_thread = test_card("t3:west:orch-1", "Running", "t3:west:atlas")
+        orch_thread.group = "Atlas"
+        orch_thread.machine = "west"
+        orch_thread.threadId = "orch-1"
+        orch_thread.title = "Project orchestrator · Atlas"
+        orch_thread.orchestrator = true
+        orch_thread.canRename = true
+
+        let direct_task = work_item("local-direct", "Atlas", now, "t3:west:atlas", "Original direct title")
+        direct_task.linked = direct_thread.id.clone()
+        direct_task.threadId = "direct-1"
+        direct_task.lane = "Running"
+        direct_task.status = "doing"
+
+        let orch_task = work_item("local-orch", "Atlas", now, "t3:west:atlas", "Independent orchestrated task")
+        orch_task.linked = orch_thread.id.clone()
+        orch_task.threadId = "orch-1"
+        orch_task.orchestrated = true
+        orch_task.lane = "Running"
+        orch_task.status = "doing"
+
+        let session = Session { login: Login { endpoint: endpoint.clone() }, tools: ["t3_thread_update"] }
+        let e = Engine {
+            demo: false, port: 1, home: tmp.path().clone(), generation: 3, t3: session,
+            data: Snapshot { connection: "connected", cards: [direct_thread.clone(), orch_thread.clone()] }
+        }
+        assert load_ledger(e.home).is_some()
+        e.ledger.tasks = [direct_task.clone(), orch_task.clone()]
+        assert persist(e, e.ledger)
+
+        // Covered direct local task cannot be renamed directly (rename goes through the linked thread).
+        let before = snapshot(e, now)
+        assert card_by_id(before, "local-direct") is .Some(d0) && !d0.canRename
+        assert card_by_id(before, "t3:west:direct-1") is .Some(t0) && t0.covered && t0.canRename
+        let direct_local_cmd = std.json.Value.parse(std.json.encode(Rename {
+            id: direct_task.id.clone(), version: direct_task.version.clone(),
+            previousTitle: direct_task.title.clone(), title: "Should fail"
+        })) ?? .Null
+        assert panel_command(mut e, "rename", direct_local_cmd, now).status == 409
+
+        let rename_direct = Rename {
+            id: direct_thread.id.clone(), version: direct_thread.version.clone(),
+            previousTitle: direct_thread.title.clone(), title: "Renamed direct work"
+        }
+        let rpc_id1 = (e.t3.serial + 1) * MCP_LANES + e.t3.lane
+        let rpc_reply = "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"action\\\":\\\"rename\\\",\\\"threadId\\\":\\\"direct-1\\\",\\\"title\\\":\\\"Renamed direct work\\\",\\\"sequence\\\":9}\"}]}}"
+        http.ClientStubCtrl.on(.Post, .Url { url: endpoint.clone() }, 200, rpc_reply)
+        let store = std.sync.Mutex.new<Engine>(move e)
+        assert execute_rename(store, rename_direct, 3).status == 200
+        let e2 = store.into_inner()
+        let after = snapshot(e2, now + 10)
+        assert card_by_id(after, "t3:west:direct-1") is .Some(t1) && t1.title == "Renamed direct work" && t1.covered
+        assert card_by_id(after, "local-direct") is .Some(d1) && d1.title == "Renamed direct work"
+        assert e2.ledger.tasks[0].title == "Renamed direct work"
+        let .Some(saved) = load_ledger(e2.home) else { assert false; return }
+        assert saved.tasks[0].title == "Renamed direct work" && saved.tasks[1].title == "Independent orchestrated task"
+
+        // Renaming the shared orchestrator thread leaves the orchestrated local task title untouched.
+        let rename_orch = Rename {
+            id: orch_thread.id.clone(), version: orch_thread.version.clone(),
+            previousTitle: orch_thread.title.clone(), title: "Atlas chief"
+        }
+        let rpc_id2 = (e2.t3.serial + 1) * MCP_LANES + e2.t3.lane
+        let orch_reply = "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"action\\\":\\\"rename\\\",\\\"threadId\\\":\\\"orch-1\\\",\\\"title\\\":\\\"Atlas chief\\\",\\\"sequence\\\":10}\"}]}}"
+        let store2 = std.sync.Mutex.new<Engine>(move e2)
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            http.ClientStubCtrl.on(.Post, .Url { url: endpoint }, 200, orch_reply)
+            assert execute_rename(store2, rename_orch, 3).status == 200
+        }
+        let e3 = store2.into_inner()
+        let after_orch = snapshot(e3, now + 20)
+        assert card_by_id(after_orch, "t3:west:orch-1") is .Some(o1) && o1.title == "Atlas chief"
+        assert card_by_id(after_orch, "local-orch") is .Some(ot1) && ot1.title == "Independent orchestrated task"
+        assert e3.ledger.tasks[1].title == "Independent orchestrated task"
+    }
+}
+
+test "external T3 rename syncs onto covered direct local tasks across Review, Waiting and Done lanes" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-reconcile-title") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let now: u64 = 3_000_000_000
+        let review_thread = test_card("t3:west:rev", "Done", "t3:west:atlas")
+        review_thread.title = "Renamed externally in T3 (Review)"
+        let wait_thread = test_card("t3:west:wait", "Waiting", "t3:west:atlas")
+        wait_thread.title = "Renamed externally in T3 (Waiting)"
+        let done_thread = test_card("t3:west:done", "Done", "t3:west:atlas")
+        done_thread.status = "completed"
+        done_thread.title = "Renamed externally in T3 (Done)"
+        let orch_thread = test_card("t3:west:orch", "Running", "t3:west:atlas")
+        orch_thread.orchestrator = true
+        orch_thread.title = "Renamed Orchestrator"
+
+        let t_rev = work_item("local-rev", "Atlas", now, "t3:west:atlas", "Old review title")
+        t_rev.linked = review_thread.id.clone()
+        t_rev.lane = "Review"
+        t_rev.status = "review"
+
+        let t_wait = work_item("local-wait", "Atlas", now, "t3:west:atlas", "Old wait title")
+        t_wait.linked = wait_thread.id.clone()
+        t_wait.lane = "Waiting"
+        t_wait.status = "waiting"
+
+        let t_done = work_item("local-done", "Atlas", now, "t3:west:atlas", "Old done title")
+        t_done.linked = done_thread.id.clone()
+        t_done.lane = "Done"
+        t_done.status = "done"
+
+        let t_orch = work_item("local-orch", "Atlas", now, "t3:west:atlas", "Keep orchestrated title")
+        t_orch.linked = orch_thread.id.clone()
+        t_orch.orchestrated = true
+        t_orch.lane = "Review"
+        t_orch.status = "review"
+
+        let e = Engine {
+            demo: false, port: 1, home: tmp.path().clone(),
+            data: Snapshot { connection: "connected", cards: [review_thread, wait_thread, done_thread, orch_thread] }
+        }
+        assert load_ledger(e.home).is_some()
+        e.ledger.tasks = [t_rev, t_wait, t_done, t_orch]
+        assert persist(e, e.ledger)
+
+        // Even before reconcile(), snapshot() reflects the linked thread title on covered direct tasks.
+        let before_reconcile = snapshot(e, now)
+        assert card_by_id(before_reconcile, "local-rev") is .Some(r0) && r0.title == "Renamed externally in T3 (Review)"
+        assert card_by_id(before_reconcile, "local-wait") is .Some(w0) && w0.title == "Renamed externally in T3 (Waiting)"
+        assert card_by_id(before_reconcile, "local-done") is .Some(d0) && d0.title == "Renamed externally in T3 (Done)"
+        assert card_by_id(before_reconcile, "local-orch") is .Some(o0) && o0.title == "Keep orchestrated title"
+
+        reconcile(mut e, now + 100)
+        assert e.ledger.tasks[0].title == "Renamed externally in T3 (Review)"
+        assert e.ledger.tasks[1].title == "Renamed externally in T3 (Waiting)"
+        assert e.ledger.tasks[2].title == "Renamed externally in T3 (Done)"
+        assert e.ledger.tasks[3].title == "Keep orchestrated title"
+        let .Some(saved) = load_ledger(e.home) else { assert false; return }
+        assert saved.tasks[0].title == "Renamed externally in T3 (Review)"
+        assert saved.tasks[1].title == "Renamed externally in T3 (Waiting)"
+        assert saved.tasks[2].title == "Renamed externally in T3 (Done)"
+        assert saved.tasks[3].title == "Keep orchestrated title"
+    }
+}
+
+test "standalone and orchestrated local tasks can be renamed directly, persisted and guarded against stale edits" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-rename-local") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let now: u64 = 4_000_000_000
+        let standalone = work_item("local-solo", "Board", now, "Board", "Draft checklist")
+        let orchestrated = work_item("local-orch", "Atlas", now, "t3:west:atlas", "Implement caching")
+        orchestrated.linked = "t3:west:orch"
+        orchestrated.orchestrated = true
+        let reserved = work_item("local-res", "Atlas", now, "t3:west:atlas", "Launching now")
+        reserved.reserved = true
+
+        let e = Engine {
+            demo: false, port: 1, home: tmp.path().clone(),
+            data: Snapshot { connection: "connected" }
+        }
+        assert load_ledger(e.home).is_some()
+        e.ledger.tasks = [standalone.clone(), orchestrated.clone(), reserved.clone()]
+        e.ledger.marks.push(InboxMark { id: standalone.id.clone(), version: standalone.version.clone(), state: "Handled", until: 0 })
+        assert persist(e, e.ledger)
+
+        // When connected, standalone and orchestrated tasks have canRename = true; reserved has false.
+        let s0 = snapshot(e, now)
+        assert card_by_id(s0, "local-solo") is .Some(c0) && c0.canRename
+        assert card_by_id(s0, "local-orch") is .Some(o0) && o0.canRename
+        assert card_by_id(s0, "local-res") is .Some(r0) && !r0.canRename
+
+        // Disconnected guard still disables canRename on all cards.
+        e.data.connection = "error"
+        let stale_snap = snapshot(e, now)
+        assert card_by_id(stale_snap, "local-solo") is .Some(cs) && !cs.canRename
+        assert card_by_id(stale_snap, "local-orch") is .Some(os) && !os.canRename
+        e.data.connection = "connected"
+
+        // Reject overly long, invalid, stale version, and stale previousTitle requests.
+        let too_long = std.text.repeat("x", TASK_TITLE_BYTES + 1)
+        let long_cmd = std.json.Value.parse(std.json.encode(Rename {
+            id: standalone.id.clone(), version: standalone.version.clone(),
+            previousTitle: standalone.title.clone(), title: too_long
+        })) ?? .Null
+        assert panel_command(mut e, "rename", long_cmd, now + 1).status == 400
+
+        let bad_ver = std.json.Value.parse(std.json.encode(Rename {
+            id: standalone.id.clone(), version: "wrong",
+            previousTitle: standalone.title.clone(), title: "New checklist"
+        })) ?? .Null
+        assert panel_command(mut e, "rename", bad_ver, now + 1).status == 409
+
+        let bad_prev = std.json.Value.parse(std.json.encode(Rename {
+            id: standalone.id.clone(), version: standalone.version.clone(),
+            previousTitle: "Stale title", title: "New checklist"
+        })) ?? .Null
+        assert panel_command(mut e, "rename", bad_prev, now + 1).status == 409
+
+        // No-op rename returns 200 without changing version or queueing panel jobs.
+        let noop = std.json.Value.parse(std.json.encode(Rename {
+            id: standalone.id.clone(), version: standalone.version.clone(),
+            previousTitle: standalone.title.clone(), title: "  Draft checklist  "
+        })) ?? .Null
+        assert panel_command(mut e, "rename", noop, now + 2).status == 200
+        assert e.ledger.tasks[0].version == standalone.version && e.panelJobs.is_empty()
+
+        // Valid rename updates title, version, marks, snapshot and SQLite immediately.
+        let rename_solo = std.json.Value.parse(std.json.encode(Rename {
+            id: standalone.id.clone(), version: standalone.version.clone(),
+            previousTitle: standalone.title.clone(), title: "  Release checklist  "
+        })) ?? .Null
+        assert panel_command(mut e, "rename", rename_solo, now + 5).status == 200
+        assert e.panelJobs.is_empty() && e.t3.serial == 0
+        assert e.ledger.tasks[0].title == "Release checklist"
+        assert e.ledger.tasks[0].version != standalone.version
+        assert e.ledger.marks[0].version == e.ledger.tasks[0].version
+        assert card_by_id(snapshot(e, now + 6), "local-solo") is .Some(c1) && c1.title == "Release checklist"
+        // Replaying the old rename request now fails with 409.
+        assert panel_command(mut e, "rename", rename_solo, now + 7).status == 409
+
+        // Orchestrated local task also renames directly and persists.
+        let rename_orch = std.json.Value.parse(std.json.encode(Rename {
+            id: orchestrated.id.clone(), version: orchestrated.version.clone(),
+            previousTitle: orchestrated.title.clone(), title: "Implement Redis cache"
+        })) ?? .Null
+        assert panel_command(mut e, "rename", rename_orch, now + 8).status == 200
+        assert e.panelJobs.is_empty()
+        assert card_by_id(snapshot(e, now + 9), "local-orch") is .Some(o1) && o1.title == "Implement Redis cache"
+
+        let .Some(saved) = load_ledger(e.home) else { assert false; return }
+        assert saved.tasks[0].title == "Release checklist" && saved.tasks[1].title == "Implement Redis cache"
+
+        // Demo mode local task rename updates in memory immediately.
+        let demo_engine = Engine { demo: true, port: 1, data: demo_snapshot(now) }
+        demo_engine.ledger.tasks.push(work_item("local-demo", "Board", now, "Board", "Demo local"))
+        let ds0 = snapshot(demo_engine, now)
+        let .Some(dc0) = card_by_id(ds0, "local-demo") else { assert false; return }
+        assert dc0.canRename
+        let rename_demo = std.json.Value.parse(std.json.encode(Rename {
+            id: dc0.id.clone(), version: dc0.version.clone(),
+            previousTitle: dc0.title.clone(), title: "Demo renamed"
+        })) ?? .Null
+        assert panel_command(mut demo_engine, "rename", rename_demo, now + 1).status == 200
+        assert card_by_id(snapshot(demo_engine, now + 2), "local-demo") is .Some(dc1) && dc1.title == "Demo renamed"
     }
 }

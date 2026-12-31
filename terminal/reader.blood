@@ -272,16 +272,16 @@ priv fn read_more(mut v: View) {
 priv fn start_rename(mut v: View, s: Snapshot) {
     if v.editing != .None || !v.request.is_empty() || v.panelBusy || sending(v.reader) ||
         !v.draft.is_empty() || !v.attachment.is_empty() { return }
-    let .Some(t) = recipient(s, v.reader) else { v.message = "Thread unavailable."; return }
-    if t.kind != "thread" || !t.canRename {
+    let .Some(t) = recipient(s, v.reader) else { v.message = "Item unavailable."; return }
+    if (t.kind != "thread" && t.kind != "local") || !t.canRename {
         v.message = "Renaming is unavailable for this card."
         return
     }
     v.message = ""
     v.selected = t.id.clone()
-    // New messages can advance the run version during a title edit.
-    // Pin the destination and original title, then submit the latest version.
-    v.revision = t.threadId.clone()
+    // New messages can advance the run version during a thread title edit.
+    // Pin the destination and original title; local tasks pin their board version.
+    v.revision = if t.kind == "local" { t.version.clone() } else { t.threadId.clone() }
     v.title = t.title.clone()
     v.draft = t.title.clone()
     v.editing = .Rename

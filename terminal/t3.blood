@@ -147,9 +147,15 @@ priv fn reconcile(mut e: Engine, now: u64) needs { std.sys.Fs } {
             changed = true
             continue
         }
-        if t.linked.is_empty() || (t.lane != "Running" && t.status != "queued") { continue }
+        if t.linked.is_empty() { continue }
         for row in e.data.cards {
             if row.id != t.linked { continue }
+            if !t.orchestrated && !t.orchestrator && !subagent(row) && !row.orchestrator &&
+                !row.title.is_empty() && t.title != row.title {
+                t.title = row.title.clone()
+                changed = true
+            }
+            if t.lane != "Running" && t.status != "queued" { break }
             if t.link.is_empty() { t.link = row.link.clone(); changed = true }
             // Only the matching run can advance an orchestrated task. Earlier
             // delegated tasks also report independently through task_update.

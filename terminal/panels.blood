@@ -71,10 +71,13 @@ priv fn poll_panel(link: Link, mut data: Snapshot, mut v: View) -> bool {
             else if v.panelKind == "review" && v.review.open { review_response(mut v, data, result.raw) }
             else if v.panelKind == "rename" {
                 let error = str_field(result.raw, "error")
+                let is_local = card_by_id(data, v.panelId) is .Some(card) && card.kind == "local"
                 v.request = ""
                 if bool_field(result.raw, "ok") && error.is_empty() {
                     finish_edit(mut v)
-                    v.message = if data.demo { "Thread renamed in demo" } else { "Thread renamed" }
+                    v.message = if is_local {
+                        if data.demo { "Task renamed in demo" } else { "Task renamed" }
+                    } else if data.demo { "Thread renamed in demo" } else { "Thread renamed" }
                 } else {
                     v.message = if error.is_empty() { "Rename unconfirmed. Check T3 before retrying." } else { error }
                 }
