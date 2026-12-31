@@ -23,7 +23,7 @@ Download a [release](https://github.com/spacemandev-git/tuneiform/releases/lates
 
 Linux downloads require glibc 2.34 or newer, available on Debian 12 and Ubuntu 22.04 or later. Windows support is experimental.
 
-macOS builds (`Tuneiform.app` and `tuneiform`) are signed with a Developer ID certificate and notarized by Apple. Linux and Windows builds are unsigned. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.16/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
+The v0.16 builds linked above are unsigned. Starting with v0.17, macOS builds (`Tuneiform.app` and `tuneiform`) are signed with a Developer ID certificate and notarized by Apple, while Linux and Windows builds remain unsigned. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.16/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
 
 ## Connect T3 Code
 
@@ -40,7 +40,7 @@ A fresh workspace has no machines, projects or credentials. Tuneiform discovers 
 
 **Automatic updates** are available in packaged builds that include the updater. The original v0.13 downloads need one manual upgrade. For a new install, extract the archive. The `.ota` and `-macos-arm64-app.zip` files are for the updater.
 
-The terminal and Mac window each check the [latest stable release](https://github.com/spacemandev-git/tuneiform/releases/latest) on launch and every six hours. Each updates its own installation. **Settings** shows the result. Restart the updated interface to use it. Restart any standalone server separately. The updater checks the file size and SHA-256 digest from GitHub, then runs the staged executable with `--version` before replacing the installed copy. On macOS, `Tuneiform.app` updates replace the entire signed bundle after verifying its SHA-256 digest and Developer ID signature. It requires a writable installation folder.
+The terminal and Mac window each check the [latest stable release](https://github.com/spacemandev-git/tuneiform/releases/latest) on launch and every six hours. Each updates its own installation. **Settings** shows the result. Restart the updated interface to use it. Restart any standalone server separately. The updater checks the file size and SHA-256 digest from GitHub, then runs the staged executable with `--version` before replacing the installed copy. Starting with v0.17 on macOS, `Tuneiform.app` updates replace the entire signed bundle after verifying its SHA-256 digest and Developer ID signature. It requires a writable installation folder.
 
 Run `./tuneiform --check-updates` to check without installing or `./tuneiform --update` to install now. Use `.\tuneiform.exe` in PowerShell. Set `TUNEIFORM_AUTO_UPDATE=0` to disable background checks. Demo mode, standalone servers, MCP tools and development builds skip automatic checks.
 

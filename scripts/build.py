@@ -107,28 +107,44 @@ def _team_id_from_identity(identity):
 
 def find_developer_id():
     env_identity = os.environ.get("TUNEIFORM_SIGN_IDENTITY", "").strip()
+    is_sha1 = bool(env_identity and re.fullmatch(r"[0-9A-Fa-f]{40}", env_identity))
+    if env_identity and not is_sha1 and not env_identity.startswith("Developer ID Application: "):
+        raise RuntimeError(
+            f'TUNEIFORM_SIGN_IDENTITY {env_identity!r} must be a 40-hex SHA-1 fingerprint or start with '
+            '"Developer ID Application: ".'
+        )
+
+    output = subprocess.check_output(["security", "find-identity", "-v", "-p", "codesigning"], text=True)
+    entries = []
+    for line in output.splitlines():
+        match = re.match(
+            r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"(Developer ID Application: [^"]+)"\s*$', line
+        )
+        if match:
+            entries.append((match.group(1), match.group(2)))
+
     if env_identity:
-        if re.fullmatch(r"[0-9A-Fa-f]{40}", env_identity):
-            output = subprocess.check_output(
-                ["security", "find-identity", "-v", "-p", "codesigning"], text=True
-            )
-            for line in output.splitlines():
-                match = re.match(
-                    r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"(Developer ID Application: [^"]+)"\s*$', line
-                )
-                if match and match.group(1).lower() == env_identity.lower():
-                    return env_identity, _team_id_from_identity(match.group(2))
+        if is_sha1:
+            for sha1, name in entries:
+                if sha1.lower() == env_identity.lower():
+                    return env_identity, _team_id_from_identity(name)
             raise RuntimeError(
                 f"TUNEIFORM_SIGN_IDENTITY {env_identity!r} did not match a valid Developer ID Application identity."
             )
+        matches = [name for _, name in entries if name == env_identity]
+        if not matches:
+            raise RuntimeError(
+                f"TUNEIFORM_SIGN_IDENTITY {env_identity!r} did not match a valid Developer ID Application identity "
+                "in the keychain."
+            )
+        if len(matches) > 1:
+            raise RuntimeError(
+                f"TUNEIFORM_SIGN_IDENTITY {env_identity!r} matched multiple Developer ID Application identities; "
+                "set TUNEIFORM_SIGN_IDENTITY to the 40-hex SHA-1 fingerprint instead."
+            )
         return env_identity, _team_id_from_identity(env_identity)
 
-    output = subprocess.check_output(["security", "find-identity", "-v", "-p", "codesigning"], text=True)
-    identities = []
-    for line in output.splitlines():
-        match = re.match(r'^\s*\d+\)\s+[0-9A-Fa-f]{40}\s+"(Developer ID Application: [^"]+)"\s*$', line)
-        if match:
-            identities.append(match.group(1))
+    identities = [name for _, name in entries]
     if not identities:
         raise RuntimeError(
             'No valid "Developer ID Application" signing identity found in the keychain. '
@@ -147,9 +163,9 @@ def find_developer_id():
 def codesign_requirement(team_id, bundle=True):
     if not re.fullmatch(r"[A-Z0-9]{10}", team_id):
         raise RuntimeError(f"Invalid Apple Team ID: {team_id!r}")
-    identifier = 'identifier "com.github.spacemandev-git.tuneiform" and ' if bundle else ""
+    identifier = "com.github.spacemandev-git.tuneiform" if bundle else "com.github.spacemandev-git.tuneiform.cli"
     return (
-        f"anchor apple generic and {identifier}"
+        f'=anchor apple generic and identifier "{identifier}" and '
         "certificate 1[field.1.2.840.113635.100.6.2.6] and "
         "certificate leaf[field.1.2.840.113635.100.6.13] and "
         f'certificate leaf[subject.OU] = "{team_id}"'
@@ -178,7 +194,7 @@ def verify_macos_signature(path, team_id, bundle=True, notarized=False):
     cmd.extend(["--strict", "--verbose=2"])
     if team_id:
         cmd.extend(["-R", codesign_requirement(team_id, bundle=bundle)])
-    cmd.append(str(path))
+    cmd.extend(["--", str(path)])
     subprocess.run(cmd, check=True)
     if bundle and notarized:
         subprocess.run(["xcrun", "stapler", "validate", str(path)], check=True)
@@ -327,6 +343,20 @@ def verify(directory, team_id="", notarized=False):
             raise RuntimeError("Native window did not change width")
 
 
+def _copy_fresh_inode(src, dst):
+    """Copy src to dst via a sibling temp file + atomic replace so Apple Silicon's
+    vnode code-signature cache never sees an in-place overwrite of an existing Mach-O."""
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", dir=dst.parent)
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def package(identity="", team_id="", notarize=False, notary_profile=""):
     if TARGET != os.environ.get("TARGET", TARGET):
         raise RuntimeError("Runner architecture differs from release target")
@@ -399,10 +429,10 @@ def package(identity="", team_id="", notarize=False, notary_profile=""):
             shutil.copy2(installed / APP_EXECUTABLE, release / f"{name}-app.ota")
             shutil.copy2(app_zip, release / app_zip.name)
             if identity:
-                # Copy the verified signed binaries back so downstream test suites
-                # exercise the actual Hardened Runtime executables.
-                shutil.copy2(installed / TUI.name, TUI)
-                shutil.copy2(installed / APP_EXECUTABLE, GUI)
+                # Copy the verified signed binaries back via fresh inodes so downstream
+                # test suites exercise the actual Hardened Runtime executables.
+                _copy_fresh_inode(installed / TUI.name, TUI)
+                _copy_fresh_inode(installed / APP_EXECUTABLE, GUI)
         print("Verified", archive.name)
 
 
@@ -416,8 +446,8 @@ if __name__ == "__main__":
     options = parser.parse_args()
     if options.mac and (SYSTEM != "macos" or options.package):
         parser.error("--mac requires macOS and cannot be combined with --package")
-    if (options.unsigned or options.skip_notarize) and not options.package:
-        parser.error("--unsigned and --skip-notarize require --package")
+    if (options.unsigned or options.skip_notarize) and (SYSTEM != "macos" or not options.package):
+        parser.error("--unsigned and --skip-notarize require macOS and --package")
     identity = ""
     team_id = ""
     notarize = False

@@ -12,8 +12,8 @@ priv fn stage_update(path: str, bytes: Vec<u8>, mode: u32) -> bool needs { std.s
 }
 
 priv fn codesign_requirement(teamId: str, bundle: bool) -> str {
-    let id = if bundle { "identifier \"com.github.spacemandev-git.tuneiform\" and " } else { "" }
-    "anchor apple generic and ${id}certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.13] and certificate leaf[subject.OU] = \"$teamId\""
+    let id = if bundle { "com.github.spacemandev-git.tuneiform" } else { "com.github.spacemandev-git.tuneiform.cli" }
+    "=anchor apple generic and identifier \"$id\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.13] and certificate leaf[subject.OU] = \"$teamId\""
 }
 
 priv fn verify_macos_signature(targetPath: str, teamId: str, bundle: bool) -> bool needs { std.sys.Process } {
@@ -25,6 +25,7 @@ priv fn verify_macos_signature(targetPath: str, teamId: str, bundle: bool) -> bo
         cmd.args.push("-R")
         cmd.args.push(codesign_requirement(teamId, bundle))
     }
+    cmd.args.push("--")
     cmd.args.push(targetPath.clone())
     cmd.timeout_ns = 30_000_000_000
     let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
@@ -50,6 +51,12 @@ priv fn install_app_bundle_update(path: str, original: std.sys.Stat, asset: Rele
         .Ok(paths) => move paths,
         .Err(reason) => return .Err(reason.clone()),
     }
+    let .Ok(installedAppStat) = try std.sys.Fs.lstat(appBundle) else {
+        return .Err("Cannot inspect installed Tuneiform.app.")
+    }
+    if installedAppStat.kind != .Dir {
+        return .Err("Cannot update a symlinked Tuneiform.app. Update the real app bundle directly.")
+    }
     let key = random_key()
     let work = std.path.join(installParent, ".tuneiform-update-$key")
     if key.is_empty() || (try std.sys.Fs.create_dir_mode(work, 448)).is_err() {
@@ -74,6 +81,12 @@ priv fn install_app_bundle_update(path: str, original: std.sys.Stat, asset: Rele
     let candidateApp = std.path.join(extracted, "Tuneiform.app")
     let .Ok(appStat) = try std.sys.Fs.lstat(candidateApp) else { return .Err("Update archive is missing Tuneiform.app.") }
     if appStat.kind != .Dir { return .Err("Update archive is missing Tuneiform.app.") }
+    let candidateContents = std.path.join(candidateApp, "Contents")
+    let .Ok(contentsStat) = try std.sys.Fs.lstat(candidateContents) else { return .Err("Update archive is missing Tuneiform.app.") }
+    if contentsStat.kind != .Dir { return .Err("Update archive is missing Tuneiform.app.") }
+    let candidateMacos = std.path.join(candidateApp, "Contents/MacOS")
+    let .Ok(macosStat) = try std.sys.Fs.lstat(candidateMacos) else { return .Err("Update archive is missing the Tuneiform executable.") }
+    if macosStat.kind != .Dir { return .Err("Update archive is missing the Tuneiform executable.") }
     let candidateExe = std.path.join(candidateApp, "Contents/MacOS/Tuneiform")
     let .Ok(exeStat) = try std.sys.Fs.lstat(candidateExe) else { return .Err("Update archive is missing the Tuneiform executable.") }
     if exeStat.kind != .File { return .Err("Update archive is missing the Tuneiform executable.") }
@@ -182,10 +195,13 @@ priv fn background_update(path: str) -> str needs { std.sys.Process } {
     let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
     }) else { return failed }
-    if (child.wait_within(280_000_000_000) ?? .None).is_none() {
-        // Never interrupt the two Windows moves. The updater has its own
+    if (child.wait_within(360_000_000_000) ?? .None).is_none() {
+        // Never interrupt a two-step swap (Windows executable replacement or
+        // macOS .app bundle replacement) mid-rename. The updater has its own
         // bounded request timeouts and does not run a server.
-        if std.os.target() is .Windows {
+        let twoStepSwap = std.os.target() is .Windows ||
+            (std.os.target() is .MacOs && UPDATE_TARGET == "macos-arm64-app")
+        if twoStepSwap {
             let detached = std.sys.IoChild.detach(move child)
             match move detached {
                 .Err(err) => {
@@ -219,14 +235,13 @@ needs { std.sys.Process, std.tasks.Tasks } {
     }
 }
 
-test "codesign requirement pins team id and adds bundle identifier only for app bundles" {
+test "codesign requirement uses inline prefix and pins team id and identifier" {
     let appReq = codesign_requirement("TEAM123456", true)
     assert appReq ==
-        "anchor apple generic and identifier \"com.github.spacemandev-git.tuneiform\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.13] and certificate leaf[subject.OU] = \"TEAM123456\""
+        "=anchor apple generic and identifier \"com.github.spacemandev-git.tuneiform\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.13] and certificate leaf[subject.OU] = \"TEAM123456\""
     let cliReq = codesign_requirement("TEAM123456", false)
     assert cliReq ==
-        "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.13] and certificate leaf[subject.OU] = \"TEAM123456\""
-    assert !cliReq.contains("identifier ")
+        "=anchor apple generic and identifier \"com.github.spacemandev-git.tuneiform.cli\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.13] and certificate leaf[subject.OU] = \"TEAM123456\""
 }
 
 test "app bundle path validation accepts installed bundles and rejects translocation and cli paths" {

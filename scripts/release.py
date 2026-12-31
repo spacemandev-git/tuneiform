@@ -55,6 +55,19 @@ def check_macos():
     tui = ROOT / "terminal" / "tuneiform"
     gui = ROOT / "terminal" / "tuneiform-mac"
     build.verify_macos_signature(tui, team_id, bundle=False, notarized=False)
+    if (release / f"{name}.ota").read_bytes() != tui.read_bytes():
+        raise SystemExit(f"release/{name}.ota does not match terminal/tuneiform")
+    if (release / f"{name}-app.ota").read_bytes() != gui.read_bytes():
+        raise SystemExit(f"release/{name}-app.ota does not match terminal/tuneiform-mac")
+
+    for label, binary in (("terminal/tuneiform", tui), ("terminal/tuneiform-mac", gui)):
+        display = subprocess.run(
+            ["/usr/bin/codesign", "--display", "--verbose=2", "--", str(binary)],
+            check=True, capture_output=True, text=True,
+        )
+        info = (display.stdout or "") + (display.stderr or "")
+        if f"TeamIdentifier={team_id}" not in info or not re.search(r"^CodeDirectory .*\(runtime\)", info, re.M):
+            raise SystemExit(f"{label} is missing Developer ID or Hardened Runtime flags:\n{info}")
 
     # Verify the signed and notarized Tuneiform.app from the -app.zip update
     # archive, then confirm terminal/tuneiform-mac matches its sealed executable
@@ -67,13 +80,6 @@ def check_macos():
         build.verify_macos_signature(app, team_id, bundle=True, notarized=True)
         if gui.read_bytes() != (unpacked / build.APP_EXECUTABLE).read_bytes():
             raise SystemExit("terminal/tuneiform-mac does not match the signed Tuneiform.app executable")
-        display = subprocess.run(
-            ["/usr/bin/codesign", "--display", "--verbose=2", str(gui)],
-            check=True, capture_output=True, text=True,
-        )
-        info = (display.stdout or "") + (display.stderr or "")
-        if f"TeamIdentifier={team_id}" not in info or "runtime" not in info:
-            raise SystemExit(f"terminal/tuneiform-mac is missing Developer ID or Hardened Runtime flags:\n{info}")
 
 
 def main():

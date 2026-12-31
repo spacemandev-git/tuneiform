@@ -100,11 +100,23 @@ def sign_app_bundle(bundle_dir, identity=""):
     subprocess.run(["xattr", "-cr", str(bundle_dir)], check=True)
     if identity:
         subprocess.run([
-            "/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp",
-            "--sign", identity, str(bundle_dir),
+            "/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp=none",
+            "--sign", identity, "--", str(bundle_dir),
         ], check=True)
     else:
-        subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(bundle_dir)], check=True)
+        subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", "--", str(bundle_dir)], check=True)
+
+
+def sign_cli_binary(binary_path, identity=""):
+    subprocess.run(["xattr", "-c", str(binary_path)], check=True)
+    if identity:
+        subprocess.run([
+            "/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp=none",
+            "--identifier", "com.github.spacemandev-git.tuneiform.cli",
+            "--sign", identity, "--", str(binary_path),
+        ], check=True)
+    else:
+        subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", "--", str(binary_path)], check=True)
 
 
 def pack_app_zip(target_path, zip_path):
@@ -252,7 +264,7 @@ def smoke_macos_app(work, version, candidate, env):
 
     # Build a tampered-signature candidate bundle (modify a resource after signing).
     tampered_bundle = make_app_bundle(work / "candidate-tampered" / "Tuneiform.app", candidate, version, marker_value)
-    sign_app_bundle(tampered_bundle, "")
+    sign_app_bundle(tampered_bundle, dev_identity)
     (tampered_bundle / "Contents/Resources/marker.txt").write_text("tampered\n", encoding="utf-8")
     tampered_zip = pack_app_zip(tampered_bundle, work / "tampered-app.zip")
 
@@ -302,6 +314,7 @@ def smoke_macos_app(work, version, candidate, env):
     app_payload = work / "candidate.zip"
 
     def assert_untouched(binary, bundle, plist_path, expected_exe, expected_plist, label):
+        assert list(bundle.parent.iterdir()) == [bundle], (label, list(bundle.parent.iterdir()))
         assert binary.read_bytes() == expected_exe, label
         assert plist_path.read_bytes() == expected_plist, label
         assert (bundle / "Contents/Resources/original.txt").read_text(encoding="utf-8") == "original\n", label
@@ -311,26 +324,29 @@ def smoke_macos_app(work, version, candidate, env):
     assert run_app(app_exe, "--version").stdout.strip() == f"Tuneiform {build.VERSION}".encode()
 
     # 1. Corrupt/non-zip bytes, 2. Zip missing Tuneiform.app, 3. Tampered signature.
-    for label, data in [
-        ("corrupt zip", b"\x00not a valid zip archive"),
-        ("missing Tuneiform.app", missing_app_zip),
-        ("tampered signature", tampered_zip),
+    for label, data, expected_err in [
+        ("corrupt zip", b"\x00not a valid zip archive", "unpack"),
+        ("missing Tuneiform.app", missing_app_zip, "missing Tuneiform.app"),
+        ("tampered signature", tampered_zip, "code signature verification"),
     ]:
         app_payload.write_bytes(data)
-        run_app(app_exe, "--update", success=False)
+        failed = run_app(app_exe, "--update", success=False)
+        stderr = failed.stderr.decode(errors="replace")
+        assert expected_err in stderr, (label, stderr)
         assert_untouched(app_exe, app_bundle, app_plist, original_exe, original_plist, label)
 
-    # 4. Ad-hoc-signed bundle rejected by a fixture pinned to UPDATE_TEAM_ID="468TJBK5YY".
-    pinned_team_id = "468TJBK5YY"
-    if dev_team_id == pinned_team_id:
+    # 4. Ad-hoc-signed bundle rejected when UPDATE_TEAM_ID is pinned.
+    if dev_team_id:
         app_payload.write_bytes(adhoc_zip)
-        run_app(app_exe, "--update", success=False)
+        failed = run_app(app_exe, "--update", success=False)
+        stderr = failed.stderr.decode(errors="replace")
+        assert "code signature verification" in stderr, ("team id mismatch", stderr)
         assert_untouched(app_exe, app_bundle, app_plist, original_exe, original_plist, "team id mismatch")
     else:
         pinned_parent = work / "mac-app-pinned"
         pinned_parent.mkdir()
         pinned_exe = fixture(
-            work, version, adhoc_zip, native=True, team_id=pinned_team_id,
+            work, version, adhoc_zip, native=True, team_id="TESTTEAM01",
             payload_name="candidate.zip", install_dir=pinned_parent, name="macos-app-pinned",
         )
         pinned_bundle = pinned_parent / "Tuneiform.app"
@@ -338,7 +354,9 @@ def smoke_macos_app(work, version, candidate, env):
         pinned_orig_exe = pinned_exe.read_bytes()
         pinned_orig_plist = pinned_plist.read_bytes()
         app_payload.write_bytes(adhoc_zip)
-        run_app(pinned_exe, "--update", success=False)
+        failed = run_app(pinned_exe, "--update", success=False)
+        stderr = failed.stderr.decode(errors="replace")
+        assert "code signature verification" in stderr, ("team id mismatch", stderr)
         assert_untouched(
             pinned_exe, pinned_bundle, pinned_plist, pinned_orig_exe, pinned_orig_plist, "team id mismatch"
         )
@@ -348,8 +366,8 @@ def smoke_macos_app(work, version, candidate, env):
     app_parent.chmod(0o555)
     try:
         readonly_result = run_app(app_exe, "--update", success=False)
-        message = (readonly_result.stdout + readonly_result.stderr).decode(errors="replace").strip()
-        assert message, readonly_result
+        stderr = readonly_result.stderr.decode(errors="replace")
+        assert "Cannot write" in stderr or "writable" in stderr, stderr
         assert_untouched(app_exe, app_bundle, app_plist, original_exe, original_plist, "read-only parent")
     finally:
         app_parent.chmod(0o755)
@@ -357,6 +375,7 @@ def smoke_macos_app(work, version, candidate, env):
     # 6. Valid whole-bundle replacement (Developer ID + Team ID if available, else ad-hoc).
     app_payload.write_bytes(valid_zip)
     run_app(app_exe, "--update", success=True)
+    assert list(app_parent.iterdir()) == [app_bundle], list(app_parent.iterdir())
     assert run_app(app_exe, "--version").stdout.strip() == f"Tuneiform {version}".encode()
     updated_plist = plistlib.loads(app_plist.read_bytes())
     assert updated_plist["CFBundleVersion"] == version
@@ -365,6 +384,51 @@ def smoke_macos_app(work, version, candidate, env):
     assert (app_bundle / "Contents/Resources/marker.txt").read_text(encoding="utf-8") == marker_value
     assert not (app_bundle / "Contents/Resources/original.txt").exists()
     build.verify_macos_signature(app_bundle, dev_team_id, bundle=True, notarized=False)
+
+    # 7. macOS CLI signature verification with UPDATE_TEAM_ID pinned.
+    adhoc_cli_path = work / "candidate-cli-adhoc"
+    adhoc_cli_path.write_bytes(candidate)
+    adhoc_cli_path.chmod(0o755)
+    sign_cli_binary(adhoc_cli_path, "")
+    adhoc_cli = adhoc_cli_path.read_bytes()
+
+    if dev_identity:
+        signed_cli_path = work / "candidate-cli-signed"
+        signed_cli_path.write_bytes(candidate)
+        signed_cli_path.chmod(0o755)
+        sign_cli_binary(signed_cli_path, dev_identity)
+        signed_cli = signed_cli_path.read_bytes()
+        cli_team_id = dev_team_id
+        cli_fixture_payload = signed_cli
+    else:
+        signed_cli = None
+        cli_team_id = "TESTTEAM01"
+        cli_fixture_payload = adhoc_cli
+
+    cli_parent = work / "mac-cli-pinned"
+    cli_parent.mkdir()
+    cli_exe = fixture(
+        work, version, cli_fixture_payload, native=False, team_id=cli_team_id,
+        payload_name="candidate-cli.ota", install_dir=cli_parent, name="macos-cli-pinned",
+    )
+    cli_orig = cli_exe.read_bytes()
+    cli_payload = work / "candidate-cli.ota"
+
+    cli_payload.write_bytes(adhoc_cli)
+    cli_failed = run_app(cli_exe, "--update", success=False)
+    cli_stderr = cli_failed.stderr.decode(errors="replace")
+    assert "code signature verification" in cli_stderr, ("cli ad-hoc rejected", cli_stderr)
+    assert cli_exe.read_bytes() == cli_orig
+    assert list(cli_parent.iterdir()) == [cli_exe], list(cli_parent.iterdir())
+
+    if signed_cli is not None:
+        cli_payload.write_bytes(signed_cli)
+        run_app(cli_exe, "--update", success=True)
+        assert cli_exe.read_bytes() == signed_cli
+        assert list(cli_parent.iterdir()) == [cli_exe], list(cli_parent.iterdir())
+        assert run_app(cli_exe, "--version").stdout.strip() == f"Tuneiform {version}".encode()
+        assert run_app(cli_exe, "--probe").stdout.strip() == b"Updated fixture"
+        build.verify_macos_signature(cli_exe, dev_team_id, bundle=False, notarized=False)
 
 
 if __name__ == "__main__":
