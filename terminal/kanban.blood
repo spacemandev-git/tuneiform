@@ -138,68 +138,183 @@ priv fn task_tile(mut g: terminal.Grid, c: Card, x: u64, y: u64, w: u64, selecte
     tile_info(mut g, c, x + 2 + mark, y + 2, w - 3 - mark, family, true, host)
 }
 
+// Compact two-row nested subagent card stacked beneath its parent in a Kanban column.
+priv fn subagent_tile(mut g: terminal.Grid, c: Card, x: u64, y: u64, w: u64, selected: bool, last: bool,
+        thinking: bool = false, pulse: u64 = 0, host: str = "") {
+    let edge = if selected { blue() } else if needs_decision(c) { amber() } else { tone(c.lane) }
+    shade(mut g, x, y, w, 2, card_surface(c, selected, panel()))
+    label(mut g, x, y, 1, if selected { "▌" } else { "├" }, edge)
+    label(mut g, x, y + 1, 1, if selected { "▌" } else if last { "╰" } else { "│" }, edge)
+    let room = std.u64.saturating_sub(w, 3)
+    if room == 0 { return }
+    let decision = needs_decision(c)
+    let active = thinking && !decision
+    let status = if decision { "? Needs you" } else if active { thinking_badge(pulse, true) } else { c.lane.clone() }
+    let status_w = std.num.min(room / 2, std.text.str_width(status))
+    let status_ink = if decision { amber() } else if active { blue() } else { tone(c.lane) }
+    label(mut g, x + 2, y, 2, "↳ ", blue())
+    let title_room = std.u64.saturating_sub(room, status_w + 3)
+    label(mut g, x + 4, y, title_room, board_title(c), if c.urgent { amber() } else { ink() }, selected)
+    if status_w > 0 {
+        label(mut g, x + 2 + room - status_w, y, status_w, status, status_ink, selected || decision || active)
+    }
+    let stamp = age(c.age)
+    let stamp_w = std.num.min(room / 3, std.text.str_width(stamp))
+    let info_room = std.u64.saturating_sub(room, stamp_w + 1)
+    if !c.waitReason.is_empty() {
+        label(mut g, x + 2, y + 1, info_room, "› ${c.waitReason}", amber())
+    } else {
+        let info = before_host(c.agent, " @ ", host, info_room)
+        label(mut g, x + 2, y + 1, info_room, info, muted())
+    }
+    if stamp_w > 0 {
+        label(mut g, x + 2 + room - stamp_w, y + 1, stamp_w, stamp, muted())
+    }
+}
+
+priv struct KanbanBand {
+    stage: StageRow,
+    items: Vec<CardGroup> = [],
+    rowHeights: Vec<u64> = [],
+    tall: u64 = 0
+}
+
+priv fn band_rows_height(heights: Vec<u64>, first: u64, count: u64) -> u64 {
+    if count == 0 || first >= heights.len() { return 0 }
+    let end = std.num.min(heights.len(), first + count)
+    let sum: u64 = 0
+    for r in first..end { sum += heights[r] }
+    sum + std.u64.saturating_sub(end - first, 1)
+}
+
 priv fn bands(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u64, bottom: u64, mut hits: Vec<Hit>) -> bool {
-    let groups = stages(s, v, rows)
+    let raw_groups = stages(s, v, rows)
+    if raw_groups.is_empty() { return false }
+    let all_groups = build_card_groups(s, rows)
+    let groups: Vec<KanbanBand> = []
+    for b in raw_groups {
+        if b.folded {
+            groups.push(KanbanBand { stage: b.clone() })
+            continue
+        }
+        let items = kanban_band_groups(s, rows, all_groups, b.name)
+        if items.is_empty() {
+            if b.name != "Backlog" && b.name != "Queued" { continue }
+            groups.push(KanbanBand { stage: b.clone() })
+            continue
+        }
+        let row_count = (items.len() + v.across - 1) / v.across
+        let heights: Vec<u64> = []
+        for r in 0..row_count {
+            let h: u64 = 3
+            for col in 0..v.across {
+                let idx = r * v.across + col
+                if idx < items.len() { h = std.num.max(h, 3 + items[idx].children.len() * 2) }
+            }
+            heights.push(h)
+        }
+        groups.push(KanbanBand { stage: b.clone(), items, rowHeights: move heights, tall: 1 })
+    }
     if groups.is_empty() { return false }
     let families = family_index(s)
     let chosen: u64 = 0
+    let chosen_row: u64 = 0
     for i in 0..groups.len() {
         let b = groups[i]
-        if b.tall > 0 && v.cursor >= b.first && v.cursor < b.first + b.count { chosen = i }
+        for idx in 0..b.items.len() {
+            if b.items[idx].row == v.cursor || b.items[idx].children.contains(v.cursor) {
+                chosen = i
+                chosen_row = idx / v.across
+            }
+        }
     }
     // Reserve the selected row first. Collapsed and empty stages only need a header.
     let start = chosen
     let end = chosen + 1
-    let spare = bottom - top - 1 - 3 * groups[chosen].tall
+    let avail = std.u64.saturating_sub(bottom, top)
+    let chosen_h = if groups[chosen].tall == 0 { 0 } else { groups[chosen].rowHeights[chosen_row] }
+    let spare = std.u64.saturating_sub(avail, std.num.min(avail, 1 + chosen_h))
     while start > 0 || end < groups.len() {
-        if start > 0 && spare >= 1 + 3 * groups[start - 1].tall {
+        let prev_need = if start > 0 { 1 + (if groups[start - 1].tall == 0 { 0 } else { groups[start - 1].rowHeights[0] }) } else { 0 }
+        let next_need = if end < groups.len() { 1 + (if groups[end].tall == 0 { 0 } else { groups[end].rowHeights[0] }) } else { 0 }
+        if start > 0 && spare >= prev_need {
             start -= 1
-            spare -= 1 + 3 * groups[start].tall
-        } else if end < groups.len() && spare >= 1 + 3 * groups[end].tall {
-            spare -= 1 + 3 * groups[end].tall
+            spare -= prev_need
+        } else if end < groups.len() && spare >= next_need {
+            spare -= next_need
             end += 1
         } else { break }
     }
     for j in start..end {
         if groups[j].tall == 0 { continue }
-        let extra = std.num.min((groups[j].count - 1) / v.across, spare / 4)
-        groups[j].tall += extra
-        spare -= extra * 4
+        let total = groups[j].rowHeights.len()
+        while groups[j].tall < total {
+            let cur_first = if chosen == j { offset(chosen_row, total, groups[j].tall) } else { 0 }
+            let next_first = if chosen == j { offset(chosen_row, total, groups[j].tall + 1) } else { 0 }
+            let cur_h = band_rows_height(groups[j].rowHeights, cur_first, groups[j].tall)
+            let next_h = band_rows_height(groups[j].rowHeights, next_first, groups[j].tall + 1)
+            let delta = std.u64.saturating_sub(next_h, cur_h)
+            if spare < delta { break }
+            groups[j].tall += 1
+            spare -= delta
+        }
     }
     let gap: u64 = if spare >= end - start - 1 { 1 } else { 0 }
     let y = top
     for j in start..end {
+        if y >= bottom { break }
         let band = groups[j]
-        let lane = band.name
+        let lane = band.stage.name
         let accent = tone(lane)
-        let total = (band.count + v.across - 1) / v.across
-        let first = if chosen == j && band.tall > 0 { offset((v.cursor - band.first) / v.across, total, band.tall) } else { 0 }
+        let count = if band.stage.folded { band.stage.count } else { band.items.len() }
+        let total = band.rowHeights.len()
+        let first = if chosen == j && band.tall > 0 { offset(chosen_row, total, band.tall) } else { 0 }
         let skip = first * v.across
-        let last = std.num.min(band.count, skip + band.tall * v.across)
-        let more = if band.tall > 0 && (band.count > last || skip > 0) { "${skip + 1}–$last / ${band.count}" } else { "${band.count}" }
-        let token = if band.folded { "▸" } else { "▾" }
-        label(mut g, 1, y, 14, "$token ${band.code - '0'}  $lane", accent, true)
+        let last = std.num.min(count, skip + band.tall * v.across)
+        let more = if band.tall > 0 && (count > last || skip > 0) { "${skip + 1}–$last / $count" } else { "$count" }
+        let token = if band.stage.folded { "▸" } else { "▾" }
+        label(mut g, 1, y, 14, "$token ${band.stage.code - '0'}  $lane", accent, true)
         label(mut g, 8 + lane.len(), y, 18, more, muted())
-        hits.push(Hit { x: 1, y, w: g.cols - 2, code: band.code })
+        hits.push(Hit { x: 1, y, w: g.cols - 2, code: band.stage.code })
         let x0 = 10 + lane.len() + more.len()
         if x0 + 1 < g.cols { stripe(mut g, x0, y, g.cols - x0 - 1, if j == chosen && !rows.is_empty() { blue() } else { border() }) }
         if j == start && start > 0 { label(mut g, g.cols - 13, y, 12, " ↑ $start above ", ink()) }
         if j + 1 == end && end < groups.len() { label(mut g, g.cols - 13, y, 12, " ↓ ${groups.len() - end} below ", ink()) }
-        for k in skip..last {
-            let col = k % v.across
-            let x = 1 + col * g.cols / v.across
-            let w = (col + 1) * g.cols / v.across - x - 1
-            let cy = y + 1 + (k - skip) / v.across * 4
-            let index = band.first + k
-            let card = s.cards[rows[index]]
-            let family = families.get_cloned(family_owner(card)) ?? FamilyCounts {}
-            let family_w = task_tile(mut g, card, x, cy, w, v.cursor == index, family, card_thinking(s, card), v.pulse,
-                card_host(s, card))
-            if !card.waitReason.is_empty() { hits.push(Hit { x, y: cy + 1, w, index, code: 'W' }) }
-            if family_w > 0 { hits.push(Hit { x: x + w - 1 - family_w, y: cy + 2, w: family_w, index, code: 'F' }) }
-            hits.push(Hit { x, y: cy, w, h: 3, index })
+        let cy = y + 1
+        let row_end = std.num.min(total, first + band.tall)
+        for r in first..row_end {
+            if cy + 3 > bottom { break }
+            for col in 0..v.across {
+                let k = r * v.across + col
+                if k >= band.items.len() { break }
+                let grp = band.items[k]
+                let x = 1 + col * g.cols / v.across
+                let w = (col + 1) * g.cols / v.across - x - 1
+                let index = grp.row
+                let card = s.cards[rows[index]]
+                let family = families.get_cloned(family_owner(card)) ?? FamilyCounts {}
+                let family_w = task_tile(mut g, card, x, cy, w, v.cursor == index, family, card_thinking(s, card), v.pulse,
+                    card_host(s, card))
+                if !card.waitReason.is_empty() { hits.push(Hit { x, y: cy + 1, w, index, code: 'W' }) }
+                if family_w > 0 { hits.push(Hit { x: x + w - 1 - family_w, y: cy + 2, w: family_w, index, code: 'F' }) }
+                hits.push(Hit { x, y: cy, w, h: 3, index })
+                for ci in 0..grp.children.len() {
+                    let sub_y = cy + 3 + ci * 2
+                    if sub_y + 2 > bottom { break }
+                    let child_row = grp.children[ci]
+                    let child = s.cards[rows[child_row]]
+                    subagent_tile(mut g, child, x, sub_y, w, v.cursor == child_row, ci + 1 == grp.children.len(),
+                        card_thinking(s, child), v.pulse, card_host(s, child))
+                    if !child.waitReason.is_empty() {
+                        hits.push(Hit { x: x + 1, y: sub_y + 1, w: std.u64.saturating_sub(w, 1), index: child_row, code: 'W' })
+                    }
+                    hits.push(Hit { x, y: sub_y, w, h: 2, index: child_row })
+                }
+            }
+            cy += band.rowHeights[r]
+            if r + 1 < row_end { cy += 1 }
         }
-        y += gap + if band.tall == 0 { 1 } else { 4 * band.tall }
+        y = (if band.tall == 0 { y + 1 } else { cy }) + gap
     }
     true
 }

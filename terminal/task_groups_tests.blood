@@ -1,0 +1,152 @@
+namespace tuneiform
+
+test "build_card_groups groups direct subagents, linked tasks, and nested helpers under top-most visible parent" {
+    let lead = test_card("t3:studio:lead", "Running", "Atlas")
+    lead.touched = 100
+    let sub_run = test_card("t3:studio:sub-run", "Running", "Atlas")
+    sub_run.parent = lead.id.clone()
+    sub_run.touched = 200
+    let sub_wait = test_card("t3:studio:sub-wait", "Waiting", "Atlas")
+    sub_wait.parent = lead.id.clone()
+    sub_wait.reason = "Question"
+    sub_wait.questions = [Question { id: "q", title: "Pick one?", multiple: false, options: [] }]
+    sub_wait.touched = 150
+    let helper = test_card("t3:studio:helper", "Running", "Atlas")
+    helper.parent = sub_run.id.clone()
+    helper.touched = 300
+    let fork = test_card("t3:studio:fork", "Running", "Atlas")
+    fork.parent = lead.id.clone()
+    fork.forked = true
+
+    // Local task covering a thread, plus a subagent spawned from that covered thread.
+    let covered = test_card("t3:studio:covered", "Running", "Atlas")
+    covered.covered = true
+    let task = local_card("local:task-1", "Running")
+    task.group = "Atlas"
+    task.project = "Atlas"
+    task.linked = covered.id.clone()
+    let task_sub = test_card("t3:studio:task-sub", "Running", "Atlas")
+    task_sub.parent = covered.id.clone()
+
+    let s = Snapshot { cards: [lead, sub_run, sub_wait, helper, fork, covered, task, task_sub] }
+    let v = View { collapsed: [] }
+    let rows = visible(s, v)
+    let groups = build_card_groups(s, rows)
+
+    // Top-level groups: lead (with sub_wait, helper, sub_run), fork (standalone), task (with task_sub).
+    assert groups.len() == 3
+    let lead_group = for g in groups { if s.cards[rows[g.row]].id == "t3:studio:lead" { break g } } else { CardGroup { row: 99 } }
+    assert lead_group.row != 99 && lead_group.children.len() == 3
+    // Needs-decision child sorts first, then Running children by touched desc (helper 300 > sub_run 200).
+    assert s.cards[rows[lead_group.children[0]]].id == "t3:studio:sub-wait"
+    assert s.cards[rows[lead_group.children[1]]].id == "t3:studio:helper"
+    assert s.cards[rows[lead_group.children[2]]].id == "t3:studio:sub-run"
+
+    let fork_group = for g in groups { if s.cards[rows[g.row]].id == "t3:studio:fork" { break g } } else { CardGroup { row: 99 } }
+    assert fork_group.row != 99 && fork_group.children.is_empty()
+
+    let task_group = for g in groups { if s.cards[rows[g.row]].id == "local:task-1" { break g } } else { CardGroup { row: 99 } }
+    assert task_group.row != 99 && task_group.children.len() == 1
+    assert s.cards[rows[task_group.children[0]]].id == "t3:studio:task-sub"
+}
+
+test "grouped_parent keeps orphan subagents standalone, protects active children from Done parents, and handles Scope.Agents" {
+    let done_parent = test_card("t3:studio:done-parent", "Done", "Atlas")
+    let active_child = test_card("t3:studio:active-child", "Running", "Atlas")
+    active_child.parent = done_parent.id.clone()
+    let active_helper = test_card("t3:studio:active-helper", "Running", "Atlas")
+    active_helper.parent = active_child.id.clone()
+    let done_child = test_card("t3:studio:done-child", "Done", "Atlas")
+    done_child.parent = done_parent.id.clone()
+    let orphan = test_card("t3:studio:orphan", "Running", "Atlas")
+    orphan.parent = "t3:studio:missing"
+    let s = Snapshot { cards: [done_parent, active_child, active_helper, done_child, orphan] }
+    let v = View { collapsed: [] }
+    let rows = visible(s, v)
+    let groups = build_card_groups(s, rows)
+
+    // active_child must NOT be pulled into done_parent, so active_child is top-level (with active_helper underneath).
+    // done_child (also Done) groups under done_parent. orphan stays standalone.
+    assert groups.len() == 3
+    let active_pos = for pos in 0..rows.len() { if s.cards[rows[pos]].id == "t3:studio:active-child" { break pos } } else { 99 }
+    let helper_pos = for pos in 0..rows.len() { if s.cards[rows[pos]].id == "t3:studio:active-helper" { break pos } } else { 99 }
+    let done_child_pos = for pos in 0..rows.len() { if s.cards[rows[pos]].id == "t3:studio:done-child" { break pos } } else { 99 }
+    let done_parent_pos = for pos in 0..rows.len() { if s.cards[rows[pos]].id == "t3:studio:done-parent" { break pos } } else { 99 }
+    let orphan_pos = for pos in 0..rows.len() { if s.cards[rows[pos]].id == "t3:studio:orphan" { break pos } } else { 99 }
+    assert grouped_parent(s, rows, active_pos).is_none()
+    assert grouped_parent(s, rows, helper_pos) == .Some(active_pos)
+    assert grouped_parent(s, rows, done_child_pos) == .Some(done_parent_pos)
+    assert grouped_parent(s, rows, orphan_pos).is_none()
+
+    // In Scope.Agents, top-level parents are filtered out; subagents stay visible and helpers still roll up under visible subagents.
+    let agent_view = View { scope: .Agents, collapsed: [] }
+    let agent_rows = visible(s, agent_view)
+    let agent_groups = build_card_groups(s, agent_rows)
+    assert agent_rows.len() == 4 && agent_groups.len() == 3
+}
+
+test "live_rows orders grouped subagents directly after their parent and terminal Live indents them" {
+    provide { std.sys.Host } {
+        let s = navigator_fixture()
+        let v = View { mode: .Live }
+        let rows = visible(s, v)
+        // Parent (t3:studio:run), then waiting child (t3:nova:run), then running child (t3:studio:trace).
+        assert rows.len() == 3
+        assert s.cards[rows[0]].id == "t3:studio:run"
+        assert s.cards[rows[1]].id == "t3:nova:run"
+        assert s.cards[rows[2]].id == "t3:studio:trace"
+
+        let g = terminal.new_grid(120, 30)
+        let hits: Vec<Hit> = []
+        render(mut g, s, mut v, rows, "", false, mut hits)
+        let parent_hit = for hit in hits { if hit.code == 0 && hit.h == 3 && hit.index == 0 { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
+        let child1_hit = for hit in hits { if hit.code == 0 && hit.h == 3 && hit.index == 1 { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
+        let child2_hit = for hit in hits { if hit.code == 0 && hit.h == 3 && hit.index == 2 { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
+        assert parent_hit.w > 0 && child1_hit.w > 0 && child2_hit.w > 0
+        // Grouped subagents are shifted right by 3 cells within the parent's container width and stacked beneath it.
+        assert child1_hit.x == parent_hit.x + 3 && child1_hit.x + child1_hit.w == parent_hit.x + parent_hit.w
+        assert child2_hit.x == parent_hit.x + 3 && child2_hit.x + child2_hit.w == parent_hit.x + parent_hit.w
+        assert parent_hit.y < child1_hit.y && child1_hit.y < child2_hit.y
+        assert terminal.cell_text(g, parent_hit.x + 1, child1_hit.y) == "├"
+        assert terminal.cell_text(g, parent_hit.x + 1, child2_hit.y) == "╰"
+        // Clicking the nested subagent opens its thread.
+        let probe = View { mode: .Live }
+        pointer(mut probe, s, hits, child1_hit.x + 2, child1_hit.y)
+        assert probe.reader.id == "t3:nova:run"
+    }
+}
+
+test "terminal Kanban stacks grouped subagents inside their parent column with clickable hit targets" {
+    provide { std.sys.Host } {
+        let s = navigator_fixture()
+        let v = View { across: 2 }
+        let rows = visible(s, v)
+        let parent_idx = for i in 0..rows.len() { if s.cards[rows[i]].id == "t3:studio:run" { break i } } else { 99 }
+        let sub1_idx = for i in 0..rows.len() { if s.cards[rows[i]].id == "t3:nova:run" { break i } } else { 99 }
+        let sub2_idx = for i in 0..rows.len() { if s.cards[rows[i]].id == "t3:studio:trace" { break i } } else { 99 }
+        v.cursor = parent_idx
+        let g = terminal.new_grid(96, 30)
+        let hits: Vec<Hit> = []
+        assert bands(mut g, s, v, rows, 0, 29, mut hits)
+        let parent_hit = for hit in hits { if hit.code == 0 && hit.h == 3 && hit.index == parent_idx { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
+        let sub1_hit = for hit in hits { if hit.code == 0 && hit.h == 2 && hit.index == sub1_idx { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
+        let sub2_hit = for hit in hits { if hit.code == 0 && hit.h == 2 && hit.index == sub2_idx { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
+        assert parent_hit.w > 0 && sub1_hit.w == parent_hit.w && sub2_hit.w == parent_hit.w
+        assert sub1_hit.x == parent_hit.x && sub2_hit.x == parent_hit.x
+        assert sub1_hit.y == parent_hit.y + 3 && sub2_hit.y == sub1_hit.y + 2
+        assert terminal.cell_text(g, parent_hit.x, parent_hit.y) == "▌"
+        assert terminal.cell_text(g, sub1_hit.x, sub1_hit.y) == "├"
+        assert terminal.cell_text(g, sub2_hit.x, sub2_hit.y + 1) == "╰"
+        assert role_row(g, sub1_hit.y).contains("Check schema")
+        assert role_row(g, sub2_hit.y).contains("Collect traces")
+        // Selecting a nested subagent highlights its edge cleanly.
+        v.cursor = sub1_idx
+        let g_sel = terminal.new_grid(96, 30)
+        let hits_sel: Vec<Hit> = []
+        assert bands(mut g_sel, s, v, rows, 0, 29, mut hits_sel)
+        assert terminal.cell_text(g_sel, sub1_hit.x, sub1_hit.y) == "▌"
+        // Clicking the stacked subagent card opens that subagent's thread directly.
+        pointer(mut v, s, hits, sub2_hit.x + 2, sub2_hit.y)
+        assert v.reader.id == "t3:studio:trace"
+    }
+}

@@ -34,8 +34,14 @@ priv fn tile_description(c: Card, thinking: bool, host: str = "") -> str {
     "${role_label(c)} · ${c.group} · ${c.title} · ${c.lane}$activity$place"
 }
 
-// A subagent names its parent. Every other card names its model.
-priv fn worker_caption(c: Card) -> str {
+// A subagent names its parent when standalone, or its model when grouped inside
+// its parent card. Every other card names its model.
+priv fn worker_caption(c: Card, grouped: bool = false) -> str {
+    if grouped && subagent(c) {
+        if !c.agent.is_empty() { return c.agent.clone() }
+        if !c.parentTitle.is_empty() { return parent_caption(c) }
+        return ""
+    }
     if subagent(c) && !c.parentTitle.is_empty() { parent_caption(c) } else { c.agent.clone() }
 }
 
@@ -50,8 +56,8 @@ priv fn tile_height(c: Card, family: FamilyCounts, host: str) -> f32 {
 
 // The machine keeps its place at the right. A long parent or model name
 // shortens first.
-priv fn worker_row(mut v: ui.View<Event>, p: AppPalette, s: Desktop, c: Card, host: str, inner: f32) {
-    let caption = worker_caption(c)
+priv fn worker_row(mut v: ui.View<Event>, p: AppPalette, s: Desktop, c: Card, host: str, inner: f32, grouped: bool = false) {
+    let caption = worker_caption(c, grouped)
     if caption.is_empty() && host.is_empty() { return }
     let font = ui.Font { size_pt: 12.0 }
     let badge = ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM }
@@ -74,13 +80,74 @@ priv fn worker_row(mut v: ui.View<Event>, p: AppPalette, s: Desktop, c: Card, ho
     }
 }
 
+priv fn kanban_container_style(mut v: ui.View<Event>, p: AppPalette, selected: bool, is_main: bool) -> ui.StyleId {
+    card_style(mut v, p, is_main, ui.Style {
+        bg: if selected { .Some(surface_selected(p)) } else { .Some(tone_tint(p.base, p.tile, 0.72)) },
+        hover_bg: .Some(surface_hover(p)), radius: CARD_RADIUS + 2.0, border_w: 1.0, animate: true,
+        fade_enter: true, fade_exit: true, snap_children: true, enter_dy: 7.0,
+        border: if selected { rgb(p.accent) } else { .Some(border_subtle(p)) }, pad: ui.Insets.all(10.0)
+    }, selected)
+}
+
+priv fn kanban_subagent_card(mut v: ui.View<Event>, p: AppPalette, s: Desktop, rows: Vec<u64>,
+        child_row: u64, sub_inner: f32, sub_chars: u64) {
+    let child = s.data.cards[rows[child_row]]
+    let selected = s.view.cursor == child_row
+    let decision = needs_decision(child)
+    let thinking = card_thinking(s.data, child)
+    let host = card_host(s.data, child)
+    let waiting = !child.waitReason.is_empty()
+    let alert = strong(mut v, p.caution, 12.0)
+    let dim = type_style(mut v, p.subtle, 11.5)
+    let sub_title = strong(mut v, p.text, 13.5)
+    let stage = strong(mut v, lane_tone(p, child.lane), 11.5)
+    let border: Option<ui.Color> = if selected { rgb(p.accent) }
+        else if decision { rgb(p.caution) }
+        else { .Some(border_subtle(p)) }
+    let style = v.style(ui.Style {
+        bg: if selected { .Some(surface_selected(p)) } else { rgb(p.tile) },
+        hover_bg: .Some(surface_hover(p)), radius: CONTROL_RADIUS, border_w: 1.0,
+        border, pad: ui.Insets.xy(10.0, 8.0), animate: true, fade_enter: true, snap_children: true
+    })
+    v.col(child.id, ui.Box { style, gap: 4.0 }) { mut v =>
+        card_menu_trigger(mut v, child.id)
+        v.shared("work-${child.id}")
+        v.col("open", ui.Box { gap: 4.0 }) { mut v =>
+            selectable_box(mut v, p, s.selection, .Pick { index: child_row })
+            v.describe(0u8, tile_description(child, thinking, host))
+            v.row("info", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                paint_selection(mut v, p, s.selection)
+                if child.urgent { v.text("priority", "▲", alert) }
+                native_role(mut v, p, child)
+                v.spacer("gap", .Fill, .Hug)
+                if decision { v.text("decision", "Needs you", alert) }
+                else if thinking { thinking_pill(mut v, p, "thinking", s.view.pulse, sub_chars < 20) }
+                else {
+                    v.text("stage", child.lane, stage)
+                    if sub_inner >= 175.0 { v.text("age", age(child.age), dim) }
+                }
+            }
+            v.col("subject", ui.Box { gap: 2.0 }) { mut v =>
+                paint_selection(mut v, p, s.selection)
+                lines_of(mut v, board_title(child), sub_chars, 2, sub_title)
+            }
+            worker_row(mut v, p, s, child, host, sub_inner, true)
+        }
+        if waiting {
+            board_action(mut v, p, "waiting", "› ${child.waitReason}", true, .Blocker { id: child.id.clone() })
+        }
+    }
+}
+
 priv fn board_columns(width: f32) -> u64 { std.num.max(1, (width / 265.0).to_u64()) }
 
 priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<StageRow>, width: f32) {
     let p = active_palette(s)
     let families = family_index(s.data)
+    let all_groups = build_card_groups(s.data, rows)
     let title = strong(mut v, p.text, 15.0)
     let dim = type_style(mut v, p.subtle, 12.0)
+    let sub_header = strong(mut v, p.subtle, 11.5)
     let alert = strong(mut v, p.caution, 12.0)
     let rule = v.style(ui.Style { bg: rgb(p.edge) })
     let across = board_columns(width)
@@ -88,6 +155,8 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
     let side = if across == 1 { (content_width(width) - card_w) * 0.5 } else { 0.0 }
     let inner = card_w - 30.0
     let chars = ((inner - 8.0) / 8.2).to_u64()
+    let sub_inner = std.num.max(120.0, card_w - 44.0)
+    let sub_chars = std.num.max(12, ((sub_inner - 8.0) / 7.8).to_u64())
     let lane_style = v.style(ui.Style {
         hover_bg: .Some(surface_hover(p)), radius: SUBTLE_RADIUS,
         animate: true, pad: ui.Insets.xy(6.0, 4.0)
@@ -95,70 +164,123 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
     v.scroll("board", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
         for band in groups {
             let name = band.name
-            let start = band.first
-            let end = start + band.count
+            let band_groups = if band.folded { [] } else { kanban_band_groups(s.data, rows, all_groups, name) }
+            if !band.folded && band_groups.is_empty() && name != "Backlog" && name != "Queued" { continue }
+            let shown_count = if band.folded { band.count } else { band_groups.len() }
             let tone = lane_tone(p, name)
             let accent = strong(mut v, tone, 14.0)
             let project = strong(mut v, tone, 12.0)
             v.row("lane-$name", ui.Box { gap: 10.0, align: .Center, style: lane_style }) { mut v =>
                 v.on_click(.Key { code: band.code })
-                v.describe(if band.folded { 0u8 } else { ui.EXPANDED }, "$name, ${band.count}")
+                v.describe(if band.folded { 0u8 } else { ui.EXPANDED }, "$name, $shown_count")
                 let arrow = if band.folded { "▸" } else { "▾" }
                 v.text("name", "$arrow   $name", accent)
-                v.text("count", "${band.count}", dim)
+                v.text("count", "$shown_count", dim)
                 if name == "Backlog" { v.text("hint", "Awaiting pickup", dim) }
                 v.rect("line", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
             }
-            if band.folded { continue }
-            for line in 0..((band.count + across - 1) / across) {
+            if band.folded || band_groups.is_empty() { continue }
+            for line in 0..((band_groups.len() + across - 1) / across) {
                 let height: f32 = 112.0
-                let left = start + line * across
-                for i in left..std.num.min(left + across, end) {
-                    let c = s.data.cards[rows[i]]
+                let left = line * across
+                for idx in left..std.num.min(left + across, band_groups.len()) {
+                    let g = band_groups[idx]
+                    let c = s.data.cards[rows[g.row]]
                     let family = families.get_cloned(family_owner(c)) ?? FamilyCounts {}
                     height = std.num.max(height, tile_height(c, family, card_host(s.data, c)))
                 }
-                v.row("$name-$line", ui.Box { gap: 10.0, pad: ui.Insets.xy(side, 0.0) }) { mut v =>
+                v.row("$name-$line", ui.Box {
+                    gap: 10.0, align: .Start, pad: ui.Insets.xy(side, 0.0)
+                }) { mut v =>
                     for col in 0..across {
-                        let i = start + line * across + col
-                        if i >= end { v.spacer("space-$col", .Fill, .Hug); continue }
+                        let slot = left + col
+                        if slot >= band_groups.len() { v.spacer("space-$col", .Fill, .Hug); continue }
+                        let g = band_groups[slot]
+                        let i = g.row
                         let c = s.data.cards[rows[i]]
                         let main = main_agent(c)
-                        let style = tile_style(mut v, p, s.view.cursor == i, main)
                         let family = families.get_cloned(family_owner(c)) ?? FamilyCounts {}
                         let waiting = !c.waitReason.is_empty()
                         let thinking = card_thinking(s.data, c)
                         let host = card_host(s.data, c)
-                        v.col(c.id, ui.Box { style, gap: 5.0, h: .Fixed { pt: height } }) { mut v =>
-                            card_menu_trigger(mut v, c.id)
-                            v.shared("work-${c.id}")
-                            v.col("open", ui.Box { h: .Fill, gap: 5.0 }) { mut v =>
-                                selectable_box(mut v, p, s.selection, .Pick { index: i })
-                                v.describe(0u8, tile_description(c, thinking, host))
-                                v.row("info", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
-                                    paint_selection(mut v, p, s.selection)
-                                    if main { native_avatar(mut v, "avatar", c.id, 20.0) }
-                                    if c.urgent { v.text("priority", "▲", alert) }
-                                    native_role(mut v, p, c)
-                                    if project_heading(c) { v.spacer("gap", .Fill, .Hug) }
-                                    else { v.text_box("group", "·   ${c.group}", .Fill, .Fixed { pt: 16.0 }, dim) }
-                                    if needs_decision(c) { v.text("decision", "Needs you", alert) }
-                                    else if thinking { thinking_pill(mut v, p, "thinking", s.view.pulse, chars < 20) }
-                                    else if !c.reason.is_empty() && c.reason != c.lane && !waiting { v.text("reason", c.reason, project) }
-                                    else { v.text("age", age(c.age), dim) }
+                        if g.children.is_empty() {
+                            let style = tile_style(mut v, p, s.view.cursor == i, main)
+                            v.col(c.id, ui.Box { style, gap: 5.0, h: .Fixed { pt: height } }) { mut v =>
+                                card_menu_trigger(mut v, c.id)
+                                v.shared("work-${c.id}")
+                                v.col("open", ui.Box { h: .Fill, gap: 5.0 }) { mut v =>
+                                    selectable_box(mut v, p, s.selection, .Pick { index: i })
+                                    v.describe(0u8, tile_description(c, thinking, host))
+                                    v.row("info", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+                                        paint_selection(mut v, p, s.selection)
+                                        if main { native_avatar(mut v, "avatar", c.id, 20.0) }
+                                        if c.urgent { v.text("priority", "▲", alert) }
+                                        native_role(mut v, p, c)
+                                        if project_heading(c) { v.spacer("gap", .Fill, .Hug) }
+                                        else { v.text_box("group", "·   ${c.group}", .Fill, .Fixed { pt: 16.0 }, dim) }
+                                        if needs_decision(c) { v.text("decision", "Needs you", alert) }
+                                        else if thinking { thinking_pill(mut v, p, "thinking", s.view.pulse, chars < 20) }
+                                        else if !c.reason.is_empty() && c.reason != c.lane && !waiting { v.text("reason", c.reason, project) }
+                                        else { v.text("age", age(c.age), dim) }
+                                    }
+                                    v.col("subject", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+                                        paint_selection(mut v, p, s.selection)
+                                        lines_of(mut v, board_title(c), chars, 2, title)
+                                    }
+                                    worker_row(mut v, p, s, c, host, inner)
                                 }
-                                v.col("subject", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
-                                    paint_selection(mut v, p, s.selection)
-                                    lines_of(mut v, board_title(c), chars, 2, title)
+                                if waiting {
+                                    board_action(mut v, p, "waiting", "› ${c.waitReason}", true, .Blocker { id: c.id.clone() })
                                 }
-                                worker_row(mut v, p, s, c, host, inner)
+                                if family.total > 0 {
+                                    board_action(mut v, p, "family", family_label(family, chars < 34), family.decisions > 0,
+                                        .Navigate { action: .Family { id: c.id.clone() } })
+                                }
                             }
-                            if waiting {
-                                board_action(mut v, p, "waiting", "› ${c.waitReason}", true, .Blocker { id: c.id.clone() })
-                            }
-                            if family.total > 0 {
-                                board_action(mut v, p, "family", family_label(family, chars < 34), family.decisions > 0,
-                                    .Navigate { action: .Family { id: c.id.clone() } })
+                        } else {
+                            let style = kanban_container_style(mut v, p, s.view.cursor == i, main)
+                            v.col(c.id, ui.Box { style, gap: 7.0, h: .Hug }) { mut v =>
+                                card_menu_trigger(mut v, c.id)
+                                v.shared("work-${c.id}")
+                                v.col("open", ui.Box { gap: 5.0, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+                                    selectable_box(mut v, p, s.selection, .Pick { index: i })
+                                    v.describe(0u8, tile_description(c, thinking, host))
+                                    v.row("info", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+                                        paint_selection(mut v, p, s.selection)
+                                        if main { native_avatar(mut v, "avatar", c.id, 20.0) }
+                                        if c.urgent { v.text("priority", "▲", alert) }
+                                        native_role(mut v, p, c)
+                                        if project_heading(c) { v.spacer("gap", .Fill, .Hug) }
+                                        else { v.text_box("group", "·   ${c.group}", .Fill, .Fixed { pt: 16.0 }, dim) }
+                                        if needs_decision(c) { v.text("decision", "Needs you", alert) }
+                                        else if thinking { thinking_pill(mut v, p, "thinking", s.view.pulse, chars < 20) }
+                                        else if !c.reason.is_empty() && c.reason != c.lane && !waiting { v.text("reason", c.reason, project) }
+                                        else { v.text("age", age(c.age), dim) }
+                                    }
+                                    v.col("subject", ui.Box { gap: 2.0 }) { mut v =>
+                                        paint_selection(mut v, p, s.selection)
+                                        lines_of(mut v, board_title(c), chars, 2, title)
+                                    }
+                                    worker_row(mut v, p, s, c, host, inner)
+                                }
+                                if waiting {
+                                    board_action(mut v, p, "waiting", "› ${c.waitReason}", true, .Blocker { id: c.id.clone() })
+                                }
+                                if family.total > 0 {
+                                    board_action(mut v, p, "family", family_label(family, chars < 34), family.decisions > 0,
+                                        .Navigate { action: .Family { id: c.id.clone() } })
+                                }
+                                v.col("subagents", ui.Box { gap: 6.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
+                                    let count = g.children.len()
+                                    let label = if count == 1 { "↳ 1 subagent" } else { "↳ $count subagents" }
+                                    v.row("header", ui.Box { align: .Center, gap: 6.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                                        v.text("label", label, sub_header)
+                                        v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
+                                    }
+                                    for child_row in g.children {
+                                        kanban_subagent_card(mut v, p, s, rows, child_row, sub_inner, sub_chars)
+                                    }
+                                }
                             }
                         }
                     }

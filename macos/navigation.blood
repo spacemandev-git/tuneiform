@@ -143,17 +143,28 @@ priv fn follow_cursor(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) {
         let id = s.data.cards[rows[s.view.cursor]].id
         let list = content.child("live")
         let rails = list.child("rails")
+        let parent_id = if grouped_parent(s.data, rows, s.view.cursor) is .Some(p) { s.data.cards[rows[p]].id.clone() } else { "" }
         for col in ["feed", "agents", "summary"] {
-            if reveal_visible(mut r, list, rails.child(col).child(id)) { break }
+            let target = if !parent_id.is_empty() {
+                rails.child(col).child(parent_id).child("subagents").child(id)
+            } else { rails.child(col).child(id) }
+            if reveal_visible(mut r, list, target) { break }
+            if !parent_id.is_empty() && reveal_visible(mut r, list, rails.child(col).child(id)) { break }
         }
     } else if s.view.page == .Board {
         let c = s.data.cards[rows[s.view.cursor]]
         let width = if s.viewport is .Some(size) { size.w } else if s.compact { 720.0 } else { 1340.0 }
         let across = board_columns(width)
-        let first = s.view.cursor
-        while first > 0 && s.data.cards[rows[first - 1]].lane == c.lane { first -= 1 }
         let list = content.child("board")
-        let row = list.child("${c.lane}-${(s.view.cursor - first) / across}")
+        let all_groups = build_card_groups(s.data, rows)
+        let owner_row = grouped_parent(s.data, rows, s.view.cursor) ?? s.view.cursor
+        let owner_card = s.data.cards[rows[owner_row]]
+        let band_groups = kanban_band_groups(s.data, rows, all_groups, owner_card.lane)
+        let slot: u64 = 0
+        for j in 0..band_groups.len() {
+            if band_groups[j].row == owner_row { slot = j; break }
+        }
+        let row = list.child("${owner_card.lane}-${slot / across}")
         if !reveal_visible(mut r, list, row) {
             let items = content.child("items")
             let _ = reveal_visible(mut r, items, items.child(c.id))

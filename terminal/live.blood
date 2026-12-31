@@ -50,7 +50,7 @@ priv fn live_rows(s: Snapshot, v: View) -> Vec<u64> {
         else if a.age != b.age { a.age.cmp(b.age) }
         else { a.id.cmp(b.id) }
     }
-    rows
+    order_live_rows(s, rows)
 }
 
 priv fn live_stats(s: Snapshot, rows: Vec<u64>) -> LiveStats {
@@ -361,10 +361,28 @@ priv fn draw_live(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>,
     let slots = (height + step - 3) / step
     let start = offset(v.cursor, rows.len(), slots)
     let families = family_index(s)
+    let owners = card_group_owners(s, rows)
+    let parents: Vec<Option<u64>> = []
+    for i in 0..rows.len() { parents.push(grouped_parent_with_map(s, rows, owners, i)) }
     for i in start..std.num.min(rows.len(), start + slots) {
         let t = s.cards[rows[i]]
         let family = families.get_cloned(family_owner(t)) ?? FamilyCounts {}
-        live_card(mut g, t, family, i == v.cursor, i, card_x, first + (i - start) * step, card_w, mut hits,
-            card_thinking(s, t), v.pulse, card_host(s, t))
+        let cy = first + (i - start) * step
+        if parents[i] is .Some(parent_pos) && card_w > 12 {
+            let more = i + 1 < rows.len() && parents[i + 1] == .Some(parent_pos)
+            if step == 4 && i > start && cy > first {
+                label(mut g, card_x + 1, cy - 1, 1, "│", border())
+            }
+            label(mut g, card_x + 1, cy, 2, if more { "├─" } else { "╰─" }, border())
+            if more {
+                label(mut g, card_x + 1, cy + 1, 1, "│", border())
+                label(mut g, card_x + 1, cy + 2, 1, "│", border())
+            }
+            live_card(mut g, t, family, i == v.cursor, i, card_x + 3, cy, card_w - 3, mut hits,
+                card_thinking(s, t), v.pulse, card_host(s, t))
+        } else {
+            live_card(mut g, t, family, i == v.cursor, i, card_x, cy, card_w, mut hits,
+                card_thinking(s, t), v.pulse, card_host(s, t))
+        }
     }
 }

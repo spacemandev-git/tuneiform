@@ -11,7 +11,8 @@ test "live board keeps ranked lanes, scopes and selection independent of Kanban 
     let v = View { mode: .Live, liveDone: true, collapsed: ["Running", "Done"] }
     let rows = visible(s, v)
     let stats = live_stats(s, rows)
-    assert rows == [1, 2, 0, 6, 4, 5, 3]
+    // Subagents (1: Waiting, 2: Running) group immediately beneath their Running parent (0).
+    assert rows == [0, 1, 2, 6, 4, 5, 3]
     assert stats.running == 2 && stats.waiting == 1 && stats.decisions == 1
     assert stats.backlog == 1 && stats.queued == 1 && stats.review == 1 && stats.done == 1
     assert live_activity(s.cards[1]) == "Which migration?"
@@ -233,7 +234,14 @@ test "Live rail omits duplicate Running rows, avoids bare model names, and maps 
         let stats = live_stats(s, rows)
         assert stats.waiting > 0 && stats.running > 0 && stats.queued >= 1 && stats.backlog >= 1
         assert s.cards[rows[0]].lane == "Waiting"
-        assert s.cards[rows[stats.waiting]].lane == "Running"
+        // Top-level Waiting tasks precede top-level Running tasks, while grouped subagents follow their parent.
+        let top_groups = build_card_groups(s, rows)
+        assert s.cards[rows[top_groups[0].row]].lane == "Waiting"
+        let first_running_group: u64 = 0
+        for gi in 0..top_groups.len() {
+            if s.cards[rows[top_groups[gi].row]].lane == "Running" { first_running_group = gi; break }
+        }
+        assert first_running_group > 0 && s.cards[rows[top_groups[first_running_group - 1].row]].lane == "Waiting"
         let g = terminal.new_grid(145, 34)
         let hits: Vec<Hit> = []
         render(mut g, s, mut v, rows, "", false, mut hits)

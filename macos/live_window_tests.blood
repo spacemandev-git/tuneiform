@@ -22,13 +22,16 @@ test "Kanban and Live give main agents and orchestrators matching portraits and 
             let p = app_palette(theme_name(s.view.theme))
             for i in [0u64, 1, 2, 4] {
                 let c = s.data.cards[i]
-                let tile = if live { rails.child("feed") } else { content.child("board").child("${c.lane}-0") }
-                let .Some(node) = scene.slab.v.decl.find(tile.child(c.id)) else { assert false; return }
+                let root_tile = if live { rails.child("feed") } else { content.child("board").child("Running-0") }
+                let card_id = if i == 1 || i == 2 {
+                    root_tile.child(s.data.cards[0].id).child("subagents").child(c.id)
+                } else { root_tile.child(c.id) }
+                let .Some(node) = scene.slab.v.decl.find(card_id) else { assert false; return }
                 let style = scene.slab.v.decl.style_of(node.to_u64())
                 let main = i == 0 || i == 4
                 assert (style.bg == rgb(p.agent) || style.bg == rgb(p.agentFocus)) == main
                 assert (style.hover_bg == rgb(p.agentFocus)) == main
-                let open = tile.child(c.id).child("open")
+                let open = card_id.child("open")
                 let info = open.child("info")
                 let meta = if live { info.child("meta") } else { info }
                 let avatar = if live { open.child("avatar") } else { info.child("avatar") }
@@ -45,9 +48,11 @@ test "Kanban and Live give main agents and orchestrators matching portraits and 
                 }
             }
             if live {
-                let .Some(waiting_box) = scene.rect_of(rails.child("feed").child(s.data.cards[1].id)) else { assert false; return }
-                let .Some(running_box) = scene.rect_of(rails.child("feed").child(s.data.cards[0].id)) else { assert false; return }
-                assert waiting_box.y < running_box.y
+                let parent_tile = rails.child("feed").child(s.data.cards[0].id)
+                let .Some(parent_open) = scene.rect_of(parent_tile.child("open")) else { assert false; return }
+                let .Some(waiting_sub) = scene.rect_of(parent_tile.child("subagents").child(s.data.cards[1].id)) else { assert false; return }
+                let .Some(running_sub) = scene.rect_of(parent_tile.child("subagents").child(s.data.cards[2].id)) else { assert false; return }
+                assert waiting_sub.y >= parent_open.bottom() && waiting_sub.y < running_sub.y
                 assert scene.rect_of(rails.child("agents").child("projects")).is_some()
                 let summary = rails.child("summary")
                 assert scene.rect_of(summary.child("score").child("count")).is_some()
@@ -243,9 +248,13 @@ priv fn check_live_zoom(name: str) needs { ui.WindowHost } {
         let .Some(port) = slot.session.scene.rect_of(scroll) else { assert false; return }
         let .Some(range) = slot.session.scene.scroll_range_of(scroll) else { assert false; return }
         assert port.w > 410.0 && port.h > 125.0
-        for c in s.data.cards {
-            if !live_matches(c, s.view) { continue }
-            let .Some(box) = slot.session.scene.rect_of(feed.child(c.id)) else { assert false; return }
+        let rows = visible(s.data, s.view)
+        for pos in 0..rows.len() {
+            let c = s.data.cards[rows[pos]]
+            let target = if grouped_parent(s.data, rows, pos) is .Some(p) {
+                feed.child(s.data.cards[rows[p]].id).child("subagents").child(c.id)
+            } else { feed.child(c.id) }
+            let .Some(box) = slot.session.scene.rect_of(target) else { assert false; return }
             assert box.x >= port.x && box.x + box.w <= port.x + port.w + 1.0
             assert box.y + box.h <= port.y + range.height + range.most + 1.0
         }

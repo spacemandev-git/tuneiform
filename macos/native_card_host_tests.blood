@@ -48,10 +48,13 @@ test "native Kanban keeps the machine whole on parents, blocked cards, subagents
             let .Some(slot) = r.take_slot(0) else { assert false; return }
             defer r.restore_slot(0, move slot)
             let scene = slot.session.scene
+            let all_groups = build_card_groups(s.data, rows)
             for band in stages(s.data, s.view, rows) {
-                for i in 0..band.count {
-                    let c = s.data.cards[rows[band.first + i]]
-                    let tile = board.child("${band.name}-${i / across}").child(c.id)
+                let band_groups = kanban_band_groups(s.data, rows, all_groups, band.name)
+                for slot_idx in 0..band_groups.len() {
+                    let g = band_groups[slot_idx]
+                    let c = s.data.cards[rows[g.row]]
+                    let tile = board.child("${band.name}-${slot_idx / across}").child(c.id)
                     let open = tile.child("open")
                     let worker = open.child("worker")
                     let .Some(card) = scene.rect_of(tile) else { assert false; return }
@@ -74,7 +77,25 @@ test "native Kanban keeps the machine whole on parents, blocked cards, subagents
                         assert button.y >= end && button.h >= 22.5
                         end = button.bottom()
                     }
-                    assert end <= card.bottom() - 13.0
+                    assert end <= card.bottom() - (if g.children.is_empty() { 13.0 } else { 9.0 })
+                    for child_row in g.children {
+                        let sub = s.data.cards[rows[child_row]]
+                        let sub_tile = tile.child("subagents").child(sub.id)
+                        let sub_open = sub_tile.child("open")
+                        let sub_worker = sub_open.child("worker")
+                        let .Some(sub_card) = scene.rect_of(sub_tile) else { assert false; return }
+                        let .Some(sub_row) = scene.rect_of(sub_worker) else { assert false; return }
+                        let .Some(sub_machine) = scene.rect_of(sub_worker.child("machine")) else { assert false; return }
+                        let .Some(sub_agent) = scene.rect_of(sub_worker.child("agent")) else { assert false; return }
+                        assert sub_card.x >= card.x && sub_card.right() <= card.right() && sub_card.y >= end
+                        assert host_text(scene, sub_worker.child("machine")) == card_host(s.data, sub)
+                        let sub_cap = host_text(scene, sub_worker.child("agent"))
+                        if w == 1340 { assert sub_cap.ends_with("…") }
+                        assert sub_cap.starts_with("a-pr")
+                        assert sub_agent.w > 30.0 && sub_agent.right() < sub_machine.x
+                        assert sub_machine.right() <= sub_card.right() - 9.0
+                        assert sub_row.bottom() <= sub_card.bottom() - 7.0
+                    }
                 }
             }
         }
@@ -128,11 +149,17 @@ test "native Live shows the machine in wide and narrow feeds and in both side ra
             let .Some(slot) = r.take_slot(0) else { assert false; return }
             defer r.restore_slot(0, move slot)
             let scene = slot.session.scene
-            for c in s.data.cards {
-                let rail = if w >= 815 && c.lane == "Queued" { "agents" }
-                    else if w >= 1080 && c.lane == "Done" { "summary" } else { "feed" }
-                let tile = rails.child(rail).child(c.id)
-                let short = rail != "feed" || c.lane == "Done"
+            let rows = visible(s.data, s.view)
+            for pos in 0..rows.len() {
+                let c = s.data.cards[rows[pos]]
+                let parent_opt = grouped_parent(s.data, rows, pos)
+                let owner = if parent_opt is .Some(p) { s.data.cards[rows[p]] } else { c }
+                let rail = if w >= 815 && owner.lane == "Queued" { "agents" }
+                    else if w >= 1080 && owner.lane == "Done" { "summary" } else { "feed" }
+                let tile = if parent_opt is .Some(_) {
+                    rails.child(rail).child(owner.id).child("subagents").child(c.id)
+                } else { rails.child(rail).child(c.id) }
+                let short = rail != "feed" || owner.lane == "Done"
                 let open = tile.child("open")
                 let id = if short { open.child("item").child("machine") } else { open.child("info").child("meta").child("machine") }
                 let .Some(card) = scene.rect_of(tile) else { assert false; return }

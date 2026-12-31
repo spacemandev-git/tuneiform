@@ -1,0 +1,137 @@
+namespace tuneiform
+
+// A top-level card together with any visible subagents grouped underneath it.
+// Both `row` and every entry in `children` index into the caller's `rows`.
+priv struct CardGroup {
+    row: u64,
+    children: Vec<u64> = []
+}
+
+// Map every visible card's ID — and, when its linked thread is covered, that
+// thread's ID — to its position in `rows`.
+priv fn card_group_owners(s: Snapshot, rows: Vec<u64>) -> Map<str, u64> {
+    let owners: Map<str, u64> = Map.new()
+    for j in 0..rows.len() {
+        let c = s.cards[rows[j]]
+        if !c.id.is_empty() && !owners.contains(c.id) {
+            owners.insert(c.id.clone(), j)
+        }
+    }
+    for j in 0..rows.len() {
+        let c = s.cards[rows[j]]
+        if !c.linked.is_empty() && !owners.contains(c.linked) {
+            owners.insert(c.linked.clone(), j)
+        }
+    }
+    owners
+}
+
+priv fn grouped_parent_with_map(s: Snapshot, rows: Vec<u64>, owners: Map<str, u64>, pos: u64) -> Option<u64> {
+    if pos >= rows.len() { return .None }
+    let c = s.cards[rows[pos]]
+    if !subagent(c) { return .None }
+    let found: Option<u64> = .None
+    let visited: Set<str> = Set.new()
+    if !c.id.is_empty() { let _ = visited.insert(c.id.clone()) }
+    let cur = c.parent.clone()
+    for _ in 0..16 {
+        if cur.is_empty() || visited.contains(cur) { break }
+        let _ = visited.insert(cur.clone())
+        if owners.get_cloned(cur) is .Some(parent_pos) {
+            if parent_pos == pos { break }
+            let parent_card = s.cards[rows[parent_pos]]
+            // Never pull an active/waiting/review/queued child down into a Done parent.
+            if parent_card.lane == "Done" && c.lane != "Done" { break }
+            found = .Some(parent_pos)
+            if subagent(parent_card) {
+                cur = parent_card.parent.clone()
+                continue
+            }
+            break
+        }
+        if card_by_id(s, cur) is .Some(mid) {
+            if subagent(mid) && !mid.parent.is_empty() {
+                cur = mid.parent.clone()
+                continue
+            }
+        }
+        break
+    }
+    found
+}
+
+priv fn grouped_parent(s: Snapshot, rows: Vec<u64>, pos: u64) -> Option<u64> {
+    let owners = card_group_owners(s, rows)
+    grouped_parent_with_map(s, rows, owners, pos)
+}
+
+priv fn child_group_rank(c: Card) -> u64 {
+    if needs_decision(c) { return 0 }
+    match c.lane {
+        "Waiting" => 1, "Running" => 2, "Review" => 3, "Queued" => 4, "Backlog" => 5, _ => 6
+    }
+}
+
+priv fn build_card_groups(s: Snapshot, rows: Vec<u64>) -> Vec<CardGroup> {
+    let owners = card_group_owners(s, rows)
+    let parents: Vec<Option<u64>> = []
+    for pos in 0..rows.len() {
+        parents.push(grouped_parent_with_map(s, rows, owners, pos))
+    }
+    let groups: Vec<CardGroup> = []
+    let slots: Vec<Option<u64>> = Vec.filled<Option<u64>>(rows.len(), .None)
+    for pos in 0..rows.len() {
+        if parents[pos].is_none() {
+            slots[pos] = .Some(groups.len())
+            groups.push(CardGroup { row: pos })
+        }
+    }
+    for pos in 0..rows.len() {
+        if parents[pos] is .Some(parent_pos) {
+            if slots[parent_pos] is .Some(slot) {
+                groups[slot].children.push(pos)
+            } else {
+                slots[pos] = .Some(groups.len())
+                groups.push(CardGroup { row: pos })
+            }
+        }
+    }
+    for i in 0..groups.len() {
+        if groups[i].children.len() < 2 { continue }
+        let children = std.mem.take(mut groups[i].children)
+        children.sort_by { a, b =>
+            let left = s.cards[rows[a]]
+            let right = s.cards[rows[b]]
+            let lr = child_group_rank(left)
+            let rr = child_group_rank(right)
+            if lr != rr { lr.cmp(rr) }
+            else if left.touched != right.touched { right.touched.cmp(left.touched) }
+            else if left.age != right.age { left.age.cmp(right.age) }
+            else { left.id.cmp(right.id) }
+        }
+        groups[i].children = move children
+    }
+    groups
+}
+
+priv fn order_live_rows(s: Snapshot, rows: Vec<u64>) -> Vec<u64> {
+    let groups = build_card_groups(s, rows)
+    let ordered: Vec<u64> = []
+    for g in groups {
+        ordered.push(rows[g.row])
+        for child in g.children {
+            ordered.push(rows[child])
+        }
+    }
+    ordered
+}
+
+priv fn kanban_band_groups(s: Snapshot, rows: Vec<u64>, all_groups: Vec<CardGroup>, lane: str) -> Vec<CardGroup> {
+    let result: Vec<CardGroup> = []
+    for g in all_groups {
+        if s.cards[rows[g.row]].lane == lane {
+            result.push(CardGroup { row: g.row, children: g.children.clone() })
+        }
+    }
+    result
+}

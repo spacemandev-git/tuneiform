@@ -62,12 +62,15 @@ test "Live cards stay within the cap, centered between the side rails" {
                 if hit.code == 'f' && hit.h > 1 { right = hit.x - 1 }
             }
             let cards: u64 = 0
+            let expected_w = std.num.min(right - left, card_max_cols(body.cols, (full - body.cols) / 2))
             for hit in hits {
                 if hit.code != 0 || hit.h != 3 { continue }
                 cards += 1
                 let end = hit.x + hit.w
-                assert hit.w <= full * 70 / 100 && hit.w == std.num.min(right - left, card_max_cols(body.cols, (full - body.cols) / 2))
-                assert hit.x >= left && end <= right && centered(hit.x - left, right - end)
+                let grouped = grouped_parent(s, rows, hit.index).is_some() && expected_w > 12
+                let indent: u64 = if grouped { 3 } else { 0 }
+                assert hit.w <= full * 70 / 100 && hit.w + indent == expected_w
+                assert hit.x >= left + indent && end <= right && centered(hit.x - indent - left, right - end)
                 // The shaded surface covers exactly the clickable cells.
                 let edge = terminal.cell_text(body, hit.x, hit.y)
                 assert edge == "│" || edge == "▌"
