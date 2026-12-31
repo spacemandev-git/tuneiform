@@ -72,10 +72,38 @@ priv fn live_rail_label(t: Card) -> str {
     if t.group.is_empty() || project_heading(t) { title } else { "${t.group} · $title" }
 }
 
-priv fn live_host(t: Card) -> str {
-    if !t.host.is_empty() { t.host.clone() }
-    else if !t.machine.is_empty() { t.machine.clone() }
-    else { "No host" }
+priv fn machine_name(s: Snapshot, id: str) -> str {
+    for h in s.hosts { if h.id == id && !h.name.is_empty() { return h.name.clone() } }
+    id.clone()
+}
+
+// The machine a card runs on. A local task borrows it from its linked thread,
+// or from its T3 project while it waits for a slot. Board-only work has none.
+priv fn card_host(s: Snapshot, c: Card) -> str {
+    if !c.host.is_empty() { return c.host.clone() }
+    if !c.linked.is_empty() {
+        for linked in s.cards {
+            if linked.id != c.linked { continue }
+            if !linked.host.is_empty() { return linked.host.clone() }
+            if !linked.machine.is_empty() { return machine_name(s, linked.machine) }
+            break
+        }
+    }
+    if !c.machine.is_empty() { return machine_name(s, c.machine) }
+    if !c.target.is_empty() {
+        for p in s.projects { if p.name == c.target && !p.machine.is_empty() { return machine_name(s, p.machine) } }
+    }
+    ""
+}
+
+// Shorten the text before a machine name so the name stays readable. Names in
+// one fleet often share a prefix, so a tight fit keeps both ends.
+priv fn before_host(lead: str, join: str, host: str, room: u64) -> str {
+    if host.is_empty() { return lead.clone() }
+    let tail = "$join$host"
+    let size = std.text.str_width(tail)
+    if lead.is_empty() || room <= size { return ui.tokens.fit(host, room, .Middle) }
+    "${ui.tokens.fit(lead, room - size, .Right)}$tail"
 }
 
 // Show only activity the board can substantiate. Opening a thread is the
@@ -270,7 +298,7 @@ priv fn live_usage(mut g: terminal.Grid, s: Snapshot, width: u64, top: u64,
 
 priv fn live_card(mut g: terminal.Grid, t: Card, family: FamilyCounts, selected: bool,
         index: u64, x: u64, y: u64, width: u64, mut hits: Vec<Hit>,
-        thinking: bool = false, pulse: u64 = 0) {
+        thinking: bool = false, pulse: u64 = 0, host: str = "") {
     let accent = tone(t.lane)
     shade(mut g, x, y, width, 3, card_surface(t, selected, panel()))
     for j in 0..3 {
@@ -295,7 +323,7 @@ priv fn live_card(mut g: terminal.Grid, t: Card, family: FamilyCounts, selected:
     let prompt = needs_decision(t) || !t.waitReason.is_empty()
     let detail = live_activity(t)
     let description = if prompt { "› $detail" } else { detail.clone() }
-    let w = tile_info(mut g, t, left, y + 1, room, family, false)
+    let w = tile_info(mut g, t, left, y + 1, room, family, false, host)
     if w > 0 { hits.push(Hit { x: left + room - w, y: y + 1, w, index, code: 'F' }) }
     label(mut g, left, y + 2, room, description, if prompt { amber() } else { muted() })
     if !t.waitReason.is_empty() { hits.push(Hit { x: left, y: y + 2, w: room, index, code: 'W' }) }
@@ -337,6 +365,6 @@ priv fn draw_live(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>,
         let t = s.cards[rows[i]]
         let family = families.get_cloned(family_owner(t)) ?? FamilyCounts {}
         live_card(mut g, t, family, i == v.cursor, i, card_x, first + (i - start) * step, card_w, mut hits,
-            card_thinking(s, t), v.pulse)
+            card_thinking(s, t), v.pulse, card_host(s, t))
     }
 }

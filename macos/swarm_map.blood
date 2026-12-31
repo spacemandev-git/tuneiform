@@ -134,6 +134,17 @@ priv fn map_edges_layer(mut v: ui.View<Event>, p: AppPalette, nodes: Vec<SwarmNo
     }
 }
 
+// Drop the model first, then shorten the project or parent. The machine stays.
+priv fn node_context(mut v: ui.View<Event>, info: str, lead: str, host: str, width: f32) -> str {
+    let font = ui.Font { size_pt: 12.0 }
+    if v.measure_text(info, font) <= width { return info.clone() }
+    if host.is_empty() { return fit_caption(mut v, lead, width, font) }
+    let tail = "   ·   $host"
+    let room = width - v.measure_text(tail, font) - 1.0
+    if room < 24.0 { return fit_caption(mut v, host, width, font) }
+    "${fit_caption(mut v, lead, room, font)}$tail"
+}
+
 priv fn agent_node(mut v: ui.View<Event>, s: Desktop, p: AppPalette, node: SwarmNode, i: u64, placement: Placement, w: f32) {
     let c = s.data.cards[node.index]
     let main = main_agent(c)
@@ -154,9 +165,11 @@ priv fn agent_node(mut v: ui.View<Event>, s: Desktop, p: AppPalette, node: Swarm
     let accent = type_style(mut v, tone, 12.0)
     let title = strong(mut v, p.text, 14.0)
     let detail = type_style(mut v, p.subtle, 12.0)
-    let project = if c.host.is_empty() { c.group.clone() } else { "${c.group}   ·   ${c.host}" }
-    let info = if node.orphan { if c.parentTitle.is_empty() { "Parent unavailable" } else { "Parent · ${c.parentTitle}" } }
-        else if c.agent.is_empty() { project.clone() } else { "$project   ·   ${c.agent}" }
+    let host = card_host(s.data, c)
+    let lead = if !node.orphan { c.group.clone() } else if c.parentTitle.is_empty() { "Parent unavailable" }
+        else { "Parent · ${c.parentTitle}" }
+    let info = if host.is_empty() { lead.clone() } else { "$lead   ·   $host" }
+    if !node.orphan && !c.agent.is_empty() { info.push("   ·   ${c.agent}") }
     v.row(c.id, ui.Box { h: .Fixed { pt: NODE_H }, pad: ui.Insets { left: placement.indent } }) { mut v =>
         v.col("card", ui.Box { h: .Fill, style, gap: 3.0 }) { mut v =>
             card_menu_trigger(mut v, c.id)
@@ -177,10 +190,7 @@ priv fn agent_node(mut v: ui.View<Event>, s: Desktop, p: AppPalette, node: Swarm
                 paint_selection(mut v, p, s.selection)
                 let toggle = node.children > 0 && s.view.query.is_empty()
                 let max = width - (if toggle { 84.0 } else { 26.0 })
-                let font = ui.Font { size_pt: 12.0 }
-                let context = if !node.orphan && v.measure_text(info, font) > max { project } else { info }
-                let caption = fit_caption(mut v, context, max, font)
-                v.text_box("context", caption, .Fill, .Fixed { pt: 16.0 }, detail)
+                v.text_box("context", node_context(mut v, info, lead, host, max), .Fill, .Fixed { pt: 16.0 }, detail)
                 if toggle {
                     let arrow = if node.end > i + 1 { "▾" } else { "▸" }
                     let branch = v.style(ui.Style {

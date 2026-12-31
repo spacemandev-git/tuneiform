@@ -390,7 +390,7 @@ priv fn lines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u
             if w >= 80 && !project_heading(c) { label(mut g, 28, y, 15, c.group, muted()) }
             let tail: u64 = if w >= 105 { 31 } else if w >= 56 { 12 } else if finish { 5 } else { 1 }
             label(mut g, title, y, w - title - tail, board_title(c), ink())
-            if w >= 105 { label(mut g, w - tail + 1, y, 17, c.host, muted()) }
+            if w >= 105 { label(mut g, w - tail + 1, y, 17, card_host(s, c), muted()) }
             if w >= 56 { label(mut g, w - 11, y, 5, age(c.age), muted()) }
             if finish { label(mut g, w - 4, y, 4, "✓ d", mint(), true) }
         }
@@ -426,7 +426,7 @@ priv fn details(mut g: terminal.Grid, s: Snapshot, v: View, index: u64, top: u64
             else if !c.linked.is_empty() { "  ↗ linked" } else { "" }
         label(mut g, 2, top, w - 4, if project_heading(c) { c.group.clone() } else { "${c.group}  /  ${c.title}" }, mint())
         let reason = if c.reason == c.lane { "" } else { c.reason.clone() }
-        label(mut g, 2, top + 1, w - 4, "${role_label(c)}$child   ${c.lane}   $owner   ${c.host}   ${c.branch}   $reason", muted())
+        label(mut g, 2, top + 1, w - 4, "${role_label(c)}$child   ${c.lane}   $owner   ${card_host(s, c)}   ${c.branch}   $reason", muted())
         wrap(mut g, top + 2, bottom, c.detail, .Some(prose))
     }
 }

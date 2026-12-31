@@ -51,12 +51,13 @@ priv fn live_tile(mut v: ui.View<Event>, p: AppPalette, s: Desktop, c: Card, fam
         animate: true, fade_enter: true, snap_children: true, enter_dy: 9.0
     })
     let blocked = !c.waitReason.is_empty()
+    let host = card_host(s.data, c)
     v.col(c.id, ui.Box { gap: 8.0, style }) { mut v =>
         v.shared("work-${c.id}")
         card_menu_trigger(mut v, c.id)
         v.row("open", ui.Box { gap: 15.0, align: if moving { .Start } else { .Center } }) { mut v =>
             selectable_box(mut v, p, s.selection, .OpenCard { id: c.id.clone() })
-            v.describe(0u8, tile_description(c, thinking))
+            v.describe(0u8, tile_description(c, thinking, host))
             if main { native_avatar(mut v, "avatar", c.id, if narrow || moving { 40.0 } else { 60.0 }) }
             v.col("info", ui.Box { gap: 5.0, min_h: 60.0 }) { mut v =>
                 paint_selection(mut v, p, s.selection)
@@ -66,7 +67,7 @@ priv fn live_tile(mut v: ui.View<Event>, p: AppPalette, s: Desktop, c: Card, fam
                     if !project_heading(c) { v.text("project", shortened(c.group, if moving { 9 } else if narrow { 13 } else { 22 }), accent) }
                     if !moving && !c.agent.is_empty() { v.text_box("agent", c.agent, .Fill, .Fixed { pt: 16.0 }, dim) }
                     else { v.spacer("gap", .Fill, .Hug) }
-                    if !moving && !narrow && !c.host.is_empty() { v.text("machine", shortened(c.host, 18), dim) }
+                    if !moving && !host.is_empty() { v.text("machine", shortened(host, if narrow { 12 } else { 18 }), dim) }
                     if thinking { thinking_pill(mut v, p, "thinking", s.view.pulse, narrow) }
                     else if !moving { v.text("time", age(c.age), dim) }
                 }
@@ -95,8 +96,10 @@ priv fn live_short(mut v: ui.View<Event>, p: AppPalette, s: Desktop, c: Card, fa
     let moving = !earlier && s.moving.contains(c.id)
     let thinking = !moving && card_thinking(s.data, c)
     let dim = live_type(mut v, lane_tone(p, c.lane), 11.5)
+    let host_dim = live_type(mut v, p.subtle, 11.0)
     let title = strong(mut v, p.text, 13.0)
     let main = main_agent(c)
+    let host = card_host(s.data, c)
     let style = card_style(mut v, p, main, ui.Style {
         bg: rgb(p.tile), hover_bg: .Some(surface_hover(p)), radius: CONTROL_RADIUS,
         pad: ui.Insets.xy(9.0, 8.0), border_w: 1.0,
@@ -111,7 +114,7 @@ priv fn live_short(mut v: ui.View<Event>, p: AppPalette, s: Desktop, c: Card, fa
         card_menu_trigger(mut v, c.id)
         v.row("open", ui.Box { gap: 9.0, align: .Center }) { mut v =>
             selectable_box(mut v, p, s.selection, .OpenCard { id: c.id.clone() })
-            v.describe(0u8, tile_description(c, thinking))
+            v.describe(0u8, tile_description(c, thinking, host))
             if main { native_avatar(mut v, "avatar", c.id, 20.0) }
             v.col("item", ui.Box { gap: 3.0 }) { mut v =>
                 paint_selection(mut v, p, s.selection)
@@ -124,6 +127,7 @@ priv fn live_short(mut v: ui.View<Event>, p: AppPalette, s: Desktop, c: Card, fa
                     else { v.text("age", age(c.age), dim) }
                 }
                 v.text_box("title", board_title(c), .Fill, .Hug, title)
+                if !host.is_empty() { v.text_box("machine", shortened(host, 20), .Fill, .Fixed { pt: 14.0 }, host_dim) }
             }
         }
         if families.get_cloned(family_owner(c)) is .Some(family) {

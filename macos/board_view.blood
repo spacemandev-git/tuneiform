@@ -28,9 +28,50 @@ priv fn thinking_pill(mut v: ui.View<Event>, p: AppPalette, key: str, pulse: u64
     v.text_box(key, thinking_badge(pulse, compact), .Hug, .Fixed { pt: 16.0 }, style)
 }
 
-priv fn tile_description(c: Card, thinking: bool) -> str {
+priv fn tile_description(c: Card, thinking: bool, host: str = "") -> str {
     let activity = if thinking { " · Thinking" } else { "" }
-    "${role_label(c)} · ${c.group} · ${c.title} · ${c.lane}$activity"
+    let place = if host.is_empty() { "" } else { " · $host" }
+    "${role_label(c)} · ${c.group} · ${c.title} · ${c.lane}$activity$place"
+}
+
+// A subagent names its parent. Every other card names its model.
+priv fn worker_caption(c: Card) -> str {
+    if subagent(c) && !c.parentTitle.is_empty() { parent_caption(c) } else { c.agent.clone() }
+}
+
+// Each action button adds its height and a gap. Without one, the title and
+// the worker row fill the standard card.
+priv fn tile_height(c: Card, family: FamilyCounts, host: str) -> f32 {
+    let actions = (if family.total > 0 { 1u64 } else { 0 }) + (if c.waitReason.is_empty() { 0u64 } else { 1 })
+    if actions == 0 { return 112.0 }
+    let worker = !host.is_empty() || !worker_caption(c).is_empty()
+    (if worker { 116.0f32 } else { 99.0 }) + actions.to_f32() * 28.0
+}
+
+// The machine keeps its place at the right. A long parent or model name
+// shortens first.
+priv fn worker_row(mut v: ui.View<Event>, p: AppPalette, s: Desktop, c: Card, host: str, inner: f32) {
+    let caption = worker_caption(c)
+    if caption.is_empty() && host.is_empty() { return }
+    let font = ui.Font { size_pt: 12.0 }
+    let badge = ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM }
+    let dim = type_style(mut v, p.subtle, 12.0)
+    let host_style = v.style(ui.Style { color: rgb(p.subtle), font: badge })
+    let gap: f32 = 6.0
+    v.row("worker", ui.Box { align: .Center, gap, h: .Fixed { pt: 16.0 } }) { mut v =>
+        paint_selection(mut v, p, s.selection)
+        if host.is_empty() {
+            v.text_box("agent", fit_caption(mut v, caption, inner, font), .Fill, .Fixed { pt: 16.0 }, dim)
+        } else if caption.is_empty() {
+            v.text_box("machine", fit_caption(mut v, host, inner, badge), .Fill, .Fixed { pt: 16.0 }, host_style)
+        } else {
+            let spare = inner - gap - v.measure_text(caption, font)
+            let name = fit_caption(mut v, host, std.num.max(inner * 0.45, spare), badge)
+            let room = inner - gap - v.measure_text(name, badge)
+            v.text_box("agent", fit_caption(mut v, caption, room, font), .Fill, .Fixed { pt: 16.0 }, dim)
+            v.text("machine", name, host_style)
+        }
+    }
 }
 
 priv fn board_columns(width: f32) -> u64 { std.num.max(1, (width / 265.0).to_u64()) }
@@ -75,8 +116,7 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
                 for i in left..std.num.min(left + across, end) {
                     let c = s.data.cards[rows[i]]
                     let family = families.get_cloned(family_owner(c)) ?? FamilyCounts {}
-                    let actions = (if family.total > 0 { 1u64 } else { 0 }) + (if c.waitReason.is_empty() { 0u64 } else { 1 })
-                    if actions > 0 { height = std.num.max(height, 99.0 + actions.to_f32() * 28.0) }
+                    height = std.num.max(height, tile_height(c, family, card_host(s.data, c)))
                 }
                 v.row("$name-$line", ui.Box { gap: 10.0, pad: ui.Insets.xy(side, 0.0) }) { mut v =>
                     for col in 0..across {
@@ -88,12 +128,13 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
                         let family = families.get_cloned(family_owner(c)) ?? FamilyCounts {}
                         let waiting = !c.waitReason.is_empty()
                         let thinking = card_thinking(s.data, c)
+                        let host = card_host(s.data, c)
                         v.col(c.id, ui.Box { style, gap: 5.0, h: .Fixed { pt: height } }) { mut v =>
                             card_menu_trigger(mut v, c.id)
                             v.shared("work-${c.id}")
                             v.col("open", ui.Box { h: .Fill, gap: 5.0 }) { mut v =>
                                 selectable_box(mut v, p, s.selection, .Pick { index: i })
-                                v.describe(0u8, tile_description(c, thinking))
+                                v.describe(0u8, tile_description(c, thinking, host))
                                 v.row("info", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
                                     paint_selection(mut v, p, s.selection)
                                     if main { native_avatar(mut v, "avatar", c.id, 20.0) }
@@ -110,16 +151,7 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
                                     paint_selection(mut v, p, s.selection)
                                     lines_of(mut v, board_title(c), chars, 2, title)
                                 }
-                                if !waiting && family.total == 0 {
-                                    let caption = if subagent(c) && !c.parentTitle.is_empty() { parent_caption(c) }
-                                        else if !c.agent.is_empty() && !c.host.is_empty() { "${c.agent}    ·    ${c.host}" }
-                                        else if !c.agent.is_empty() { c.agent.clone() }
-                                        else { c.host.clone() }
-                                    if !caption.is_empty() {
-                                        let line = fit_caption(mut v, caption, inner, ui.Font { size_pt: 12.0 })
-                                        v.text_box("worker", line, .Fill, .Fixed { pt: 16.0 }, dim)
-                                    }
-                                }
+                                worker_row(mut v, p, s, c, host, inner)
                             }
                             if waiting {
                                 board_action(mut v, p, "waiting", "› ${c.waitReason}", true, .Blocker { id: c.id.clone() })

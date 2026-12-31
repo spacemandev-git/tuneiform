@@ -1,0 +1,192 @@
+namespace tuneiform
+
+// One machine per way a card can name it. The ids differ from the names.
+priv fn host_board() -> Snapshot {
+    let node = demo_snapshot(2_000_000_000).hosts[0].clone()
+    let hosts: Vec<Node> = []
+    for pair in [("env-1", "ultralight-heart"), ("env-2", "spacespark"), ("env-3", "builder")] {
+        let host = node.clone()
+        host.id = pair.0.clone()
+        host.name = pair.1.clone()
+        hosts.push(move host)
+    }
+    Snapshot {
+        demo: true, hosts,
+        projects: [Project { name: "t3:env-3:api", title: "Api", target: true, machine: "env-3", active: true },
+            Project { name: "notes", title: "Notes", active: true }]
+    }
+}
+
+priv fn local_card(id: str, lane: str) -> Card {
+    let c = test_card(id, lane, "Atlas")
+    c.kind = "local"
+    c.host = ""
+    c.machine = ""
+    c
+}
+
+// Draw one card on the real board and return its three rows.
+priv fn tile_rows(s: Snapshot, width: u64, mode: BoardMode = .Kanban) -> str {
+    let v = View { mode, collapsed: [] }
+    let g = terminal.new_grid(width, 40)
+    let hits: Vec<Hit> = []
+    let rows = visible(s, v)
+    assert rows.len() == 1
+    render(mut g, s, mut v, rows, "", false, mut hits)
+    for hit in hits {
+        if hit.code != 0 || hit.h != 3 { continue }
+        let text = ""
+        for y in hit.y..hit.y + 3 {
+            for x in hit.x..hit.x + hit.w { text.push(terminal.cell_text(g, x, y)) }
+            text.push("\n")
+        }
+        return text
+    }
+    assert false
+    ""
+}
+
+test "a card names its machine from the card, linked thread, machine id or target project" {
+    let s = host_board()
+    let thread = test_card("thread", "Running", "Atlas")
+    thread.host = "spacespark"
+    s.cards.push(move thread)
+    let unnamed = test_card("unnamed", "Running", "Atlas")
+    unnamed.host = ""
+    unnamed.machine = "env-2"
+    s.cards.push(move unnamed)
+
+    let c = local_card("task", "Queued")
+    assert card_host(s, c).is_empty()
+    c.target = "notes"
+    assert card_host(s, c).is_empty()
+    c.target = "missing"
+    assert card_host(s, c).is_empty()
+    c.target = "t3:env-3:api"
+    assert card_host(s, c) == "builder"
+    c.machine = "env-1"
+    assert card_host(s, c) == "ultralight-heart"
+    c.machine = "env-gone"
+    assert card_host(s, c) == "env-gone"
+    c.linked = "deleted"
+    assert card_host(s, c) == "env-gone"
+    c.linked = "thread"
+    assert card_host(s, c) == "spacespark"
+    c.linked = "unnamed"
+    assert card_host(s, c) == "spacespark"
+    c.host = "direct"
+    assert card_host(s, c) == "direct"
+}
+
+test "a machine name survives a long project name in every room it fits" {
+    assert before_host("Atlas", " @ ", "", 3) == "Atlas"
+    assert before_host("", " @ ", "nova", 20) == "nova"
+    assert before_host("Atlas", " @ ", "nova", 12) == "Atlas @ nova"
+    assert before_host("Atlas", " @ ", "nova", 7) == "nova"
+    for room in 8u64..=30 {
+        let text = before_host("An extremely long project name 界界", " @ ", "nova", room)
+        assert text.ends_with(" @ nova") && std.text.str_width(text) <= room
+    }
+}
+
+test "Kanban tiles keep the machine beside long models, families, parents and targets" {
+    for width in [80u64, 96, 120, 169] {
+        let s = host_board()
+        let c = test_card("lead", "Running", "Atlas")
+        c.host = "spacespark"
+        c.agent = "a-provider/a-model-name-much-longer-than-any-tile-could-ever-hold"
+        s.cards = [c.clone()]
+        let plain = tile_rows(s, width)
+        // The narrowest tiles have nine cells left, so the name keeps both ends.
+        let tight = width == 169
+        let place = if tight { "spac…park" } else { "@ spacespark" }
+        assert plain.contains(place)
+
+        // A family count shares the row with the machine.
+        for i in 0..2 {
+            let child = test_card("child-$i", "Running", "Atlas")
+            child.parent = "lead"
+            child.covered = true
+            s.cards.push(move child)
+        }
+        link_children(mut s)
+        assert (family_index(s).get_cloned("lead") ?? FamilyCounts {}).total == 2
+        let lead = tile_rows(s, width)
+        assert lead.contains(if tight { "spac…ark" } else { "@ spacespark" }) && (lead.contains("2 subagents") || lead.contains("↳ 2"))
+
+        c.parent = "elsewhere"
+        c.parentTitle = std.text.repeat("A long parent title ", 6)
+        s.cards = [c.clone()]
+        let child = tile_rows(s, width)
+        assert child.contains("Subagent") && child.contains(if tight { "spacespark" } else { "@ spacespark" })
+
+        let task = local_card("task", "Queued")
+        task.target = "t3:env-3:api"
+        task.agent = c.agent.clone()
+        s.cards = [task.clone()]
+        assert tile_rows(s, width).contains("builder")
+        task.waitReason = "Waiting for a slot"
+        s.cards = [move task]
+        let blocked = tile_rows(s, width)
+        assert blocked.contains("builder") && blocked.contains("Waiting for a slot")
+    }
+}
+
+test "a narrow tile shortens the project before the machine and adds the model when it fits" {
+    let g = terminal.new_grid(60, 6)
+    let c = test_card("t", "Running", "A project with a long name")
+    c.agent = "Opus"
+    // "Main agent", a gap and the age leave 20 columns.
+    let _ = tile_info(mut g, c, 0, 0, 36, FamilyCounts {}, true, "nova")
+    assert role_row(g, 0).contains("… @ nova") && !role_row(g, 0).contains("Opus")
+    c.group = "Atlas"
+    let _ = tile_info(mut g, c, 0, 1, 50, FamilyCounts {}, true, "nova")
+    assert role_row(g, 1).contains("Atlas @ nova · Opus")
+    // A machine name wider than the tile shows both ends.
+    for name in ["ultralight-builder", "ultralight-gaming"] {
+        let _ = tile_info(mut g, c, 0, 2, 26, FamilyCounts {}, true, name)
+        assert role_row(g, 2).contains("ultra") && role_row(g, 2).contains(name[name.len() - 4..name.len()])
+        assert !role_row(g, 2).contains("Atlas")
+    }
+    c.orchestrator = true
+    c.title = "Project orchestrator · Atlas"
+    let _ = tile_info(mut g, c, 0, 3, 40, FamilyCounts {}, true, "nova")
+    assert role_row(g, 3).contains("nova") && !role_row(g, 3).contains("@")
+}
+
+test "Live cards, list rows and details show the resolved machine" {
+    let s = host_board()
+    let task = local_card("task", "Queued")
+    task.target = "t3:env-3:api"
+    task.agent = "a-model-name-much-longer-than-any-card-could-ever-hold-on-one-line-of-the-terminal"
+    s.cards = [move task]
+    for width in [64u64, 80, 120, 169] { assert tile_rows(s, width, .Live).contains("@ builder") }
+    let g = terminal.new_grid(120, 6)
+    let hits: Vec<Hit> = []
+    lines(mut g, s, View { list: true }, [0], 0, 1, mut hits)
+    details(mut g, s, View { list: true }, 0, 2, 6, mut hits)
+    assert role_row(g, 0).contains("builder") && role_row(g, 3).contains("builder")
+}
+
+test "the terminal swarm map names the machine on linked, orphaned and unplaced threads" {
+    let s = host_board()
+    let root = test_card("root", "Running", "A project with a name long enough to fill the caption row")
+    root.host = ""
+    root.machine = "env-1"
+    let orphan = test_card("orphan", "Running", "A project with a name long enough to fill the caption row")
+    orphan.parent = "gone"
+    orphan.host = "spacespark"
+    s.cards = [move root, move orphan]
+    let v = View { mode: .Swarm }
+    for width in [64u64, 80, 120] {
+        let g = terminal.new_grid(width, 14)
+        let hits: Vec<Hit> = []
+        draw_swarm(mut g, s, v, visible(s, v), 0, 14, mut hits)
+        assert grid_has(g, "· ultralight-heart") && grid_has(g, "· spacespark")
+    }
+    s.cards[0].machine = ""
+    let g = terminal.new_grid(120, 14)
+    let hits: Vec<Hit> = []
+    draw_swarm(mut g, s, v, visible(s, v), 0, 14, mut hits)
+    assert grid_has(g, "No host")
+}
