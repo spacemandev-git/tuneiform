@@ -272,3 +272,245 @@ test "authenticated client picture_bytes and download_proxy_media send bearer to
         }
     }
 }
+
+test "resolve_media_serve_target is pure and read_and_serve_media enforces lstat and root containment" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-media-symlink-") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let share = std.path.join(tmp.path(), "share")
+        let sub = std.path.join(share, "sub")
+        let outside = std.path.join(tmp.path(), "outside")
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.Fs.make_dir_all(outside)?
+        let png = media_test_png()
+        let real_file = std.path.join(sub, "ok.png")
+        let outside_file = std.path.join(outside, "secret.png")
+        std.sys.Fs.write_atomic(real_file, png.view_of())?
+        std.sys.Fs.write_atomic(outside_file, png.view_of())?
+
+        let evil_file = std.path.join(share, "evil.png")
+        std.sys.Fs.symlink(outside_file, evil_file)?
+        let escape_dir = std.path.join(share, "escape")
+        std.sys.Fs.symlink(outside, escape_dir)?
+
+        let store = MediaStore {
+            config: MediaConfig {
+                dir: std.path.join(tmp.path(), "media"),
+                pathAliases: [MediaAlias { from: "/Users/alice/NAS/share", to: share.clone() }]
+            }
+        }
+        // Direct file symlink and intermediate directory symlink under alias root are rejected.
+        assert !is_readable_media_file(evil_file)
+        assert resolve_media_file(store, evil_file).is_empty()
+        assert !no_symlink_under_root(share, evil_file)
+        assert !no_symlink_under_root(share, std.path.join(escape_dir, "secret.png"))
+        assert resolve_media_file(store, "/Users/alice/NAS/share/evil.png").is_empty()
+        assert resolve_media_file(store, "/Users/alice/NAS/share/escape/secret.png").is_empty()
+
+        // Valid alias path resolves with rootDir recorded on the handle and serve target.
+        let resolved = resolve_media_entry(store, "/Users/alice/NAS/share/sub/ok.png")
+        assert resolved.path == real_file && resolved.rootDir == share
+        let e = Engine { demo: false, port: 7400, home: tmp.path().clone(), mediaStore: store }
+        let id = register_resolved_media_handle(mut e.mediaStore, resolved, "ok.png", "image/png")
+        let .Ok(target) = resolve_media_serve_target(e, "id=$id") else { assert false; return }
+        assert target.path == real_file && target.rootDir == share && target.mime == "image/png"
+        let res = read_and_serve_media(target)
+        assert res.status == 200 && res.body.as_bytes() == png.view_of()
+
+        // Swapping the file or intermediate directory to a symlink after resolution fails with 404.
+        std.sys.Fs.remove(real_file)?
+        std.sys.Fs.symlink(outside_file, real_file)?
+        assert read_and_serve_media(target).status == 404
+        assert read_and_serve_media(MediaServeTarget {
+            path: evil_file.clone(), name: "evil.png", mime: "image/png", maxBytes: MAX_IMAGE
+        }).status == 404
+        assert read_and_serve_media(MediaServeTarget {
+            path: std.path.join(escape_dir, "secret.png"), name: "secret.png", mime: "image/png",
+            maxBytes: MAX_IMAGE, rootDir: share.clone()
+        }).status == 404
+        assert resolve_media_serve_target(e, "") == .Err(400u16)
+        assert resolve_media_serve_target(e, "id=missing_id_12345") == .Err(404u16)
+    }
+}
+
+test "attach_thread_media fills empty-source placeholders in-place instead of duplicating" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-media-dedup-") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let store = MediaStore { config: MediaConfig { dir: std.path.join(tmp.path(), "media") } }
+        let png = media_test_png()
+        let .Some(first) = store_upload_bytes(mut store, UploadMeta {
+            machine: "west", threadId: "t1", messageId: "m1", name: "one.png", mime: "image/png"
+        }, png.view_of(), 1000) else { assert false; return }
+        let .Some(second) = store_upload_bytes(mut store, UploadMeta {
+            machine: "west", threadId: "t1", messageId: "m2", name: "two.png", mime: "image/png"
+        }, png.view_of(), 2000) else { assert false; return }
+
+        let page = Transcript {
+            items: [
+                Message {
+                    author: "You", text: "with name", messageId: "m1",
+                    media: [
+                        Media { name: "other.png", source: "", mime: "image/png" },
+                        Media { name: "one.png", source: "", mime: "image/png" }
+                    ]
+                },
+                Message {
+                    author: "You", text: "nameless placeholder", messageId: "m2",
+                    media: [Media { name: "", source: "", mime: "image/png" }]
+                }
+            ]
+        }
+        attach_thread_media(mut store, mut page, "west", "t1")
+        // Matched by name: filled in-place without duplicating, leaving unrelated placeholder intact.
+        assert page.items[0].media.len() == 2
+        assert page.items[0].media[0].name == "other.png" && page.items[0].media[0].source.is_empty()
+        assert page.items[0].media[1].name == "one.png" && page.items[0].media[1].source == media_proxy_url(first.id)
+        // Matched by mime when placeholder name is empty: filled in-place with url and name.
+        assert page.items[1].media.len() == 1
+        assert page.items[1].media[0].source == media_proxy_url(second.id)
+        assert page.items[1].media[0].name == "two.png"
+        // Idempotent on second call.
+        attach_thread_media(mut store, mut page, "west", "t1")
+        assert page.items[0].media.len() == 2 && page.items[1].media.len() == 1
+    }
+}
+
+test "media store sweeps pending orphans, rejects relative aliases, enforces LRU handles and rejects oversized uploads" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-media-nits-") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let media_dir = std.path.join(tmp.path(), "media")
+        assert ensure_private_dir(media_dir)
+        let orphan = std.path.join(media_dir, "pending-orphan_01234567.png")
+        let keep = std.path.join(media_dir, "notes.txt")
+        std.sys.Fs.write_atomic(orphan, bytes_of("stale"))?
+        std.sys.Fs.write_atomic(keep, bytes_of("keep"))?
+
+        let loaded = load_media_store(tmp.path(), .Null)
+        assert !(std.sys.Fs.exists(orphan) ?? true)
+        assert std.sys.Fs.exists(keep) ?? false
+
+        // Relative aliases are rejected; absolute POSIX and Windows drive aliases are accepted.
+        assert parse_media_alias("relative/share", "/mnt/share").is_none()
+        assert parse_media_alias("/Users/alice/share", "relative/mnt").is_none()
+        assert parse_media_alias("./share", "/mnt/share").is_none()
+        assert parse_media_alias("Z:relative", "/mnt/z").is_none()
+        assert parse_media_alias("Z:\\", "/mnt/z").is_some()
+        assert parse_media_alias("/Users/alice/share", "/mnt/share").is_some()
+
+        // Oversized single upload or maxItems == 0 cleans up staged file and returns None.
+        let png = media_test_png()
+        let tiny_store = MediaStore {
+            config: MediaConfig { dir: media_dir.clone(), maxBytes: 10, maxItems: 5 }
+        }
+        assert store_upload_bytes(mut tiny_store, UploadMeta {
+            machine: "west", threadId: "t1", messageId: "m1", name: "big.png", mime: "image/png"
+        }, png.view_of(), 1000).is_none()
+        assert tiny_store.uploads.is_empty()
+        let zero_items = MediaStore {
+            config: MediaConfig { dir: media_dir.clone(), maxBytes: 10000, maxItems: 0 }
+        }
+        assert store_upload_bytes(mut zero_items, UploadMeta {
+            machine: "west", threadId: "t1", messageId: "m1", name: "zero.png", mime: "image/png"
+        }, png.view_of(), 1000).is_none()
+        let .Ok(dir_entries) = try std.sys.Fs.list(media_dir) else { assert false; return }
+        for entry in dir_entries {
+            assert !entry.name.starts_with("pending-")
+        }
+
+        // Valid upload creates 0700 media and uploads directories on Unix.
+        let .Some(_) = store_upload_bytes(mut loaded, UploadMeta {
+            machine: "west", threadId: "t1", messageId: "m1", name: "ok.png", mime: "image/png"
+        }, png.view_of(), 1000) else { assert false; return }
+        if !(std.os.target() is .Windows) {
+            let .Ok(ms) = try std.sys.Fs.lstat(media_dir) else { assert false; return }
+            let .Ok(us) = try std.sys.Fs.lstat(media_uploads_dir(loaded)) else { assert false; return }
+            assert (ms.mode & 63) == 0 && (ms.mode & 448) == 448
+            assert (us.mode & 63) == 0 && (us.mode & 448) == 448
+        }
+
+        // register_media_handle uses true LRU eviction (cache hit promotes entry to back).
+        let h0 = register_media_handle(mut loaded, "/tmp/h0.png", "h0.png", "image/png")
+        let h1 = register_media_handle(mut loaded, "/tmp/h1.png", "h1.png", "image/png")
+        for i in 2..MAX_MEDIA_HANDLES {
+            let _ = register_media_handle(mut loaded, "/tmp/h$i.png", "h$i.png", "image/png")
+        }
+        assert loaded.handles.len() == MAX_MEDIA_HANDLES
+        // Touch h0 -> promoted to back, so h1 becomes oldest.
+        assert register_media_handle(mut loaded, "/tmp/h0.png", "h0.png", "image/png") == h0
+        assert loaded.handles[loaded.handles.len() - 1].id == h0
+        assert loaded.handles[0].id == h1
+        // Inserting one more evicts h1 while retaining h0.
+        let h_new = register_media_handle(mut loaded, "/tmp/h_new.png", "h_new.png", "image/png")
+        assert loaded.handles.len() == MAX_MEDIA_HANDLES
+        let has_h0 = for h in loaded.handles { if h.id == h0 { break true } } else { false }
+        let has_h1 = for h in loaded.handles { if h.id == h1 { break true } } else { false }
+        let has_new = for h in loaded.handles { if h.id == h_new { break true } } else { false }
+        assert has_h0 && !has_h1 && has_new
+    }
+}
+
+test "download_proxy_media uses private media-cache dir, prunes oldest files, and picture_bytes rejects relative paths" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        provide { std.sys.Env.Test } {
+            let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-media-cache-") else { assert false; return }
+            defer { let _ = try tmp.close() }
+            std.sys.Env.TestControl.set("TUNEIFORM_HOME", tmp.path())
+
+            // Relative paths are rejected by picture_bytes.
+            assert picture_bytes("relative.png", Target {}).is_none()
+            assert picture_bytes("./relative.png", Target {}).is_none()
+
+            // Default empty temp_dir creates config_home()/media-cache with 0700 on Unix.
+            let cache_dir = std.path.join(tmp.path(), "media-cache")
+            let target = Target { base: "https://studio.example.ts.net:17402", token: "tok_cache", remote: true }
+            let first_proxy = "/api/v1/media?id=firstClip_01234567"
+            let first_hdrs = http.ClientHeaders.new()
+            assert (try first_hdrs.append("Content-Type", "video/mp4")).is_ok()
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Url { url: "${target.base}$first_proxy" }, 200, move first_hdrs, bytes_of("first-video")))
+            let .Some(first_dl) = download_proxy_media(first_proxy, "clip.mp4", "video/mp4", target) else {
+                assert false; return
+            }
+            assert first_dl == std.path.join(cache_dir, "tuneiform-media-firstClip_01234567.mp4")
+            if !(std.os.target() is .Windows) {
+                let .Ok(st) = try std.sys.Fs.lstat(cache_dir) else { assert false; return }
+                assert (st.mode & 63) == 0 && (st.mode & 448) == 448
+            }
+            std.sys.Fs.remove(first_dl)?
+
+            // Seed 17 older cached files with strictly increasing mtimes plus one unrelated file.
+            for i in 0..17 {
+                let suffix = if i < 10 { "0$i" } else { "$i" }
+                let file = std.path.join(cache_dir, "tuneiform-media-seed_$suffix.mp4")
+                std.sys.Fs.write_atomic(file, bytes_of("old-$i"))?
+                let ts = std.time.Timestamp { ns: 1_700_000_000_000_000_000 + i.to_i64() * 1_000_000_000 }
+                let _ = try std.sys.Fs.set_times(file, .At { value: ts }, .At { value: ts })
+            }
+            let unrelated = std.path.join(cache_dir, "keep-me.txt")
+            std.sys.Fs.write_atomic(unrelated, bytes_of("stay"))?
+
+            let vid_proxy = "/api/v1/media?id=freshClip_01234567"
+            let hdrs = http.ClientHeaders.new()
+            assert (try hdrs.append("Content-Type", "video/mp4")).is_ok()
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Url { url: "${target.base}$vid_proxy" }, 200, move hdrs, bytes_of("fresh-video")))
+
+            let .Some(downloaded) = download_proxy_media(vid_proxy, "clip.mp4", "video/mp4", target) else {
+                assert false; return
+            }
+            assert downloaded == std.path.join(cache_dir, "tuneiform-media-freshClip_01234567.mp4")
+            // Only the 16 newest tuneiform-media-* files remain (seed_00 and seed_01 evicted).
+            assert !(std.sys.Fs.exists(std.path.join(cache_dir, "tuneiform-media-seed_00.mp4")) ?? true)
+            assert !(std.sys.Fs.exists(std.path.join(cache_dir, "tuneiform-media-seed_01.mp4")) ?? true)
+            assert std.sys.Fs.exists(std.path.join(cache_dir, "tuneiform-media-seed_02.mp4")) ?? false
+            assert std.sys.Fs.exists(downloaded) ?? false
+            assert std.sys.Fs.exists(unrelated) ?? false
+            let .Ok(entries) = try std.sys.Fs.list(cache_dir) else { assert false; return }
+            let media_count: u64 = 0
+            for e in entries {
+                if e.name.starts_with("tuneiform-media-") { media_count += 1 }
+            }
+            assert media_count == 16
+        }
+    }
+}
