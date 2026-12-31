@@ -10,7 +10,9 @@ priv struct MdSpan {
 
 // Prefixes are separate so renderers can hang continuations under the text.
 priv struct MdLine {
-    kind: MdKind = .Body, spans: Vec<MdSpan> = [], prefix: str = "", level: u64 = 0
+    kind: MdKind = .Body, spans: Vec<MdSpan> = [], prefix: str = "", level: u64 = 0,
+    cells: Vec<Vec<MdSpan>> = [], tableHeader: bool = false, tableRule: bool = false,
+    tableAlign: Vec<u8> = [], tableWidths: Vec<u64> = []
 }
 
 priv fn md_clean(text: str) -> str {
@@ -214,18 +216,31 @@ priv fn md_table(mut doc: MdDocument, mut parser: md.Inlines, table: [u8], colum
 
     // For very large tables, limit padding caused by an outlier such as a URL.
     // The full text of every cell is retained.
+    let natural = widths.clone()
+    let aligns: Vec<u8> = []
+    for col in columns {
+        aligns.push(match col.align { .Center => 1u8, .Right => 2u8, _ => 0u8 })
+    }
     let row_budget = std.num.max(160, table.len() * 8 / rows.len())
     for width in mut widths { width = std.num.min(width, row_budget) }
     let first = true
     for row in move rows {
-        let line = MdLine { kind: .Table }
+        let line = MdLine {
+            kind: .Table, tableHeader: first,
+            tableAlign: aligns.clone(), tableWidths: natural.clone()
+        }
         let i: u64 = 0
         for cell in move row {
             if i > 0 { line.spans.push(MdSpan { text: " │ " }) }
             let pad = std.u64.saturating_sub(widths[i], cell.width)
             let left = match columns[i].align { .Right => pad, .Center => pad / 2, _ => 0 }
             if left > 0 { line.spans.push(MdSpan { text: std.text.repeat(" ", left) }) }
-            for span in move cell.spans { line.spans.push(move span) }
+            let cell_spans: Vec<MdSpan> = []
+            for span in move cell.spans {
+                cell_spans.push(span.clone())
+                line.spans.push(move span)
+            }
+            line.cells.push(move cell_spans)
             if pad > left { line.spans.push(MdSpan { text: std.text.repeat(" ", pad - left) }) }
             i += 1
         }
@@ -233,7 +248,10 @@ priv fn md_table(mut doc: MdDocument, mut parser: md.Inlines, table: [u8], colum
         if first {
             let bars: Vec<str> = []
             for width in widths { bars.push(std.text.repeat("─", width)) }
-            md_write(mut doc, MdLine { kind: .Table, spans: [MdSpan { text: std.text.join(bars, "─┼─") }] })
+            md_write(mut doc, MdLine {
+                kind: .Table, spans: [MdSpan { text: std.text.join(bars, "─┼─") }],
+                tableRule: true, tableAlign: aligns.clone(), tableWidths: natural.clone()
+            })
             first = false
         }
     }

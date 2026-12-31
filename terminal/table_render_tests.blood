@@ -1,0 +1,160 @@
+namespace tuneiform
+
+priv fn table_row_string(layout: TranscriptLayout, row_idx: u64) -> str {
+    let row = layout.rows[row_idx]
+    let out = row.prefix.clone()
+    let prefix_w = ui.tokens.str_width_with(row.prefix, layout.method)
+    if row.indent > prefix_w { out.push(std.text.repeat(" ", row.indent - prefix_w)) }
+    out.push(layout.text[row.start..row.end])
+    out
+}
+
+priv fn table_divider_columns(line: str, method: ui.tokens.WidthMethod) -> Vec<u64> {
+    let cols: Vec<u64> = []
+    let pos: u64 = 0
+    let col: u64 = 0
+    while pos < line.len() {
+        let end = std.text.cluster_bounded(line, pos, line.len()).end
+        let glyph = line[pos..end]
+        if glyph == "│" || glyph == "┼" { cols.push(col) }
+        col += ui.tokens.str_width_with(glyph, method)
+        pos = end
+    }
+    cols
+}
+
+priv fn sample_scorecard_markdown() -> str {
+    std.text.join([
+        "| Area | Status | What's Built | What's Missing |",
+        "| :--- | :---: | :--- | ---: |",
+        "| **Board & Queue** | Done | Multi-lane Kanban, Live feed, and `queue` controls with instant keyboard navigation | Bulk drag-and-drop reordering across projects |",
+        "| *Fleet Metrics* | Partial | Real-time CPU, RAM, disk, and GPU cards with [Status Docs](https://docs.example/fleet) and history sparklines | ~~Legacy polling~~ Alert thresholds and export |",
+        "| Markdown Tables | Ready | Structured column-wrapped rendering for wide prose tables |  |"
+    ], "\n")
+}
+
+test "markdown_lines populates structured table cells, alignment, header, and rule while preserving spans" {
+    let lines = markdown_lines(sample_scorecard_markdown())
+    assert lines.len() == 5
+    // Row 0: header
+    assert lines[0].kind == .Table && lines[0].tableHeader && !lines[0].tableRule
+    assert lines[0].cells.len() == 4
+    assert lines[0].tableAlign.len() == 4
+    assert lines[0].tableAlign[0] == 0 && lines[0].tableAlign[1] == 1 && lines[0].tableAlign[2] == 0 && lines[0].tableAlign[3] == 2
+    assert lines[0].cells[0][0].text == "Area" && lines[0].cells[0][0].strong
+    assert lines[0].cells[3][0].text == "What's Missing" && lines[0].cells[3][0].strong
+    assert !lines[0].spans.is_empty()
+
+    // Row 1: synthetic ASCII rule
+    assert lines[1].kind == .Table && !lines[1].tableHeader && lines[1].tableRule
+    assert lines[1].cells.is_empty()
+    assert lines[1].spans.len() == 1 && lines[1].spans[0].text.contains("─┼─")
+
+    // Row 2: bold + inline code preserved in cells
+    assert lines[2].kind == .Table && !lines[2].tableHeader && !lines[2].tableRule
+    assert lines[2].cells.len() == 4
+    assert lines[2].cells[0][0].strong && lines[2].cells[0][0].text == "Board & Queue"
+    let found_code = false
+    for s in lines[2].cells[2] { if s.code && s.text == "queue" { found_code = true } }
+    assert found_code
+
+    // Row 3: emphasis, link target, and strikethrough preserved in cells
+    assert lines[3].cells[0][0].emphasis && lines[3].cells[0][0].text == "Fleet Metrics"
+    let found_link = false
+    for s in lines[3].cells[2] {
+        if s.link && s.text == "Status Docs" && s.target == "https://docs.example/fleet" { found_link = true }
+    }
+    assert found_link
+    let found_strike = false
+    for s in lines[3].cells[3] { if s.strike && s.text == "Legacy polling" { found_strike = true } }
+    assert found_strike
+
+    // Row 4: empty cell preserved at column 3
+    assert lines[4].cells.len() == 4 && lines[4].cells[3].is_empty()
+
+    // Quoted and listed tables preserve prefix and structured cells
+    let nested = markdown_lines("> | Key | Val |\n> | --- | --- |\n> | a | b |\n\n- | X | Y |\n  | --- | --- |\n  | 1 |")
+    assert nested[0].kind == .Table && nested[0].prefix == "│ " && nested[0].cells.len() == 2
+    assert nested[1].tableRule && nested[1].prefix == "│ "
+    assert nested[2].prefix == "│ " && nested[2].cells[1][0].text == "b"
+    assert nested[4].kind == .Table && nested[4].prefix == "• " && nested[4].cells.len() == 2
+    assert nested[6].cells.len() == 2 && nested[6].cells[1].is_empty()
+}
+
+test "TUI wrapped tables stay within width, keep divider on one row, align columns, and drop no words" {
+    let md = sample_scorecard_markdown()
+    let parsed = markdown_lines(md)
+    for width in [80u64, 100u64] {
+        for via_lines in [false, true] {
+            let layout = TranscriptLayout { width }
+            if via_lines { layout_lines(mut layout, parsed) }
+            else { for line in parsed { layout_line(mut layout, line) } }
+
+            let rule_count: u64 = 0
+            let expected_dividers: Vec<u64> = []
+            let joined = ""
+            for i in 0..layout.rows.len() {
+                let text = table_row_string(layout, i)
+                let row_w = ui.tokens.str_width_with(text, layout.method)
+                assert row_w <= width
+                let cols = table_divider_columns(text, layout.method)
+                assert cols.len() == 3
+                if expected_dividers.is_empty() { expected_dividers = move cols }
+                else {
+                    assert cols.len() == expected_dividers.len()
+                    for k in 0..cols.len() { assert cols[k] == expected_dividers[k] }
+                }
+                if text.contains("─┼─") { rule_count += 1 }
+                joined.push(text)
+                joined.push("\n")
+            }
+            // The header separator MUST sit on exactly ONE visual row.
+            assert rule_count == 1
+            // Long prose cells must have wrapped into multiple visual rows.
+            assert layout.rows.len() > parsed.len()
+            // Every word across all cells is preserved (no dropped text).
+            for word in [
+                "Area", "Status", "What's", "Built", "Missing",
+                "Board", "Queue", "Done", "Multi-lane", "Kanban,", "navigation", "reordering", "projects",
+                "Fleet", "Metrics", "Partial", "Real-time", "sparklines", "Legacy", "polling", "thresholds", "export",
+                "Markdown", "Tables", "Ready", "Structured", "column-wrapped", "rendering"
+            ] {
+                assert joined.contains(word)
+            }
+
+            // Links and inline styles inside wrapped table cells stay intact on the grid.
+            let g = terminal.new_grid(width + 6, layout.rows.len())
+            let links: Vec<TextLink> = []
+            for i in 0..layout.rows.len() {
+                draw_linked_row(mut g, layout, i, 1, i, mut links)
+            }
+            let found_target = false
+            for link in links {
+                if link.target == "https://docs.example/fleet" { found_target = true }
+            }
+            assert found_target
+            // Header row cell 0 is bold
+            assert terminal.attr_has(terminal.cell_style(g, 3, 0).attr, terminal.ATTR_BOLD)
+        }
+    }
+}
+
+test "TUI keeps narrow tables unchanged and falls back safely when too narrow for columns" {
+    let narrow = markdown_lines("| Key | Value |\n| --- | ---: |\n| a | 9 |")
+    let wide_layout = TranscriptLayout { width: 40 }
+    layout_lines(mut wide_layout, narrow)
+    assert wide_layout.rows.len() == 3
+    assert table_row_string(wide_layout, 0) == "Key │ Value"
+    assert table_row_string(wide_layout, 1) == "────┼──────"
+    assert table_row_string(wide_layout, 2) == "a   │     9"
+
+    // 12 columns on a 30-cell terminal cannot fit 3*11 + 12 = 45 cells -> clean fallback.
+    let cols12 = std.text.join([
+        "| c1 | c2 | c3 | c4 | c5 | c6 | c7 | c8 | c9 | c10 | c11 | c12 |",
+        "| - | - | - | - | - | - | - | - | - | - | - | - |",
+        "| 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 |"
+    ], "\n")
+    let cramped = TranscriptLayout { width: 30 }
+    layout_lines(mut cramped, markdown_lines(cols12))
+    assert cramped.rows.len() >= 3
+}
