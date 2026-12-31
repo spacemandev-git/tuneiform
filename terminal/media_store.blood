@@ -2,8 +2,10 @@ namespace tuneiform
 
 priv const DEFAULT_MEDIA_MAX_BYTES: u64 = 536870912
 priv const DEFAULT_MEDIA_MAX_ITEMS: u64 = 500
-priv const DEFAULT_MAX_SERVE_VIDEO: u64 = 536870912
-priv const HARD_MAX_SERVE_VIDEO: u64 = 1073741824
+priv const DEFAULT_MAX_SERVE_VIDEO: u64 = 5368709120
+priv const HARD_MAX_SERVE_VIDEO: u64 = 10737418240
+priv const MEDIA_STREAM_CHUNK: u64 = 8388608
+priv const MEDIA_FULL_MAX: u64 = 16777216
 priv const MAX_MEDIA_HANDLES: u64 = 512
 priv const MAX_MEDIA_INDEX_BYTES: u64 = 4194304
 
@@ -666,7 +668,161 @@ priv fn resolve_media_serve_target(e: Engine, query: str) -> Result<MediaServeTa
     })
 }
 
-priv fn read_and_serve_media(target: MediaServeTarget) -> http.Response needs { std.sys.Fs } {
+@derive(Copy, std.Eq)
+priv struct ByteRange {
+    start: u64 = 0,
+    end: u64 = 0
+}
+
+@derive(Copy, std.Eq)
+priv struct ContentRange {
+    start: u64 = 0,
+    end: u64 = 0,
+    total: u64 = 0
+}
+
+priv fn parse_ascii_u64(raw: str) -> Option<u64> {
+    if raw.is_empty() { return .None }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 48 || b > 57 { return .None }
+    }
+    try std.num.parse_u64(raw)
+}
+
+priv fn starts_with_bytes_unit(raw: str, sep: u8) -> bool {
+    if raw.len() < 6 { return false }
+    let b0 = raw.byte(0)
+    let b1 = raw.byte(1)
+    let b2 = raw.byte(2)
+    let b3 = raw.byte(3)
+    let b4 = raw.byte(4)
+    (b0 == 98 || b0 == 66) &&
+    (b1 == 121 || b1 == 89) &&
+    (b2 == 116 || b2 == 84) &&
+    (b3 == 101 || b3 == 69) &&
+    (b4 == 115 || b4 == 83) &&
+    raw.byte(5) == sep
+}
+
+priv fn parse_byte_range(header: str, total: u64, max_chunk: u64 = MEDIA_STREAM_CHUNK) -> Option<ByteRange> {
+    if total == 0 { return .None }
+    let trimmed = header.trim()
+    if !starts_with_bytes_unit(trimmed, 61) { return .None }
+    let spec = trimmed[6..trimmed.len()].trim()
+    if spec.is_empty() || spec.contains(",") { return .None }
+    let .Ok(dash) = try spec.find("-") else { return .None }
+    let start_str = spec[0..dash].clone()
+    let end_str = spec[dash + 1..spec.len()].clone()
+    if end_str.contains("-") { return .None }
+    let .Some(start) = parse_ascii_u64(start_str) else { return .None }
+    if start >= total { return .None }
+    let raw_end = if end_str.is_empty() {
+        total - 1
+    } else {
+        let .Some(parsed_end) = parse_ascii_u64(end_str) else { return .None }
+        if parsed_end < start { return .None }
+        std.num.min(parsed_end, total - 1)
+    }
+    let eff_chunk = if max_chunk == 0 { MEDIA_STREAM_CHUNK } else { max_chunk }
+    let span = raw_end - start
+    let clamped_end = if span >= eff_chunk { start + (eff_chunk - 1) } else { raw_end }
+    .Some(ByteRange { start, end: clamped_end })
+}
+
+priv fn parse_content_range(header: str) -> Option<ContentRange> {
+    let trimmed = header.trim()
+    if !starts_with_bytes_unit(trimmed, 32) { return .None }
+    let rest = trimmed[6..trimmed.len()].trim()
+    let .Ok(slash) = try rest.find("/") else { return .None }
+    let range_part = rest[0..slash].clone()
+    let total_str = rest[slash + 1..rest.len()].clone()
+    if total_str.contains("/") { return .None }
+    let .Ok(dash) = try range_part.find("-") else { return .None }
+    let start_str = range_part[0..dash].clone()
+    let end_str = range_part[dash + 1..range_part.len()].clone()
+    if end_str.contains("-") { return .None }
+    let .Some(start) = parse_ascii_u64(start_str) else { return .None }
+    let .Some(end) = parse_ascii_u64(end_str) else { return .None }
+    let .Some(total) = parse_ascii_u64(total_str) else { return .None }
+    if total == 0 || start > end || end >= total { return .None }
+    .Some(ContentRange { start, end, total })
+}
+
+priv fn media_too_large_response() -> http.Response {
+    http.Response.text(413, "Media exceeds size limit.")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv fn media_range_not_satisfiable(total: u64) -> http.Response {
+    http.Response.status(416)
+        .with_header("Accept-Ranges", "bytes")
+        .with_header("Content-Range", "bytes */$total")
+        .with_header("X-Media-Size", "$total")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv fn read_fd_slice(fd: std.os.Fd, start: u64, want: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(want)
+    let got: u64 = 0
+    while got < want {
+        let rem = want - got
+        let take = std.num.min(rem, 1048576u64)
+        let before = out.len()
+        let .Ok(n) = try std.sys.Fs.read_at(fd, start + got, take, mut out) else { return .None }
+        if n == 0 { break }
+        if n > take || out.len() != before + n { return .None }
+        got += n
+    }
+    .Some(out.into_vec())
+}
+
+priv fn read_media_slice(path: str, start: u64, want: u64, limit: u64) -> Result<(Vec<u8>, u64), u16> needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) else { return .Err(404) }
+    let stat_res = try std.sys.Fs.stat_fd(fd)
+    let result: Result<(Vec<u8>, u64), u16> = match stat_res {
+        .Ok(st) => {
+            if st.kind != .File { .Err(404) }
+            else if st.len > limit { .Err(413) }
+            else if want == 0 { .Ok(([], st.len)) }
+            else if start >= st.len { .Err(416) }
+            else {
+                let capped = std.num.min(want, st.len - start)
+                match read_fd_slice(fd, start, capped) {
+                    .Some(data) => {
+                        if data.is_empty() { .Err(416) } else { .Ok((move data, st.len)) }
+                    },
+                    .None => .Err(404),
+                }
+            }
+        },
+        .Err(_) => .Err(404),
+    }
+    if (try std.sys.Fs.close(move fd)).is_err() { return result }
+    result
+}
+
+priv fn media_partial_response(move data: Vec<u8>, start: u64, total: u64, mime: str, safe_name: str) -> http.Response {
+    if data.is_empty() { return media_range_not_satisfiable(total) }
+    let last = start + data.len() - 1
+    http.Response.bytes(206, move data)
+        .with_content_type(mime)
+        .with_header("Accept-Ranges", "bytes")
+        .with_header("Content-Range", "bytes $start-$last/$total")
+        .with_header("X-Media-Size", "$total")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Content-Disposition", "inline; filename=\"$safe_name\"")
+}
+
+priv fn read_and_serve_media(
+    target: MediaServeTarget,
+    range_header: str = "",
+    max_chunk: u64 = MEDIA_STREAM_CHUNK,
+    full_max: u64 = MEDIA_FULL_MAX
+) -> http.Response needs { std.sys.Fs } {
     if target.path.is_empty() || has_unsafe_media_chars(target.path) || has_traversal_segment(target.path.replace("\\", "/")) {
         return http.Response.status(404)
     }
@@ -685,24 +841,50 @@ priv fn read_and_serve_media(target: MediaServeTarget) -> http.Response needs { 
     }
     let limit = std.num.min(target.maxBytes, media_hard_serve_limit_for_mime(mime))
     if info.len > limit {
-        return http.Response.text(413, "Media exceeds size limit.")
-            .with_header("Cache-Control", "no-store")
-            .with_header("X-Content-Type-Options", "nosniff")
-    }
-    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(target.path, limit) else {
-        return http.Response.status(404)
+        return media_too_large_response()
     }
     let safe_name = sanitize_media_filename(target.name, mime)
-    http.Response.bytes(200, bytes.into_vec())
+    let eff_chunk = if max_chunk == 0 { MEDIA_STREAM_CHUNK } else { max_chunk }
+    let eff_full_max = if full_max == 0 { MEDIA_FULL_MAX } else { full_max }
+    let trimmed_range = range_header.trim()
+    if !trimmed_range.is_empty() {
+        let .Some(r) = parse_byte_range(trimmed_range, info.len, eff_chunk) else {
+            return media_range_not_satisfiable(info.len)
+        }
+        let want = r.end - r.start + 1
+        return match read_media_slice(target.path, r.start, want, limit) {
+            .Ok((data, total)) => media_partial_response(move data, r.start, total, mime, safe_name),
+            .Err(413) => media_too_large_response(),
+            .Err(416) => media_range_not_satisfiable(info.len),
+            .Err(_) => http.Response.status(404),
+        }
+    }
+    if info.len > eff_full_max {
+        return match read_media_slice(target.path, 0, eff_chunk, limit) {
+            .Ok((data, total)) => media_partial_response(move data, 0, total, mime, safe_name),
+            .Err(413) => media_too_large_response(),
+            .Err(416) => media_range_not_satisfiable(info.len),
+            .Err(_) => http.Response.status(404),
+        }
+    }
+    let read_cap = std.num.min(limit, eff_full_max)
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(target.path, read_cap) else {
+        return http.Response.status(404)
+    }
+    let body = bytes.into_vec()
+    let total = body.len()
+    http.Response.bytes(200, move body)
         .with_content_type(mime)
+        .with_header("Accept-Ranges", "bytes")
+        .with_header("X-Media-Size", "$total")
         .with_header("Cache-Control", "no-store")
         .with_header("X-Content-Type-Options", "nosniff")
         .with_header("Content-Disposition", "inline; filename=\"$safe_name\"")
 }
 
-priv fn serve_media(e: Engine, query: str) -> http.Response needs { std.sys.Fs } {
+priv fn serve_media(e: Engine, query: str, range_header: str = "") -> http.Response needs { std.sys.Fs } {
     match resolve_media_serve_target(e, query) {
-        .Ok(target) => read_and_serve_media(target),
+        .Ok(target) => read_and_serve_media(target, range_header),
         .Err(status) => http.Response.status(status),
     }
 }

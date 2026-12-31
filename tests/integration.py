@@ -632,8 +632,11 @@ def test_conversations(s):
     print("Passed private history, pagination, long messages, activity, permissions and sending")
 
 
-def fetch_media_raw(path, expected=200):
-    req = Request(local + path, headers={"Origin": local})
+def fetch_media_raw(path, expected=200, extra_headers=None):
+    headers = {"Origin": local}
+    if extra_headers:
+        headers.update(extra_headers)
+    req = Request(local + path, headers=headers)
     try:
         response = urlopen(req, timeout=12)
     except HTTPError as exc:
@@ -666,8 +669,19 @@ def test_media_store(s, *, restarted=False):
         hdrs, body = fetch_media_raw(cited_src, 200)
         assert body == png
         assert hdrs.get("Content-Type") == "image/png"
+        assert hdrs.get("Accept-Ranges") == "bytes"
+        assert hdrs.get("X-Media-Size") == str(len(png))
         assert hdrs.get("X-Content-Type-Options") == "nosniff"
         assert hdrs.get("Cache-Control") == "no-store"
+
+        range_hdrs, range_body = fetch_media_raw(cited_src, 206, {"Range": "bytes=0-3"})
+        assert range_body == png[:4]
+        assert range_hdrs.get("Content-Range") == f"bytes 0-3/{len(png)}"
+        assert range_hdrs.get("Accept-Ranges") == "bytes"
+        assert range_hdrs.get("X-Media-Size") == str(len(png))
+
+        oob_hdrs, _ = fetch_media_raw(cited_src, 416, {"Range": f"bytes={len(png)}-{len(png) + 10}"})
+        assert oob_hdrs.get("Content-Range") == f"bytes */{len(png)}"
 
         upload_media = items["item-upload"]["media"]
         by_name = {m["name"]: m for m in upload_media}
