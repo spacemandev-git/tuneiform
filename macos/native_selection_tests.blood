@@ -41,7 +41,7 @@ test "native Markdown opens only the activated label and leaves the draft alone"
             s.pendingTarget = ""
             assert s.actions.is_empty() && s.view.draft == "Do not send" && s.view.request.is_empty()
         }
-        click_control(mut r, mut s, body.index(4).child("prose").index(0).child("link-0"))
+        click_control(mut r, mut s, body.child("table-2").child("row-1").child("cell-0").index(0).child("link-0"))
         assert s.pendingTarget == "https://example.org/report" && s.actions.is_empty()
     }
 }
