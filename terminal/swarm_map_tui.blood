@@ -55,20 +55,20 @@ priv fn swarm_edges(mut g: terminal.Grid, nodes: Vec<SwarmNode>, i: u64, cursor:
     }
 }
 
-priv fn swarm_caption(mut g: terminal.Grid, c: Card, node: SwarmNode, x: u64, y: u64, limit: u64) {
+priv fn swarm_caption(mut g: terminal.Grid, s: Snapshot, c: Card, node: SwarmNode, x: u64, y: u64, limit: u64) {
     let role = swarm_role(c, node)
     let color = if main_agent(c) { lilac() } else if node.depth > 1 { mint() } else { blue() }
     label(mut g, x, y, limit - x, role, color, true)
     let next = x + std.text.str_width(role)
     if next + 4 >= limit { return }
-    let host = live_host(c)
+    let known = card_host(s, c)
+    let host = if known.is_empty() { "No host" } else { known }
     let info = if node.orphan { "Parent unavailable" } else { "" }
     if !project_heading(c) && !c.group.is_empty() {
         if !info.is_empty() { info.push(" · ") }
         info.push(c.group)
     }
-    if !info.is_empty() { info.push(" · ") }
-    info.push(host)
+    info = before_host(info, " · ", host, limit - next - 3)
     if !c.agent.is_empty() && next + std.text.str_width(info) + std.text.str_width(c.agent) + 6 <= limit {
         info.push(" · ${c.agent}")
     }
@@ -131,7 +131,7 @@ priv fn swarm_branch(mut g: terminal.Grid, s: Snapshot, v: View, nodes: Vec<Swar
                 limit -= length + 1
             }
         }
-        swarm_caption(mut g, c, n, x + 2, y + 1, limit)
+        swarm_caption(mut g, s, c, n, x + 2, y + 1, limit)
     }
     let title = board_title(c)
     label(mut g, left, y, room - left, title, ink(), selected || main_agent(c))

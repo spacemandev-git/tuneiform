@@ -298,7 +298,8 @@ priv fn list_page(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
                         let activity = if card_thinking(s.data, c) { "${thinking_badge(s.view.pulse)}   ·   " } else { "" }
                         let reason = if c.reason.is_empty() { "" } else { "${c.reason}   ·   " }
                         let role = if c.kind == "thread" { "${role_label(c)}   ·   " } else { "" }
-                        let host = if c.host.is_empty() { "" } else { "   ·   ${c.host}" }
+                        let host_name = card_host(s.data, c)
+                        let host = if host_name.is_empty() { "" } else { "   ·   $host_name" }
                         v.text_box("heading", "$activity$reason$role${c.group}$host   ·   ${age(c.age)}", .Fill, .Hug, heading)
                         v.text_box("title", c.title, .Fill, .Hug, body)
                         lines_of(mut v, c.detail, text_cols, 3, muted_text)

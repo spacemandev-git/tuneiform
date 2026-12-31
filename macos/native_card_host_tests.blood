@@ -1,0 +1,206 @@
+namespace tuneiform
+
+priv const LONG_TITLE: str = "A title that needs two full lines on every card so the rows below it are packed as tightly as they get on the board"
+
+priv fn host_text(scene: ui.Scene<Event>, id: ui.Id) -> str {
+    assert scene.rect_of(id).is_some()
+    fleet_text(scene.slab.v.decl, id)
+}
+
+// The same machine on five kinds of card, each with a two-line title.
+priv fn host_cards() -> Snapshot {
+    let s = host_board()
+    let lead = test_card("lead", "Running", "Atlas")
+    lead.orchestrator = true
+    let child = test_card("child", "Running", "Atlas")
+    child.parent = "lead"
+    child.parentTitle = std.text.repeat("A long parent title ", 8)
+    let blocked = test_card("blocked", "Waiting", "Atlas")
+    blocked.waitReason = "Needs a decision"
+    let both = test_card("both", "Waiting", "Atlas")
+    both.waitReason = "Needs a decision"
+    let helper = test_card("helper", "Running", "Atlas")
+    helper.parent = "both"
+    let task = local_card("task", "Queued")
+    task.target = "t3:env-3:api"
+    s.cards = [move lead, move child, move blocked, move both, move helper, move task]
+    for c in mut s.cards {
+        c.title = LONG_TITLE.clone()
+        c.agent = "a-provider/a-model-name-longer-than-any-card-on-the-board"
+        if c.kind == "thread" { c.host = "spacespark" }
+    }
+    link_children(mut s)
+    s
+}
+
+test "native Kanban keeps the machine whole on parents, blocked cards, subagents and queued tasks" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: host_cards(), view: View { collapsed: [] } }
+        assert desktop_frame(mut r, mut s)
+        let board = ui.key("root").child("body").child("content").child("board")
+        for w in card_test_widths() {
+            resize_cards(mut r, mut s, w)
+            let across = board_columns(w.to_f32())
+            let rows = visible(s.data, s.view)
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let scene = slot.session.scene
+            for band in stages(s.data, s.view, rows) {
+                for i in 0..band.count {
+                    let c = s.data.cards[rows[band.first + i]]
+                    let tile = board.child("${band.name}-${i / across}").child(c.id)
+                    let open = tile.child("open")
+                    let worker = open.child("worker")
+                    let .Some(card) = scene.rect_of(tile) else { assert false; return }
+                    let .Some(row) = scene.rect_of(worker) else { assert false; return }
+                    let .Some(machine) = scene.rect_of(worker.child("machine")) else { assert false; return }
+                    let .Some(agent) = scene.rect_of(worker.child("agent")) else { assert false; return }
+                    assert host_text(scene, worker.child("machine")) == card_host(s.data, c)
+                    let caption = host_text(scene, worker.child("agent"))
+                    if w == 1340 { assert caption.ends_with("…") }
+                    assert caption.starts_with(if subagent(c) { "Pare" } else { "a-pr" })
+                    assert agent.w > 30.0 && agent.right() < machine.x
+                    assert machine.right() <= card.right() - 13.0
+                    // The rows neither overlap nor leave the padded card.
+                    let .Some(line) = scene.rect_of(open.child("subject").child("line-0")) else { assert false; return }
+                    let bottom = scene.rect_of(open.child("subject").child("line-1")) ?? line
+                    assert bottom.bottom() <= row.y + 0.5
+                    let end = row.bottom()
+                    for name in ["waiting", "family"] {
+                        let .Some(button) = scene.rect_of(tile.child(name)) else { continue }
+                        assert button.y >= end && button.h >= 22.5
+                        end = button.bottom()
+                    }
+                    assert end <= card.bottom() - 13.0
+                }
+            }
+        }
+        // Both kinds of action were on the board above.
+        let families = family_index(s.data)
+        assert (families.get_cloned("lead") ?? FamilyCounts {}).total == 1
+        assert (families.get_cloned("both") ?? FamilyCounts {}).total == 1
+    }
+}
+
+test "native Kanban handles a card with only a machine, only a model, or neither" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: host_board() }
+        for id in ["machine", "model", "neither"] { s.data.cards.push(local_card(id, "Queued")) }
+        s.data.cards[0].host = "spacespark"
+        s.data.cards[1].agent = "Opus"
+        assert desktop_frame(mut r, mut s)
+        let row = ui.key("root").child("body").child("content").child("board").child("Queued-0")
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        defer r.restore_slot(0, move slot)
+        let scene = slot.session.scene
+        let first = row.child("machine").child("open").child("worker")
+        assert host_text(scene, first.child("machine")) == "spacespark"
+        assert scene.rect_of(first.child("agent")).is_none()
+        let second = row.child("model").child("open").child("worker")
+        assert host_text(scene, second.child("agent")) == "Opus"
+        assert scene.rect_of(second.child("machine")).is_none()
+        assert scene.rect_of(row.child("neither").child("open")).is_some()
+        assert scene.rect_of(row.child("neither").child("open").child("worker")).is_none()
+        assert tile_description(s.data.cards[0], false, "spacespark").ends_with(" · spacespark")
+        assert !tile_description(s.data.cards[2], false).ends_with(" · ")
+    }
+}
+
+test "native Live shows the machine in wide and narrow feeds and in both side rails" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: host_cards(), view: View { mode: .Live, liveDone: true } }
+        let done = test_card("finished", "Done", "Atlas")
+        done.host = "spacespark"
+        s.data.cards.push(move done)
+        assert desktop_frame(mut r, mut s)
+        let rails = ui.key("root").child("body").child("content").child("live").child("rails")
+        for w in card_test_widths() {
+            resize_cards(mut r, mut s, w)
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let scene = slot.session.scene
+            for c in s.data.cards {
+                let rail = if w >= 815 && c.lane == "Queued" { "agents" }
+                    else if w >= 1080 && c.lane == "Done" { "summary" } else { "feed" }
+                let tile = rails.child(rail).child(c.id)
+                let short = rail != "feed" || c.lane == "Done"
+                let open = tile.child("open")
+                let id = if short { open.child("item").child("machine") } else { open.child("info").child("meta").child("machine") }
+                let .Some(card) = scene.rect_of(tile) else { assert false; return }
+                let .Some(machine) = scene.rect_of(id) else { assert false; return }
+                assert host_text(scene, id) == card_host(s.data, c)
+                assert machine.x >= card.x && machine.right() <= card.right() && machine.bottom() <= card.bottom()
+                if !short {
+                    let meta = open.child("info").child("meta")
+                    let time = scene.rect_of(meta.child("time"))
+                    let .Some(last) = (if time.is_some() { time } else { scene.rect_of(meta.child("thinking")) }) else { assert false; return }
+                    assert machine.right() < last.x && last.right() <= card.right()
+                }
+            }
+        }
+    }
+}
+
+test "the native swarm map keeps the machine on nested and orphaned threads" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: host_cards(), view: View { mode: .Swarm } }
+        let orphan = test_card("orphan", "Running", "Atlas")
+        orphan.parent = "gone"
+        orphan.host = "spacespark"
+        let named = orphan.clone()
+        named.id = "named"
+        named.parentTitle = std.text.repeat("A long parent title ", 8)
+        s.data.cards.push(move orphan)
+        s.data.cards.push(move named)
+        s.data.cards[1].group = std.text.repeat("A long project name ", 8)
+        assert desktop_frame(mut r, mut s)
+        for w in card_test_widths() {
+            resize_cards(mut r, mut s, w)
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let scene = slot.session.scene
+            for c in s.data.cards {
+                if c.kind != "thread" { continue }
+                let .Some(id) = rendered_agent(scene, c.id) else { assert false; return }
+                let context = host_text(scene, id.child("foot").child("context"))
+                assert context.contains("spacespark")
+                if c.id == "orphan" { assert context == "Parent unavailable   ·   spacespark" }
+                if c.id == "named" { assert context.starts_with("Parent · A") }
+            }
+        }
+    }
+}
+
+test "native Inbox and list rows name the machine a queued task targets" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: host_cards() }
+        let task = s.data.cards.len() - 1
+        s.data.cards[task].inbox = "Open"
+        let items = ui.key("root").child("body").child("content").child("items")
+        for page in [Page.Inbox, .Board] {
+            s.view.page = page
+            s.view.list = page == .Board
+            r.invalidate_all()
+            assert desktop_frame(mut r, mut s)
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let heading = items.child("task").child("open").child("heading")
+            assert host_text(slot.session.scene, heading).contains("Atlas   ·   builder")
+        }
+    }
+}
