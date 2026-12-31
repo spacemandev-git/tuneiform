@@ -163,6 +163,10 @@ priv fn thread_actions(mut v: ui.View<Event>, p: AppPalette, t: Card, target: Ca
         }
         if t.dispatch { control(mut v, p, "dispatch", "Launch", 't', false) }
         if t.kind == "local" { control(mut v, p, "stage", "Stage", 'v', false) }
+        if can_remove(t) && s.view.editing == .None && s.view.request.is_empty() && !sending(r) {
+            control(mut v, p, "remove", "Remove", 'X', false)
+            v.describe(0u8, "Remove task from board")
+        }
         if !t.link.is_empty() { control(mut v, p, "source", if t.kind == "external" { "Source ↗" } else { "Open in T3 ↗" }, 'o', false) }
     }
     let title = strong(mut v, p.text, 21.0)
@@ -191,6 +195,8 @@ priv fn thread_actions(mut v: ui.View<Event>, p: AppPalette, t: Card, target: Ca
 
 priv fn composer(mut v: ui.View<Event>, s: Desktop, p: AppPalette) {
     let edit = s.view.editing
+    // A linked thread's questions must not hide confirmation for the local task.
+    if edit == .Remove { inspector(mut v, s); return }
     let style = type_style(mut v, p.subtle, 13.0)
     let .Some(target) = recipient(s.data, s.view.reader) else {
         v.text("gone", "This thread is unavailable. Check the source or task log.", style)
@@ -291,7 +297,7 @@ priv fn thread_view(mut v: ui.View<Event>, s: Desktop) {
     if renaming { return }
     let notice = type_style(mut v, p.caution, 13.0)
     if !r.error.is_empty() { v.text("error", r.error, notice) }
-    else if !s.view.message.is_empty() { v.text("notice", s.view.message, dim) }
+    else if s.view.editing != .Remove && !s.view.message.is_empty() { v.text("notice", s.view.message, dim) }
     composer(mut v, s, p)
 }
 

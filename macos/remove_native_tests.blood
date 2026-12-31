@@ -1,0 +1,113 @@
+namespace tuneiform
+
+test "native removal is available only for unreserved local tasks" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: sample_board(), compact: true }
+        open_card(mut s.view, s.data.cards[0])
+        let remove = ui.key("root").child("navigation").child("remove")
+        for kind in ["thread", "local"] {
+            s.data.cards[0].kind = kind.clone()
+            s.data.cards[0].reserved = kind == "local"
+            r.invalidate_all()
+            assert desktop_frame(mut r, mut s)
+            assert !has_node(mut r, remove)
+        }
+        s.data.cards[0].reserved = false
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        click_control(mut r, mut s, remove)
+        assert s.actions.len() == 1 && s.actions[0] == 'X' && s.view.request.is_empty()
+    }
+}
+
+test "native removal confirms the local task without answering its linked thread" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: sample_board(), compact: true }
+        s.data.cards[0].kind = "local"
+        s.data.cards[0].linked = "B"
+        s.data.cards[0].version = "v2"
+        s.data.cards[1].questions = [Question { id: "q", title: "Deploy?", multiple: false, options: ["Yes", "No"] }]
+        open_card(mut s.view, s.data.cards[0])
+        let root = ui.key("root")
+        let editor = root.child("editor")
+        let actions = editor.child("remove-actions")
+        for cancel in [true, false] {
+            start_remove(mut s.view, s.data, s.data.cards[0])
+            r.invalidate_all()
+            assert desktop_frame(mut r, mut s)
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            let scene = slot.session.scene
+            assert scene.rect_of(root.child("question")).is_none() && scene.slab.v.fields.is_empty()
+            assert scene.rect_of(editor.child("title")).is_some() && scene.rect_of(editor.child("detail")).is_some()
+            assert scene.rect_of(actions.child("confirm-remove")).is_some() && scene.rect_of(actions.child("cancel")).is_some()
+            r.restore_slot(0, move slot)
+            if cancel {
+                desktop_click(mut r, mut s, actions.child("cancel"))
+                assert s.view.editing == .None && s.view.request.is_empty()
+            } else { desktop_click(mut r, mut s, actions.child("confirm-remove")) }
+            assert s.view.reader.id == "C" && s.view.answers.is_empty()
+        }
+        let expected = std.json.encode(Remove { id: "C", version: "v2" })
+        assert s.view.request == expected
+        assert !has_node(mut r, actions) && has_node(mut r, editor.child("status"))
+        desktop_click(mut r, mut s, editor.child("hide"))
+        assert s.view.editing == .None && s.view.request == expected
+    }
+}
+
+test "native removal shortcuts dispatch on all board modes and inbox" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: sample_board() }
+        for mode in [BoardMode.Kanban, .Live, .Swarm] {
+            s.view.mode = mode
+            r.invalidate_all()
+            assert desktop_frame(mut r, mut s)
+            map_press(mut r, mut s, 'x', 2)
+            map_press(mut r, mut s, ui.engine.HOST_KEY_DELETE.to_i64())
+            map_press(mut r, mut s, ui.engine.HOST_KEY_BACKSPACE.to_i64(), 1)
+            assert s.actions.len() == 3 && s.actions[0] == 'X' && s.actions[1] == 'X' && s.actions[2] == 'X'
+            s.actions.clear()
+        }
+        s.view.page = .Inbox
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        map_press(mut r, mut s, 'x', 2)
+        assert s.actions.len() == 1 && s.actions[0] == 'X'
+    }
+}
+
+test "native removal on the board accepts cancel and confirm keys without a draft" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: sample_board() }
+        s.data.cards[0].kind = "local"
+        let editor = ui.key("root").child("body").child("content").child("editor")
+        for key in [27i64, 'n', 'y', 13] {
+            start_remove(mut s.view, s.data, s.data.cards[0])
+            r.invalidate_all()
+            assert desktop_frame(mut r, mut s)
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            assert slot.session.scene.rect_of(editor.child("remove-actions").child("confirm-remove")).is_some()
+            assert slot.session.scene.slab.v.fields.is_empty()
+            r.restore_slot(0, move slot)
+            board_key(mut r, mut s, key)
+            if key == 'n' || key == 27 { assert s.view.editing == .None && s.view.request.is_empty() }
+            else {
+                assert s.view.request == std.json.encode(Remove { id: "C", version: "1" })
+                board_key(mut r, mut s, 27)
+                s.view.request = ""
+            }
+        }
+    }
+}

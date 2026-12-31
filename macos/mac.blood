@@ -159,7 +159,7 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
                 return
             }
             sync_board_across(mut state)
-            if state.view.editing == .None || state.view.editing == .BoardTools ||
+            if state.view.editing == .None || state.view.editing == .BoardTools || state.view.editing == .Remove ||
                 ((code == 7 || code == 15 || code == 20) && state.view.editing == .Brief) ||
                 (code == 's' && !state.view.reader.id.is_empty()) ||
                 code == terminal.KEY_ENTER || code == terminal.KEY_ESCAPE {
@@ -414,6 +414,12 @@ priv fn inspector(mut v: ui.View<Event>, s: Desktop) {
     if !s.projectMenu && !panel_open(s.view) && !s.view.theme.open {
         v.key(.Enter, ui.Mods {}, .Key { code: terminal.KEY_ENTER })
         v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE })
+        if s.view.editing == .Remove && s.view.request.is_empty() {
+            v.key(.Char { ch: 'y' }, ui.Mods {}, .Key { code: 'y' })
+            v.key(.Char { ch: 'n' }, ui.Mods {}, .Key { code: 'n' })
+            v.key(.Char { ch: 'y' }, ui.Mods { shift: true }, .Key { code: 'Y' })
+            v.key(.Char { ch: 'n' }, ui.Mods { shift: true }, .Key { code: 'N' })
+        }
     }
     if task_input(s.view.editing) {
         task_editor(mut v, s)
@@ -439,6 +445,31 @@ priv fn inspector(mut v: ui.View<Event>, s: Desktop) {
                 if !s.view.title.is_empty() { control(mut v, p, "skip", "Connect only", 'n', false) }
                 control(mut v, p, "enable", "Local tools", 'y', true)
                 control(mut v, p, "fleet", "Local + fleet", 'f', false)
+            }
+            return
+        }
+        if s.view.editing == .Remove {
+            let title = strong(mut v, p.text, 15.0)
+            let dim = type_style(mut v, p.subtle, 13.0)
+            let detail = if card_by_id(s.data, s.view.selected) is .Some(c) { remove_detail(s.data, c) }
+                else { "Removes this local task from Tuneiform." }
+            v.text_box("title", prompt(s.data, s.view), .Fill, .Hug, title)
+            v.text_box("detail", detail, .Fill, .Hug, dim)
+            if !s.view.request.is_empty() {
+                v.text_box("status", s.view.message, .Fill, .Hug, dim)
+                control(mut v, p, "hide", "Hide", terminal.KEY_ESCAPE, false)
+                return
+            }
+            v.row("remove-actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                control(mut v, p, "cancel", "Cancel", terminal.KEY_ESCAPE, false)
+                v.spacer("gap", .Fill, .Hug)
+                let caution = v.style(ui.Style {
+                    color: rgb(p.caution), bg: .Some(badge_bg(p, p.caution)), hover_bg: .Some(badge_hover(p, p.caution)),
+                    radius: CONTROL_RADIUS, pad: ui.Insets.xy(10.0, 8.0),
+                    font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD }
+                })
+                v.button_styled("confirm-remove", "Remove task", caution, .Key { code: terminal.KEY_ENTER })
+                v.describe(0u8, "Remove task from board")
             }
             return
         }
@@ -520,6 +551,11 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
     if !panel_open(s.view) && s.view.editing == .None && !s.projectMenu && !s.view.theme.open {
         if s.view.reader.id.is_empty() {
             v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Key { code: ',' })
+            if s.view.page == .Board || s.view.page == .Inbox {
+                v.key(.Char { ch: 'x' }, ui.Mods { shift: true }, .Key { code: 'X' })
+                v.key(.Delete, ui.Mods {}, .Key { code: 'X' })
+                v.key(.Backspace, ui.Mods { cmd: true }, .Key { code: 'X' })
+            }
             let swarm = s.view.page == .Board && s.view.mode == .Swarm
             if !swarm {
                 v.key(.Up, ui.Mods {}, .Key { code: terminal.KEY_UP })
@@ -667,7 +703,7 @@ priv fn content(mut v: ui.View<Event>, s: Desktop, width: f32, height: f32) {
     } else { list_page(mut v, s, rows) }
     if task_input(s.view.editing) { return }
     inspector(mut v, s)
-    if !s.view.message.is_empty() && !(s.view.page == .Services && s.view.message.starts_with("Board tools")) {
+    if s.view.editing != .Remove && !s.view.message.is_empty() && !(s.view.page == .Services && s.view.message.starts_with("Board tools")) {
         v.text_box("notice", s.view.message, .Fill, .Hug, notice)
     }
     else if !s.data.error.is_empty() { v.text("error", s.data.error, notice) }
