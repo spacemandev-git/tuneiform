@@ -50,7 +50,16 @@ priv fn exchange(requests: std.sync.Channel<Fetch>, replies: std.sync.Channel<Re
         let reply = Received { targetRev: req.targetRev, serial: req.serial }
         if req.pictureRev != 0 {
             reply.pictureRev = req.pictureRev
-            reply.preview = picture(req.file)
+            if is_proxy_media(req.file) && req.body.starts_with("video/") {
+                let msg = if download_proxy_media(req.file, "", req.body, req.target) is .Some(local_path) {
+                    open_local_video(local_path)
+                } else {
+                    "Video unavailable. Check the source."
+                }
+                reply.message = .Some(msg)
+            } else {
+                reply.preview = picture(req.file, req.target)
+            }
         } else if req.serial != 0 {
             let page = fetch_page(req.target, req.body, req.file)
             // Convert once on the display machine, using the zone offset at
@@ -206,8 +215,12 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
         if reply.pictureRev != 0 {
             if reply.pictureRev == v.pictureRev {
                 v.picture = ""
-                v.preview = reply.preview
-                v.message = if v.preview.is_some() { "Image preview · Esc close" } else { "Image unavailable. Check the source." }
+                if reply.message is .Some(msg) {
+                    v.message = msg.clone()
+                } else {
+                    v.preview = reply.preview
+                    v.message = if v.preview.is_some() { "Image preview · Esc close" } else { "Image unavailable. Check the source." }
+                }
             }
         } else if reply.page is .Some(page) {
             if reply.serial == v.serial {
@@ -308,6 +321,7 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
         } else if !v.picture.is_empty() {
             poll.pending = link.requests.try_send(Fetch {
                 target: v.target.clone(), targetRev: v.targetRev,
+                body: media_mime_for_source(v.reader, v.picture),
                 file: v.picture.clone(), pictureRev: v.pictureRev
             }).is_ok()
         } else if v.reader.query is .Some(q) {

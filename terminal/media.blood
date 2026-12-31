@@ -28,9 +28,10 @@ priv fn media_type(name: str) -> str {
 
 priv fn media_path(path: str) -> bool {
     if path.contains("\n") || path.contains("\r") || path.contains("\x00") { return false }
+    if is_proxy_media(path) { return true }
     if path.starts_with("https://") || path.starts_with("http://") { return permitted(path) }
     if path.starts_with("//") || path.starts_with("\\") || media_type(path).is_empty() || path.contains("?") { return false }
-    path.starts_with("/") || (std.os.target() is .Windows && path.len() > 3 && path.floor_char_boundary(1) == 1 && path[1..path.len()].starts_with(":\\"))
+    path.starts_with("/") || is_windows_drive_path(path)
 }
 
 priv fn include_media(mut items: Vec<Media>, path: str, label: str, mime: str) {
@@ -58,7 +59,7 @@ priv fn item_media(item: std.json.Value, text: str) -> Vec<Media> {
             include_media(mut items, url, "", "")
         }
         for token in line.split(" ") {
-            if token.starts_with("https://") || token.starts_with("http://") || token.starts_with("/") {
+            if token.starts_with("https://") || token.starts_with("http://") || token.starts_with("/") || is_windows_drive_path(token) {
                 include_media(mut items, token, "", "")
             }
         }
@@ -113,9 +114,20 @@ priv fn queue_upload(mut e: Engine, body: [u8], now: u64) -> http.Response needs
     json_reply(200, "{\"ticket\":${quote(ticket)}}")
 }
 
-priv fn send_media(mut s: Session, fields: str, move file: Upload) -> Transcript needs { http.Client } {
-    let kind = if file.file.mime.starts_with("image/") { "image" } else { "file" }
-    let meta = "\"type\":\"$kind\",\"name\":${quote(file.file.name)},\"mimeType\":${quote(file.file.mime)},\"sizeBytes\":${file.bytes.len()}"
+priv struct UploadResult {
+    page: Transcript = Transcript {},
+    stagedPath: str = "",
+    name: str = "",
+    mime: str = "",
+    sizeBytes: u64 = 0
+}
+
+priv fn send_media(mut s: Session, fields: str, move file: Upload, media_dir: str = "", ticket: str = "") -> UploadResult needs { http.Client, std.sys.Fs } {
+    let name = file.file.name.clone()
+    let mime = file.file.mime.clone()
+    let size_bytes = file.bytes.len()
+    let kind = if mime.starts_with("image/") { "image" } else { "file" }
+    let meta = "\"type\":\"$kind\",\"name\":${quote(name)},\"mimeType\":${quote(mime)},\"sizeBytes\":$size_bytes"
     let prep = call_tool(mut s, "t3_attachment_prepare_upload", "{\"upload\":{$meta}}")
     let id = str_field(prep, "attachmentId")
     let url = str_field(prep, "uploadUrl")
@@ -123,19 +135,33 @@ priv fn send_media(mut s: Session, fields: str, move file: Upload) -> Transcript
     if url.is_empty() { url = "$root${str_field(prep, "relativeUrl")}" }
     let valid = !id.is_empty() && permitted(url) && url_root(url) == root && url.starts_with("$root/api/attachments/upload/")
     let ok = false
+    let staged = ""
     if valid {
+        staged = stage_media_upload(media_dir, ticket, mime, file.bytes)
         let payload = std.mem.take(mut file.bytes)
         let result = try http.Client.post(url, .Bytes { data: move payload }, http.RequestOptions {
-            timeout: .Some(http.ClientTimeout { total_ms: 90000 }), headers: [("Content-Type", file.file.mime.clone())]
+            timeout: .Some(http.ClientTimeout { total_ms: 90000 }), headers: [("Content-Type", mime.clone())]
         })
         if result is .Ok(response) { ok = response.is_ok() }
     }
     if !ok {
+        discard_staged_upload(staged)
         if !id.is_empty() { let _ = call_tool(mut s, "t3_attachment_discard", "{\"attachmentId\":${quote(id)}}") }
-        return Transcript { error: "T3 upload failed. Check the file and MCP server." }
+        return UploadResult { page: Transcript { error: "T3 upload failed. Check the file and MCP server." } }
     }
     let args = "{$fields,\"attachments\":[{\"id\":${quote(id)},$meta}]}"
     let result = call_tool(mut s, "t3_thread_send_attachments", args)
-    if result.is_null() { return Transcript { error: "Attachment delivery unconfirmed. Check T3 before retrying." } }
-    Transcript { delivery: "attachment sent", messageId: str_field(result, "messageId") }
+    if result.is_null() {
+        discard_staged_upload(staged)
+        return UploadResult { page: Transcript { error: "Attachment delivery unconfirmed. Check T3 before retrying." } }
+    }
+    let message_id = str_field(result, "messageId")
+    if message_id.is_empty() {
+        discard_staged_upload(staged)
+        staged = ""
+    }
+    UploadResult {
+        page: Transcript { delivery: "attachment sent", messageId: message_id },
+        stagedPath: staged, name, mime, sizeBytes: size_bytes
+    }
 }

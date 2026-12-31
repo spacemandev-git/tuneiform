@@ -233,6 +233,7 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
         b.add(.Get, "/api/v1/events", 4)?
         b.add(.Post, "/api/v1/command", 5)?
         b.add(.Post, "/api/v1/attachment", 7)?
+        b.add(.Get, "/api/v1/media", 8)?
     }
     fn handle(mut req: http.Request) -> http.Response {
         route_remote(store, req)

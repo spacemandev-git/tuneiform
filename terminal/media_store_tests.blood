@@ -1,0 +1,274 @@
+namespace tuneiform
+
+priv fn media_test_png() -> Vec<u8> {
+    let img = image.Image { w: 2, h: 2, pixels: Vec.filled<u8>(16, 180) }
+    (try image.png_encode(img)).ok() ?? []
+}
+
+test "media store config parses defaults, config.json fields and env overrides" {
+    provide { std.sys.Env.Test } {
+        let def = parse_media_config("/var/lib/tuneiform", .Null)
+        assert def.dir == std.path.join("/var/lib/tuneiform", "media")
+        assert def.maxBytes == DEFAULT_MEDIA_MAX_BYTES && def.maxItems == DEFAULT_MEDIA_MAX_ITEMS
+        assert def.pathAliases.is_empty()
+
+        let raw = r#"{
+            "dir": "/srv/media-cache",
+            "maxBytes": 1048576,
+            "maxItems": 42,
+            "pathAliases": [
+                { "from": "/Users/alice/NAS/share/", "to": "/mnt/share/" },
+                { "from": "Z:\\share", "to": "/mnt/share" },
+                { "from": "/bad/../path", "to": "/mnt/bad" },
+                { "from": "/ok", "to": "/mnt/ok?query=1" }
+            ]
+        }"#
+        let .Ok(cfg) = try std.json.Value.parse(raw) else { assert false; return }
+        let parsed = parse_media_config("/var/lib/tuneiform", cfg)
+        assert parsed.dir == "/srv/media-cache"
+        assert parsed.maxBytes == 1048576 && parsed.maxItems == 42
+        assert parsed.pathAliases.len() == 2
+        assert parsed.pathAliases[0].from == "/Users/alice/NAS/share" && parsed.pathAliases[0].to == "/mnt/share"
+        assert parsed.pathAliases[1].from == "Z:/share" && parsed.pathAliases[1].to == "/mnt/share"
+
+        std.sys.Env.TestControl.set("TUNEIFORM_MEDIA_DIR", "/override/media")
+        std.sys.Env.TestControl.set("TUNEIFORM_MEDIA_ALIASES", "/Volumes/Data=/srv/data;Y:\\clips=/srv/clips;/bad/../x=/srv/no")
+        let overridden = parse_media_config("/var/lib/tuneiform", cfg)
+        assert overridden.dir == "/override/media"
+        assert overridden.pathAliases.len() == 2
+        assert overridden.pathAliases[0].from == "/Volumes/Data" && overridden.pathAliases[0].to == "/srv/data"
+        assert overridden.pathAliases[1].from == "Y:/clips" && overridden.pathAliases[1].to == "/srv/clips"
+    }
+}
+
+test "media path alias resolution enforces boundaries, rejects traversal and requires media extensions" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-media-alias-") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let share = std.path.join(tmp.path(), "share")
+        let nested = std.path.join(share, "renders")
+        std.sys.Fs.make_dir_all(nested)?
+        let shot = std.path.join(nested, "frame.png")
+        let clip = std.path.join(share, "demo.mp4")
+        let secret = std.path.join(tmp.path(), "secret.txt")
+        let png = media_test_png()
+        std.sys.Fs.write_atomic(shot, png.view_of())?
+        std.sys.Fs.write_atomic(clip, bytes_of("mp4-bytes"))?
+        std.sys.Fs.write_atomic(secret, bytes_of("nope"))?
+
+        let store = MediaStore {
+            config: MediaConfig {
+                dir: std.path.join(tmp.path(), "media"),
+                pathAliases: [
+                    MediaAlias { from: "/Users/alice/NAS/share", to: share.clone() },
+                    MediaAlias { from: "Z:\\share", to: share.clone() }
+                ]
+            }
+        }
+        // Direct server path resolves.
+        assert resolve_media_file(store, shot) == shot
+        // macOS/Linux alias resolves.
+        assert resolve_media_file(store, "/Users/alice/NAS/share/renders/frame.png") == shot
+        // Windows backslash alias resolves on any OS.
+        assert resolve_media_file(store, "Z:\\share\\demo.mp4") == clip
+        assert resolve_media_file(store, "Z:\\share\\renders\\frame.png") == shot
+        // Prefix without segment boundary does not match.
+        assert resolve_media_file(store, "/Users/alice/NAS/share2/renders/frame.png").is_empty()
+        // Traversal, query strings, control chars and non-media files are rejected.
+        assert resolve_media_file(store, "/Users/alice/NAS/share/../secret.txt").is_empty()
+        assert resolve_media_file(store, "/Users/alice/NAS/share/renders/../renders/frame.png").is_empty()
+        assert resolve_media_file(store, "Z:\\share\\..\\renders\\frame.png").is_empty()
+        assert resolve_media_file(store, "/Users/alice/NAS/share/renders/frame.png?raw=1").is_empty()
+        assert resolve_media_file(store, "/Users/alice/NAS/share/renders/frame.png\n").is_empty()
+        assert resolve_media_file(store, secret).is_empty()
+        assert resolve_media_file(store, "/Users/alice/NAS/share/missing.png").is_empty()
+    }
+}
+
+test "upload archive persists across reloads, re-attaches by messageId and evicts oldest files" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-media-archive-") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let media_dir = std.path.join(tmp.path(), "media")
+        let store = MediaStore {
+            config: MediaConfig { dir: media_dir.clone(), maxBytes: 250, maxItems: 2 }
+        }
+        let png = media_test_png()
+        assert !png.is_empty() && png.len() < 120
+        let .Some(first) = store_upload_bytes(mut store, UploadMeta {
+            machine: "west", threadId: "thread-1", messageId: "msg-1", name: "one.png", mime: "image/png"
+        }, png.view_of(), 1000) else {
+            assert false; return
+        }
+        assert first.file.ends_with(".png") && valid_media_id(first.id)
+        let first_path = std.path.join(media_uploads_dir(store), first.file)
+        assert std.sys.Fs.exists(first_path) ?? false
+
+        // Reloading from index.json restores the archive and re-attaches to messages missing attachments.
+        let reloaded = load_media_store(tmp.path(), .Null)
+        assert reloaded.uploads.len() == 1 && reloaded.uploads[0].id == first.id
+        let page = Transcript {
+            items: [Message { author: "You", text: "Uploaded screenshot", messageId: "msg-1" }]
+        }
+        attach_thread_media(mut reloaded, mut page, "west", "thread-1")
+        assert page.items[0].media.len() == 1
+        assert page.items[0].media[0].name == "one.png"
+        assert page.items[0].media[0].mime == "image/png"
+        assert page.items[0].media[0].source == media_proxy_url(first.id)
+        // Re-running attach_thread_media does not duplicate the entry.
+        attach_thread_media(mut reloaded, mut page, "west", "thread-1")
+        assert page.items[0].media.len() == 1
+
+        // Adding two more entries triggers maxItems=2 eviction and unlinks the oldest file.
+        let .Some(second) = store_upload_bytes(mut store, UploadMeta {
+            machine: "west", threadId: "thread-1", messageId: "msg-2", name: "two.png", mime: "image/png"
+        }, png.view_of(), 2000) else {
+            assert false; return
+        }
+        let .Some(third) = store_upload_bytes(mut store, UploadMeta {
+            machine: "west", threadId: "thread-1", messageId: "msg-3", name: "three.png", mime: "image/png"
+        }, png.view_of(), 3000) else {
+            assert false; return
+        }
+        assert store.uploads.len() == 2
+        assert store.uploads[0].id == second.id && store.uploads[1].id == third.id
+        assert !(std.sys.Fs.exists(first_path) ?? true)
+        assert std.sys.Fs.exists(std.path.join(media_uploads_dir(store), second.file)) ?? false
+        assert std.sys.Fs.exists(std.path.join(media_uploads_dir(store), third.file)) ?? false
+
+        // Trigger maxBytes eviction with a larger payload (180 bytes -> total exceeds 250, evicting second).
+        let big = Vec.filled<u8>(180, 42)
+        let .Some(fourth) = store_upload_bytes(mut store, UploadMeta {
+            machine: "west", threadId: "thread-1", messageId: "msg-4", name: "clip.mp4", mime: "video/mp4"
+        }, big.view_of(), 4000) else {
+            assert false; return
+        }
+        assert fourth.file.ends_with(".mp4")
+        assert store.uploads.len() == 1 && store.uploads[0].id == fourth.id
+        assert !(std.sys.Fs.exists(std.path.join(media_uploads_dir(store), second.file)) ?? true)
+        assert !(std.sys.Fs.exists(std.path.join(media_uploads_dir(store), third.file)) ?? true)
+    }
+}
+
+test "scoped handles reuse IDs and serve_media returns exact bytes with security headers" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-media-serve-") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let shot = std.path.join(tmp.path(), "preview shot.png")
+        let png = media_test_png()
+        std.sys.Fs.write_atomic(shot, png.view_of())?
+
+        let e = Engine { demo: false, port: 7400, home: tmp.path().clone() }
+        e.mediaStore = MediaStore { config: MediaConfig { dir: std.path.join(tmp.path(), "media") } }
+
+        let page1 = Transcript {
+            items: [Message { author: "Agent", text: "Here: ![shot]($shot)", media: item_media(.Null, "![shot]($shot)") }]
+        }
+        attach_thread_media(mut e.mediaStore, mut page1, "west", "t1")
+        assert page1.items[0].media.len() == 1
+        let proxy1 = page1.items[0].media[0].source.clone()
+        assert is_proxy_media(proxy1)
+
+        // Re-reading reuses the same handle ID so client caches hit cleanly.
+        let page2 = Transcript {
+            items: [Message { author: "Agent", text: "Again: ![shot]($shot)", media: item_media(.Null, "![shot]($shot)") }]
+        }
+        attach_thread_media(mut e.mediaStore, mut page2, "west", "t1")
+        assert page2.items[0].media[0].source == proxy1
+        assert e.mediaStore.handles.len() == 1
+
+        let id = proxy_media_id(proxy1)
+        let ok = serve_media(e, "id=$id")
+        assert ok.status == 200
+        assert ok.body.as_bytes() == png.view_of()
+        assert ok.header("content-type") == .Some("image/png")
+        assert ok.header("cache-control") == .Some("no-store")
+        assert ok.header("x-content-type-options") == .Some("nosniff")
+        assert (ok.header("content-disposition") ?? "").starts_with("inline; filename=")
+
+        // Unknown IDs return 404; invalid/traversal IDs return 400.
+        assert serve_media(e, "id=unknown_handle_12345").status == 404
+        assert serve_media(e, "").status == 400
+        assert serve_media(e, "id=../etc/passwd").status == 400
+        assert serve_media(e, "id=short").status == 400
+    }
+}
+
+test "RemoteBoard protects /api/v1/media with bearer token and origin checks" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-media-remote-") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let shot = std.path.join(tmp.path(), "remote.png")
+        let png = media_test_png()
+        std.sys.Fs.write_atomic(shot, png.view_of())?
+
+        let e = Engine { demo: false, port: 7400, home: tmp.path().clone() }
+        let .Some(board) = load_ledger(tmp.path()) else { assert false; return }
+        e.ledger = board
+        e.mediaStore = MediaStore { config: MediaConfig { dir: std.path.join(tmp.path(), "media") } }
+        let handle_id = register_media_handle(mut e.mediaStore, shot, "remote.png", "image/png")
+        assert valid_media_id(handle_id)
+
+        let tok = "media_remote_token_0123456789abcdef"
+        e.remote.file = RemoteAccessFile { enabled: true, token: tok.clone(), digest: fleet_digest("Bearer $tok") }
+        e.remote.ready = true
+        e.remote.url = "https://studio.example.ts.net:17402"
+        let store = std.sync.Mutex.new(move e)
+        defer { let _ = store.into_inner() }
+        provide { http.Client.Stub(http.ClientStubConfig {}), RemoteBoard(store) } {
+            let path = media_proxy_url(handle_id)
+            let origin = "Origin: https://studio.example.ts.net:17402\r\n"
+            let good_auth = "Authorization: Bearer $tok\r\n"
+            assert http.call(.Get, path, origin).status == 401
+            assert http.call(.Get, path, "Authorization: Bearer wrong\r\n$origin").status == 401
+            assert http.call(.Get, path, "${good_auth}Origin: https://evil.example\r\n").status == 403
+            assert http.call(.Get, path, "${good_auth}Sec-Fetch-Site: cross-site\r\n").status == 403
+            let res = http.call(.Get, path, "${good_auth}${origin}")
+            assert res.status == 200
+            assert res.body.as_bytes() == png.view_of()
+            assert res.header("content-type") == .Some("image/png")
+            assert res.header("x-content-type-options") == .Some("nosniff")
+            assert res.header("cache-control") == .Some("no-store")
+        }
+    }
+}
+
+test "authenticated client picture_bytes and download_proxy_media send bearer token and origin" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-media-client-") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let target = Target { base: "https://studio.example.ts.net:17402", token: "tok_media_secret", remote: true }
+        let img_proxy = "/api/v1/media?id=imgHandle_01234567"
+        let vid_proxy = "/api/v1/media?id=vidHandle_01234567"
+        let png = media_test_png()
+        let mp4 = bytes_of("fake-mp4-stream")
+
+        let img_hdrs = http.ClientHeaders.new()
+        assert (try img_hdrs.append("Content-Type", "image/png")).is_ok()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Url { url: "${target.base}$img_proxy" }, 200, move img_hdrs, png.clone()))
+        let vid_hdrs = http.ClientHeaders.new()
+        assert (try vid_hdrs.append("Content-Type", "video/mp4")).is_ok()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Url { url: "${target.base}$vid_proxy" }, 200, move vid_hdrs, mp4.clone()))
+
+        // Without a target base, proxy paths fail safely.
+        assert picture_bytes(img_proxy, Target {}).is_none()
+
+        let .Some(got) = picture_bytes(img_proxy, target) else { assert false; return }
+        assert got == png
+        assert picture(img_proxy, target).is_some()
+
+        let .Some(downloaded) = download_proxy_media(vid_proxy, "clip.mp4", "video/mp4", target, tmp.path()) else {
+            assert false; return
+        }
+        assert downloaded.ends_with("tuneiform-media-vidHandle_01234567.mp4")
+        let .Ok(saved) = try std.sys.Fs.read_regular_bounded(downloaded, 1024) else { assert false; return }
+        assert saved.view_of() == mp4.view_of()
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3
+        for req in reqs {
+            assert req.headers.get("Authorization") == .Some("Bearer tok_media_secret")
+            assert req.headers.get("Origin") == .Some("https://studio.example.ts.net:17402")
+        }
+    }
+}
