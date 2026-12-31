@@ -38,23 +38,23 @@ priv fn action(mut g: terminal.Grid, mut hits: Vec<Hit>, mut x: u64, y: u64, cod
     x += w + 1
 }
 
-priv fn history_bar(mut g: terminal.Grid, mut hits: Vec<Hit>, v: View, start: u64, last: u64) {
+priv fn history_bar(mut g: terminal.Grid, mut hits: Vec<Hit>, v: View, start: u64, last: u64, y: u64 = 4) {
     let compact = g.cols < 66
     let x: u64 = 1
     let up = top_direction(v.newestFirst)
     let down = bottom_direction(v.newestFirst)
     let top = if compact { up.clone() } else { "$up   Home" }
     let bottom = if compact { down.clone() } else { "End   $down" }
-    action(mut g, mut hits, mut x, 4, terminal.KEY_HOME, top, start == 0)
+    action(mut g, mut hits, mut x, y, terminal.KEY_HOME, top, start == 0)
     let right = g.cols - ui.tokens.str_width_with(bottom, g.width_method) - 3
     let end = right
-    action(mut g, mut hits, mut end, 4, terminal.KEY_END, bottom, start == last)
+    action(mut g, mut hits, mut end, y, terminal.KEY_END, bottom, start == last)
     let where = if last == 0 { "All visible" } else if start == 0 { "At top" }
         else if start == last { "At bottom" } else { "${std.num.clamp(start * 100 / last, 1, 99)}%" }
     let page = if v.reader.positions.is_empty() { "Latest page" } else { "Page ${v.reader.positions.len() + 1}" }
     let status = if compact { where.clone() } else { "$page   ·   $where" }
     let width = ui.tokens.str_width_with(status, g.width_method)
-    if x + width <= right { label(mut g, x + (right - x - width) / 2, 4, width, status, muted(), true) }
+    if x + width <= right { label(mut g, x + (right - x - width) / 2, y, width, status, muted(), true) }
 }
 
 priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: bool, mut hits: Vec<Hit>, outer: u64 = 0) {
@@ -99,19 +99,22 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
     if can_message_parent(s, target) { action(mut g, mut hits, mut x, 3, 'P', "P Message parent") }
     if target.prCount > 0 || !target.prUrl.is_empty() { action(mut g, mut hits, mut x, 3, 'V', "V PR review") }
     if target.canQueue { action(mut g, mut hits, mut x, 3, 'Q', "Q Queue") }
-    if r.view != "board" || !t.linked.is_empty() {
+    let link = card_link(s, t)
+    let has_thread = !t.linked.is_empty() || (has_decision_thread_target(t) &&
+        card_by_id(s, t.waitTarget) is .Some(a) && a.kind == "thread")
+    if r.view != "board" || has_thread {
         action(mut g, mut hits, mut x, 3, 'a', if r.view == "activity" { "a Messages" } else { "a Activity" }, r.view == "activity")
     }
-    if !t.linked.is_empty() {
+    if has_thread {
         action(mut g, mut hits, mut x, 3, 'l', if r.view == "board" { "l Thread" } else { "l Task log" }, r.view == "board")
     }
     if !private && target.attachments && target.reply { action(mut g, mut hits, mut x, 3, 'p', "p Attach") }
     action(mut g, mut hits, mut x, 3, 's', "s ${order_label(v.newestFirst)}")
     action(mut g, mut hits, mut x, 3, 'r', "r Refresh")
-    if !t.link.is_empty() { action(mut g, mut hits, mut x, 3, 'o', "o Source") }
+    if !link.is_empty() { action(mut g, mut hits, mut x, 3, 'o', if t.kind == "external" { "o Source" } else { "o Open in T3" }) }
     if can_depend(t) { action(mut g, mut hits, mut x, 3, 'D', "D Prerequisites ${t.dependsOn.len()}") }
     if can_remove(t) { action(mut g, mut hits, mut x, 3, 'X', "X Remove") }
-    if !t.waitTarget.is_empty() { action(mut g, mut hits, mut x, 3, 'W', "W Blocker") }
+    if !t.waitTarget.is_empty() { action(mut g, mut hits, mut x, 3, 'W', if needs_decision(t) { "W Asking thread" } else { "W Blocker" }) }
     if !t.parent.is_empty() { action(mut g, mut hits, mut x, 3, 'u', "u Parent") }
     if has_continuation(r) { action(mut g, mut hits, mut x, 3, '+', "+ More text") }
     if r.page.earlierPosition.is_some() { action(mut g, mut hits, mut x, 3, '[', "[ Older") }
@@ -148,21 +151,40 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
     }
     if live && !v.newestFirst { thinking_rows(mut layout, v.pulse) }
     if bottom { decision_rows(mut layout, target) }
+    let decision_asking: Option<Card> = if needs_decision(t) { decision_thread(s, t) }
+        else if needs_decision(target) { decision_thread(s, target) } else { .None }
+    let show_decision_hdr = decision_asking is .Some(a) && a.id != t.id
+    let decision_hdr: u64 = if show_decision_hdr { 1 } else { 0 }
+    if show_decision_hdr && decision_asking is .Some(asking) {
+        let bx: u64 = 1
+        shade(mut g, 0, 4, w, 1, panel())
+        let banner = "● Asking thread: ${decision_target_label(asking)}"
+        let go_label = "W Go to thread"
+        let t3_label = "o Open in T3"
+        let show_t3 = !asking.link.is_empty()
+        let right_actions: u64 = (ui.tokens.str_width_with(go_label, g.width_method) + 3) +
+            (if show_t3 { ui.tokens.str_width_with(t3_label, g.width_method) + 3 } else { 0 })
+        let max_label = if w > right_actions + 4 { w - right_actions - 3 } else { std.u64.saturating_sub(w, 2) }
+        label(mut g, bx, 4, max_label, banner, amber(), true)
+        bx += std.num.min(max_label, ui.tokens.str_width_with(banner, g.width_method)) + 2
+        action(mut g, mut hits, mut bx, 4, 'W', go_label, true)
+        if show_t3 { action(mut g, mut hits, mut bx, 4, 'o', t3_label) }
+    }
     let media_rows: u64 = if media.is_empty() { 0 } else { 1 }
-    let base_top = 4 + media_rows
-    let base_room = footer - base_top
+    let base_top = 4 + decision_hdr + media_rows
+    let base_room = std.u64.saturating_sub(footer, base_top)
     let paginated = !r.positions.is_empty() || r.page.earlierPosition.is_some()
     let show_history = !r.page.items.is_empty() && v.preview.is_none() && (paginated || layout.rows.len() > base_room)
-    let top = (if show_history { 5 } else { 4 }) + media_rows
-    let room = footer - top
+    let top = (if show_history { 5 } else { 4 }) + decision_hdr + media_rows
+    let room = std.u64.saturating_sub(footer, top)
     let max_scroll = layout.rows.len() - std.num.min(layout.rows.len(), room)
     let offset = std.num.min(r.scroll, max_scroll)
     let start = if bottom { max_scroll - offset } else { offset }
     if show_history {
-        history_bar(mut g, mut hits, v, start, max_scroll)
+        history_bar(mut g, mut hits, v, start, max_scroll, 4 + decision_hdr)
     }
     if !media.is_empty() {
-        let media_y: u64 = if show_history { 5 } else { 4 }
+        let media_y: u64 = (if show_history { 5 } else { 4 }) + decision_hdr
         let index = r.mediaIndex % media.len()
         let m = media[index]
         let kind = if m.mime.starts_with("video/") { "Play" } else { "View" }
@@ -181,7 +203,7 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
         let margin = if layout.rows[i].mine { w - 2 - card } else { 2 }
         draw_linked_row(mut g, layout, i, margin, top + pad + i - start, mut links)
     }
-    if max_scroll > 0 {
+    if max_scroll > 0 && room > 0 {
         for i in 0..room { label(mut g, w - 2, top + i, 1, "│", border()) }
         label(mut g, w - 2, top + start * (room - 1) / max_scroll, 1, "▌", blue())
     }

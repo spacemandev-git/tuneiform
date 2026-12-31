@@ -114,6 +114,27 @@ priv fn explain_wait(mut t: Card, e: Engine, now: u64) {
 priv fn open_blocker(mut v: View, s: Snapshot, id: str) {
     if !nav_ready(v) { return }
     let .Some(t) = card_by_id(s, id) else { return }
+    if needs_decision(t) {
+        if decision_thread(s, t) is .Some(asking) {
+            if t.kind == "local" && !t.linked.is_empty() && t.linked == asking.id {
+                if v.reader.id != t.id || v.reader.view == "board" {
+                    open_card(mut v, t)
+                } else if asking.questions.is_empty() {
+                    open_card(mut v, asking)
+                }
+                if !asking.questions.is_empty() { start_reply(mut v, s) }
+                return
+            }
+            if asking.id != t.id {
+                open_card(mut v, asking)
+                if !asking.questions.is_empty() { start_reply(mut v, s) }
+                return
+            }
+            if v.reader.id != t.id { open_card(mut v, t) }
+            if !t.questions.is_empty() { start_reply(mut v, s) }
+            return
+        }
+    }
     let dest = t.waitTarget
     if dest.starts_with("host:") { nav_host(mut v, s, dest[5..dest.len()].clone()); return }
     if dest == "workspace" { v.reader = Reader {}; v.serial += 1; turn(mut v, .Workspace); return }

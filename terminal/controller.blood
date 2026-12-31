@@ -55,7 +55,7 @@ priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.s
             if code == 'Q' { open_queue(mut v, s); return }
             if code == 'V' && recipient(s, v.reader) is .Some(t) {
                 if t.canReview && !t.prUrl.is_empty() { open_review(mut v, s) }
-                else { v.message = open_target(if t.prUrl.is_empty() { t.link.clone() } else { t.prUrl.clone() }) }
+                else { v.message = open_target(if t.prUrl.is_empty() { card_link(s, t) } else { t.prUrl.clone() }) }
                 return
             }
         }
@@ -117,7 +117,8 @@ priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.s
         if code == 'X' || code == terminal.KEY_DELETE { start_remove(mut v, s, c); return }
         if code == 'd' && v.page == .Board && can_finish(c) { finish_inbox(mut v, c); return }
         if code == 'e' && requires_t3(c) {
-            v.message = if c.link.is_empty() { "Complete the pending request in T3." } else { open_target(c.link) }
+            let link = card_link(s, c)
+            v.message = if link.is_empty() { "Complete the pending request in T3." } else { open_target(link) }
             return
         }
         if code == 'e' && (c.kind == "thread" || (s.demo && c.kind == "external")) {
@@ -129,7 +130,7 @@ priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.s
         if code == 'e' || code == 't' || code == 'o' {
             v.selected = c.id.clone()
             v.revision = c.version.clone()
-            if code == 'o' { v.message = open_link(c.link) }
+            if code == 'o' { v.message = open_link(card_link(s, c)) }
             else if code == 't' && c.dispatch { v.editing = .Dispatch }
             else if code == 'e' && !c.questions.is_empty() { v.editing = .Answer }
             else if code == 'e' && c.reply { v.editing = .Reply }

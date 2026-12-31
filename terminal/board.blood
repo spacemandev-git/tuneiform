@@ -199,6 +199,9 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
         }
         if s.cards[i].kind != "local" || s.cards[i].linked.is_empty() { continue }
         let .Some(source) = threads.get_cloned(s.cards[i].linked) else { continue }
+        if s.cards[i].link.is_empty() && !s.cards[source].link.is_empty() {
+            s.cards[i].link = s.cards[source].link.clone()
+        }
         // A linked review or decision already brings this result to the inbox.
         // The next run on a shared orchestrator can belong to another task.
         if !s.cards[i].reason.is_empty() && (!s.cards[i].orchestrated ||
@@ -261,6 +264,17 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
             }
         }
         if expired_completion(t, now, s.doneDays) { t.inbox = "" }
+    }
+    for i in 0..s.cards.len() {
+        if !needs_decision(s.cards[i]) { continue }
+        if decision_thread(s, s.cards[i]) is .Some(asking) {
+            if asking.id != s.cards[i].id && s.cards[i].waitTarget.is_empty() {
+                s.cards[i].waitTarget = asking.id.clone()
+            }
+            if s.cards[i].link.is_empty() && !asking.link.is_empty() {
+                s.cards[i].link = asking.link.clone()
+            }
+        }
     }
     for p in mut s.projects { p.active = active.contains(p.name) }
     s

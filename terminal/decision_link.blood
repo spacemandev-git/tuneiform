@@ -1,0 +1,124 @@
+namespace tuneiform
+
+// True when a card needing a decision carries a derived waitTarget that can
+// point to an asking thread card (not a host or workspace pseudo-target).
+priv fn has_decision_thread_target(t: Card) -> bool {
+    needs_decision(t) && !t.waitTarget.is_empty() && !t.waitTarget.starts_with("host:") && t.waitTarget != "workspace"
+}
+
+// Resolve the T3 thread asking for an operator decision on card `t`.
+priv fn decision_thread(s: Snapshot, t: Card) -> Option<Card> {
+    if t.kind == "thread" { return .Some(t.clone()) }
+    if !t.linked.is_empty() {
+        if card_by_id(s, t.linked) is .Some(c) && c.kind == "thread" {
+            return .Some(c)
+        }
+    }
+    if t.source is .Some(origin) && !origin.environmentId.is_empty() && !origin.threadId.is_empty() {
+        let source_id = "t3:${origin.environmentId}:${origin.threadId}"
+        if card_by_id(s, source_id) is .Some(c) && c.kind == "thread" {
+            return .Some(c)
+        }
+    }
+    if !t.threadId.is_empty() {
+        let fallback: Option<Card> = .None
+        for c in s.cards {
+            if c.kind != "thread" || c.threadId != t.threadId { continue }
+            if !t.machine.is_empty() && c.machine == t.machine { return .Some(c.clone()) }
+            if fallback.is_none() { fallback = .Some(c.clone()) }
+        }
+        if fallback.is_some() { return fallback }
+    }
+    if t.kind == "local" && needs_decision(t) {
+        let matched: Option<Card> = .None
+        let count: u64 = 0
+        for c in s.cards {
+            if c.kind != "thread" || !c.orchestrator || c.settled { continue }
+            let same_project = (!t.project.is_empty() && c.project == t.project) ||
+                (!t.target.is_empty() && c.project == t.target) ||
+                (!t.group.is_empty() && c.group == t.group)
+            if !same_project { continue }
+            count += 1
+            if count > 1 { return .None }
+            matched = .Some(c.clone())
+        }
+        if count == 1 { return matched }
+    }
+    .None
+}
+
+priv fn subagent_newer(a: Card, a_direct: bool, b: Card, b_direct: bool) -> bool {
+    if a_direct != b_direct { return a_direct }
+    if a.touched != b.touched { return a.touched > b.touched }
+    if a.age != b.age { return a.age < b.age }
+    a.id < b.id
+}
+
+// When `!needs_decision(t)` and `t` is a parent card (or local task linked to
+// a parent thread), return the most urgent descendant subagent needing a decision.
+priv fn decision_subagent(s: Snapshot, t: Card) -> Option<Card> {
+    if needs_decision(t) { return .None }
+    let owner = if t.kind == "local" && !t.linked.is_empty() { t.linked.clone() } else { t.id.clone() }
+    let parents: Map<str, str> = Map.new()
+    for c in s.cards {
+        if subagent(c) && !c.parent.is_empty() && c.parent != c.id {
+            parents.insert(c.id.clone(), c.parent.clone())
+        }
+    }
+    let best: Option<Card> = .None
+    let best_direct = false
+    for c in s.cards {
+        if !subagent(c) || !needs_decision(c) || c.id == t.id || c.id == owner { continue }
+        let direct = c.parent == owner || c.parent == t.id
+        let descendant = direct
+        if !descendant {
+            let cur = c.parent.clone()
+            let seen: Set<str> = Set.new()
+            let _ = seen.insert(c.id.clone())
+            for _ in 0..32 {
+                if cur.is_empty() || !seen.insert(cur.clone()) { break }
+                if cur == owner || cur == t.id { descendant = true; break }
+                let .Some(next) = parents.get_cloned(cur) else { break }
+                cur = next
+            }
+        }
+        if !descendant { continue }
+        if best is .Some(prev) {
+            if subagent_newer(c, direct, prev, best_direct) {
+                best = .Some(c.clone())
+                best_direct = direct
+            }
+        } else {
+            best = .Some(c.clone())
+            best_direct = direct
+        }
+    }
+    best
+}
+
+// Return the best external URL for `t`, falling back through its linked thread
+// and (for decision cards) its resolved asking thread.
+priv fn card_link(s: Snapshot, t: Card) -> str {
+    if !t.link.is_empty() { return t.link.clone() }
+    if !t.linked.is_empty() {
+        if card_by_id(s, t.linked) is .Some(c) && !c.link.is_empty() {
+            return c.link.clone()
+        }
+    }
+    if needs_decision(t) {
+        if decision_thread(s, t) is .Some(c) && !c.link.is_empty() {
+            return c.link.clone()
+        }
+    }
+    ""
+}
+
+priv fn decision_thread_id(s: Snapshot, t: Card) -> str {
+    if !needs_decision(t) { return "" }
+    if decision_thread(s, t) is .Some(c) { c.id } else { "" }
+}
+
+priv fn decision_target_label(c: Card) -> str {
+    let title = board_title(c).trim()
+    if title.is_empty() { c.id.clone() } else { title }
+}

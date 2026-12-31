@@ -32,7 +32,7 @@ priv fn resolve_linked_question(mut e: Engine, thread_card_id: str, task_id: str
     let changed = false
     for i in 0..b.tasks.len() {
         let matched = if !task_id.is_empty() {
-            b.tasks[i].id == task_id && b.tasks[i].linked == thread_card_id && b.tasks[i].reason == "Question"
+            b.tasks[i].id == task_id && (b.tasks[i].linked == thread_card_id || b.tasks[i].linked.is_empty()) && b.tasks[i].reason == "Question"
         } else {
             !b.tasks[i].orchestrated && b.tasks[i].linked == thread_card_id && b.tasks[i].reason == "Question"
         }
@@ -128,7 +128,8 @@ priv fn conversation(mut e: Engine, cmd: std.json.Value, now: u64) -> http.Respo
         }
         return error_reply("Request expired. Check the source before retrying.")
     }
-    let .Some(t) = card_by_id(snapshot(e, now), id) else { return error_reply("Card no longer on the board.") }
+    let snap = snapshot(e, now)
+    let .Some(t) = card_by_id(snap, id) else { return error_reply("Card no longer on the board.") }
     if sending && e.demo && t.kind != "local" && t.reply && t.version == str_field(cmd, "version") {
         let text = str_field(cmd, "text").trim()
         if text.is_empty() || text.len() > 8000 { return error_reply("Enter a message up to 8000 bytes.") }
@@ -147,18 +148,34 @@ priv fn conversation(mut e: Engine, cmd: std.json.Value, now: u64) -> http.Respo
         }
     }
     let view = str_field(cmd, "view")
-    if !sending && (view == "board" || t.threadId.is_empty() || e.demo) {
+    let source = t.clone()
+    if !sending && view != "board" && t.kind == "local" && t.threadId.is_empty() {
+        let alt: Option<Card> = if !t.linked.is_empty() {
+            card_by_id(snap, t.linked)
+        } else if needs_decision(t) && !t.waitTarget.is_empty() {
+            card_by_id(snap, t.waitTarget)
+        } else { .None }
+        if alt is .Some(target) && target.kind == "thread" {
+            if e.demo {
+                return http.Response.json(200, board_history(target)).with_header("Cache-Control", "no-store")
+            }
+            if !target.threadId.is_empty() {
+                source = move target
+            }
+        }
+    }
+    if !sending && (view == "board" || source.threadId.is_empty() || e.demo) {
         for ext in e.external {
             if ext.id == id { return http.Response.json(200, board_history(ext)).with_header("Cache-Control", "no-store") }
         }
         return http.Response.json(200, board_history(t)).with_header("Cache-Control", "no-store")
     }
-    if e.demo || e.data.connection != "connected" || t.threadId.is_empty() { return error_reply("T3 is unavailable.") }
+    if e.demo || e.data.connection != "connected" || source.threadId.is_empty() { return error_reply("T3 is unavailable.") }
     let tool = if sending { "t3_thread_send" } else { "t3_thread_read" }
     if !e.t3.tools.contains(tool) { return error_reply("T3 does not expose $tool.") }
     let key = random_key()
     if key.is_empty() { return error_reply("Could not start a request.") }
-    let fields = "\"threadId\":${quote(t.threadId)}"
+    let fields = "\"threadId\":${quote(source.threadId)}"
     let task_id = ""
     let reply_text = ""
     if sending {
@@ -187,16 +204,16 @@ priv fn conversation(mut e: Engine, cmd: std.json.Value, now: u64) -> http.Respo
         e.conversations = e.conversations.filter { j => j.result.is_none() }
         if e.conversations.len() >= 12 { return error_reply("Too many pending requests. Try again shortly.") }
     }
-    let checkRequests = !sending && t.kind == "thread" && (t.reason == "Question" || t.reason == "T3 request")
+    let checkRequests = !sending && source.kind == "thread" && (source.reason == "Question" || source.reason == "T3 request")
     // T3 exposes private requests in activity. Inspect only a selected
     // thread's live turn, never a fleet scan, earlier page or continuation.
     let activity = if !sending && view != "activity" && field(cmd, "beforePosition").is_null() &&
         str_field(cmd, "itemId").is_empty() {
-        scoped(e.t3, t.machine, "\"threadId\":${quote(t.threadId)},\"view\":\"activity\",\"limit\":100,\"maxCharsPerItem\":128")
+        scoped(e.t3, source.machine, "\"threadId\":${quote(source.threadId)},\"view\":\"activity\",\"limit\":100,\"maxCharsPerItem\":128")
     } else { "" }
     e.conversations.push(ConversationJob { generation: e.generation, ticket: key.clone(), id, checkRequests,
-        machine: t.machine.clone(), threadId: t.threadId.clone(), activity, taskId: task_id, replyText: reply_text,
-        expires: now + 90000, tool, args: scoped(e.t3, t.machine, fields) })
+        machine: source.machine.clone(), threadId: source.threadId.clone(), activity, taskId: task_id, replyText: reply_text,
+        expires: now + 90000, tool, args: scoped(e.t3, source.machine, fields) })
     json_reply(200, "{\"ticket\":${quote(key)}}")
 }
 
