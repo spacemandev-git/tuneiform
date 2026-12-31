@@ -14,17 +14,18 @@ priv fn copy_service_url(mut s: Desktop, id: str, url: str) {
     s.view.message = "Service address changed. Check the current URL."
 }
 
-priv fn native_service(mut v: ui.View<Event>, p: AppPalette, service: Endpoint, index: u64, style: ui.StyleId, heading: ui.StyleId, dim: ui.StyleId, clickable: bool = true) {
+priv fn native_service(mut v: ui.View<Event>, p: AppPalette, service: Endpoint, index: u64, style: ui.StyleId, heading: ui.StyleId, dim: ui.StyleId, selection: NativeSelection, clickable: bool = true) {
     let url = service_url(service)
     let status = strong(mut v, if service.enabled { p.positive } else { p.caution }, 13.0)
     v.row(service.id, ui.Box { gap: 12.0, align: .Center, style }) { mut v =>
         v.col("details", ui.Box { gap: 7.0 }) { mut v =>
-            if clickable { v.on_click(.Pick { index }) }
+            selectable_box(mut v, p, selection, if clickable { .Pick { index } } else { .None })
             v.text_box("name", "${service.name}     ·     ${service.host}     ·     ${service.transport}", .Fill, .Hug, heading)
             v.text("state", if service.enabled { "Enabled in T3" } else { "Disabled in T3" }, status)
             if !url.is_empty() {
                 let mono = live_type(mut v, p.text, 13.0)
                 v.row("tailscale", ui.Box { gap: 10.0, align: .Start }) { mut v =>
+                    paint_selection(mut v, p, selection)
                     v.text("label", "Tailscale", dim)
                     v.text_box("url", url, .Fill, .Hug, mono)
                 }

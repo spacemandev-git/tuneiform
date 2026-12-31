@@ -110,3 +110,148 @@ test "wrapped native links keep their target and selections follow reflow but cl
         assert s.pendingTarget.is_empty() && s.view.draft == "Do not send"
     }
 }
+
+priv fn selection_rect(mut r: ui.app.Runner<u64, Event>, id: ui.Id) -> ui.Rect {
+    let .Some(slot) = r.take_slot(0) else { assert false; return ui.Rect.zero() }
+    defer r.restore_slot(0, move slot)
+    let .Some(rect) = slot.session.scene.rect_of(id) else { assert false; return ui.Rect.zero() }
+    rect
+}
+
+priv fn drag_label(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, id: ui.Id, expected: str) needs { ui.WindowHost } {
+    let rect = selection_rect(mut r, id)
+    let y = rect.y + rect.h * 0.5
+    select_by_mouse(mut r, mut s, rect.x + 0.5, y, rect.right() - 0.5, y)
+    assert s.selection.text == expected
+    assert !s.selection.marks.is_empty() && !s.selection.copy
+    assert desktop_frame(mut r, mut s)
+    assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_KEY.to_u64(), 1, 'c', 0) == 1
+    assert desktop_frame(mut r, mut s)
+    assert s.selection.copy && s.selection.text == expected && s.actions.is_empty()
+}
+
+test "native thread header and banner copy without changing a reply or following a link" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = reader_for_selection("Keep this message")
+        s.data.cards[1].title = "Release 界"
+        s.data.cards[1].parentTitle = "Build"
+        s.view.reader.error = "Connection interrupted"
+        assert desktop_frame(mut r, mut s)
+        assert desktop_frame(mut r, mut s)
+        let root = thread_root()
+        drag_label(mut r, mut s, root.child("heading").child("subject"), "Release 界")
+        drag_label(mut r, mut s, root.child("parent-title"), "Delegated by    Build")
+        drag_label(mut r, mut s, root.child("error"), "Connection interrupted")
+        assert s.view.draft == "Do not send" && s.view.reader.id == "B" && s.view.request.is_empty()
+    }
+}
+
+test "native board, list, inbox and Live drag to copy a title and click to open the same task" {
+    provide { ui.WindowHost } {
+        for surface in ["kanban", "list", "inbox", "live"] {
+            let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            let s = Desktop { data: sample_board() }
+            s.view.list = surface == "list"
+            if surface == "inbox" { s.view.page = .Inbox }
+            if surface == "live" { s.view.mode = .Live }
+            assert desktop_frame(mut r, mut s)
+            let content = ui.key("root").child("body").child("content")
+            let title = if surface == "kanban" {
+                content.child("board").child("Waiting-0").child("C").child("open").child("subject").child("line-0")
+            } else if surface == "live" {
+                content.child("live").child("rails").child("feed").child("C").child("open").child("info").child("task")
+            } else { content.child("items").child("C").child("open").child("title") }
+            drag_label(mut r, mut s, title, "Work C")
+            assert s.view.reader.id.is_empty() && s.view.request.is_empty()
+            map_press(mut r, mut s, 27)
+            assert s.selection.text.is_empty() && s.view.reader.id.is_empty() && s.actions.is_empty()
+            click_control(mut r, mut s, title)
+            assert s.view.reader.id == "C" && s.selection.body.is_none()
+        }
+    }
+}
+
+test "native selection separates visual rows and columns and clears on a background click" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: sample_board(), view: View { page: .Workspace } }
+        assert desktop_frame(mut r, mut s)
+        let content = ui.key("root").child("body").child("content")
+        let note = selection_rect(mut r, content.child("items").child("guide"))
+        select_by_mouse(mut r, mut s, note.x + 2.0, note.y + 2.0, note.right(), note.bottom())
+        assert s.selection.text == "Guidance\nAsk before deployment"
+        click_at(mut r, mut s, 4.0, 4.0)
+        assert s.selection.body.is_none() && s.view.page == .Workspace
+        s.data = demo_snapshot(2_000_000_000)
+        s.view.page = .Fleet
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        let header = selection_rect(mut r, content.child("pool").child("heading"))
+        select_by_mouse(mut r, mut s, header.x + 0.5, header.y + 7.0, header.right(), header.y + 7.0)
+        assert s.selection.text.starts_with("Fleet capacity ") && s.selection.text.contains(" online ")
+        assert !s.selection.text.contains("\n")
+    }
+}
+
+test "native selection Escape clears the reader highlight while Back still activates by click" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: sample_board() }
+        open_card(mut s.view, s.data.cards[1])
+        assert desktop_frame(mut r, mut s)
+        let root = thread_root()
+        let title = root.child("heading").child("subject")
+        drag_label(mut r, mut s, title, "Work B")
+        map_press(mut r, mut s, 27)
+        assert s.view.reader.id == "B" && s.selection.body.is_none() && s.actions.is_empty()
+        drag_label(mut r, mut s, title, "Work B")
+        click_control(mut r, mut s, root.child("navigation").child("back"))
+        assert s.actions == [terminal.KEY_ESCAPE] && s.selection.body.is_none()
+    }
+}
+
+test "native selection copies service routes and board notices while preserving the Copy URL button" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let url = "https://worker.example.ts.net:17401/mcp"
+        let s = Desktop { view: View { page: .Services, message: "Connection failed" } }
+        s.data.services.push(Endpoint { id: "one", name: "docs", host: "one", machine: "one", transport: "HTTP",
+            enabled: true, tailscaleUrl: url.clone() })
+        assert desktop_frame(mut r, mut s)
+        let content = ui.key("root").child("body").child("content")
+        let card = content.child("items").child("one")
+        drag_label(mut r, mut s, content.child("notice"), "Connection failed")
+        drag_label(mut r, mut s, card.child("details").child("tailscale").child("url"), url)
+        click_control(mut r, mut s, card.child("copy"))
+        assert s.selection.body.is_none() && s.view.mcp.copy == url
+    }
+}
+
+test "native card drag threshold keeps small pointer drift clickable" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: sample_board(), view: View { page: .Inbox } }
+        assert desktop_frame(mut r, mut s)
+        let row = ui.key("root").child("body").child("content").child("items").child("C").child("open")
+        let rect = selection_rect(mut r, row.child("title"))
+        let x = rect.x + 2.0
+        let y = rect.y + 5.0
+        select_by_mouse(mut r, mut s, x, y, x + 3.0, y)
+        assert s.view.reader.id.is_empty()
+        select_by_mouse(mut r, mut s, x, y, x + 2.5, y)
+        assert s.view.reader.id == "C" && s.selection.body.is_none()
+    }
+}

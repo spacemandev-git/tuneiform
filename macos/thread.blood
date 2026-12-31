@@ -71,7 +71,7 @@ priv fn summary_panel(mut v: ui.View<Event>, p: AppPalette, t: Card, r: Reader, 
         pad: ui.Insets.all(16.0), radius: CARD_RADIUS
     })
     v.col("summary", ui.Box { w: .Fixed { pt: card_w }, style, gap: 12.0 }) { mut v =>
-        v.text("title", "Catch up    ·    Local summary", title)
+        selectable_text(mut v, p, selection, "title", "Catch up    ·    Local summary", title)
         let notes = briefing(t, r)
         if notes.is_empty() {
             v.text("empty", "No summary details yet.", dim)
@@ -163,10 +163,12 @@ priv fn thread_actions(mut v: ui.View<Event>, p: AppPalette, t: Card, target: Ca
     let r = s.view.reader
     let dim = type_style(mut v, p.subtle, 13.0)
     v.row("navigation", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+        paint_selection(mut v, p, s.selection)
         control(mut v, p, "back", if s.view.page == .Inbox { "‹  Inbox" } else { "‹  Board" }, terminal.KEY_ESCAPE, false)
         let context = if target.id != t.id { "Task   /   ${t.title}" }
             else { "${t.lane}     ${t.host}    ${t.agent}" }
         v.text_box("project", "  ${target.group}   /   ${role_label(target)}   /   $context", .Fill, .Hug, dim)
+        select_gesture(mut v, v.scope_id().child("project"))
         if !t.parent.is_empty() { control(mut v, p, "parent", "↑ Parent", 'u', false) }
         if !t.inbox.is_empty() {
             if t.inbox == "Open" {
@@ -189,7 +191,9 @@ priv fn thread_actions(mut v: ui.View<Event>, p: AppPalette, t: Card, target: Ca
     }
     let title = strong(mut v, p.text, 21.0)
     v.row("heading", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        paint_selection(mut v, p, s.selection)
         v.text_box("subject", target.title, .Fill, .Hug, title)
+        select_gesture(mut v, v.scope_id().child("subject"))
         if thinking {
             let compact = v.width() < 760.0
             thinking_pill(mut v, p, "thinking", s.view.pulse, compact)
@@ -201,7 +205,7 @@ priv fn thread_actions(mut v: ui.View<Event>, p: AppPalette, t: Card, target: Ca
         if can_finish(t) { finish_control(mut v, p, t) }
         control(mut v, p, "order", "${order_label(s.view.newestFirst)}   ↕", 's', s.view.newestFirst)
     }
-    if !t.parentTitle.is_empty() { v.text_box("parent-title", "Delegated by    ${t.parentTitle}", .Fill, .Hug, dim) }
+    if !t.parentTitle.is_empty() { selectable_text(mut v, p, s.selection, "parent-title", "Delegated by    ${t.parentTitle}", dim) }
     v.row("tools", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
         if t.kind == "thread" || !t.linked.is_empty() {
             reader_view_switch(mut v, p, r, !t.linked.is_empty())

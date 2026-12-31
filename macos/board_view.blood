@@ -89,11 +89,13 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
                         let waiting = !c.waitReason.is_empty()
                         let thinking = card_thinking(s.data, c)
                         v.col(c.id, ui.Box { style, gap: 5.0, h: .Fixed { pt: height } }) { mut v =>
+                            card_menu_trigger(mut v, c.id)
                             v.shared("work-${c.id}")
                             v.col("open", ui.Box { h: .Fill, gap: 5.0 }) { mut v =>
-                                v.on_click(.Pick { index: i })
+                                selectable_box(mut v, p, s.selection, .Pick { index: i })
                                 v.describe(0u8, tile_description(c, thinking))
                                 v.row("info", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+                                    paint_selection(mut v, p, s.selection)
                                     if main { native_avatar(mut v, "avatar", c.id, 20.0) }
                                     if c.urgent { v.text("priority", "▲", alert) }
                                     native_role(mut v, p, c)
@@ -105,6 +107,7 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
                                     else { v.text("age", age(c.age), dim) }
                                 }
                                 v.col("subject", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+                                    paint_selection(mut v, p, s.selection)
                                     lines_of(mut v, board_title(c), chars, 2, title)
                                 }
                                 if !waiting && family.total == 0 {

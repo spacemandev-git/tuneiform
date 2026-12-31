@@ -53,12 +53,15 @@ priv fn live_tile(mut v: ui.View<Event>, p: AppPalette, s: Desktop, c: Card, fam
     let blocked = !c.waitReason.is_empty()
     v.col(c.id, ui.Box { gap: 8.0, style }) { mut v =>
         v.shared("work-${c.id}")
+        card_menu_trigger(mut v, c.id)
         v.row("open", ui.Box { gap: 15.0, align: if moving { .Start } else { .Center } }) { mut v =>
-            v.on_click(.OpenCard { id: c.id.clone() })
+            selectable_box(mut v, p, s.selection, .OpenCard { id: c.id.clone() })
             v.describe(0u8, tile_description(c, thinking))
             if main { native_avatar(mut v, "avatar", c.id, if narrow || moving { 40.0 } else { 60.0 }) }
             v.col("info", ui.Box { gap: 5.0, min_h: 60.0 }) { mut v =>
+                paint_selection(mut v, p, s.selection)
                 v.row("meta", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    paint_selection(mut v, p, s.selection)
                     native_role(mut v, p, c)
                     if !project_heading(c) { v.text("project", shortened(c.group, if moving { 9 } else if narrow { 13 } else { 22 }), accent) }
                     if !moving && !c.agent.is_empty() { v.text_box("agent", c.agent, .Fill, .Fixed { pt: 16.0 }, dim) }
@@ -105,12 +108,15 @@ priv fn live_short(mut v: ui.View<Event>, p: AppPalette, s: Desktop, c: Card, fa
         // A fourth completion drops out of the sidebar as a new one arrives.
         // Its stage hasn't changed. Don't fly it across the fleet a second time.
         if !earlier { v.shared("work-${c.id}") }
+        card_menu_trigger(mut v, c.id)
         v.row("open", ui.Box { gap: 9.0, align: .Center }) { mut v =>
-            v.on_click(.OpenCard { id: c.id.clone() })
+            selectable_box(mut v, p, s.selection, .OpenCard { id: c.id.clone() })
             v.describe(0u8, tile_description(c, thinking))
             if main { native_avatar(mut v, "avatar", c.id, 20.0) }
             v.col("item", ui.Box { gap: 3.0 }) { mut v =>
+                paint_selection(mut v, p, s.selection)
                 v.row("meta", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+                    paint_selection(mut v, p, s.selection)
                     if c.kind == "thread" { native_role(mut v, p, c) }
                     if project_heading(c) { v.spacer("gap", .Fill, .Hug) }
                     else { v.text_box("group", c.group, .Fill, .Fixed { pt: 16.0 }, dim) }
@@ -193,14 +199,14 @@ priv fn live_projects(mut v: ui.View<Event>, p: AppPalette, s: Desktop, rows: Ve
         let status_style = type_style(mut v, tone, 11.5)
         if parts.len() <= 2 {
             v.row("project-${item.group}", ui.Box { gap: 8.0, align: .Center, style: row_style }) { mut v =>
-                v.on_click(.OpenCard { id: item.firstId.clone() })
+                selectable_box(mut v, p, s.selection, .OpenCard { id: item.firstId.clone() })
                 v.describe(0u8, "${item.group} · $summary")
                 v.text_box("name", shortened(item.group, 14), .Fill, .Hug, name_style)
                 v.text("status", summary, status_style)
             }
         } else {
             v.col("project-${item.group}", ui.Box { gap: 2.0, style: row_style }) { mut v =>
-                v.on_click(.OpenCard { id: item.firstId.clone() })
+                selectable_box(mut v, p, s.selection, .OpenCard { id: item.firstId.clone() })
                 v.describe(0u8, "${item.group} · $summary")
                 v.text_box("name", shortened(item.group, 22), .Fill, .Hug, name_style)
                 v.text_box("status", summary, .Fill, .Hug, status_style)
@@ -217,12 +223,13 @@ priv fn live_fleet(mut v: ui.View<Event>, p: AppPalette, s: Desktop) {
     live_section(mut v, p, "pool", "Fleet", "${pool.slots} open slots", p.positive)
     for h in s.data.hosts {
         v.col("host-${h.id}", ui.Box { gap: 4.0, style }) { mut v =>
-            v.on_click(.Key { code: 'f' })
+            selectable_box(mut v, p, s.selection, .Key { code: 'f' })
             v.row("info", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+                paint_selection(mut v, p, s.selection)
                 v.text_box("host", h.name, .Fill, .Hug, title)
                 v.text("status", if h.status == "live" { "${h.slots} slots" } else { h.status.clone() }, dim)
             }
-            free_percentages(mut v, p, h)
+            free_percentages(mut v, p, s.selection, h)
         }
     }
 }

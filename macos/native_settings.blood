@@ -329,7 +329,7 @@ priv fn settings_services(mut v: ui.View<Event>, s: Desktop, p: AppPalette, widt
         })
         v.col("services", ui.Box { gap: 8.0 }) { mut v =>
             for i in 0..s.data.services.len() {
-                native_service(mut v, p, s.data.services[i], i, service_tile, heading, dim, false)
+                native_service(mut v, p, s.data.services[i], i, service_tile, heading, dim, s.selection, false)
             }
         }
     }
