@@ -8,7 +8,7 @@ A terminal and native macOS control board for [T3 Code](https://github.com/pingd
 
 [Watch the five-second Live demo](docs/swarm-demo.mp4) to see tasks move from the queue to active work and completion. The video and screenshots use simulated projects. Run `./tuneiform --demo` to explore them without a T3 account.
 
-**New in v0.16** · See each machine's hardware in **Fleet**. Run `tuneiform --probe` on a computer for a small read-only service that reports its CPU model, every GPU (NVIDIA, AMD, Intel and Apple Silicon: utilization, memory, temperature, power and compute processes) and every mounted disk with its total and free space. The board shows a `CPU · GPU` line on each card, a fourth **GPU** column and full-disk warnings, and serves the same data in `/api/v1/state` and the `fleet_status` board tool. The probe listens on loopback and the Tailscale address only and answers only the addresses you allow. See [Machine probe](docs/configuration.md#machine-probe).
+**New in v0.17** · macOS builds (`Tuneiform.app` and `tuneiform`) are now signed with a Developer ID certificate and notarized by Apple, with verified whole-bundle automatic updates for `Tuneiform.app`. Existing v0.16 or earlier `Tuneiform.app` installations need a one-time manual install from the macOS archive.
 
 ## Install
 
@@ -16,14 +16,14 @@ Download a [release](https://github.com/spacemandev-git/tuneiform/releases/lates
 
 | Platform | Download | Try the isolated demo from the extracted folder |
 | --- | --- | --- |
-| macOS 15+ on Apple Silicon | [macOS arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.16/tuneiform-v0.16-macos-arm64.tar.gz) | `./tuneiform --demo` or `open Tuneiform.app --args --demo` |
-| Linux on Intel or AMD | [Linux x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.16/tuneiform-v0.16-linux-x64.tar.gz) | `./tuneiform --demo` |
-| Linux on Arm | [Linux arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.16/tuneiform-v0.16-linux-arm64.tar.gz) | `./tuneiform --demo` |
-| Windows on Intel or AMD | [Windows x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.16/tuneiform-v0.16-windows-x64.zip) | `.\tuneiform.exe --demo` in PowerShell |
+| macOS 15+ on Apple Silicon | [macOS arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.17/tuneiform-v0.17-macos-arm64.tar.gz) | `./tuneiform --demo` or `open Tuneiform.app --args --demo` |
+| Linux on Intel or AMD | [Linux x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.17/tuneiform-v0.17-linux-x64.tar.gz) | `./tuneiform --demo` |
+| Linux on Arm | [Linux arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.17/tuneiform-v0.17-linux-arm64.tar.gz) | `./tuneiform --demo` |
+| Windows on Intel or AMD | [Windows x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.17/tuneiform-v0.17-windows-x64.zip) | `.\tuneiform.exe --demo` in PowerShell |
 
 Linux downloads require glibc 2.34 or newer, available on Debian 12 and Ubuntu 22.04 or later. Windows support is experimental.
 
-The v0.16 builds linked above are unsigned. Starting with v0.17, macOS builds (`Tuneiform.app` and `tuneiform`) are signed with a Developer ID certificate and notarized by Apple, while Linux and Windows builds remain unsigned. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.16/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
+macOS builds (`Tuneiform.app` and `tuneiform`) are signed with a Developer ID certificate and notarized by Apple, while Linux and Windows builds are unsigned. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.17/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
 
 ## Connect T3 Code
 
@@ -36,11 +36,11 @@ The v0.16 builds linked above are unsigned. Starting with v0.17, macOS builds (`
 
 A fresh workspace has no machines, projects or credentials. Tuneiform discovers them through your T3 server, subject to its access rules. The demo uses synthetic data in memory and never connects to your T3 account.
 
-**Upgrading to v0.16?** Close both interfaces and stop any separate `tuneiform --server` before starting the new version. Restart a standalone server first if you use one. Keep the same data directory and port to reuse your sign-in and board.
+**Upgrading to v0.17?** Close both interfaces and stop any separate `tuneiform --server` before starting the new version. Restart a standalone server first if you use one. Keep the same data directory and port to reuse your sign-in and board.
 
 **Automatic updates** are available in packaged builds that include the updater. The original v0.13 downloads need one manual upgrade. For a new install, extract the archive. The `.ota` and `-macos-arm64-app.zip` files are for the updater.
 
-The terminal and Mac window each check the [latest stable release](https://github.com/spacemandev-git/tuneiform/releases/latest) on launch and every six hours. Each updates its own installation. **Settings** shows the result. Restart the updated interface to use it. Restart any standalone server separately. The updater checks the file size and SHA-256 digest from GitHub, then runs the staged executable with `--version` before replacing the installed copy. Starting with v0.17 on macOS, `Tuneiform.app` updates download `-macos-arm64-app.zip` and replace the entire signed bundle after verifying its SHA-256 digest and Developer ID signature. Existing v0.16 `Tuneiform.app` installations require a one-time manual install of `Tuneiform.app` from the macOS archive to switch to the signed app; automatic updates afterward replace the whole signed app bundle. It requires a writable installation folder.
+The terminal and Mac window each check the [latest stable release](https://github.com/spacemandev-git/tuneiform/releases/latest) on launch and every six hours. Each updates its own installation. **Settings** shows the result. Restart the updated interface to use it. Restart any standalone server separately. The updater checks the file size and SHA-256 digest from GitHub, then runs the staged executable with `--version` before replacing the installed copy. On macOS, `Tuneiform.app` updates download `-macos-arm64-app.zip` and replace the entire signed bundle after verifying its SHA-256 digest and Developer ID signature. Existing v0.16 or earlier `Tuneiform.app` installations require a one-time manual install of `Tuneiform.app` from the macOS archive to switch to the signed app; automatic updates afterward replace the whole signed app bundle. It requires a writable installation folder.
 
 Run `./tuneiform --check-updates` to check without installing or `./tuneiform --update` to install now. Use `.\tuneiform.exe` in PowerShell. Set `TUNEIFORM_AUTO_UPDATE=0` to disable background checks. Demo mode, standalone servers, MCP tools and development builds skip automatic checks.
 
