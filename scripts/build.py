@@ -167,7 +167,7 @@ def codesign_requirement(team_id, bundle=True):
     return (
         f'=anchor apple generic and identifier "{identifier}" and '
         "certificate 1[field.1.2.840.113635.100.6.2.6] and "
-        "certificate leaf[field.1.2.840.113635.100.6.13] and "
+        "certificate leaf[field.1.2.840.113635.100.6.1.13] and "
         f'certificate leaf[subject.OU] = "{team_id}"'
     )
 

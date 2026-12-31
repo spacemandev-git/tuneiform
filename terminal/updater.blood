@@ -13,7 +13,7 @@ priv fn stage_update(path: str, bytes: Vec<u8>, mode: u32) -> bool needs { std.s
 
 priv fn codesign_requirement(teamId: str, bundle: bool) -> str {
     let id = if bundle { "com.github.spacemandev-git.tuneiform" } else { "com.github.spacemandev-git.tuneiform.cli" }
-    "=anchor apple generic and identifier \"$id\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.13] and certificate leaf[subject.OU] = \"$teamId\""
+    "=anchor apple generic and identifier \"$id\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"$teamId\""
 }
 
 priv fn verify_macos_signature(targetPath: str, teamId: str, bundle: bool) -> bool needs { std.sys.Process } {
@@ -238,10 +238,10 @@ needs { std.sys.Process, std.tasks.Tasks } {
 test "codesign requirement uses inline prefix and pins team id and identifier" {
     let appReq = codesign_requirement("TEAM123456", true)
     assert appReq ==
-        "=anchor apple generic and identifier \"com.github.spacemandev-git.tuneiform\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.13] and certificate leaf[subject.OU] = \"TEAM123456\""
+        "=anchor apple generic and identifier \"com.github.spacemandev-git.tuneiform\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"TEAM123456\""
     let cliReq = codesign_requirement("TEAM123456", false)
     assert cliReq ==
-        "=anchor apple generic and identifier \"com.github.spacemandev-git.tuneiform.cli\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.13] and certificate leaf[subject.OU] = \"TEAM123456\""
+        "=anchor apple generic and identifier \"com.github.spacemandev-git.tuneiform.cli\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"TEAM123456\""
 }
 
 test "app bundle path validation accepts installed bundles and rejects translocation and cli paths" {
