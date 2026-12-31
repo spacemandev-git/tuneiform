@@ -30,13 +30,15 @@ priv struct Fragment {
 // A row of styled text needs explicit break points. Measure words in their
 // actual faces, but give the UI one node per contiguous run, not per word.
 // A single long URL/path gets a row to itself for native Unicode wrapping.
-priv fn prose_fragments(mut v: ui.View<Event>, p: AppPalette, line: MdLine, width: f32, size: f32, align: u8 = 0) -> Vec<Fragment> {
+priv fn prose_fragments(mut v: ui.View<Event>, p: AppPalette, line: MdLine, width: f32, size: f32, align: u8 = 0,
+    font_name: str = DEFAULT_FONT, custom_ready: bool = false) -> Vec<Fragment> {
     let runs: Vec<Fragment> = []
     let used: f32 = 0.0
     let row: u64 = 0
     for i in 0..line.spans.len() {
         let span = line.spans[i]
         let font = prose_font(line, span, size)
+        let measure_font = remapped_font(font, font_name, custom_ready)
         let style = v.style(ui.Style {
             color: rgb(prose_color(p, line, span)), font,
             text_align: if align == 1 { .Some(.Center) } else if align == 2 { .Some(.Right) } else { .None },
@@ -47,7 +49,7 @@ priv fn prose_fragments(mut v: ui.View<Event>, p: AppPalette, line: MdLine, widt
             let end = start
             while end < span.text.len() && span.text.byte(end) != ' ' { end += 1 }
             while end < span.text.len() && span.text.byte(end) == ' ' { end += 1 }
-            let w = v.measure_text(span.text[start..end], font)
+            let w = v.measure_text(span.text[start..end], measure_font)
             if used > 0.0 && used + w > width {
                 used = 0.0
                 row += 1
@@ -66,7 +68,8 @@ priv fn prose_fragments(mut v: ui.View<Event>, p: AppPalette, line: MdLine, widt
     runs
 }
 
-priv fn inline_text(mut v: ui.View<Event>, p: AppPalette, line: MdLine, width: f32, size: f32, body: ui.Id, selection: NativeSelection, align: u8 = 0) {
+priv fn inline_text(mut v: ui.View<Event>, p: AppPalette, line: MdLine, width: f32, size: f32, body: ui.Id, selection: NativeSelection, align: u8 = 0,
+    font_name: str = DEFAULT_FONT, custom_ready: bool = false) {
     if line.spans.len() == 1 && !line.spans[0].strike && line.spans[0].target.is_empty() {
         let span = line.spans[0]
         let style = v.style(ui.Style {
@@ -76,7 +79,7 @@ priv fn inline_text(mut v: ui.View<Event>, p: AppPalette, line: MdLine, width: f
         v.text_box("body", span.text, .Fill, .Hug, style)
         return
     }
-    let runs = prose_fragments(mut v, p, line, width, size, align)
+    let runs = prose_fragments(mut v, p, line, width, size, align, font_name, custom_ready)
     let first: u64 = 0
     while first < runs.len() {
         let last = first + 1
@@ -137,13 +140,14 @@ priv fn monospace_block(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>
     }
 }
 
-priv fn measure_cell_width(mut v: ui.View<Event>, spans: Vec<MdSpan>, size: f32, max_chars: u64 = 0) -> f32 {
+priv fn measure_cell_width(mut v: ui.View<Event>, spans: Vec<MdSpan>, size: f32, max_chars: u64 = 0,
+    font_name: str = DEFAULT_FONT, custom_ready: bool = false) -> f32 {
     let body_line = MdLine { kind: .Body }
     let total: f32 = 0.0
     let seen: u64 = 0
     for span in spans {
         if span.text.is_empty() { continue }
-        let font = prose_font(body_line, span, size)
+        let font = remapped_font(prose_font(body_line, span, size), font_name, custom_ready)
         if max_chars == 0 {
             total += v.measure_text(span.text, font)
             continue
@@ -166,7 +170,8 @@ priv fn table_fits(col_count: u64, table_w: f32) -> bool {
 }
 
 priv fn table_column_widths(mut v: ui.View<Event>, lines: Vec<MdLine>, row_indices: Vec<u64>,
-    col_count: u64, table_w: f32, cell_pad_x: f32, cell_size: f32) -> Vec<f32> {
+    col_count: u64, table_w: f32, cell_pad_x: f32, cell_size: f32,
+    font_name: str = DEFAULT_FONT, custom_ready: bool = false) -> Vec<f32> {
     if !table_fits(col_count, table_w) { return [] }
     let dividers_w = if col_count > 1 { (col_count - 1).to_f32() } else { 0.0 }
     let avail_w = table_w - dividers_w
@@ -179,8 +184,8 @@ priv fn table_column_widths(mut v: ui.View<Event>, lines: Vec<MdLine>, row_indic
         let row = lines[r_idx]
         let limit = std.num.min(col_count, row.cells.len())
         for c in 0..limit {
-            let full_w = measure_cell_width(mut v, row.cells[c], cell_size) + pad_total
-            let cap_w = measure_cell_width(mut v, row.cells[c], cell_size, 60) + pad_total
+            let full_w = measure_cell_width(mut v, row.cells[c], cell_size, 0, font_name, custom_ready) + pad_total
+            let cap_w = measure_cell_width(mut v, row.cells[c], cell_size, 60, font_name, custom_ready) + pad_total
             natural[c] = std.num.max(natural[c], full_w)
             weight[c] = std.num.max(weight[c], cap_w)
         }
@@ -249,12 +254,13 @@ priv fn table_column_widths(mut v: ui.View<Event>, lines: Vec<MdLine>, row_indic
 }
 
 priv fn render_table_box(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>, start: u64,
-    row_indices: Vec<u64>, col_count: u64, avail_width: f32, size: f32, body: ui.Id, selection: NativeSelection) -> bool {
+    row_indices: Vec<u64>, col_count: u64, avail_width: f32, size: f32, body: ui.Id, selection: NativeSelection,
+    font_name: str = DEFAULT_FONT, custom_ready: bool = false) -> bool {
     let table_w = std.num.max(0.0, avail_width - 2.0)
     if !table_fits(col_count, table_w) { return false }
     let cell_size = std.num.max(11.0, size - 1.0)
     let cell_pad_x: f32 = if table_w < 360.0 || col_count >= 5 { 6.0 } else { 10.0 }
-    let col_widths = table_column_widths(mut v, lines, row_indices, col_count, table_w, cell_pad_x, cell_size)
+    let col_widths = table_column_widths(mut v, lines, row_indices, col_count, table_w, cell_pad_x, cell_size, font_name, custom_ready)
     if col_widths.is_empty() { return false }
     let outer_style = v.style(ui.Style {
         bg: rgb(p.base), border: .Some(border_subtle(p)), border_w: 1.0,
@@ -288,7 +294,7 @@ priv fn render_table_box(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine
                         if c < row.cells.len() && !row.cells[c].is_empty() {
                             let cell_line = MdLine { kind: .Body, spans: row.cells[c].clone() }
                             let inner_w = std.num.max(24.0, cell_w - 2.0 * cell_pad_x)
-                            inline_text(mut v, p, cell_line, inner_w, cell_size, body, selection, cell_align)
+                            inline_text(mut v, p, cell_line, inner_w, cell_size, body, selection, cell_align, font_name, custom_ready)
                         } else {
                             v.spacer("empty", .Fill, .Fixed { pt: 1.0 })
                         }
@@ -301,7 +307,8 @@ priv fn render_table_box(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine
 }
 
 priv fn markdown_table(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>, start: u64, end: u64,
-    width: f32, size: f32, body: ui.Id, selection: NativeSelection) -> bool {
+    width: f32, size: f32, body: ui.Id, selection: NativeSelection,
+    font_name: str = DEFAULT_FONT, custom_ready: bool = false) -> bool {
     let row_indices: Vec<u64> = []
     let col_count: u64 = 0
     for j in start..end {
@@ -313,22 +320,23 @@ priv fn markdown_table(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>,
     if row_indices.is_empty() || col_count == 0 { return false }
     let prefix = lines[start].prefix
     if prefix.is_empty() {
-        return render_table_box(mut v, p, lines, start, row_indices, col_count, width, size, body, selection)
+        return render_table_box(mut v, p, lines, start, row_indices, col_count, width, size, body, selection, font_name, custom_ready)
     }
     let font = ui.Font { size_pt: size, face: ui.FACE_SEMIBOLD }
-    let inset = v.measure_text(prefix, font) + 4.0
+    let inset = v.measure_text(prefix, remapped_font(font, font_name, custom_ready)) + 4.0
     let inner_avail = std.num.max(0.0, width - inset)
     if !table_fits(col_count, std.num.max(0.0, inner_avail - 2.0)) { return false }
     v.row("table-wrap-$start", ui.Box { w: .Fill }) { mut v =>
         let color: u32 = if prefix.contains("│") { p.secondary } else { p.positive }
         let marker = v.style(ui.Style { color: rgb(color), font })
         v.text_box("prefix", prefix, .Fixed { pt: inset }, .Hug, marker)
-        let _ = render_table_box(mut v, p, lines, start, row_indices, col_count, inner_avail, size, body, selection)
+        let _ = render_table_box(mut v, p, lines, start, row_indices, col_count, inner_avail, size, body, selection, font_name, custom_ready)
     }
     true
 }
 
-priv fn rich_body(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>, width: f32, size: f32, selection: NativeSelection) {
+priv fn rich_body(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>, width: f32, size: f32, selection: NativeSelection,
+    font_name: str = DEFAULT_FONT, custom_ready: bool = false) {
     v.col("content", ui.Box { gap: 4.0 }) { mut v =>
         let body = v.scope_id()
         select_gesture(mut v, body, .Markdown { target: "" })
@@ -348,7 +356,7 @@ priv fn rich_body(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>, widt
                 let structured = for j in i..end {
                     if !lines[j].cells.is_empty() { break true }
                 } else { false }
-                if !structured || !markdown_table(mut v, p, lines, i, end, width, size, body, selection) {
+                if !structured || !markdown_table(mut v, p, lines, i, end, width, size, body, selection, font_name, custom_ready) {
                     monospace_block(mut v, p, lines, i, end, size, selection)
                 }
                 i = end
@@ -367,12 +375,12 @@ priv fn rich_body(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>, widt
                         let font = ui.Font { size_pt: size, face: ui.FACE_SEMIBOLD }
                         let color: u32 = if line.kind == .Quote { p.secondary } else { p.positive }
                         let marker = v.style(ui.Style { color: rgb(color), font })
-                        inset = v.measure_text(line.prefix, font) + 4.0
+                        inset = v.measure_text(line.prefix, remapped_font(font, font_name, custom_ready)) + 4.0
                         v.text_box("prefix", line.prefix, .Fixed { pt: inset }, .Hug, marker)
                     }
                     v.col("prose", ui.Box { gap: 3.0 }) { mut v =>
                         paint_selection(mut v, p, selection)
-                        inline_text(mut v, p, line, std.num.max(48.0, width - inset), size, body, selection)
+                        inline_text(mut v, p, line, std.num.max(48.0, width - inset), size, body, selection, 0, font_name, custom_ready)
                     }
                 }
             }

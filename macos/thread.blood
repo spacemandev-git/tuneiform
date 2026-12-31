@@ -54,7 +54,7 @@ priv fn message_panel(mut v: ui.View<Event>, p: AppPalette, s: Desktop, i: u64, 
                 if mine { v.text("author", author_label(m), by) }
                 else { message_badge(mut v, p, edge, latest) }
             }
-            rich_body(mut v, p, r.lines[i], width, 15.0, s.selection)
+            rich_body(mut v, p, r.lines[i], width, 15.0, s.selection, s.view.font.font, s.customFontReady)
             message_attachments(mut v, p, s, m, width)
             if m.nextTextOffset.is_some() { v.text("long", "More text available above", dim) }
         }
@@ -62,7 +62,8 @@ priv fn message_panel(mut v: ui.View<Event>, p: AppPalette, s: Desktop, i: u64, 
     }
 }
 
-priv fn summary_panel(mut v: ui.View<Event>, p: AppPalette, t: Card, r: Reader, card_w: f32, width: f32, selection: NativeSelection) {
+priv fn summary_panel(mut v: ui.View<Event>, p: AppPalette, s: Desktop, t: Card, r: Reader, card_w: f32, width: f32) {
+    let selection = s.selection
     let heading = strong(mut v, p.secondary, 13.0)
     let title = strong(mut v, p.text, 16.0)
     let dim = type_style(mut v, p.subtle, 13.0)
@@ -89,13 +90,13 @@ priv fn summary_panel(mut v: ui.View<Event>, p: AppPalette, t: Card, r: Reader, 
                 let label = strong(mut v, tone, 14.0)
                 v.col("note-$i", ui.Box { style: section, gap: 7.0 }) { mut v =>
                     v.text("by", note.author, label)
-                    rich_body(mut v, p, message_lines(note), width - 24.0, 14.0, selection)
+                    rich_body(mut v, p, message_lines(note), width - 24.0, 14.0, selection, s.view.font.font, s.customFontReady)
                 }
                 continue
             }
             v.row("note-$i", ui.Box { gap: 12.0, align: .Baseline }) { mut v =>
                 v.text_box("by", note.author, .Fixed { pt: 92.0 }, .Hug, heading)
-                rich_body(mut v, p, message_lines(note), width - 104.0, 14.0, selection)
+                rich_body(mut v, p, message_lines(note), width - 104.0, 14.0, selection, s.view.font.font, s.customFontReady)
             }
         }
     }
@@ -324,7 +325,7 @@ priv fn thread_view(mut v: ui.View<Event>, s: Desktop) {
                 let w = std.num.min(img.w.to_f32(), card_w - 25.0)
                 v.image("preview", ui.Size { w, h: w * img.h.to_f32() / img.w.to_f32() }, id)
             }
-            if r.summary { summary_panel(mut v, p, target, r, card_w, body_width, s.selection) }
+            if r.summary { summary_panel(mut v, p, s, target, r, card_w, body_width) }
             if !s.view.newestFirst && r.page.earlierPosition.is_some() { history_older_control(mut v, p) }
             if s.view.newestFirst && !r.positions.is_empty() { history_newer_control(mut v, p) }
             for position in 0..r.page.items.len() {

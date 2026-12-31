@@ -174,10 +174,15 @@ priv fn bands(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u
     let raw_groups = stages(s, v, rows)
     if raw_groups.is_empty() { return false }
     let all_groups = build_card_groups(s, rows)
+    let any_folded = for b in raw_groups { if b.folded { break true } } else { false }
+    let full_rows: Vec<u64> = if any_folded { uncollapsed_board_rows(s, v) } else { [] }
+    let full_groups: Vec<CardGroup> = if any_folded { build_card_groups(s, full_rows) } else { [] }
     let groups: Vec<KanbanBand> = []
     for b in raw_groups {
         if b.folded {
-            groups.push(KanbanBand { stage: b.clone() })
+            let folded_count = kanban_band_groups(s, full_rows, full_groups, b.name).len()
+            if folded_count == 0 && b.name != "Backlog" && b.name != "Queued" { continue }
+            groups.push(KanbanBand { stage: StageRow { count: folded_count, ..b.clone() } })
             continue
         }
         let items = kanban_band_groups(s, rows, all_groups, b.name)

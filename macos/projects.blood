@@ -19,7 +19,7 @@ priv fn project_button(mut v: ui.View<Event>, s: Desktop, width: f32) {
     let p = active_palette(s)
     let scope = if s.view.project.is_empty() { "All projects" } else { project_name(s.data, s.view) }
     let label = if width < 620.0 && s.view.project.is_empty() { "Projects" }
-        else { fit_caption(mut v, scope, width * 0.13, ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }) }
+        else { fit_caption(mut v, scope, width * 0.13, active_font(s, ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM })) }
     let open = s.projectMenu && s.view.editing == .None
     let arrow = if open { "▴" } else { "▾" }
     control(mut v, p, "project", "$label  $arrow", 'p', open)
@@ -31,9 +31,9 @@ priv fn task_input_width(width: f32) -> f32 {
 }
 
 // Fit long workspace and model names inside their controls at every zoom.
-priv fn task_selector(mut v: ui.View<Event>, p: AppPalette, key: str, value: str, width: f32, move event: Event, enabled: bool = true) {
+priv fn task_selector(mut v: ui.View<Event>, s: Desktop, p: AppPalette, key: str, value: str, width: f32, move event: Event, enabled: bool = true) {
     let font = ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
-    let caption = fit_caption(mut v, value, width - 40.0, font)
+    let caption = fit_caption(mut v, value, width - 40.0, active_font(s, font))
     if !enabled {
         let style = v.style(ui.Style {
             bg: rgb(p.tile), border: .Some(border_subtle(p)),
@@ -89,14 +89,14 @@ priv fn task_options(mut v: ui.View<Event>, s: Desktop, p: AppPalette, width: f3
         v.col("workspace", ui.Box { gap: 5.0 }) { mut v =>
             v.text("label", "Workspace", label)
             let name = if s.view.project.is_empty() { "Local board" } else { project_name(s.data, s.view) }
-            task_selector(mut v, p, "project", name, half, .Key { code: 'p' }, brief)
+            task_selector(mut v, s, p, "project", name, half, .Key { code: 'p' }, brief)
         }
         if queue {
             v.col("provider", ui.Box { gap: 5.0 }) { mut v =>
                 v.text("label", "Provider & model", label)
                 if model_available(s.data, s.view) {
                     let value = provider_button_label(s.data, s.view)
-                    task_selector(mut v, p, "model", value, half, .Models { action: .Open }, brief)
+                    task_selector(mut v, s, p, "model", value, half, .Models { action: .Open }, brief)
                     if brief && !s.projectMenu { v.key(.Char { ch: 'b' }, ui.Mods { cmd: true }, .Models { action: .Open }) }
                 } else {
                     let hint = type_style(mut v, p.subtle, 12.0)
@@ -152,12 +152,12 @@ priv fn task_editor(mut v: ui.View<Event>, s: Desktop) {
     let gap: f32 = 6.0
     let space = width
     if !saving {
-        let font = ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
+        let font = active_font(s, ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM })
         let button = gap + 2.0 * control_padding(v.width())
         space -= v.measure_text(change, font) + v.measure_text(wait, font) + 2.0 * button + gap + (if count == 0 { 2.0 } else { 0.0 })
         if queue && !scratch { space -= v.measure_text(delivery, font) + button }
     }
-    let caption = fit_caption(mut v, title, space, ui.Font { size_pt: size, face: ui.FACE_SEMIBOLD })
+    let caption = fit_caption(mut v, title, space, active_font(s, ui.Font { size_pt: size, face: ui.FACE_SEMIBOLD }))
     v.row("editor", ui.Box { justify: .Center }) { mut v =>
         v.col("input", ui.Box { w: .Fixed { pt: width + 2.0 * pad }, style, gap: if tight { 6.0 } else { 12.0 } }) { mut v =>
             v.row("heading", ui.Box { align: .Center, gap }) { mut v =>

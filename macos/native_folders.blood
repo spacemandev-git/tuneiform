@@ -72,12 +72,13 @@ priv fn native_folder_event(mut s: Desktop, move action: NativeFolderAction, mut
     if !s.view.folders.machine.is_empty() { cmds.focus(input) }
 }
 
-priv fn native_folder_option(mut v: ui.View<Event>, p: AppPalette, key: str, text: str, width: f32, selected: bool, move event: Event, leaf: str = "") {
+priv fn native_folder_option(mut v: ui.View<Event>, s: Desktop, p: AppPalette, key: str, text: str, width: f32, selected: bool, move event: Event, leaf: str = "") {
     let font = ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
+    let measure_font = active_font(s, font)
     // Long paths often share a prefix. Keep the actual folder name visible.
-    let caption = fit_caption(mut v, text, width - 58.0, font)
+    let caption = fit_caption(mut v, text, width - 58.0, measure_font)
     if caption != text && !leaf.is_empty() {
-        caption = fit_caption(mut v, "$leaf    ·    $text", width - 58.0, font)
+        caption = fit_caption(mut v, "$leaf    ·    $text", width - 58.0, measure_font)
     }
     let style = v.style(ui.Style {
         bg: if selected { .Some(active_row_bg(p)) } else { rgb(p.base) },
@@ -139,7 +140,7 @@ priv fn native_folders(mut v: ui.View<Event>, s: Desktop) {
                 v.text("title", "Add project", title)
                 if !choosing {
                     let host = strong(mut v, p.positive, 14.0)
-                    let name = fit_caption(mut v, f.name, width - 305.0, ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD })
+                    let name = fit_caption(mut v, f.name, width - 305.0, active_font(s, ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD }))
                     v.text("host", name, host)
                 }
                 v.spacer("gap", .Fill, .Hug)
@@ -175,11 +176,11 @@ priv fn native_folders(mut v: ui.View<Event>, s: Desktop) {
                             let host = hosts[i]
                             let label = if host.name == host.id || host.name.is_empty() { host.id.clone() }
                                 else { "${host.name}    ·    ${host.id}" }
-                            native_folder_option(mut v, p, "host-$i", label, width, i == f.cursor,
+                            native_folder_option(mut v, s, p, "host-$i", label, width, i == f.cursor,
                                 .Folders { action: .Host { id: host.id.clone() } })
                         } else {
                             let path = f.options[i]
-                            native_folder_option(mut v, p, "folder-$i", path, width, s.folderHighlight && i == f.cursor,
+                            native_folder_option(mut v, s, p, "folder-$i", path, width, s.folderHighlight && i == f.cursor,
                                 .Folders { action: .Visit { machine: f.machine.clone(), path: path.clone() } }, folder_title(path, windows))
                         }
                     }

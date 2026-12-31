@@ -37,8 +37,12 @@ priv fn remap_font_face(face: u8, font: str, custom_ready: bool) -> u8 {
     face
 }
 
+priv fn remapped_font(font: ui.Font, name: str, custom_ready: bool) -> ui.Font {
+    ui.Font { face: remap_font_face(font.face, name, custom_ready), ..font }
+}
+
 priv fn active_font(s: Desktop, font: ui.Font) -> ui.Font {
-    ui.Font { face: remap_font_face(font.face, s.view.font.font, s.customFontReady), ..font }
+    remapped_font(font, s.view.font.font, s.customFontReady)
 }
 
 priv fn style_fonts(mut v: ui.View<Event>, font: str, custom_ready: bool) {

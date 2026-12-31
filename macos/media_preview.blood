@@ -208,9 +208,9 @@ priv fn open_media_target(target: str) -> str needs { std.sys.Process } {
     if result is .Some(out) && out.status is .Code { code: 0 } { "Opened video in system player" } else { "Cannot open video on this machine." }
 }
 
-priv fn media_chip(mut v: ui.View<Event>, p: AppPalette, key: str, label: str, width: f32, move open: Option<Event>) {
+priv fn media_chip(mut v: ui.View<Event>, s: Desktop, p: AppPalette, key: str, label: str, width: f32, move open: Option<Event>) {
     let font = ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM }
-    let caption = fit_caption(mut v, label, std.num.max(40.0, width - 24.0), font)
+    let caption = fit_caption(mut v, label, std.num.max(40.0, width - 24.0), active_font(s, font))
     let clickable = open.is_some()
     let style = v.style(ui.Style {
         bg: rgb(p.raised), hover_bg: if clickable { .Some(control_hover(p)) } else { .None },
@@ -231,15 +231,15 @@ priv fn message_attachments(mut v: ui.View<Event>, p: AppPalette, s: Desktop, m:
             let key = "att-$j"
             let open = Event.OpenMedia { source: item.source.clone(), mime: item.mime.clone() }
             if item.source.is_empty() {
-                if !item.name.is_empty() { media_chip(mut v, p, key, "Attachment · ${item.name}", width, .None) }
+                if !item.name.is_empty() { media_chip(mut v, s, p, key, "Attachment · ${item.name}", width, .None) }
             } else if item.mime.starts_with("video/") {
-                media_chip(mut v, p, key, "▶  ${item.name}  ·  Play video", width, .Some(move open))
+                media_chip(mut v, s, p, key, "▶  ${item.name}  ·  Play video", width, .Some(move open))
             } else if !item.mime.starts_with("image/") {
-                media_chip(mut v, p, key, "Attachment · ${item.name}", width, .None)
+                media_chip(mut v, s, p, key, "Attachment · ${item.name}", width, .None)
             } else if loaded_media(s.mediaCache, item.source) is .Some(u) {
                 let font = ui.Font { size_pt: 12.0 }
                 let size = fit_media_size(u.w, u.h, std.num.min(width - 14.0, 440.0), 300.0)
-                let name = fit_caption(mut v, item.name, std.num.max(size.w, std.num.min(width - 14.0, 180.0)), font)
+                let name = fit_caption(mut v, item.name, std.num.max(size.w, std.num.min(width - 14.0, 180.0)), active_font(s, font))
                 let caption = v.style(ui.Style { color: rgb(p.subtle), font })
                 let frame = v.style(ui.Style {
                     bg: rgb(p.raised), hover_bg: .Some(control_hover(p)),
@@ -253,8 +253,8 @@ priv fn message_attachments(mut v: ui.View<Event>, p: AppPalette, s: Desktop, m:
                     v.text("name", name, caption)
                 }
             } else if s.mediaCache.pending.contains(item.source) {
-                media_chip(mut v, p, key, "Loading image · ${item.name}…", width, .None)
-            } else { media_chip(mut v, p, key, "Image · ${item.name}", width, .Some(move open)) }
+                media_chip(mut v, s, p, key, "Loading image · ${item.name}…", width, .None)
+            } else { media_chip(mut v, s, p, key, "Image · ${item.name}", width, .Some(move open)) }
         }
     }
 }
@@ -282,7 +282,7 @@ priv fn composer_attachment_preview(mut v: ui.View<Event>, p: AppPalette, s: Des
             v.describe_image(name)
             room -= size.w + 12.0
         }
-        let caption = fit_caption(mut v, label, std.num.max(40.0, room), font)
+        let caption = fit_caption(mut v, label, std.num.max(40.0, room), active_font(s, font))
         v.col("info", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
             v.text("name", caption, title)
             if loaded is .Some(u) { v.text("size", "${u.w} × ${u.h}", dim) }

@@ -280,3 +280,14 @@ priv fn kanban_nav_move(s: Snapshot, v: View, rows: Vec<u64>, code: u32) -> Opti
     }
     .Some(v.cursor)
 }
+
+priv fn uncollapsed_board_rows(s: Snapshot, v: View) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    for name in lanes() {
+        for i in 0..s.cards.len() {
+            let c = s.cards[i]
+            if c.lane == name && on_board(c, v) { rows.push(i) }
+        }
+    }
+    rows
+}

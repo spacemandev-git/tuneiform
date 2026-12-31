@@ -135,19 +135,21 @@ priv fn native_visible_rows(options: Vec<LaunchModel>, cursor: u64, budget: f32)
     result
 }
 
-priv fn model_group_header(mut v: ui.View<Event>, p: AppPalette, provider: str, instanceId: str, width: f32) {
+priv fn model_group_header(mut v: ui.View<Event>, s: Desktop, p: AppPalette, provider: str, instanceId: str, width: f32) {
     let accent = strong(mut v, p.positive, 12.0)
     let dim = type_style(mut v, p.subtle, 12.0)
     let room = std.num.max(80.0, width - 48.0)
+    let bold_font = active_font(s, ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD })
+    let reg_font = active_font(s, ui.Font { size_pt: 12.0 })
     v.row("group-$instanceId", ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, gap: 6.0,
         pad: ui.Insets { left: 6.0, right: 6.0, top: 2.0 } }) { mut v =>
         if provider.is_empty() || provider == instanceId {
-            let text = fit_caption(mut v, instanceId, room, ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD })
+            let text = fit_caption(mut v, instanceId, room, bold_font)
             v.text("provider", text, accent)
         } else {
-            let name = fit_caption(mut v, provider, room * 0.55, ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD })
-            let used = v.measure_text(name, ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD })
-            let id = fit_caption(mut v, "·  $instanceId", std.num.max(40.0, room - used - 6.0), ui.Font { size_pt: 12.0 })
+            let name = fit_caption(mut v, provider, room * 0.55, bold_font)
+            let used = v.measure_text(name, bold_font)
+            let id = fit_caption(mut v, "·  $instanceId", std.num.max(40.0, room - used - 6.0), reg_font)
             v.text("provider", name, accent)
             v.text("account", id, dim)
         }
@@ -182,7 +184,7 @@ priv fn model_row(mut v: ui.View<Event>, s: Desktop, p: AppPalette, i: u64, widt
         v.text_box("mark", if selected { "✓" } else { "" }, .Fixed { pt: 16.0 }, .Hug, mark)
         v.col("details", ui.Box { gap: 1.0 }) { mut v =>
             v.text_box("model", item.label, .Fill, .Fixed { pt: 17.0 }, name)
-            let id = fit_caption(mut v, info, room, ui.Font { size_pt: 12.0 })
+            let id = fit_caption(mut v, info, room, active_font(s, ui.Font { size_pt: 12.0 }))
             v.text("id", id, dim)
         }
     }
@@ -218,7 +220,7 @@ priv fn native_models(mut v: ui.View<Event>, s: Desktop) {
             v.row("context", ui.Box { gap: 8.0, align: .Center, h: .Fixed { pt: 17.0 } }) { mut v =>
                 let context = project_name(s.data, s.view)
                 let room = width - (if models.direct { 292.0 } else { 36.0 })
-                let caption = fit_caption(mut v, context, room, ui.Font { size_pt: 13.0 })
+                let caption = fit_caption(mut v, context, room, active_font(s, ui.Font { size_pt: 13.0 }))
                 v.text_box("destination", caption, .Fill, .Hug, dim)
                 if models.direct { v.text("direct", "Picking a model starts a direct thread.", alert) }
             }
@@ -237,7 +239,7 @@ priv fn native_models(mut v: ui.View<Event>, s: Desktop) {
             v.col("results", ui.Box { gap: 4.0 }) { mut v =>
                 for row in visible {
                     match row {
-                        .Header { provider, instanceId } => model_group_header(mut v, p, provider, instanceId, width),
+                        .Header { provider, instanceId } => model_group_header(mut v, s, p, provider, instanceId, width),
                         .Option { index } => model_row(mut v, s, p, index, width)
                     }
                 }
