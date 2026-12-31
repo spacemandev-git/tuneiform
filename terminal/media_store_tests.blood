@@ -529,32 +529,37 @@ test "maxServeVideoBytes config parses defaults, clamps bounds and applies to vi
             assert media_serve_limit_for_mime("video/mp4", def) == DEFAULT_MAX_SERVE_VIDEO
             assert media_serve_limit_for_mime("video/mp4", def) > MAX_VIDEO
 
-            // Valid mid-range config value (256 MiB).
-            let .Ok(mid_cfg) = try std.json.Value.parse(r#"{ "maxServeVideoBytes": 268435456 }"#) else { assert false; return }
+            // Valid mid-range config value (2 GiB).
+            let .Ok(mid_cfg) = try std.json.Value.parse(r#"{ "maxServeVideoBytes": 2147483648 }"#) else { assert false; return }
             let mid = parse_media_config("/var/lib/tuneiform", mid_cfg)
-            assert mid.maxServeVideoBytes == 268435456
-            assert media_serve_limit_for_mime("video/mp4", mid) == 268435456
+            assert mid.maxServeVideoBytes == 2147483648
+            assert media_serve_limit_for_mime("video/mp4", mid) == 2147483648
             assert media_serve_limit_for_mime("image/jpeg", mid) == MAX_IMAGE
+
+            // Default is 5 GiB and hard ceiling is 10 GiB; cache cap is 6 GiB.
+            assert DEFAULT_MAX_SERVE_VIDEO == 5_368_709_120
+            assert HARD_MAX_SERVE_VIDEO == 10_737_418_240
+            assert MAX_MEDIA_CACHE_BYTES == 6_442_450_944
 
             // Too-small value clamps up to MAX_VIDEO (50 MiB).
             let .Ok(low_cfg) = try std.json.Value.parse(r#"{ "maxServeVideoBytes": 1024 }"#) else { assert false; return }
             assert parse_media_config("/var/lib/tuneiform", low_cfg).maxServeVideoBytes == MAX_VIDEO
 
-            // Too-large value clamps down to HARD_MAX_SERVE_VIDEO (1 GiB).
-            let .Ok(high_cfg) = try std.json.Value.parse(r#"{ "maxServeVideoBytes": 2147483648 }"#) else { assert false; return }
+            // Too-large value clamps down to HARD_MAX_SERVE_VIDEO (10 GiB).
+            let .Ok(high_cfg) = try std.json.Value.parse(r#"{ "maxServeVideoBytes": 21474836480 }"#) else { assert false; return }
             assert parse_media_config("/var/lib/tuneiform", high_cfg).maxServeVideoBytes == HARD_MAX_SERVE_VIDEO
 
             // Env override TUNEIFORM_MAX_SERVE_VIDEO_MB overrides config and clamps cleanly.
-            std.sys.Env.TestControl.set("TUNEIFORM_MAX_SERVE_VIDEO_MB", "768")
-            assert parse_media_config("/var/lib/tuneiform", mid_cfg).maxServeVideoBytes == 768 * 1048576
+            std.sys.Env.TestControl.set("TUNEIFORM_MAX_SERVE_VIDEO_MB", "6144")
+            assert parse_media_config("/var/lib/tuneiform", mid_cfg).maxServeVideoBytes == 6144 * 1048576
             std.sys.Env.TestControl.set("TUNEIFORM_MAX_SERVE_VIDEO_MB", "10")
             assert parse_media_config("/var/lib/tuneiform", mid_cfg).maxServeVideoBytes == MAX_VIDEO
             std.sys.Env.TestControl.set("TUNEIFORM_MAX_SERVE_VIDEO_MB", "999999")
             assert parse_media_config("/var/lib/tuneiform", mid_cfg).maxServeVideoBytes == HARD_MAX_SERVE_VIDEO
             std.sys.Env.TestControl.set("TUNEIFORM_MAX_SERVE_VIDEO_MB", "0")
-            assert parse_media_config("/var/lib/tuneiform", mid_cfg).maxServeVideoBytes == 268435456
+            assert parse_media_config("/var/lib/tuneiform", mid_cfg).maxServeVideoBytes == 2147483648
             std.sys.Env.TestControl.set("TUNEIFORM_MAX_SERVE_VIDEO_MB", "not-a-number")
-            assert parse_media_config("/var/lib/tuneiform", mid_cfg).maxServeVideoBytes == 268435456
+            assert parse_media_config("/var/lib/tuneiform", mid_cfg).maxServeVideoBytes == 2147483648
         }
 
         // Video handle registered via attach_thread_media gets config.maxServeVideoBytes (512 MiB default), not MAX_VIDEO.
@@ -655,5 +660,303 @@ test "download_proxy_media_to surfaces clear errors on 413/401/404 and prunes ca
         assert !(std.sys.Fs.exists(paths[3]) ?? true)
         assert std.sys.Fs.exists(huge_keep) ?? false
         assert std.sys.Fs.exists(unrelated) ?? false
+    }
+}
+
+priv struct MediaStubState {
+    target: Option<MediaServeTarget> = .None,
+    maxChunk: u64 = 16,
+    scripted: Vec<http.StubReply> = []
+}
+
+priv fn response_to_stub_reply(res: http.Response) -> http.StubReply {
+    let hdrs = http.ClientHeaders.new()
+    if res.header("content-type") is .Some(v) { let _ = try hdrs.append("Content-Type", v) }
+    if res.header("content-range") is .Some(v) { let _ = try hdrs.append("Content-Range", v) }
+    if res.header("accept-ranges") is .Some(v) { let _ = try hdrs.append("Accept-Ranges", v) }
+    if res.header("x-media-size") is .Some(v) { let _ = try hdrs.append("X-Media-Size", v) }
+    http.StubReply.Ok { status: res.status, headers: move hdrs, body: res.body.as_bytes().to_vec() }
+}
+
+priv fn stub_range_headers(content_range: str, mime: str = "video/mp4") -> http.ClientHeaders {
+    let hdrs = http.ClientHeaders.new()
+    let _ = try hdrs.append("Content-Type", mime)
+    let _ = try hdrs.append("Accept-Ranges", "bytes")
+    if !content_range.is_empty() { let _ = try hdrs.append("Content-Range", content_range) }
+    hdrs
+}
+
+priv struct MediaStubStep {
+    scripted: Option<http.StubReply> = .None,
+    target: Option<MediaServeTarget> = .None,
+    maxChunk: u64 = 16
+}
+
+priv layer MediaRangeStub(move initial: MediaStubState): http.Client
+needs { http.Client, http.ClientStubCtrl, std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<MediaStubState>> = std.sync.Shared.new_mutex(move initial)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let range = req.headers.get("Range") ?? ""
+        let step = std.sync.Shared.with_mutex<MediaStubState, MediaStubStep>(
+            state,
+            |mut st: MediaStubState| -> MediaStubStep {
+                if !st.scripted.is_empty() {
+                    let first = st.scripted[0].clone()
+                    st.scripted = st.scripted[1..st.scripted.len()].to_vec()
+                    return MediaStubStep { scripted: .Some(first), target: .None, maxChunk: st.maxChunk }
+                }
+                MediaStubStep { scripted: .None, target: st.target.clone(), maxChunk: st.maxChunk }
+            }
+        )
+        let reply = match step.scripted {
+            .Some(r) => r,
+            .None => match step.target {
+                .Some(t) => response_to_stub_reply(read_and_serve_media(t, range, step.maxChunk)),
+                .None => http.StubReply.Ok { status: 404, headers: http.ClientHeaders.new(), body: [] },
+            },
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute { method: .None, matcher: .Any, reply })
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+test "parse_byte_range and parse_content_range handle closed, open, 8 MiB clamped, 5 GiB and invalid ranges" {
+    // Closed, open-ended, case-insensitive, and EOF-clamped ranges.
+    assert parse_byte_range("bytes=0-7", 100, 16) == .Some(ByteRange { start: 0, end: 7 })
+    assert parse_byte_range("Bytes=90-", 100, 16) == .Some(ByteRange { start: 90, end: 99 })
+    assert parse_byte_range("bytes=95-500", 100, 16) == .Some(ByteRange { start: 95, end: 99 })
+    // Server clamps single range response length to 8 MiB (MEDIA_STREAM_CHUNK) even for 5 GiB files.
+    let five_gib = DEFAULT_MAX_SERVE_VIDEO
+    assert parse_byte_range("bytes=0-5368709119", five_gib) == .Some(ByteRange { start: 0, end: MEDIA_STREAM_CHUNK - 1 })
+    assert parse_byte_range("bytes=0-", five_gib) == .Some(ByteRange { start: 0, end: MEDIA_STREAM_CHUNK - 1 })
+    assert parse_byte_range("bytes=5368709110-", five_gib) == .Some(ByteRange { start: 5368709110, end: 5368709119 })
+    // Out-of-bounds, empty file, multi-range, suffix, and invalid syntax all fail -> 416.
+    assert parse_byte_range("bytes=100-105", 100).is_none()
+    assert parse_byte_range("bytes=10-5", 100).is_none()
+    assert parse_byte_range("bytes=0-1, 2-3", 100).is_none()
+    assert parse_byte_range("bytes=-50", 100).is_none()
+    assert parse_byte_range("items=0-5", 100).is_none()
+    assert parse_byte_range("bytes=abc-5", 100).is_none()
+    assert parse_byte_range("bytes=0-1-2", 100).is_none()
+    assert parse_byte_range("bytes=", 100).is_none()
+    assert parse_byte_range("", 100).is_none()
+    assert parse_byte_range("bytes=0-0", 0).is_none()
+
+    // Content-Range parsing for client verification.
+    assert parse_content_range("bytes 0-7/100") == .Some(ContentRange { start: 0, end: 7, total: 100 })
+    assert parse_content_range("bytes 5368709110-5368709119/5368709120") ==
+        .Some(ContentRange { start: 5368709110, end: 5368709119, total: 5368709120 })
+    assert parse_content_range("bytes */100").is_none()
+    assert parse_content_range("bytes 10-5/100").is_none()
+    assert parse_content_range("bytes 0-100/100").is_none()
+    assert parse_content_range("bytes 0-0/0").is_none()
+    assert parse_content_range("items 0-1/10").is_none()
+}
+
+test "read_and_serve_media serves multi-chunk 206 slices, 416 errors, un-ranged cap and remote Range dispatch" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-media-range-") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let clip = std.path.join(tmp.path(), "stream.mp4")
+        let payload: Vec<u8> = []
+        for i in 0..25u64 { payload.push((i * 7 + 3).to_u8()) }
+        std.sys.Fs.write_atomic(clip, payload.view_of())?
+
+        let target = MediaServeTarget {
+            path: clip.clone(), name: "stream.mp4", mime: "video/mp4", maxBytes: DEFAULT_MAX_SERVE_VIDEO
+        }
+        // Reassemble full file via 8-byte 206 chunks.
+        let reassembled: Vec<u8> = []
+        let off: u64 = 0
+        let chunks: u64 = 0
+        while off < payload.len() {
+            let res = read_and_serve_media(target, "bytes=$off-", 8)
+            assert res.status == 206
+            assert res.header("content-type") == .Some("video/mp4")
+            assert res.header("accept-ranges") == .Some("bytes")
+            assert res.header("x-media-size") == .Some("25")
+            assert res.header("cache-control") == .Some("no-store")
+            assert res.header("x-content-type-options") == .Some("nosniff")
+            assert (res.header("content-disposition") ?? "").starts_with("inline; filename=")
+            let body = res.body.as_bytes()
+            assert !body.is_empty() && body.len() <= 8
+            let end = off + body.len() - 1
+            assert res.header("content-range") == .Some("bytes $off-$end/25")
+            reassembled.push_bytes(body)
+            off += body.len()
+            chunks += 1
+        }
+        assert chunks == 4
+        assert reassembled == payload
+
+        // Exact sub-range slice.
+        let sub = read_and_serve_media(target, "bytes=5-10", 8)
+        assert sub.status == 206
+        assert sub.header("content-range") == .Some("bytes 5-10/25")
+        assert sub.body.as_bytes() == payload.view_of()[5..11]
+
+        // Out-of-bounds and multi-range return 416 with Content-Range: bytes */25.
+        let oob = read_and_serve_media(target, "bytes=25-30", 8)
+        assert oob.status == 416
+        assert oob.header("content-range") == .Some("bytes */25")
+        assert oob.header("accept-ranges") == .Some("bytes")
+        assert oob.header("x-media-size") == .Some("25")
+        let multi = read_and_serve_media(target, "bytes=0-1, 2-3", 8)
+        assert multi.status == 416
+        assert multi.header("content-range") == .Some("bytes */25")
+
+        // Un-ranged GET above full_max returns 206 of first chunk instead of reading the whole file into RAM.
+        let fallback = read_and_serve_media(target, "", 8, 16)
+        assert fallback.status == 206
+        assert fallback.header("content-range") == .Some("bytes 0-7/25")
+        assert fallback.body.as_bytes() == payload.view_of()[0..8]
+
+        // RemoteBoard routes Range header through dispatch_api route id == 8.
+        let e = Engine { demo: false, port: 7400, home: tmp.path().clone() }
+        let .Some(board) = load_ledger(tmp.path()) else { assert false; return }
+        e.ledger = board
+        e.mediaStore = MediaStore { config: MediaConfig { dir: std.path.join(tmp.path(), "media") } }
+        let handle_id = register_media_handle(mut e.mediaStore, clip, "stream.mp4", "video/mp4")
+        let tok = "range_remote_token_0123456789abc"
+        e.remote.file = RemoteAccessFile { enabled: true, token: tok.clone(), digest: fleet_digest("Bearer $tok") }
+        e.remote.ready = true
+        e.remote.url = "https://studio.example.ts.net:17402"
+        let store = std.sync.Mutex.new(move e)
+        defer { let _ = store.into_inner() }
+        provide { http.Client.Stub(http.ClientStubConfig {}), RemoteBoard(store) } {
+            let hdrs = "Authorization: Bearer $tok\r\nOrigin: https://studio.example.ts.net:17402\r\nRange: bytes=4-9\r\n"
+            let res = http.call(.Get, media_proxy_url(handle_id), hdrs)
+            assert res.status == 206
+            assert res.header("content-range") == .Some("bytes 4-9/25")
+            assert res.header("accept-ranges") == .Some("bytes")
+            assert res.header("x-media-size") == .Some("25")
+            assert res.body.as_bytes() == payload.view_of()[4..10]
+        }
+    }
+}
+
+test "download_proxy_media_to streams multi-chunk 206, hits cache on replay, cleans tmp on failure and sweeps orphans" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-media-chunkdl-") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let cache_dir = std.path.join(tmp.path(), "media-cache")
+        let src_file = std.path.join(tmp.path(), "big_clip.mp4")
+        let payload: Vec<u8> = []
+        for i in 0..53u64 { payload.push((i * 13 + 5).to_u8()) }
+        std.sys.Fs.write_atomic(src_file, payload.view_of())?
+
+        let serve_target = MediaServeTarget {
+            path: src_file.clone(), name: "big_clip.mp4", mime: "video/mp4", maxBytes: DEFAULT_MAX_SERVE_VIDEO
+        }
+        let target = Target { base: "https://heart.example.ts.net:17402", token: "tok_stream", remote: true }
+        let vid_proxy = "/api/v1/media?id=chunkVid_01234567"
+
+        // 1. Multi-chunk 206 download & exact byte-for-byte reassembly + instant cache hit on replay.
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            provide { MediaRangeStub(MediaStubState { target: .Some(move serve_target), maxChunk: 16 }) } {
+                let .Ok(dest) = download_proxy_media_to(vid_proxy, "big_clip.mp4", "video/mp4", target, cache_dir, 16) else {
+                    assert false; return
+                }
+                assert dest == std.path.join(cache_dir, "tuneiform-media-chunkVid_01234567.mp4")
+                assert !(std.sys.Fs.exists("$dest.tmp") ?? true)
+                let .Ok(saved) = try std.sys.Fs.read_regular_bounded(dest, 1024) else { assert false; return }
+                assert saved.view_of() == payload.view_of()
+
+                let reqs1 = http.ClientStubCtrl.requests()
+                assert reqs1.len() == 4
+                assert reqs1[0].headers.get("Range") == .Some("bytes=0-15")
+                assert reqs1[1].headers.get("Range") == .Some("bytes=16-31")
+                assert reqs1[2].headers.get("Range") == .Some("bytes=32-47")
+                assert reqs1[3].headers.get("Range") == .Some("bytes=48-52")
+                http.ClientStubCtrl.clear_requests()
+
+                // Replay hits local cache after chunk 0 size check: zero extra chunk requests!
+                let .Ok(replayed) = download_proxy_media_to(vid_proxy, "big_clip.mp4", "video/mp4", target, cache_dir, 16) else {
+                    assert false; return
+                }
+                assert replayed == dest
+                assert http.ClientStubCtrl.request_count() == 1
+            }
+        }
+
+        // 2. Mid-download failure removes partial .tmp file cleanly.
+        let fail_proxy = "/api/v1/media?id=failVid_01234567"
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            provide { MediaRangeStub(MediaStubState {
+                scripted: [
+                    http.StubReply.Ok {
+                        status: 206, headers: stub_range_headers("bytes 0-15/40"), body: Vec.filled<u8>(16, 1)
+                    },
+                    http.StubReply.Err { kind: http.RequestError.Transport { detail: "connection reset" } }
+                ]
+            }) } {
+                let res = download_proxy_media_to(fail_proxy, "fail.mp4", "video/mp4", target, cache_dir, 16)
+                assert res == .Err("Video download failed. Check the connection and try again.")
+                let fail_dest = std.path.join(cache_dir, "tuneiform-media-failVid_01234567.mp4")
+                assert !(std.sys.Fs.exists(fail_dest) ?? true)
+                assert !(std.sys.Fs.exists("$fail_dest.tmp") ?? true)
+            }
+        }
+
+        // 3. Content-Range total mismatch (server file modified mid-transfer) aborts and cleans .tmp.
+        let mismatch_proxy = "/api/v1/media?id=mismVid_01234567"
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            provide { MediaRangeStub(MediaStubState {
+                scripted: [
+                    http.StubReply.Ok {
+                        status: 206, headers: stub_range_headers("bytes 0-15/40"), body: Vec.filled<u8>(16, 2)
+                    },
+                    http.StubReply.Ok {
+                        status: 206, headers: stub_range_headers("bytes 16-31/44"), body: Vec.filled<u8>(16, 3)
+                    }
+                ]
+            }) } {
+                let res = download_proxy_media_to(mismatch_proxy, "mism.mp4", "video/mp4", target, cache_dir, 16)
+                assert res == .Err("Video download failed. Check the connection and try again.")
+                let mism_dest = std.path.join(cache_dir, "tuneiform-media-mismVid_01234567.mp4")
+                assert !(std.sys.Fs.exists(mism_dest) ?? true)
+                assert !(std.sys.Fs.exists("$mism_dest.tmp") ?? true)
+            }
+        }
+
+        // 4. Empty chunk body aborts immediately without looping and cleans .tmp.
+        let empty_proxy = "/api/v1/media?id=emptyVid_01234567"
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            provide { MediaRangeStub(MediaStubState {
+                scripted: [
+                    http.StubReply.Ok {
+                        status: 206, headers: stub_range_headers("bytes 0-15/40"), body: Vec.filled<u8>(16, 4)
+                    },
+                    http.StubReply.Ok {
+                        status: 206, headers: stub_range_headers("bytes 16-31/40"), body: []
+                    }
+                ]
+            }) } {
+                let res = download_proxy_media_to(empty_proxy, "empty.mp4", "video/mp4", target, cache_dir, 16)
+                assert res == .Err("Video download failed. Check the connection and try again.")
+                let empty_dest = std.path.join(cache_dir, "tuneiform-media-emptyVid_01234567.mp4")
+                assert !(std.sys.Fs.exists("$empty_dest.tmp") ?? true)
+            }
+        }
+
+        // 5. Orphaned tuneiform-media-*.tmp files are swept by prune_media_cache.
+        let orphan_tmp = std.path.join(cache_dir, "tuneiform-media-crashed_01234567.mp4.tmp")
+        let keep_other = std.path.join(cache_dir, "unrelated.tmp")
+        std.sys.Fs.write_atomic(orphan_tmp, bytes_of("half"))?
+        std.sys.Fs.write_atomic(keep_other, bytes_of("stay"))?
+        prune_media_cache(cache_dir)
+        assert !(std.sys.Fs.exists(orphan_tmp) ?? true)
+        assert std.sys.Fs.exists(keep_other) ?? false
     }
 }

@@ -83,7 +83,7 @@ priv fn picture_bytes(path: str, target: Target = Target {}) -> Option<Vec<u8>> 
 }
 
 priv const MAX_MEDIA_CACHE_FILES: u64 = 16
-priv const MAX_MEDIA_CACHE_BYTES: u64 = 1073741824
+priv const MAX_MEDIA_CACHE_BYTES: u64 = 6442450944
 
 priv struct CachedMediaFile {
     path: str = "",
@@ -100,6 +100,12 @@ priv fn prune_media_cache(dir: str, keep_path: str = "", max_items: u64 = MAX_ME
     for entry in entries {
         if entry.kind != .File || !entry.name.starts_with("tuneiform-media-") { continue }
         let full = std.path.join(dir, entry.name)
+        if entry.name.ends_with(".tmp") {
+            if keep_path.is_empty() || full != keep_path {
+                if (try std.sys.Fs.remove(full)).is_err() { continue }
+            }
+            continue
+        }
         let mtime: i64 = 0
         let size_bytes: u64 = 0
         if (try std.sys.Fs.lstat(full)) is .Ok(st) {
@@ -133,30 +139,137 @@ priv fn prune_media_cache(dir: str, keep_path: str = "", max_items: u64 = MAX_ME
     }
 }
 
-priv fn download_proxy_media_to(path: str, name: str, mime: str, target: Target, root: str) -> Result<str, str>
-needs { std.sys.Fs, http.Client } {
+priv fn open_media_tmp(tmp: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    match try std.sys.Fs.open(tmp, std.sys.OpenHow.CreateNew) {
+        .Ok(fd) => .Some(move fd),
+        .Err(_) => {
+            if (try std.sys.Fs.remove(tmp)).is_err() { return .None }
+            match try std.sys.Fs.open(tmp, std.sys.OpenHow.CreateNew) {
+                .Ok(fd) => .Some(move fd),
+                .Err(_) => .None,
+            }
+        },
+    }
+}
+
+priv fn write_fd_at_all(fd: std.os.Fd, offset: u64, data: [u8]) -> bool needs { std.sys.Fs } {
+    let written: u64 = 0
+    while written < data.len() {
+        let .Ok(n) = try std.sys.Fs.write_at(fd, offset + written, data[written..data.len()]) else { return false }
+        if n == 0 { return false }
+        written += n
+    }
+    true
+}
+
+priv fn download_proxy_media_to(
+    path: str,
+    name: str,
+    mime: str,
+    target: Target,
+    root: str,
+    chunk_size: u64 = MEDIA_STREAM_CHUNK
+) -> Result<str, str> needs { std.sys.Fs, http.Client } {
     let kind = if mime.starts_with("image/") || mime.starts_with("video/") { mime.clone() } else { media_type(name) }
     let is_video = kind.starts_with("video/")
     let unavailable = if is_video { "Video unavailable. Check the source." } else { "Media unavailable. Check the source." }
+    let failed = if is_video { "Video download failed. Check the connection and try again." } else { "Media download failed. Check the connection and try again." }
+    let too_large = if is_video { "Video exceeds server playback limit." } else { "Media exceeds server playback limit." }
     let id = proxy_media_id(path)
     if id.is_empty() || target.base.is_empty() || root.is_empty() { return .Err(unavailable) }
     let ext = media_ext_for_mime(kind)
     if ext.is_empty() { return .Err(unavailable) }
     let limit = if is_video { HARD_MAX_SERVE_VIDEO } else { MAX_IMAGE }
-    let timeout_ms: u64 = if is_video { 120000 } else { 30000 }
-    let .Ok(res) = try http.Client.get("${target.base}$path", target_options(target, timeout_ms, .Some(limit))) else {
-        return .Err(if is_video { "Video download failed. Check the connection and try again." } else { "Media download failed. Check the connection and try again." })
+    let step = if chunk_size == 0 { MEDIA_STREAM_CHUNK } else { std.num.min(chunk_size, MEDIA_STREAM_CHUNK) }
+    let url = "${target.base}$path"
+    let first_end = step - 1
+    let opts0 = target_options(target, 30000, .Some(step + 65536), [("Range", "bytes=0-$first_end")])
+    let .Ok(res0) = try http.Client.get(url, opts0) else { return .Err(failed) }
+    if res0.status == 413 { return .Err(too_large) }
+    if res0.status == 401 { return .Err("Remote access token rejected. Update it in Settings.") }
+    if res0.status != 200 && res0.status != 206 { return .Err(unavailable) }
+
+    let total_size: u64 = 0
+    if res0.status == 206 {
+        let .Some(cr) = parse_content_range(res0.header("content-range") ?? "") else { return .Err(failed) }
+        let expected_len = cr.end - cr.start + 1
+        if cr.start != 0 || res0.body.is_empty() || res0.body.len() != expected_len { return .Err(failed) }
+        total_size = cr.total
+    } else {
+        if res0.header("x-media-size") is .Some(sz_str) {
+            let .Some(sz) = parse_ascii_u64(sz_str.trim()) else { return .Err(failed) }
+            if sz != res0.body.len() { return .Err(failed) }
+            total_size = sz
+        } else {
+            total_size = res0.body.len()
+        }
     }
-    if res.status == 413 {
-        return .Err(if is_video { "Video exceeds server playback limit." } else { "Media exceeds server playback limit." })
-    }
-    if res.status == 401 {
-        return .Err("Remote access token rejected. Update it in Settings.")
-    }
-    if !res.is_ok() { return .Err(unavailable) }
-    if !ensure_private_dir(root) { return .Err("Could not save downloaded media locally.") }
+    if total_size > limit { return .Err(too_large) }
+
     let dest = std.path.join(root, "tuneiform-media-$id.$ext")
-    if (try std.sys.Fs.write_atomic(dest, res.body)).is_err() { return .Err("Could not save downloaded media locally.") }
+    if (try std.sys.Fs.lstat(dest)) is .Ok(st) && st.kind == .File && st.len == total_size {
+        return .Ok(dest)
+    }
+    if !ensure_private_dir(root) { return .Err("Could not save downloaded media locally.") }
+    if res0.status == 200 || res0.body.len() >= total_size {
+        if res0.body.len() != total_size { return .Err(failed) }
+        if (try std.sys.Fs.write_atomic(dest, res0.body)).is_err() { return .Err("Could not save downloaded media locally.") }
+        prune_media_cache(root, dest, MAX_MEDIA_CACHE_FILES, MAX_MEDIA_CACHE_BYTES)
+        return .Ok(dest)
+    }
+
+    let tmp = "$dest.tmp"
+    let .Some(fd) = open_media_tmp(tmp) else { return .Err("Could not save downloaded media locally.") }
+    let offset: u64 = 0
+    let err_msg = ""
+    if !write_fd_at_all(fd, 0, res0.body.view_of()) {
+        err_msg = "Could not save downloaded media locally."
+    } else {
+        offset = res0.body.len()
+    }
+    res0.body.clear()
+
+    while err_msg.is_empty() && offset < total_size {
+        if std.tasks.scope_cancelled() {
+            err_msg = failed.clone()
+            break
+        }
+        let want_end = std.num.min(total_size - 1, offset + step - 1)
+        let opts = target_options(target, 30000, .Some(step + 65536), [("Range", "bytes=$offset-$want_end")])
+        let .Ok(res) = try http.Client.get(url, opts) else {
+            err_msg = failed.clone()
+            break
+        }
+        if res.status == 413 { err_msg = too_large.clone(); break }
+        if res.status == 401 { err_msg = "Remote access token rejected. Update it in Settings."; break }
+        if res.status != 206 { err_msg = unavailable.clone(); break }
+        if res.body.is_empty() { err_msg = failed.clone(); break }
+        let .Some(cr) = parse_content_range(res.header("content-range") ?? "") else {
+            err_msg = failed.clone()
+            break
+        }
+        let expected_len = cr.end - cr.start + 1
+        if cr.start != offset || cr.total != total_size || res.body.len() != expected_len || offset + res.body.len() > total_size {
+            err_msg = failed.clone()
+            break
+        }
+        if !write_fd_at_all(fd, offset, res.body.view_of()) {
+            err_msg = "Could not save downloaded media locally."
+            break
+        }
+        offset += res.body.len()
+    }
+
+    let close_ok = (try std.sys.Fs.close(move fd)).is_ok()
+    if !err_msg.is_empty() || !close_ok || offset != total_size {
+        let out_err = if err_msg.is_empty() { failed } else { err_msg }
+        if (try std.sys.Fs.remove(tmp)).is_err() { return .Err(out_err) }
+        return .Err(out_err)
+    }
+    if (try std.sys.Fs.rename(tmp, dest)).is_err() {
+        if (try std.sys.Fs.remove(tmp)).is_err() { return .Err("Could not save downloaded media locally.") }
+        return .Err("Could not save downloaded media locally.")
+    }
     prune_media_cache(root, dest, MAX_MEDIA_CACHE_FILES, MAX_MEDIA_CACHE_BYTES)
     .Ok(dest)
 }

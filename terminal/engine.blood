@@ -70,8 +70,9 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let origin = req.header("origin") ?? ""
     if id == 8 {
         let query = std.text.from_utf8_slice(req.query()) ?? ""
+        let range_header = req.header("range") ?? ""
         return match store.with({ mut e => resolve_media_serve_target(e, query) }) {
-            .Ok(target) => read_and_serve_media(target),
+            .Ok(target) => read_and_serve_media(target, range_header),
             .Err(status) => http.Response.status(status),
         }
     }
