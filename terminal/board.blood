@@ -194,15 +194,22 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
         }
         if s.cards[i].orchestrated { continue }
         if subagent(s.cards[source]) || s.cards[source].orchestrator { continue }
+        if s.cards[i].lane == "Done" && active_thread(s.cards[source]) { continue }
         let agent = s.cards[source].agent.clone()
         let kids = s.cards[source].children
         let active = s.cards[source].activeChildren
+        let pending = s.cards[source].pendingChildren
         s.cards[source].covered = true
         s.cards[i].children = kids
         s.cards[i].activeChildren = active
+        s.cards[i].pendingChildren = s.cards[i].pendingChildren || pending
         if !agent.is_empty() { s.cards[i].agent = agent }
-        if s.cards[i].lane == "Running" && (s.cards[source].lane == "Waiting" || s.cards[source].status == "queued") {
-            s.cards[i].lane = s.cards[source].lane.clone()
+        if s.cards[i].lane == "Running" {
+            if s.cards[source].lane == "Waiting" {
+                s.cards[i].lane = "Waiting"
+            } else if s.cards[source].status == "queued" && active == 0 && !pending {
+                s.cards[i].lane = s.cards[source].lane.clone()
+            }
         }
     }
     // Keep every destination available to New task. Browsing follows T3

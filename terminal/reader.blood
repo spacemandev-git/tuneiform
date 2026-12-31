@@ -382,6 +382,7 @@ priv fn reader_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process 
             v.revision = t.version.clone()
             v.editing = .Dispatch
         } else if !t.inbox.is_empty() && (code == 'x' || code == 'z' || code == 'R') {
+            if code == 'x' && can_clear_inbox(t) { clear_inbox(mut v, t); return }
             v.reader.completion = ""
             v.reader.receipt = ""
             let action = if code == 'R' { "reopen" } else if code == 'z' { "snooze" } else { "handle" }

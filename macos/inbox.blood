@@ -1,20 +1,45 @@
 namespace tuneiform
 
-priv fn finish_control(mut v: ui.View<Event>, p: AppPalette, t: Card) {
+priv fn clear_inbox_control(mut v: ui.View<Event>, p: AppPalette, t: Card) {
     let style = v.style(ui.Style {
         color: rgb(p.positive), bg: .Some(badge_bg(p, p.positive)), hover_bg: .Some(badge_hover(p, p.positive)),
         radius: CONTROL_RADIUS, pad: ui.Insets.xy(10.0, 8.0),
         font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD }
     })
-    let label = if v.width() < 650.0 { "✓  Done" } else { "✓  Move to Done" }
+    v.button_styled("clear", "✓  Clear", style, .ClearInbox { id: t.id.clone(), version: t.version.clone() })
+    v.describe(0u8, "Clear notification for ${t.title}")
+}
+
+priv fn clear_inbox_card(mut s: Desktop, id: str, version: str) {
+    if s.projectMenu { return }
+    // Refresh can reorder or replace an inbox row while a click is in flight.
+    if card_by_id(s.data, id) is .Some(t) && t.version == version && can_clear_inbox(t) {
+        clear_inbox(mut s.view, t)
+    } else { s.view.message = "This notification changed. Review its current state before clearing it." }
+}
+
+priv fn finish_control(mut v: ui.View<Event>, p: AppPalette, t: Card) {
+    let tone = if t.kind == "local" { p.positive } else { p.accent }
+    let style = v.style(ui.Style {
+        color: rgb(tone), bg: .Some(badge_bg(p, tone)), hover_bg: .Some(badge_hover(p, tone)),
+        radius: CONTROL_RADIUS, pad: ui.Insets.xy(10.0, 8.0),
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD }
+    })
+    let compact = v.width() < 650.0
+    let label = if t.kind == "local" {
+        if compact { "✓  Complete" } else { "✓  Complete task" }
+    } else {
+        if compact { "Settle" } else { "Settle thread" }
+    }
+    let desc = if t.kind == "local" { "Complete task ${t.title}" } else { "Settle thread ${t.title}" }
     v.button_styled("done", label, style, .FinishInbox { id: t.id.clone(), version: t.version.clone() })
-    v.describe(0u8, "Move ${t.title} to Done")
+    v.describe(0u8, desc)
 }
 
 priv fn finish_card(mut s: Desktop, id: str, version: str) {
     if s.projectMenu { return }
-    // Refresh can reorder or replace an inbox row while a click is in flight.
+    // Refresh can reorder or replace a card while a click is in flight.
     if card_by_id(s.data, id) is .Some(t) && t.version == version && can_finish(t) {
         finish_inbox(mut s.view, t)
-    } else { s.view.message = "This card changed. Review its current state before moving it to Done." }
+    } else { s.view.message = "This card changed. Review its current state before completing or settling it." }
 }

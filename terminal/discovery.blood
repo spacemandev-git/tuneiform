@@ -208,23 +208,37 @@ priv fn completed_children(mut s: Session, mut data: Snapshot, h: Node, mut seen
 }
 
 // Link by environment and thread ID. A parent's own turn can end while
-// delegated work is still active, including on a different machine.
+// delegated work is still active, including nested descendants or reviews
+// on a different machine.
 priv fn link_children(mut data: Snapshot) {
     let index: Map<str, u64> = Map.new()
     for i in 0..data.cards.len() { index.insert(data.cards[i].id.clone(), i) }
+    let active: Vec<bool> = []
     for i in 0..data.cards.len() {
+        active.push(active_thread(data.cards[i]))
         if !subagent(data.cards[i]) { continue }
         let .Some(parent) = index.get_cloned(data.cards[i].parent) else { continue }
         if parent == i { continue }
         let name = data.cards[parent].title.clone()
         data.cards[i].parentTitle = name
         data.cards[parent].children += 1
-        if data.cards[i].lane != "Review" && active_thread(data.cards[i]) {
+    }
+    for i in 0..data.cards.len() {
+        if !active[i] || !subagent(data.cards[i]) { continue }
+        let cur = i
+        let seen: Set<u64> = Set.new()
+        let _ = seen.insert(i)
+        let depth: u64 = 0
+        while depth < 16 && subagent(data.cards[cur]) {
+            let .Some(parent) = index.get_cloned(data.cards[cur].parent) else { break }
+            if !seen.insert(parent) { break }
             data.cards[parent].activeChildren += 1
+            cur = parent
+            depth += 1
         }
     }
     for card in mut data.cards {
-        if (card.activeChildren > 0 || card.pendingChildren) && card.status == "completed" && card.lane == "Done" {
+        if (card.activeChildren > 0 || card.pendingChildren) && !card.settled && card.status == "completed" && card.lane == "Done" {
             card.lane = "Running"
             card.detail = "Waiting for delegated work."
         }

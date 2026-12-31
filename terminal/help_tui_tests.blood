@@ -52,11 +52,11 @@ test "1-line contextual footer omits redundant tabs and adapts hints to page, ca
         input(mut v, s, rows, terminal.KEY_ESCAPE)
         assert !v.helpOpen
 
-        // Select the finishable Review card on Kanban -> footer shows `d done`, and pressing `d` settles it.
+        // Select the finishable Review thread on Kanban -> footer shows `d settle`, and pressing `d` settles it.
         let rev_idx = for i in 0..rows.len() { if s.cards[rows[i]].id == "rev-1" { break i } } else { 0 }
         v.cursor = rev_idx
         render(mut g, s, mut v, rows, "", false, mut hits)
-        assert role_row(g, 29).contains("d done")
+        assert role_row(g, 29).contains("d settle")
         input(mut v, s, rows, 'd')
         assert v.request.contains("\"type\":\"settle\"") && v.request.contains("rev-1")
         v.request = ""
@@ -77,15 +77,15 @@ test "1-line contextual footer omits redundant tabs and adapts hints to page, ca
         assert swarm_foot.contains("Enter open") && swarm_foot.contains("←→ branch") && swarm_foot.contains("V view")
         assert swarm_foot.contains("/ search") && swarm_foot.contains("? keys") && swarm_foot.contains("q quit")
 
-        // 4. Inbox view (finishable card shows d done, e reply, x handle, z snooze)
+        // 4. Inbox view (shows e reply, x clear, z snooze — never d done/settle)
         let inbox = View { page: .Inbox }
         let inbox_r = visible(s, inbox)
         let inbox_rev = for i in 0..inbox_r.len() { if s.cards[inbox_r[i]].id == "rev-1" { break i } } else { 0 }
         inbox.cursor = inbox_rev
         render(mut g, s, mut inbox, inbox_r, "", false, mut hits)
         let inbox_foot = role_row(g, 29)
-        assert inbox_foot.contains("Enter open") && inbox_foot.contains("d done") && inbox_foot.contains("e reply")
-        assert inbox_foot.contains("x handle") && inbox_foot.contains("z snooze") && inbox_foot.contains("? keys") && inbox_foot.contains("q quit")
+        assert inbox_foot.contains("Enter open") && !inbox_foot.contains("d done") && !inbox_foot.contains("d settle") && inbox_foot.contains("e reply")
+        assert inbox_foot.contains("x clear") && inbox_foot.contains("z snooze") && inbox_foot.contains("? keys") && inbox_foot.contains("q quit")
 
         // 5. Fleet view
         let fleet = View { page: .Fleet }

@@ -1,0 +1,128 @@
+namespace tuneiform
+
+test "native Inbox rows clear notifications without settling, and never show settle or complete buttons" {
+    let scene = media_scene()
+    let orch = test_card("t3:west:orch", "Done", "one")
+    orch.orchestrator = true
+    orch.canSettle = true
+    orch.threadId = "orch"
+    orch.reason = "Done"
+    orch.inbox = "Open"
+    orch.version = "v-orch"
+
+    let review = test_card("t3:west:rev", "Review", "one")
+    review.canSettle = true
+    review.threadId = "rev"
+    review.reason = "Review"
+    review.inbox = "Open"
+    review.version = "v-rev"
+
+    let local_rev = work_item("local-rev", "One", 100, "one", "Reviewed local task")
+    record(mut local_rev, "review", "Verify changes", "agent", 200)
+    local_rev.inbox = "Open"
+    let local_ver = local_rev.version.clone()
+
+    let s = Desktop {
+        data: Snapshot {
+            demo: true,
+            projects: [Project { name: "one", title: "One", active: true }],
+            cards: [orch, review, local_rev]
+        },
+        view: View { page: .Inbox }
+    }
+    media_frame(mut scene, s)
+    let items = ui.key("root").child("body").child("content").child("items")
+    for id in ["t3:west:orch", "t3:west:rev", "local-rev"] {
+        assert scene.rect_of(items.child(id).child("done")).is_none()
+        assert scene.rect_of(items.child(id).child("clear")).is_some()
+        assert fleet_text(scene.slab.v.decl, items.child(id).child("clear")) == "✓  Clear"
+    }
+
+    // Clicking Clear on the orchestrator sends mark/handle, never settle.
+    media_click(mut scene, mut s, items.child("t3:west:orch").child("clear"))
+    assert s.view.request == std.json.encode(Mark { type: "mark", id: "t3:west:orch", version: "v-orch", action: "handle" })
+    assert s.view.reader.id.is_empty() && s.view.message == "Clearing notification…"
+
+    // Clicking Clear on a reviewed local task sends mark/handle, leaving its stage untouched.
+    s.view.request = ""
+    media_click(mut scene, mut s, items.child("local-rev").child("clear"))
+    assert s.view.request == std.json.encode(Mark { type: "mark", id: "local-rev", version: local_ver, action: "handle" })
+    assert s.view.reader.id.is_empty()
+}
+
+test "native thread header and context menu show explicit Complete task / Settle thread labels and protect orchestrators and questions" {
+    let scene = media_scene()
+    let orch = test_card("t3:west:orch", "Done", "one")
+    orch.orchestrator = true
+    orch.canSettle = true
+    orch.threadId = "orch"
+    orch.reason = "Done"
+    orch.inbox = "Open"
+
+    let review = test_card("t3:west:rev", "Review", "one")
+    review.canSettle = true
+    review.threadId = "rev"
+    review.reason = "Review"
+    review.inbox = "Handled"
+
+    let local_rev = work_item("local-rev", "One", 100, "one", "Reviewed local task")
+    record(mut local_rev, "review", "Verify changes", "agent", 200)
+    local_rev.inbox = ""
+
+    let local_q = work_item("local-q", "One", 100, "one", "Question task")
+    record(mut local_q, "waiting", "Need input", "agent", 200, true)
+    local_q.inbox = "Open"
+
+    let thread_q = test_card("t3:west:ask", "Waiting", "one")
+    thread_q.canSettle = true
+    thread_q.threadId = "ask"
+    thread_q.reason = "Question"
+    thread_q.inbox = "Open"
+    thread_q.questions.push(Question { id: "q1", title: "Ship?", multiple: false, options: ["yes"] })
+
+    // Context menu items check
+    let local_items = card_menu_items(local_rev)
+    assert local_items.any({ item => item.command == .Finish && item.title == "Complete task" })
+    let thread_items = card_menu_items(review)
+    assert thread_items.any({ item => item.command == .Finish && item.title == "Settle thread" })
+    assert !card_menu_items(orch).any({ item => item.command == .Finish })
+    assert !card_menu_items(local_q).any({ item => item.command == .Finish })
+    assert !card_menu_items(thread_q).any({ item => item.command == .Finish })
+
+    // Thread header rendering check
+    let s = Desktop {
+        data: Snapshot {
+            demo: true,
+            projects: [Project { name: "one", title: "One", active: true }],
+            cards: [orch, review, local_rev, local_q, thread_q]
+        }
+    }
+    let done_btn = thread_root().child("heading").child("done")
+
+    // Reviewed local task -> "✓  Complete task"
+    open_card(mut s.view, s.data.cards[2])
+    media_frame(mut scene, s)
+    assert scene.rect_of(done_btn).is_some()
+    assert fleet_text(scene.slab.v.decl, done_btn) == "✓  Complete task"
+    media_click(mut scene, mut s, done_btn)
+    assert s.view.request.contains("\"type\":\"settle\"") && s.view.message == "Completing task…"
+
+    // Non-orchestrator finished/review thread (even with Handled inbox) -> "Settle thread"
+    s.view.request = ""
+    s.view.message = ""
+    open_card(mut s.view, s.data.cards[1])
+    media_frame(mut scene, s)
+    assert scene.rect_of(done_btn).is_some()
+    assert fleet_text(scene.slab.v.decl, done_btn) == "Settle thread"
+    media_click(mut scene, mut s, done_btn)
+    assert s.view.request.contains("\"type\":\"settle\"") && s.view.message == "Settling thread…"
+
+    // Orchestrator, local Question, and T3 Question -> NO finish button in thread header
+    s.view.request = ""
+    s.view.message = ""
+    for idx in [0u64, 3, 4] {
+        open_card(mut s.view, s.data.cards[idx])
+        media_frame(mut scene, s)
+        assert scene.rect_of(done_btn).is_none()
+    }
+}

@@ -1,0 +1,355 @@
+namespace tuneiform
+
+test "can_finish and prepare_organization protect orchestrators, questions, blocked items and non-review local tasks" {
+    provide { std.sys.MemFs } {
+        // 1. Persistent project orchestrator thread is never finishable (even in Done/Review/Failed).
+        for lane in ["Done", "Review", "Waiting", "Running"] {
+            let orch = test_card("t3:west:orch", lane, "t3:west:p")
+            orch.orchestrator = true
+            orch.canSettle = true
+            orch.threadId = "orch"
+            orch.inbox = "Open"
+            orch.reason = if lane == "Waiting" { "Failed" } else if lane == "Review" { "Review" } else { "Done" }
+            assert !can_finish(orch)
+            let e = Engine { demo: true, port: 1, data: Snapshot { cards: [orch.clone()] } }
+            let reply = prepare_organization(mut e, orch.id, orch.version, false, 1000)
+            assert reply is .Reply { response } && response.status == 409
+        }
+
+        // 2. Local tasks: only allowed in Review (even with empty or Handled inbox); never on Question, Blocked, Running, Waiting, Queued, Backlog, Done.
+        let local_rev = work_item("local-rev", "Proj", 100, "p", "Reviewed task")
+        record(mut local_rev, "review", "Ready", "agent", 200)
+        assert can_finish(local_rev)
+        local_rev.inbox = ""
+        assert can_finish(local_rev)
+        local_rev.inbox = "Handled"
+        assert can_finish(local_rev)
+
+        let local_q = work_item("local-q", "Proj", 100, "p", "Question task")
+        record(mut local_q, "waiting", "Which DB?", "agent", 200, true)
+        assert local_q.reason == "Question" && !can_finish(local_q)
+
+        let local_blocked = work_item("local-blk", "Proj", 100, "p", "Blocked task")
+        record(mut local_blocked, "waiting", "Missing creds", "agent", 200, false)
+        assert local_blocked.reason == "Blocked" && !can_finish(local_blocked)
+
+        for state in ["open", "doing", "done", "dropped"] {
+            let t = work_item("local-$state", "Proj", 100, "p", "Task $state")
+            record(mut t, state, "Update", "operator", 200)
+            assert !can_finish(t)
+        }
+
+        // Server rejects Question and Blocked local tasks, and accepts Review local task (even after inbox Handled).
+        let e = Engine { demo: true, port: 1 }
+        let rev_task = work_item("local-rev", "Proj", 100, "p", "Reviewed task")
+        record(mut rev_task, "review", "Ready", "agent", 200)
+        let q_task = work_item("local-q", "Proj", 100, "p", "Question task")
+        record(mut q_task, "waiting", "Need input", "agent", 200, true)
+        let blk_task = work_item("local-blk", "Proj", 100, "p", "Blocked task")
+        record(mut blk_task, "waiting", "Blocked", "agent", 200, false)
+        e.ledger.tasks = [rev_task, q_task, blk_task]
+        let s = snapshot(e, 300)
+        let q_ver = (card_by_id(s, "local-q") ?? Card { id: "", version: "", link: "", project: "", group: "", title: "", lane: "", inbox: "", reason: "", urgent: false, host: "", agent: "", branch: "", parent: "", detail: "", age: 0, machine: "", kind: "", linked: "" }).version
+        let blk_ver = (card_by_id(s, "local-blk") ?? Card { id: "", version: "", link: "", project: "", group: "", title: "", lane: "", inbox: "", reason: "", urgent: false, host: "", agent: "", branch: "", parent: "", detail: "", age: 0, machine: "", kind: "", linked: "" }).version
+        let rev_ver = (card_by_id(s, "local-rev") ?? Card { id: "", version: "", link: "", project: "", group: "", title: "", lane: "", inbox: "", reason: "", urgent: false, host: "", agent: "", branch: "", parent: "", detail: "", age: 0, machine: "", kind: "", linked: "" }).version
+        assert prepare_organization(mut e, "local-q", q_ver, false, 301) is .Reply { response } && response.status == 409
+        assert prepare_organization(mut e, "local-blk", blk_ver, false, 302) is .Reply { response } && response.status == 409
+        e.ledger.marks.push(InboxMark { id: "local-rev", version: rev_ver.clone(), state: "Handled", until: 0 })
+        assert prepare_organization(mut e, "local-rev", rev_ver, false, 303) is .Reply { response } && response.status == 200
+        assert e.ledger.tasks[0].lane == "Done"
+
+        // 3. Non-orchestrator T3 threads: allowed when Done/Review/Failed (even with cleared/empty inbox), never when Question/T3 request/Blocked/Running/queued.
+        let thread = test_card("t3:west:run", "Done", "t3:west:p")
+        thread.canSettle = true
+        thread.threadId = "run"
+        thread.status = "completed"
+        thread.reason = "Done"
+        thread.inbox = ""
+        assert can_finish(thread)
+        thread.inbox = "Handled"
+        assert can_finish(thread)
+        thread.lane = "Review"
+        thread.reason = "Review"
+        assert can_finish(thread)
+        thread.lane = "Waiting"
+        thread.status = "failed"
+        thread.reason = "Failed"
+        assert can_finish(thread)
+
+        let running_t = thread.clone()
+        running_t.lane = "Running"
+        running_t.status = "running"
+        running_t.reason = "Review"
+        assert !can_finish(running_t)
+
+        let queued_t = thread.clone()
+        queued_t.lane = "Done"
+        queued_t.status = "queued"
+        assert !can_finish(queued_t)
+
+        let q_t = thread.clone()
+        q_t.lane = "Waiting"
+        q_t.reason = "Question"
+        q_t.questions.push(Question { id: "q1", title: "Choose?", multiple: false, options: ["a"] })
+        assert !can_finish(q_t)
+
+        let req_t = thread.clone()
+        req_t.lane = "Waiting"
+        req_t.reason = "T3 request"
+        assert !can_finish(req_t)
+
+        let blk_t = thread.clone()
+        blk_t.lane = "Waiting"
+        blk_t.reason = "Blocked"
+        assert !can_finish(blk_t)
+    }
+}
+
+test "answering a T3 thread question optimistically clears the question and moves the card to Running immediately" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let url = "https://t3.example/mcp"
+        let q = test_card("t3:west:ask", "Waiting", "t3:west:p")
+        q.threadId = "ask"
+        q.machine = "west"
+        q.status = "waiting"
+        q.reason = "Question"
+        q.requestId = "req-42"
+        q.inbox = "Open"
+        q.reply = false
+        q.questions = [Question { id: "format", title: "Format?", multiple: false, options: ["CSV", "JSON"], labels: ["CSV", "JSON"] }]
+        q.version = "100-waiting-req-42-false-Question"
+
+        let e = Engine {
+            demo: false, port: 1,
+            t3: Session {
+                login: Login { endpoint: url.clone() },
+                primary: "west",
+                tools: ["t3_pending_request", "t3_thread_send"]
+            },
+            data: Snapshot { connection: "connected", cards: [q.clone()] }
+        }
+        http.ClientStubCtrl.on(.Post, .Url { url }, 200,
+            "data: {\"id\":$MCP_LANES,\"result\":{\"structuredContent\":{\"ok\":true}}}\n\n")
+
+        let cmd = std.json.Value.parse(
+            "{\"type\":\"answer\",\"id\":\"t3:west:ask\",\"version\":\"${q.version}\",\"answers\":{\"format\":\"CSV\"}}"
+        ) ?? .Null
+        let res = change(mut e, cmd)
+        assert res.status == 200
+
+        // Immediately after answering (before the next T3 poll), card is Running and out of Open Inbox.
+        let s = snapshot(e, 5000)
+        assert s.cards.len() == 1
+        let updated = s.cards[0]
+        assert updated.questions.is_empty() && updated.requestId.is_empty()
+        assert updated.reason.is_empty() && updated.inbox.is_empty()
+        assert updated.lane == "Running" && updated.status == "running" && updated.reply
+        assert visible(s, View { page: .Inbox }).is_empty()
+    }
+}
+
+test "terminal Inbox row quick-clear handles notifications without settling, while d never settles on Inbox" {
+    provide { std.sys.Host } {
+        let orch = test_card("t3:west:orch", "Done", "one")
+        orch.orchestrator = true
+        orch.canSettle = true
+        orch.threadId = "orch"
+        orch.reason = "Done"
+        orch.inbox = "Open"
+        orch.version = "v-orch"
+
+        let review = test_card("t3:west:rev", "Review", "one")
+        review.canSettle = true
+        review.threadId = "rev"
+        review.reason = "Review"
+        review.inbox = "Open"
+        review.version = "v-rev"
+
+        let local_rev = work_item("local-rev", "One", 100, "one", "Reviewed local task")
+        record(mut local_rev, "review", "Verify changes", "agent", 200)
+        local_rev.inbox = "Open"
+
+        let s = Snapshot {
+            demo: true,
+            projects: [Project { name: "one", title: "One", active: true }],
+            cards: [orch, review, local_rev]
+        }
+
+        let v = View { page: .Inbox, cursor: 1 }
+        let rows = visible(s, v)
+        assert rows.len() == 3
+
+        let g = terminal.new_grid(110, 20)
+        let hits: Vec<Hit> = []
+        render(mut g, s, mut v, rows, "", false, mut hits)
+
+        // Pressing 'd' on Inbox MUST NOT settle a thread or close a local task.
+        input(mut v, s, rows, 'd')
+        assert v.request.is_empty()
+        v.cursor = 2
+        input(mut v, s, rows, 'd')
+        assert v.request.is_empty()
+
+        // Inbox rows render "✓ x" with hit.code == 'x', never "✓ d" or hit.code == 'd'.
+        let clear_hits: Vec<Hit> = []
+        for hit in hits {
+            assert hit.code != 'd'
+            if hit.code == 'x' { clear_hits.push(hit) }
+        }
+        assert clear_hits.len() == 3
+        for hit in clear_hits {
+            assert role_row(g, hit.y).contains("✓ x")
+        }
+
+        // Clicking row 0's quick-clear button marks the orchestrator's notification Handled without opening it or settling it.
+        v.cursor = 2
+        pointer(mut v, s, hits, clear_hits[0].x, clear_hits[0].y)
+        assert v.reader.id.is_empty() && v.cursor == 2
+        assert v.request == std.json.encode(Mark { type: "mark", id: "t3:west:orch", version: "v-orch", action: "handle" })
+        assert v.message == "Clearing notification…"
+
+        // Reader header shows "✓ d Complete" for local Review, "d Settle" for non-orchestrator thread, and neither for orchestrator.
+        v.request = ""
+        v.message = ""
+        open_card(mut v, s.cards[2])
+        render(mut g, s, mut v, rows, "", false, mut hits)
+        assert role_row(g, 3).contains("✓ d Complete")
+        input(mut v, s, rows, 'd')
+        assert v.message == "Completing task…" && v.request.contains("\"type\":\"settle\"")
+        submitted(mut v, "Saved")
+        assert v.message == "Task completed" && v.reader.id.is_empty()
+
+        open_card(mut v, s.cards[1])
+        render(mut g, s, mut v, rows, "", false, mut hits)
+        assert role_row(g, 3).contains("d Settle")
+        input(mut v, s, rows, 'd')
+        assert v.message == "Settling thread…" && v.request.contains("\"type\":\"settle\"")
+        submitted(mut v, "Saved")
+        assert v.message == "Thread settled" && v.reader.id.is_empty()
+
+        open_card(mut v, s.cards[0])
+        render(mut g, s, mut v, rows, "", false, mut hits)
+        assert !role_row(g, 3).contains("Settle") && !role_row(g, 3).contains("Complete")
+        input(mut v, s, rows, 'd')
+        assert v.request.is_empty()
+    }
+}
+
+test "a Done or dropped local task does not cover an active standalone T3 thread on Kanban and Live" {
+    let e = Engine { demo: false, port: 1 }
+    e.data.connection = "connected"
+    e.data.projects = [Project { name: "t3:west:p", title: "P", active: true }]
+
+    for phase in ["Running", "Waiting", "Review", "Queued"] {
+        let thread = test_card("t3:west:solo", phase, "t3:west:p")
+        thread.threadId = "solo"
+        thread.status = if phase == "Running" { "running" }
+            else if phase == "Waiting" { "waiting" }
+            else if phase == "Review" { "completed" }
+            else { "queued" }
+        thread.children = 2
+        thread.activeChildren = 1
+        e.data.cards = [thread]
+
+        for task_state in ["done", "dropped"] {
+            let task = work_item("local-1", "P", 100, "t3:west:p", "Direct launch")
+            task.linked = "t3:west:solo"
+            task.threadId = "solo"
+            record(mut task, task_state, "Closed locally", "operator", 200)
+            e.ledger.tasks = [task]
+
+            let s = snapshot(e, 300)
+            let .Some(live_thread) = card_by_id(s, "t3:west:solo") else { assert false; return }
+            let .Some(done_task) = card_by_id(s, "local-1") else { assert false; return }
+            assert !live_thread.covered
+            assert done_task.children == 0 && done_task.activeChildren == 0
+            // Visible on both Kanban and Live!
+            let kanban_ids = visible(s, View {}).map { i => s.cards[i].id.clone() }
+            let live_ids = visible(s, View { mode: .Live }).map { i => s.cards[i].id.clone() }
+            assert kanban_ids.contains("t3:west:solo") && live_ids.contains("t3:west:solo")
+        }
+    }
+
+    // When the standalone thread is finished (not active), a Done local task still covers it to avoid Done duplicates.
+    let finished = test_card("t3:west:solo", "Done", "t3:west:p")
+    finished.threadId = "solo"
+    finished.status = "completed"
+    e.data.cards = [finished]
+    let closed_task = work_item("local-1", "P", 100, "t3:west:p", "Direct launch")
+    closed_task.linked = "t3:west:solo"
+    record(mut closed_task, "done", "Finished", "operator", 200)
+    e.ledger.tasks = [closed_task]
+    let s_done = snapshot(e, 300)
+    let .Some(done_solo) = card_by_id(s_done, "t3:west:solo") else { assert false; return }
+    assert done_solo.covered
+
+    // When the local task is still Running, it covers the standalone thread and reflects pendingChildren/activeChildren and Waiting.
+    let running_thread = test_card("t3:west:solo", "Running", "t3:west:p")
+    running_thread.threadId = "solo"
+    running_thread.status = "running"
+    running_thread.pendingChildren = true
+    running_thread.activeChildren = 1
+    e.data.cards = [running_thread]
+    let open_task = work_item("local-1", "P", 100, "t3:west:p", "Direct launch")
+    open_task.linked = "t3:west:solo"
+    record(mut open_task, "doing", "Working", "T3", 200)
+    e.ledger.tasks = [open_task]
+    let s_run = snapshot(e, 300)
+    let .Some(cov_thread) = card_by_id(s_run, "t3:west:solo") else { assert false; return }
+    let .Some(cov_task) = card_by_id(s_run, "local-1") else { assert false; return }
+    assert cov_thread.covered && cov_task.lane == "Running" && cov_task.activeChildren == 1 && cov_task.pendingChildren
+
+    e.data.cards[0].lane = "Waiting"
+    e.data.cards[0].status = "waiting"
+    let s_wait = snapshot(e, 301)
+    assert (card_by_id(s_wait, "local-1") ?? cov_task).lane == "Waiting"
+}
+
+test "link_children propagates activeChildren through grandchildren and Review subagents with cycle guard" {
+    // 1. Grandchild (depth 2) keeps completed standalone root and intermediate parent in Running on Kanban and Live.
+    let root = test_card("t3:west:root", "Done", "t3:west:p")
+    root.status = "completed"
+    let mid = test_card("t3:west:mid", "Done", "t3:west:p")
+    mid.status = "completed"
+    mid.parent = "t3:west:root"
+    let leaf = test_card("t3:west:leaf", "Running", "t3:west:p")
+    leaf.status = "running"
+    leaf.parent = "t3:west:mid"
+
+    let s = Snapshot {
+        projects: [Project { name: "t3:west:p", title: "P", active: true }],
+        cards: [root, mid, leaf]
+    }
+    link_children(mut s)
+    assert s.cards[0].activeChildren == 1 && s.cards[0].lane == "Running"
+    assert s.cards[1].activeChildren == 1 && s.cards[1].lane == "Running"
+    let kanban_ids = visible(s, View {}).map { i => s.cards[i].id.clone() }
+    let live_ids = visible(s, View { mode: .Live }).map { i => s.cards[i].id.clone() }
+    assert kanban_ids.contains("t3:west:root") && live_ids.contains("t3:west:root")
+
+    // 2. A direct subagent in Review also keeps a completed orchestrator/standalone parent in Running.
+    let orch = test_card("t3:west:orch", "Done", "t3:west:p")
+    orch.orchestrator = true
+    orch.status = "completed"
+    let pr_child = test_card("t3:west:pr", "Review", "t3:west:p")
+    pr_child.status = "completed"
+    pr_child.reason = "Review"
+    pr_child.parent = "t3:west:orch"
+    let s_rev = Snapshot {
+        projects: [Project { name: "t3:west:p", title: "P", active: true }],
+        cards: [orch, pr_child]
+    }
+    link_children(mut s_rev)
+    assert s_rev.cards[0].activeChildren == 1 && s_rev.cards[0].lane == "Running"
+    assert visible(s_rev, View {}).contains(0) && visible(s_rev, View { mode: .Live }).contains(0)
+
+    // 3. Cycle guard terminates cleanly without hanging.
+    let cyc_a = test_card("t3:west:a", "Running", "t3:west:p")
+    cyc_a.parent = "t3:west:b"
+    let cyc_b = test_card("t3:west:b", "Done", "t3:west:p")
+    cyc_b.status = "completed"
+    cyc_b.parent = "t3:west:a"
+    let s_cyc = Snapshot { cards: [cyc_a, cyc_b] }
+    link_children(mut s_cyc)
+    assert s_cyc.cards[1].activeChildren == 1 && s_cyc.cards[1].lane == "Running"
+}

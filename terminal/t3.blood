@@ -253,21 +253,25 @@ needs { http.Client, std.sys.Fs, std.sys.Clock } {
         }
         if matched != answers.len() { return error_reply("Check the question IDs.") }
         text = std.text.join(notes, "\n")
-        if e.demo {
-            for row in mut e.data.cards {
-                if row.id != t.id { continue }
-                row.questions.clear()
-                row.requestId = ""
-                row.detail = text.clone()
-                row.log.push(Note { label: "You", text: text.clone(), project: t.project.clone(), id: key.clone() })
-                row.lane = "Running"
-                row.reason = ""
-                row.reply = true
-                row.version = "${clock_ms()}"
-            }
-        } else {
+        if !e.demo {
             let args = scoped(e.t3, t.machine, "\"action\":\"respond\",\"requestId\":${quote(t.requestId)},\"threadId\":${quote(t.threadId)},\"answers\":${answers.encode()}")
             if call_tool(mut e.t3, "t3_pending_request", args).is_null() { return error_reply("Check the question in T3.") }
+        }
+        let now = clock_ms()
+        for row in mut e.data.cards {
+            if row.id != t.id { continue }
+            row.questions.clear()
+            row.requestId = ""
+            row.detail = text.clone()
+            if e.demo { row.log.push(Note { label: "You", text: text.clone(), project: t.project.clone(), id: key.clone() }) }
+            else { row.status = "running" }
+            row.lane = "Running"
+            row.reason = ""
+            row.inbox = ""
+            row.touched = now
+            row.age = 0
+            row.reply = e.demo || e.t3.tools.contains("t3_thread_send")
+            row.version = "$now"
         }
     } else if kind == "reply" && t.reply && !text.is_empty() {
         if t.kind == "external" {

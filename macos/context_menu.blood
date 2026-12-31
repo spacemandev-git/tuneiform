@@ -13,7 +13,10 @@ priv struct CardMenuItem { command: CardCommand, key: str, title: str }
 priv fn card_menu_items(c: Card) -> Vec<CardMenuItem> {
     let items = [CardMenuItem { command: .Open, key: "open", title: "Open" }]
     if c.kind == "local" { items.push(CardMenuItem { command: .Stage, key: "stage", title: "Change stage…" }) }
-    if can_finish(c) { items.push(CardMenuItem { command: .Finish, key: "finish", title: "Move to Done" }) }
+    if can_finish(c) {
+        let label = if c.kind == "local" { "Complete task" } else { "Settle thread" }
+        items.push(CardMenuItem { command: .Finish, key: "finish", title: label })
+    }
     if c.inbox == "Open" {
         items.push(CardMenuItem { command: .Handle, key: "handle", title: "Handle" })
         items.push(CardMenuItem { command: .Snooze, key: "snooze", title: "Snooze" })

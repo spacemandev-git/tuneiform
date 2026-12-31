@@ -92,7 +92,7 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
     else if !target.questions.is_empty() { action(mut g, mut hits, mut x, 3, 'e', "e Answer", true) }
     else if target.reply { action(mut g, mut hits, mut x, 3, 'e', "e Reply", true) }
     action(mut g, mut hits, mut x, 3, 'c', "c Catch up", r.summary)
-    if can_finish(t) { action(mut g, mut hits, mut x, 3, 'd', "✓ d Done", true) }
+    if can_finish(t) { action(mut g, mut hits, mut x, 3, 'd', if t.kind == "local" { "✓ d Complete" } else { "d Settle" }, true) }
     if can_archive(t) { action(mut g, mut hits, mut x, 3, 'Z', "Z Archive") }
     if t.kind == "local" { action(mut g, mut hits, mut x, 3, 'v', "v Stage", v.editing == .Update) }
     if target.children > 0 || subagent(target) { action(mut g, mut hits, mut x, 3, 'F', "F Family") }

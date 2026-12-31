@@ -415,9 +415,10 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
                 assert "Five attempts" in snapshot()["notes"][1]["text"]
                 send("\x1b")
                 expect(b"Open inbox")
-                send("ijjd")
-                # Incremental redraws can reuse the prefix from “Moving to Done”.
-                expect(b"ed to Done")
+                send("ijj\r")
+                expect(b"d Settle")
+                send("d")
+                expect(b"settled")
                 review = next(t for t in snapshot()["cards"] if t["id"] == "t3:studio:review")
                 assert review["settled"] and not review["inbox"] and review["lane"] == "Done"
                 # The settled review is still searchable under Open → Done.

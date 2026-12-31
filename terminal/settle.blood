@@ -1,10 +1,25 @@
 namespace tuneiform
 
 priv fn can_finish(t: Card) -> bool {
-    if t.inbox.is_empty() || t.reserved || t.settled || t.pendingChildren || t.activeChildren > 0 { return false }
-    if t.kind == "local" { return t.lane != "Running" }
+    if t.reserved || t.settled || t.pendingChildren || t.activeChildren > 0 { return false }
+    if needs_decision(t) || t.reason == "Blocked" { return false }
+    if t.kind == "local" { return t.lane == "Review" }
+    if t.orchestrator { return false }
     t.kind == "thread" && t.canSettle && !t.threadId.is_empty() && t.questions.is_empty() &&
-        (t.reason == "Done" || t.reason == "Failed" || t.reason == "Review")
+        t.lane != "Running" && t.status != "queued" &&
+        (t.reason == "Done" || t.reason == "Failed" || t.reason == "Review" || t.lane == "Done" || t.lane == "Review")
+}
+
+priv fn can_clear_inbox(t: Card) -> bool {
+    t.inbox == "Open"
+}
+
+priv fn clear_inbox(mut v: View, t: Card) {
+    if !can_clear_inbox(t) || !v.request.is_empty() || v.editing != .None || sending(v.reader) { return }
+    v.reader.completion = ""
+    v.reader.receipt = ""
+    v.request = std.json.encode(Mark { type: "mark", id: t.id.clone(), version: t.version.clone(), action: "handle" })
+    v.message = "Clearing notification…"
 }
 
 priv fn finish_inbox(mut v: View, t: Card) {
@@ -12,7 +27,7 @@ priv fn finish_inbox(mut v: View, t: Card) {
     v.reader.completion = ""
     v.reader.receipt = ""
     v.request = std.json.encode(Mark { type: "settle", id: t.id.clone(), version: t.version.clone(), action: "settle" })
-    v.message = "Moving to Done…"
+    v.message = if t.kind == "local" { "Completing task…" } else { "Settling thread…" }
 }
 
 priv fn can_archive(t: Card) -> bool {
@@ -44,7 +59,7 @@ priv fn prepare_organization(mut e: Engine, id: str, version: str, archive: bool
         let b = e.ledger.clone()
         for task in mut b.tasks {
             if task.id != t.id { continue }
-            record(mut task, "done", "Moved to Done from the inbox.", "operator", now)
+            record(mut task, "done", "Completed from Tuneiform.", "operator", now)
             break
         }
         // Closing a handoff should not resurrect it as a second notification

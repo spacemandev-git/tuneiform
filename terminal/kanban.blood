@@ -24,8 +24,8 @@ priv fn pointer(mut v: View, data: Snapshot, hits: Vec<Hit>, x: u64, y: u64) nee
             v.cursor = hit.index
             if hit.code == 'F' { open_family(mut v, data, data.cards[rows[hit.index]].id) }
             else { input(mut v, data, rows, 'W') }
-        } else if hit.code == 'd' && v.page == .Inbox && v.reader.id.is_empty() && hit.index < rows.len() {
-            finish_inbox(mut v, data.cards[rows[hit.index]])
+        } else if hit.code == 'x' && v.page == .Inbox && v.reader.id.is_empty() && hit.index < rows.len() {
+            clear_inbox(mut v, data.cards[rows[hit.index]])
         } else if hit.code != 0 { input(mut v, data, rows, hit.code) }
         else if hit.index < rows.len() {
             v.cursor = hit.index
