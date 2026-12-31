@@ -1,0 +1,131 @@
+namespace tuneiform
+
+priv fn alert_card(id: str, version: str, inbox: str) -> Card {
+    let c = test_card(id, "Waiting", "one")
+    c.version = version.clone()
+    c.inbox = inbox.clone()
+    c
+}
+
+priv fn alert_board(move cards: Vec<Card>) -> Snapshot {
+    let host = Node { id: "one", name: "One", status: "live", model: "", error: "",
+        cpu: -1, memory: -1, ram: 0, cores: 0, free: -1, history: [] }
+    Snapshot { connection: "connected", hosts: [host], cards: move cards }
+}
+
+test "the first inbox snapshot is a silent baseline" {
+    let alert = InboxAlert {}
+    let s = alert_board([alert_card("A", "1", "Open"), alert_card("B", "1", "Handled")])
+    assert !track_inbox(mut alert, s, false)
+    assert alert.ready && alert.seen.len() == 1 && alert.seen.contains("A:1")
+    assert !track_inbox(mut alert, s, false)
+
+    // An empty board is a valid baseline too.
+    let empty = InboxAlert {}
+    assert !track_inbox(mut empty, alert_board([]), false) && empty.ready
+    assert track_inbox(mut empty, s, false)
+}
+
+test "initial discovery waits for a live snapshot before it seeds the inbox" {
+    let alert = InboxAlert {}
+    let connecting = Snapshot { connection: "connecting" }
+    assert loading_fleet(connecting) && !track_inbox(mut alert, connecting, false) && !alert.ready
+    let scanning = Snapshot { connection: "connected", refreshing: true, cards: [alert_card("A", "1", "Open")] }
+    assert loading_fleet(scanning) && !track_inbox(mut alert, scanning, false) && !alert.ready
+    // Known hosts end discovery, but the connection is still being made.
+    let s = alert_board([alert_card("A", "1", "Open"), alert_card("B", "1", "Open")])
+    s.connection = "connecting"
+    assert !loading_fleet(s) && !track_inbox(mut alert, s, false) && !alert.ready
+    assert alert.seen.is_empty()
+    s.connection = "connected"
+    assert !track_inbox(mut alert, s, false) && alert.ready
+    s.cards.push(alert_card("C", "1", "Open"))
+    assert track_inbox(mut alert, s, false)
+}
+
+test "a new inbox item sounds once and a new version sounds again" {
+    let alert = InboxAlert {}
+    let s = alert_board([alert_card("A", "1", "Open")])
+    assert !track_inbox(mut alert, s, false)
+    s.cards.push(alert_card("B", "1", "Open"))
+    assert track_inbox(mut alert, s, false)
+    for _ in 0..3 { assert !track_inbox(mut alert, s, false) }
+    s.cards[1].version = "2"
+    assert track_inbox(mut alert, s, false)
+    assert !track_inbox(mut alert, s, false)
+    // Handling and reopening the same run is not a new arrival.
+    s.cards[1].inbox = "Handled"
+    assert !track_inbox(mut alert, s, false)
+    s.cards[1].inbox = "Open"
+    assert !track_inbox(mut alert, s, false)
+}
+
+test "simultaneous inbox arrivals share one sound" {
+    let alert = InboxAlert {}
+    let s = alert_board([])
+    assert !track_inbox(mut alert, s, false)
+    for id in ["A", "B", "C"] { s.cards.push(alert_card(id, "1", "Open")) }
+    assert track_inbox(mut alert, s, false)
+    assert alert.seen.len() == 3
+    assert !track_inbox(mut alert, s, false)
+}
+
+test "handled, snoozed and ordinary cards stay silent until they open" {
+    let alert = InboxAlert {}
+    let s = alert_board([])
+    assert !track_inbox(mut alert, s, false)
+    for state in ["Handled", "Snoozed", ""] { s.cards.push(alert_card("card-$state", "1", state)) }
+    assert !track_inbox(mut alert, s, false) && alert.seen.is_empty()
+    s.cards[2].inbox = "Open"
+    assert track_inbox(mut alert, s, false)
+}
+
+test "a brief T3 error does not repeat inbox sounds" {
+    let alert = InboxAlert {}
+    let s = alert_board([alert_card("A", "1", "Open")])
+    assert !track_inbox(mut alert, s, false)
+    let failed = alert_board([])
+    failed.connection = "error"
+    assert !track_inbox(mut alert, failed, false)
+    assert alert.ready && alert.seen.contains("A:1")
+    assert !track_inbox(mut alert, s, false)
+
+    // An item first reported during the error is announced on recovery.
+    failed.cards = [alert_card("A", "1", "Open"), alert_card("B", "1", "Open")]
+    assert !track_inbox(mut alert, failed, false)
+    s.cards.push(alert_card("B", "1", "Open"))
+    assert track_inbox(mut alert, s, false)
+}
+
+test "reconnecting or switching boards starts a new silent baseline" {
+    for state in ["disconnected", "authorizing", "offline", "switch"] {
+        let alert = InboxAlert {}
+        let s = alert_board([alert_card("A", "1", "Open")])
+        assert !track_inbox(mut alert, s, false) && alert.ready
+        if state == "switch" { reset_inbox_alert(mut alert) }
+        else if state == "offline" { assert !track_inbox(mut alert, s, true) }
+        else {
+            s.connection = state.clone()
+            assert !track_inbox(mut alert, s, false)
+            s.connection = "connected"
+        }
+        assert !alert.ready && alert.seen.is_empty()
+        // B arrived while away. It joins the baseline with A.
+        s.cards.push(alert_card("B", "1", "Open"))
+        assert !track_inbox(mut alert, s, false) && alert.ready
+        s.cards.push(alert_card("C", "1", "Open"))
+        assert track_inbox(mut alert, s, false)
+    }
+}
+
+test "the demo inbox seeds at once and announces later arrivals" {
+    let alert = InboxAlert {}
+    // Demo snapshots need neither a connection nor hosts.
+    let s = sample_board()
+    assert s.demo && s.connection.is_empty() && s.hosts.is_empty()
+    assert !track_inbox(mut alert, s, false) && alert.ready
+    assert !track_inbox(mut alert, s, false)
+    s.cards.push(alert_card("E", "1", "Open"))
+    assert track_inbox(mut alert, s, false)
+    assert !track_inbox(mut alert, s, false)
+}

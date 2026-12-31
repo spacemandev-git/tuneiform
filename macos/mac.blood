@@ -804,7 +804,7 @@ priv fn desktop_frame(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) -> bool 
     true
 }
 
-priv fn desktop(launch_state: LaunchState, updates: std.sync.Channel<str>, link: Link, capture: str, move owned: Option<std.sys.IoChild>) -> u8
+priv fn desktop(launch_state: LaunchState, updates: std.sync.Channel<str>, sounds: std.sync.Channel<bool>, link: Link, capture: str, move owned: Option<std.sys.IoChild>) -> u8
 needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     defer close_owned(move owned)
     let r = if capture.is_empty() { ui.app.Runner.open<u64, Event>() } else { ui.app.Runner.open_headless<u64, Event>() }
@@ -859,17 +859,22 @@ needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sy
         next: std.perf.now_ns() + if launch_state.initialOffline { 1_000_000_000 } else { overview_interval(s.data) },
         misses: if launch_state.initialOffline { 2 } else { 0 }
     }
+    let inbox_alert = InboxAlert {}
+    let _ = track_inbox(mut inbox_alert, s.data, s.offline)
     let last_pulse = std.perf.now_ns()
     while true {
         if updates.try_recv() is .Ok(message) { s.view.updateStatus = move message; r.invalidate_all() }
         if apply_target_switch(mut s.view, mut poll, mut s.data, mut owned, launch_state.initial.demo, std.perf.now_ns()) {
             s.offline = poll.misses >= 2
+            reset_inbox_alert(mut inbox_alert)
             track_live(mut s)
             r.invalidate_all()
         }
         if poll_board(link, mut poll, mut s.data, mut s.view, std.perf.now_ns()) {
             track_live(mut s)
             s.offline = poll.misses >= 2
+            // Headless screenshots stay silent.
+            if capture.is_empty() && track_inbox(mut inbox_alert, s.data, s.offline) { let _ = sounds.try_send(true) }
             r.invalidate_all()
         }
         if capture.is_empty() && has_thinking_visible(s.data, s.view) {
@@ -964,15 +969,19 @@ needs { ui.WindowHost, AppKit, std.sys.Env, std.sys.Process, std.sys.Stdio, http
     defer std.sync.Channel.release(move panelRequests)
     let panelReplies = std.sync.Channel.new<PanelReply>(1)
     defer std.sync.Channel.release(move panelReplies)
+    let sounds = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move sounds)
     let status: u8 = 0
     scope {
         let update = fork { update_monitor(updatePath, updates) }
         let panel = fork { panel_exchange(panelRequests, panelReplies) }
         let worker = fork { exchange(requests, replies) }
-        status = desktop(launch_state, updates, Link { requests, replies, panelRequests, panelReplies }, std.sys.Env.var("TUNEIFORM_DEMO_SCREENSHOT") ?? "", move owned)
+        let sound = fork { sound_worker(sounds) }
+        status = desktop(launch_state, updates, sounds, Link { requests, replies, panelRequests, panelReplies }, std.sys.Env.var("TUNEIFORM_DEMO_SCREENSHOT") ?? "", move owned)
         std.tasks.Task.cancel(move update)
         std.tasks.Task.cancel(move panel)
         std.tasks.Task.cancel(move worker)
+        std.tasks.Task.cancel(move sound)
     }
     status
 }

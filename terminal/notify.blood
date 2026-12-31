@@ -1,0 +1,65 @@
+namespace tuneiform
+
+// Open inbox items this client has already announced. The first complete
+// snapshot is a baseline, so only later arrivals make a sound.
+priv struct InboxAlert { ready: bool = false, seen: Set<str> = Set.new() }
+
+priv fn reset_inbox_alert(mut alert: InboxAlert) {
+    alert.seen = Set.new()
+    alert.ready = false
+}
+
+// A new run or question changes the version and counts as a new arrival.
+priv fn inbox_key(c: Card) -> str { "${c.id}:${c.version}" }
+
+// True when a snapshot adds open inbox items. Several arrivals in one poll
+// share a single sound.
+priv fn track_inbox(mut alert: InboxAlert, s: Snapshot, offline: bool) -> bool {
+    if offline || (!s.demo && (s.connection == "disconnected" || s.connection == "authorizing")) {
+        reset_inbox_alert(mut alert)
+        return false
+    }
+    // Cards may be missing here. Keep what was seen so recovery stays quiet.
+    if !s.demo && (loading_fleet(s) || s.connection == "connecting" || s.connection == "error") { return false }
+    let arrived = false
+    for c in s.cards {
+        if c.inbox == "Open" && alert.seen.insert(inbox_key(c)) { arrived = true }
+    }
+    if !alert.ready {
+        alert.ready = true
+        return false
+    }
+    arrived
+}
+
+priv fn run_player(program: str, move args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.timeout_ns = 3_000_000_000
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    result.is_some()
+}
+
+// Best effort: a missing player must not disturb the board. Linux has no
+// universal player, so the terminal bell covers it, also over SSH.
+priv fn play_inbox_sound() needs { std.sys.Process, std.sys.Fs } {
+    if std.os.target() is .MacOs {
+        for path in ["/System/Library/Sounds/Glass.aiff", "/System/Library/Sounds/Ping.aiff", "/System/Library/Sounds/Pop.aiff"] {
+            if std.sys.Fs.exists(path) ?? false {
+                let _ = run_player("/usr/bin/afplay", [path.clone()])
+                return
+            }
+        }
+        let _ = run_player("/usr/bin/osascript", ["-e", "beep"])
+    } else if std.os.target() is .Windows {
+        let _ = run_player("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "[System.Media.SystemSounds]::Asterisk.Play()"])
+    }
+}
+
+// Players block until the sound ends, so they never run on the UI task.
+priv fn sound_worker(ch: std.sync.Channel<bool>) needs { std.sys.Process, std.sys.Fs } {
+    while !std.tasks.scope_cancelled() {
+        let .Ok(_) = try ch.recv() else { break }
+        play_inbox_sound()
+    }
+}

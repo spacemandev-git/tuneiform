@@ -1,6 +1,6 @@
 namespace tuneiform
 
-priv fn run(launch_state: LaunchState, updates: std.sync.Channel<str>, link: Link, move owned: Option<std.sys.IoChild>)
+priv fn run(launch_state: LaunchState, updates: std.sync.Channel<str>, sounds: std.sync.Channel<bool>, link: Link, move owned: Option<std.sys.IoChild>)
 needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Fs, http.Client } {
     defer close_owned(move owned)
     let host = terminal.Host.open_options(terminal.HostOptions { mouse: true, probes: false, kitty: false })
@@ -26,13 +26,21 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
         next: host.now() + if launch_state.initialOffline { 1_000_000_000 } else { overview_interval(data) },
         misses: if launch_state.initialOffline { 2 } else { 0 }
     }
+    let inbox_alert = InboxAlert {}
+    let _ = track_inbox(mut inbox_alert, data, launch_state.initialOffline)
     let rev: u64 = 0
     let last_pulse: u64 = host.now()
     let hits: Vec<Hit> = []
     while true {
         if updates.try_recv() is .Ok(message) { v.updateStatus = move message }
-        let _ = apply_target_switch(mut v, mut poll, mut data, mut owned, launch_state.initial.demo, host.now())
-        let _ = poll_board(link, mut poll, mut data, mut v, host.now())
+        if apply_target_switch(mut v, mut poll, mut data, mut owned, launch_state.initial.demo, host.now()) {
+            reset_inbox_alert(mut inbox_alert)
+        }
+        if poll_board(link, mut poll, mut data, mut v, host.now()) && track_inbox(mut inbox_alert, data, poll.misses >= 2) {
+            // The bell reaches the operator's own terminal, also over SSH.
+            let _ = host.write(b"\x07")
+            if std.os.target() is .MacOs || std.os.target() is .Windows { let _ = sounds.try_send(true) }
+        }
         if !v.mcp.copy.is_empty() {
             let text = std.mem.take(mut v.mcp.copy)
             let output = std.bytes.Bytes.with_capacity(text.len())
@@ -180,14 +188,18 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
     defer std.sync.Channel.release(move panelRequests)
     let panelReplies = std.sync.Channel.new<PanelReply>(1)
     defer std.sync.Channel.release(move panelReplies)
+    let sounds = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move sounds)
     scope {
         let update = fork { update_monitor(updatePath, updates) }
         let panel = fork { panel_exchange(panelRequests, panelReplies) }
         let worker = fork { exchange(requests, replies) }
-        run(launch_state, updates, Link { requests, replies, panelRequests, panelReplies }, move owned)
+        let sound = fork { sound_worker(sounds) }
+        run(launch_state, updates, sounds, Link { requests, replies, panelRequests, panelReplies }, move owned)
         std.tasks.Task.cancel(move update)
         std.tasks.Task.cancel(move panel)
         std.tasks.Task.cancel(move worker)
+        std.tasks.Task.cancel(move sound)
     }
     0
 }
