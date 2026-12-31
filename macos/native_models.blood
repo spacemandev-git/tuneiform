@@ -2,11 +2,20 @@ namespace tuneiform
 
 priv enum ModelAction {
     Open, Search { query: str }, Move { code: u32 }, Retry,
-    Pick { instanceId: str, model: str }
+    Pick { instanceId: str, model: str },
+    Reasoning { value: str },
+    CycleReasoning { step: i64 },
+    SetTaskReasoning { value: str }
 }
 
 priv fn model_event(mut s: Desktop, move action: ModelAction, mut cmds: ui.Cmds<Event>) {
     if s.projectMenu || s.view.editing != .Brief || !s.view.request.is_empty() { return }
+    if action is .SetTaskReasoning { value } {
+        if !s.view.models.open && model_available(s.data, s.view) && !using_existing_agent(s.data, s.view) {
+            set_selected_reasoning(mut s.view, value)
+        }
+        return
+    }
     if !s.view.models.open && !(action is .Open) { return }
     let search = ui.key("root").child("models").child("catalog").child("search")
     match move action {
@@ -19,6 +28,9 @@ priv fn model_event(mut s: Desktop, move action: ModelAction, mut cmds: ui.Cmds<
         .Search { query } => model_search(mut s.view, query),
         // Recheck the cursor in model_key if search and Return arrive in the same frame.
         .Move { code } => model_key(mut s.view, s.data, code),
+        .Reasoning { value } => { set_picker_reasoning(mut s.view, value); cmds.focus(search) },
+        .CycleReasoning { step } => { cycle_picker_reasoning(mut s.view, step); cmds.focus(search) },
+        .SetTaskReasoning { .. } => {},
         .Pick { instanceId, model } => {
             // A live search can replace the row under the pointer before release.
             for i in 0..s.view.models.options.len() {
@@ -30,6 +42,30 @@ priv fn model_event(mut s: Desktop, move action: ModelAction, mut cmds: ui.Cmds<
             }
         }
     }
+}
+
+priv fn reasoning_pill(mut v: ui.View<Event>, p: AppPalette, key: str, text: str, selected: bool, enabled: bool, move event: Event) {
+    let font = ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM }
+    let pad = ui.Insets.xy(9.0, 4.0)
+    if !enabled {
+        let style = v.style(ui.Style {
+            bg: if selected { .Some(badge_bg(p, p.accent)) } else { rgb(p.tile) },
+            border: .Some(border_subtle(p)), border_w: 1.0,
+            color: rgb(p.subtle), radius: CONTROL_RADIUS, pad, font
+        })
+        v.text(key, text, style)
+        return
+    }
+    let style = v.style(ui.Style {
+        bg: if selected { .Some(badge_bg(p, p.accent)) } else { rgb(p.raised) },
+        hover_bg: if selected { .Some(badge_hover(p, p.accent)) } else { .Some(control_hover(p)) },
+        border: if selected { rgb(p.accent) } else { .Some(border_subtle(p)) },
+        border_w: 1.0,
+        color: rgb(if selected { p.accent } else { p.text }),
+        radius: CONTROL_RADIUS, pad, font, animate: true
+    })
+    v.button_styled(key, text, style, move event)
+    v.describe(if selected { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, text)
 }
 
 priv fn model_choice(item: LaunchModel) -> Event {
@@ -156,8 +192,9 @@ priv fn native_models(mut v: ui.View<Event>, s: Desktop) {
     let p = active_palette(s)
     let models = s.view.models
     let count = models.options.len()
+    let reasoning = highlighted_reasoning(s.view)
     let width = std.num.min(660.0, content_width(v.width()))
-    let rows_height = content_height(v.height()) - 172.0
+    let rows_height = content_height(v.height()) - (if reasoning.is_some() { 210.0 } else { 172.0 })
     let budget = std.num.min(520.0, std.num.max(52.0, rows_height))
     let visible = native_visible_rows(models.options, models.cursor, budget)
     let title = strong(mut v, p.text, 18.0)
@@ -189,6 +226,9 @@ priv fn native_models(mut v: ui.View<Event>, s: Desktop) {
                 { move query => Event.Models { action: .Search { query: move query } } })
             v.on_key(.Up, ui.Mods {}, .Models { action: .Move { code: terminal.KEY_UP } })
             v.on_key(.Down, ui.Mods {}, .Models { action: .Move { code: terminal.KEY_DOWN } })
+            if reasoning.is_some() {
+                v.on_key(.Tab, ui.Mods {}, .Models { action: .CycleReasoning { step: 1 } })
+            }
             if model_accepts_enter(s.view) {
                 v.on_key(.Enter, ui.Mods {}, .Models { action: .Move { code: terminal.KEY_ENTER } })
             }
@@ -209,6 +249,21 @@ priv fn native_models(mut v: ui.View<Event>, s: Desktop) {
                     _ => .Pass,
                 }
             }
+            if reasoning is .Some(r) {
+                let rlabel = strong(mut v, p.subtle, 12.0)
+                let def_label = if !r.defaultValue.is_empty() && width >= 510.0 {
+                    "Default (${reasoning_label(r.defaultValue)})"
+                } else { "Default" }
+                v.row("reasoning", ui.Box { align: .Center, gap: 6.0, h: .Fixed { pt: 28.0 } }) { mut v =>
+                    v.text("label", "Reasoning", rlabel)
+                    reasoning_pill(mut v, p, "level-default", def_label, models.reasoningChoice.is_empty(), true,
+                        .Models { action: .Reasoning { value: "" } })
+                    for val in r.values {
+                        reasoning_pill(mut v, p, "level-$val", reasoning_label(val), models.reasoningChoice == val, true,
+                            .Models { action: .Reasoning { value: val.clone() } })
+                    }
+                }
+            }
             v.row("footer", ui.Box { align: .Center, gap: 8.0, h: .Fixed { pt: 30.0 } }) { mut v =>
                 if !models.error.is_empty() {
                     v.text_box("error", models.error, .Fill, .Fixed { pt: 30.0 }, alert)
@@ -220,6 +275,7 @@ priv fn native_models(mut v: ui.View<Event>, s: Desktop) {
                         else if models.omitted > 0 { "Search to find more models" }
                         else if empty && models.query.trim().is_empty() { "No connected providers available" }
                         else if empty { "No matching providers or models" }
+                        else if reasoning.is_some() { "↑↓  Move     Tab  Reasoning     Return  Select" }
                         else { "↑↓  Move     Return  Select" }
                     v.text("help", help, dim)
                     v.spacer("gap", .Fill, .Hug)

@@ -10,11 +10,46 @@ priv struct ModelCatalog {
 
 priv struct ModelOffer { generation: u64, machine: str, catalog: ModelCatalog }
 
+priv fn reasoning_option_ids() -> Vec<str> {
+    ["reasoningEffort", "effort", "thought_level", "reasoning_effort", "reasoning"]
+}
+
+priv fn is_reasoning_option_id(id: str) -> bool {
+    reasoning_option_ids().contains(id)
+}
+
+priv fn parse_reasoning_option(m: std.json.Value) -> Option<ReasoningOption> {
+    for opt in list_field(m, "options") {
+        let id = str_field(opt, "id")
+        if !is_reasoning_option_id(id) { continue }
+        let values: Vec<str> = []
+        for entry in list_field(opt, "values") {
+            let val = entry.as_str() ?? ""
+            if valid_thread_title(val) && !values.contains(val) { values.push(val.clone()) }
+        }
+        if values.is_empty() { continue }
+        let def = str_field(opt, "default")
+        let defaultValue = if values.contains(def) { def } else { "" }
+        return .Some(ReasoningOption { id, values, defaultValue })
+    }
+    .None
+}
+
+priv fn valid_model_options(choice: LaunchModel, pick: ModelSelection) -> bool {
+    let .Some(opts) = pick.options else { return true }
+    if opts.is_empty() { return true }
+    let .Some(r) = choice.reasoning else { return false }
+    if opts.len() != 1 { return false }
+    opts.get_view(r.id) is .Some(val) && r.values.contains(val)
+}
+
 priv fn offered_model(e: Engine, machine: str, pick: ModelSelection) -> bool {
     for entry in e.modelOffers {
         if entry.generation != e.generation || entry.machine != machine { continue }
         for choice in entry.catalog.models {
-            if choice.instanceId == pick.instanceId && choice.model == pick.model { return true }
+            if choice.instanceId == pick.instanceId && choice.model == pick.model && valid_model_options(choice, pick) {
+                return true
+            }
         }
     }
     false
@@ -70,7 +105,8 @@ priv fn parse_models(raw: std.json.Value) -> Option<ModelCatalog> {
             if bool_field(m, "favorite") { favorites += 1; favorite = model.clone() }
             let label = str_field(m, "label")
             if !valid_thread_title(label) { label = model.clone() }
-            catalog.models.push(LaunchModel { instanceId: id.clone(), provider: provider.clone(), model, label })
+            let reasoning = parse_reasoning_option(m)
+            catalog.models.push(LaunchModel { instanceId: id.clone(), provider: provider.clone(), model, label, reasoning })
         }
         let count = catalog.models.len() - start
         let preferred = str_field(p, "defaultModel")
@@ -97,10 +133,18 @@ priv fn parse_models(raw: std.json.Value) -> Option<ModelCatalog> {
     // without adding it to the models offered for an explicit launch.
     if choice is .Some(sel) {
         let provider = names.get_cloned(sel.instanceId) ?? sel.instanceId.clone()
-        let label = for row in catalog.models {
-            if row.instanceId == sel.instanceId && row.model == sel.model { break row.label.clone() }
-        } else { sel.model.clone() }
-        catalog.defaultModel = .Some(LaunchModel { instanceId: sel.instanceId.clone(), provider, model: sel.model.clone(), label })
+        let label = sel.model.clone()
+        let reasoning: Option<ReasoningOption> = .None
+        for row in catalog.models {
+            if row.instanceId == sel.instanceId && row.model == sel.model {
+                label = row.label.clone()
+                reasoning = row.reasoning.clone()
+                break
+            }
+        }
+        catalog.defaultModel = .Some(LaunchModel {
+            instanceId: sel.instanceId.clone(), provider, model: sel.model.clone(), label, reasoning
+        })
     }
     .Some(move catalog)
 }

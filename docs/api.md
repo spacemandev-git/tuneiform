@@ -26,7 +26,7 @@ An entry with `scratch: true` represents **No project** on its machine. Its `nam
 | `machine` | Host ID, or an empty string for unassigned work |
 | `source` | Optional origin of an incoming task. `label` names the sender. For T3 submissions, `environmentId` and `threadId` identify the idle source thread. Board MCP submissions leave these two IDs empty. |
 | `project` | Project key matching `projects[].name`. Use `group` as a display label. |
-| `modelSelection` | Optional provider `instanceId` and `model` saved with a local launch request |
+| `modelSelection` | Optional provider `instanceId`, `model`, and optional `options` map (such as a reasoning level) saved with a local launch request |
 | `kind` | `thread`, `local` or `external` |
 | `orchestrator` · `orchestrated` | The project orchestrator thread and its original launch task carry `orchestrator`. A task routed through that thread carries `orchestrated`. Kanban and Live show portraits on main agents, including project orchestrators. |
 | `parent` | Parent card ID for a child thread, including its environment |
@@ -145,9 +145,9 @@ Either command can return a pending ticket. Poll with the original type, machine
 
 ### Provider and model selection
 
-When the operator opens the picker, send `{"type":"models","id":"<destination name>","search":""}`. For a pending ticket, poll with `{"type":"models","id":"<same destination name>","ticket":"<ticket>"}`. The result includes `models` with `provider`, `instanceId`, `label` and `model` per choice. Group providers by `instanceId` because different accounts can share a display name. If `omitted` is positive, repeat the original request with a search term for more matches. Pass `"refresh":true` only for an explicit refresh.
+When the operator opens the picker, send `{"type":"models","id":"<destination name>","search":""}`. For a pending ticket, poll with `{"type":"models","id":"<same destination name>","ticket":"<ticket>"}`. The result includes `models` with `provider`, `instanceId`, `label`, `model` and optional `reasoning` (`id`, `values`, optional `defaultValue`) per choice. Group providers by `instanceId` because different accounts can share a display name. If `omitted` is positive, repeat the original request with a search term for more matches. Pass `"refresh":true` only for an explicit refresh.
 
-To specify a model, include `"modelSelection":{"instanceId":"…","model":"…"}` in `create`. Use an exact pair offered on the selected machine. A stale or invalid selection can require reloading the picker. Omit the field for the T3 default or when reusing an orchestrator. Only a new direct thread or the first project orchestrator can accept an explicit choice.
+To specify a model, include `"modelSelection":{"instanceId":"…","model":"…"}` in `create`, with an optional `"options":{"<reasoning.id>":"<value>"}` object when the chosen model declares `reasoning` options. Use an exact pair and option value offered on the selected machine. A stale or invalid selection can require reloading the picker. Omit the field for the T3 default or when reusing an orchestrator. Only a new direct thread or the first project orchestrator can accept an explicit choice.
 
 ### Thread titles, queues and linked reviews
 

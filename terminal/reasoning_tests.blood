@@ -1,0 +1,227 @@
+namespace tuneiform
+
+test "parse_models extracts reasoning options across providers and ignores invalid or empty entries" {
+    let raw = std.json.Value.parse(r#"{
+        "providers": [
+            {
+                "providerInstanceId": "codex-work",
+                "displayName": "Codex",
+                "canRunChildTask": true,
+                "default": true,
+                "models": [
+                    {
+                        "id": "gpt-5.4",
+                        "label": "GPT-5.4",
+                        "default": true,
+                        "options": [
+                            {"id": "temperature", "values": ["0.2", "0.7"]},
+                            {"id": "reasoningEffort", "values": ["low", "medium", "high", "xhigh", "high", ""], "default": "medium"}
+                        ]
+                    },
+                    {
+                        "id": "gpt-plain",
+                        "label": "GPT Plain",
+                        "options": [
+                            {"id": "reasoningEffort", "values": [], "default": "high"}
+                        ]
+                    }
+                ]
+            },
+            {
+                "providerInstanceId": "claude-team",
+                "displayName": "Claude Code",
+                "canRunChildTask": true,
+                "models": [
+                    {
+                        "id": "claude-opus-4",
+                        "label": "Claude Opus 4",
+                        "options": [
+                            {"id": "effort", "values": ["low", "medium", "high", "max"], "default": "high"}
+                        ]
+                    },
+                    {
+                        "id": "claude-haiku-4",
+                        "label": "Claude Haiku 4"
+                    }
+                ]
+            },
+            {
+                "providerInstanceId": "antigravity",
+                "displayName": "Antigravity",
+                "canRunChildTask": true,
+                "models": [
+                    {
+                        "id": "gemini-4-neon",
+                        "label": "Gemini Neon",
+                        "options": [
+                            {"id": "thought_level", "values": ["low", "medium", "high"], "default": "bogus"}
+                        ]
+                    }
+                ]
+            }
+        ]
+    }"#) ?? .Null
+    let .Some(cat) = parse_models(raw) else { assert false; return }
+    assert cat.models.len() == 5
+    // Codex reasoningEffort: deduplicated, blank skipped, default preserved.
+    assert cat.models[0].reasoning is .Some(r0) && r0.id == "reasoningEffort" &&
+        r0.values == ["low", "medium", "high", "xhigh"] && r0.defaultValue == "medium"
+    // defaultModel also preserves reasoning.
+    assert cat.defaultModel is .Some(def) && def.model == "gpt-5.4" &&
+        def.reasoning is .Some(rd) && rd.id == "reasoningEffort" && rd.defaultValue == "medium"
+    // Empty values array produces .None.
+    assert cat.models[1].reasoning.is_none()
+    // Claude effort.
+    assert cat.models[2].reasoning is .Some(r2) && r2.id == "effort" &&
+        r2.values == ["low", "medium", "high", "max"] && r2.defaultValue == "high"
+    // Model without options.
+    assert cat.models[3].reasoning.is_none()
+    // Antigravity thought_level; default not in values is cleared.
+    assert cat.models[4].reasoning is .Some(r4) && r4.id == "thought_level" &&
+        r4.values == ["low", "medium", "high"] && r4.defaultValue.is_empty()
+}
+
+test "offered_model validates reasoning option keys and values and ModelSelection JSON omits empty options" {
+    let codex = LaunchModel {
+        instanceId: "codex-work", provider: "Codex", model: "gpt-5.4", label: "GPT-5.4",
+        reasoning: .Some(ReasoningOption { id: "reasoningEffort", values: ["low", "medium", "high", "xhigh"], defaultValue: "medium" })
+    }
+    let plain = LaunchModel {
+        instanceId: "claude-team", provider: "Claude Code", model: "claude-haiku-4", label: "Claude Haiku 4"
+    }
+    let e = Engine { demo: false, port: 0, generation: 2 }
+    e.modelOffers.push(ModelOffer { generation: 2, machine: "studio", catalog: ModelCatalog { models: [codex, plain] } })
+    // Default (no options) is valid.
+    let bare = ModelSelection { instanceId: "codex-work", model: "gpt-5.4" }
+    assert offered_model(e, "studio", bare)
+    assert !std.json.encode(bare).contains("options")
+    let .Ok(decoded_bare) = try std.json.decode<ModelSelection>(std.json.encode(bare)) else { assert false; return }
+    assert decoded_bare.options.is_none()
+    // Valid reasoning option is accepted and round-trips through JSON.
+    let good_opts: Map<str, str> = Map.new()
+    good_opts.insert("reasoningEffort", "high")
+    let with_high = ModelSelection { instanceId: "codex-work", model: "gpt-5.4", options: .Some(good_opts) }
+    assert offered_model(e, "studio", with_high)
+    let encoded = std.json.encode(with_high)
+    assert encoded.contains("\"options\":{\"reasoningEffort\":\"high\"}")
+    let .Ok(decoded_high) = try std.json.decode<ModelSelection>(encoded) else { assert false; return }
+    assert decoded_high.options is .Some(m) && m.get_cloned("reasoningEffort") is .Some(v) && v == "high"
+    // Wrong option key for this model is rejected.
+    let wrong_key: Map<str, str> = Map.new()
+    wrong_key.insert("effort", "high")
+    assert !offered_model(e, "studio", ModelSelection { instanceId: "codex-work", model: "gpt-5.4", options: .Some(wrong_key) })
+    // Invalid value for the right key is rejected.
+    let bad_val: Map<str, str> = Map.new()
+    bad_val.insert("reasoningEffort", "extreme")
+    assert !offered_model(e, "studio", ModelSelection { instanceId: "codex-work", model: "gpt-5.4", options: .Some(bad_val) })
+    // Extra unknown key alongside a valid key is rejected.
+    let extra_key: Map<str, str> = Map.new()
+    extra_key.insert("reasoningEffort", "high")
+    extra_key.insert("effort", "high")
+    assert !offered_model(e, "studio", ModelSelection { instanceId: "codex-work", model: "gpt-5.4", options: .Some(extra_key) })
+    // Options on a model that does not declare reasoning are rejected.
+    let plain_opts: Map<str, str> = Map.new()
+    plain_opts.insert("effort", "high")
+    assert !offered_model(e, "studio", ModelSelection { instanceId: "claude-team", model: "claude-haiku-4", options: .Some(plain_opts) })
+    // Empty options map is tolerated by offered_model.
+    let empty_opts: Map<str, str> = Map.new()
+    assert offered_model(e, "studio", ModelSelection { instanceId: "claude-team", model: "claude-haiku-4", options: .Some(empty_opts) })
+}
+
+test "model_key cycles reasoning, model_pick preserves options, and submit encodes or omits options" {
+    let s = launch_options_fixture()
+    let v = View { editing: .Brief, project: "scratch:studio" }
+    assert choose_destination(mut v, s, "scratch:studio")
+    v.draft = "Check reasoning option"
+    open_models(mut v, s)
+    v.panelBusy = false
+    v.models.base.models = [
+        LaunchModel {
+            instanceId: "codex-work", provider: "Codex", model: "gpt-5.4", label: "GPT-5.4",
+            reasoning: .Some(ReasoningOption { id: "reasoningEffort", values: ["low", "medium", "high", "xhigh"], defaultValue: "medium" })
+        },
+        LaunchModel {
+            instanceId: "claude-team", provider: "Claude Code", model: "claude-haiku-4", label: "Claude Haiku 4"
+        }
+    ]
+    filter_models(mut v)
+    // Cursor starts on row 0 (T3 default): no reasoning bar.
+    assert highlighted_reasoning(v).is_none()
+    model_key(mut v, s, terminal.KEY_DOWN)
+    assert v.models.cursor == 1 && highlighted_reasoning(v).is_some()
+    assert v.models.reasoningChoice.is_empty()
+    // Right and Tab cycle forward, Left cycles backward with wrap.
+    model_key(mut v, s, terminal.KEY_RIGHT)
+    assert v.models.reasoningChoice == "low"
+    model_key(mut v, s, '\t')
+    assert v.models.reasoningChoice == "medium"
+    model_key(mut v, s, terminal.KEY_RIGHT)
+    assert v.models.reasoningChoice == "high"
+    model_key(mut v, s, terminal.KEY_LEFT)
+    assert v.models.reasoningChoice == "medium"
+    model_key(mut v, s, terminal.KEY_RIGHT)
+    assert v.models.reasoningChoice == "high"
+    // Enter picks the model with the chosen reasoning level.
+    model_key(mut v, s, terminal.KEY_ENTER)
+    assert !v.models.open
+    assert v.modelSelection is .Some(pick) && pick.instanceId == "codex-work" && pick.model == "gpt-5.4"
+    assert selected_reasoning(v) == "high"
+    assert provider_button_label(s, v) == "Codex · GPT-5.4 · High"
+    submit(mut v, s)
+    assert v.request.contains("\"options\":{\"reasoningEffort\":\"high\"}")
+    v.request = ""
+    // Clearing reasoning back to Default omits "options" from create JSON.
+    set_selected_reasoning(mut v, "")
+    assert selected_reasoning(v).is_empty()
+    assert provider_button_label(s, v) == "Codex · GPT-5.4"
+    submit(mut v, s)
+    assert v.request.contains("\"modelSelection\"") && !v.request.contains("\"options\"")
+}
+
+test "draw_models renders and clicks reasoning pills only when the highlighted model supports reasoning" {
+    let s = launch_options_fixture()
+    let v = View { editing: .Brief, project: "scratch:studio" }
+    open_models(mut v, s)
+    v.panelBusy = false
+    v.models.base.models = [
+        LaunchModel {
+            instanceId: "codex-work", provider: "Codex", model: "gpt-5.4", label: "GPT-5.4",
+            reasoning: .Some(ReasoningOption { id: "reasoningEffort", values: ["low", "medium", "high", "xhigh"], defaultValue: "medium" })
+        },
+        LaunchModel {
+            instanceId: "claude-team", provider: "Claude Code", model: "claude-haiku-4", label: "Claude Haiku 4"
+        }
+    ]
+    filter_models(mut v)
+    let g = terminal.new_grid(64, 14)
+    let hits: Vec<Hit> = []
+    // On fallback row 0, no reasoning bar is drawn.
+    draw_models(mut g, mut v, mut hits)
+    assert !role_row(g, 11).contains("Reasoning:")
+    assert !role_row(g, 13).contains("reasoning")
+    // Move to GPT-5.4 (supports reasoning).
+    model_key(mut v, s, terminal.KEY_DOWN)
+    draw_models(mut g, mut v, mut hits)
+    assert role_row(g, 11).contains("Reasoning:") && role_row(g, 11).contains("[Default]")
+    assert role_row(g, 11).contains("High") && role_row(g, 13).contains("←→ reasoning")
+    // Click the High pill (index 3: 0=Default, 1=low, 2=medium, 3=high).
+    let high_hit = for hit in hits {
+        if hit.code == terminal.KEY_TAB && hit.index == 3 { break hit }
+    } else { Hit { x: 0, y: 0, w: 0 } }
+    assert high_hit.w > 0 && high_hit.y == 11
+    model_click(mut v, s, hits, high_hit.x + 1, high_hit.y)
+    assert v.models.open && v.models.reasoningChoice == "high"
+    draw_models(mut g, mut v, mut hits)
+    assert role_row(g, 11).contains("[High]")
+    // Moving to a model without reasoning hides the reasoning bar.
+    model_key(mut v, s, terminal.KEY_DOWN)
+    assert v.models.cursor == 2 && highlighted_reasoning(v).is_none()
+    draw_models(mut g, mut v, mut hits)
+    assert !role_row(g, 11).contains("Reasoning:")
+}
+
+test "orchestrator_prompt instructs project orchestrators to inherit their own provider and model" {
+    let text = orchestrator_prompt("Do the work")
+    assert text.contains("Always inherit your own provider and model when delegating (omit target provider and model) unless the user explicitly specifies another agent.")
+    assert text.contains("Do the work")
+}
