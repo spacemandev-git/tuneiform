@@ -324,9 +324,71 @@ test "proxy media URLs queue via wanted_media, decode with authenticated target 
         load_test_media(mut s, proxy, 16, 12)
         let _ = s.mediaCache.failed.insert("/api/v1/media?id=failed_01234567")
         s.view.target = local_target(7400)
+        s.view.targetRev += 1
         let switched = poll_media(mut s, mut seen, link)
         assert switched.released == [ui.ImageId { raw: 7 }]
         assert s.mediaCache.loaded.len() == 0 && s.mediaCache.failed.len() == 0
-        assert seen.targetBase == "http://127.0.0.1:7400"
+        assert seen.targetBase == "http://127.0.0.1:7400" && seen.targetRev == s.view.targetRev
+    }
+}
+
+test "targetRev bump on token rotation clears failed cache, retries and drops stale replies" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), std.tasks.PoolTasks } {
+        let proxy = "/api/v1/media?id=rotateShot_01234567"
+        let base = "https://studio.example.ts.net:17402"
+        let png = image.png_encode(media_pixels(20, 10))?
+        let hdrs = http.ClientHeaders.new()
+        assert (try hdrs.append("Content-Type", "image/png")).is_ok()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Url { url: "$base$proxy" }, 200, move hdrs, png))
+
+        let s = media_desktop([])
+        s.view.target = Target { base: base.clone(), token: "tok_old_bad", remote: true }
+        s.view.targetRev = 1
+        s.view.reader.page.items[0].media = [Media { name: "rotate.png", source: proxy.clone(), mime: "image/png" }]
+        let _ = s.mediaCache.failed.insert(proxy.clone())
+
+        let requests = std.sync.Channel.new<MediaRequest>(2)
+        defer std.sync.Channel.release(move requests)
+        let replies = std.sync.Channel.new<DecodedMedia>(2)
+        defer std.sync.Channel.release(move replies)
+        let link = MediaLink { requests, replies }
+        let seen = MediaSeen { thread: s.view.reader.id.clone(), targetBase: base.clone(), targetRev: 1 }
+
+        // While targetRev is unchanged, failed entry is not retried.
+        assert !poll_media(mut s, mut seen, link).changed
+        assert s.mediaCache.failed.contains(proxy)
+
+        // Token rotation on the SAME target.base bumps targetRev -> clears failed and queues retry.
+        s.view.target.token = "tok_new_good"
+        s.view.targetRev = 2
+        // Queue a stale failure reply from rev 1 before polling: must be ignored.
+        assert replies.try_send(DecodedMedia { source: proxy.clone(), image: .None, targetRev: 1 }).is_ok()
+        assert poll_media(mut s, mut seen, link).changed
+        assert seen.targetRev == 2
+        assert !s.mediaCache.failed.contains(proxy)
+        assert s.mediaCache.pending.contains(proxy)
+
+        // A late stale image reply with old targetRev == 1 is dropped without uploading or un-pending.
+        assert replies.try_send(DecodedMedia { source: proxy.clone(), image: .Some(media_pixels(4, 4)), w: 4, h: 4, targetRev: 1 }).is_ok()
+        let stale = poll_media(mut s, mut seen, link)
+        assert stale.uploads.is_empty() && !stale.changed
+        assert s.mediaCache.pending.contains(proxy) && !s.mediaCache.failed.contains(proxy)
+
+        // Worker decodes the rev-2 request and echoes targetRev == 2.
+        let decoded: Vec<DecodedMedia> = []
+        scope {
+            let worker = fork { media_worker(requests, replies) }
+            let .Ok(reply) = try replies.recv() else { assert false; return }
+            assert reply.targetRev == 2
+            assert replies.try_send(move reply).is_ok()
+            let work = poll_media(mut s, mut seen, link)
+            for item in move work.uploads { decoded.push(move item) }
+            std.tasks.Task.cancel(move worker)
+        }
+        assert decoded.len() == 1 && decoded[0].source == proxy && decoded[0].targetRev == 2
+        assert decoded[0].w == 20 && decoded[0].h == 10
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer tok_new_good")
     }
 }

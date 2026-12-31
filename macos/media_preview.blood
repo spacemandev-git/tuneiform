@@ -5,7 +5,7 @@ namespace tuneiform
 priv const MAX_MEDIA_CACHE: u64 = 24
 
 // The decoder limits an image to 1200 pixels. Keep the size of the original.
-priv struct DecodedMedia { source: str, image: Option<image.Image>, w: u32 = 0, h: u32 = 0 }
+priv struct DecodedMedia { source: str, image: Option<image.Image>, w: u32 = 0, h: u32 = 0, targetRev: u64 = 0 }
 
 @derive(Copy)
 priv struct UploadedMedia { id: ui.ImageId, w: u32, h: u32 }
@@ -16,7 +16,7 @@ priv struct MediaCache {
     loaded: Map<str, UploadedMedia> = Map.new(), order: Vec<str> = [], queued: Vec<str> = []
 }
 
-priv struct MediaRequest { target: Target = Target {}, source: str = "" }
+priv struct MediaRequest { target: Target = Target {}, targetRev: u64 = 0, source: str = "" }
 
 @derive(Copy)
 priv struct MediaLink {
@@ -25,10 +25,12 @@ priv struct MediaLink {
 }
 
 // The thread, attachment and server target that the cache last served.
-priv struct MediaSeen { thread: str = "", attachment: str = "", targetBase: str = "" }
+priv struct MediaSeen { thread: str = "", attachment: str = "", targetBase: str = "", targetRev: u64 = 0 }
 
-priv fn decode_media(source: str, target: Target = Target {}) -> DecodedMedia needs { std.sys.Fs, http.Client } {
-    let .Some(img) = picture(source, target) else { return DecodedMedia { source: source.clone(), image: .None } }
+priv fn decode_media(source: str, target: Target = Target {}, target_rev: u64 = 0) -> DecodedMedia needs { std.sys.Fs, http.Client } {
+    let .Some(img) = picture(source, target) else {
+        return DecodedMedia { source: source.clone(), image: .None, targetRev: target_rev }
+    }
     let w = img.w
     let h = img.h
     // Only a local file is cheap to read again for its original size.
@@ -38,13 +40,13 @@ priv fn decode_media(source: str, target: Target = Target {}) -> DecodedMedia ne
             h = header.h
         }
     }
-    DecodedMedia { source: source.clone(), image: .Some(move img), w, h }
+    DecodedMedia { source: source.clone(), image: .Some(move img), w, h, targetRev: target_rev }
 }
 
 priv fn media_worker(requests: std.sync.Channel<MediaRequest>, replies: std.sync.Channel<DecodedMedia>) needs { std.sys.Fs, http.Client } {
     while !std.tasks.scope_cancelled() {
         let .Ok(req) = try requests.recv() else { break }
-        if replies.send(decode_media(req.source, req.target)).is_err() { break }
+        if replies.send(decode_media(req.source, req.target, req.targetRev)).is_err() { break }
     }
 }
 
@@ -127,7 +129,8 @@ priv struct MediaWork { uploads: Vec<DecodedMedia> = [], released: Vec<ui.ImageI
 priv fn poll_media(mut s: Desktop, mut seen: MediaSeen, link: MediaLink) -> MediaWork {
     let work = MediaWork {}
     let wanted = wanted_media(s.view)
-    if seen.targetBase != s.view.target.base {
+    if seen.targetRev != s.view.targetRev || seen.targetBase != s.view.target.base {
+        seen.targetRev = s.view.targetRev
         seen.targetBase = s.view.target.base.clone()
         for old in leave_media_thread(mut s.mediaCache, "") { work.released.push(old) }
         s.mediaCache.pending = Set.new()
@@ -145,6 +148,7 @@ priv fn poll_media(mut s: Desktop, mut seen: MediaSeen, link: MediaLink) -> Medi
     }
     while true {
         let .Ok(reply) = link.replies.try_recv() else { break }
+        if reply.targetRev != s.view.targetRev { continue }
         // The thread or attachment can change while the worker decodes.
         if !wanted.contains(reply.source) { let _ = s.mediaCache.pending.remove(reply.source) }
         else if reply.image.is_none() { fail_media(mut s.mediaCache, reply.source); work.changed = true }
@@ -160,7 +164,7 @@ priv fn poll_media(mut s: Desktop, mut seen: MediaSeen, link: MediaLink) -> Medi
     }
     let sent: u64 = 0
     while sent < queue.len() && link.requests.try_send(MediaRequest {
-        target: s.view.target.clone(), source: queue[sent].clone()
+        target: s.view.target.clone(), targetRev: s.view.targetRev, source: queue[sent].clone()
     }).is_ok() { sent += 1 }
     cache.queued = queue[sent..queue.len()].to_vec()
     s.mediaCache = move cache

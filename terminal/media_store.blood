@@ -41,7 +41,22 @@ priv struct MediaHandle {
     path: str = "",
     name: str = "",
     mime: str = "",
-    maxBytes: u64 = MAX_IMAGE
+    maxBytes: u64 = MAX_IMAGE,
+    rootDir: str = ""
+}
+
+@derive(std.Eq)
+priv struct MediaServeTarget {
+    path: str = "",
+    name: str = "",
+    mime: str = "",
+    maxBytes: u64 = MAX_IMAGE,
+    rootDir: str = ""
+}
+
+priv struct ResolvedMediaFile {
+    path: str = "",
+    rootDir: str = ""
 }
 
 priv struct MediaStore {
@@ -91,11 +106,22 @@ priv fn is_proxy_media(path: str) -> bool {
     !proxy_media_id(path).is_empty()
 }
 
+priv fn is_windows_drive_root(path: str) -> bool {
+    if path.len() != 3 { return false }
+    let c = path.byte(0)
+    let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+    letter && path.byte(1) == 58 && (path.byte(2) == 92 || path.byte(2) == 47)
+}
+
 priv fn is_windows_drive_path(path: str) -> bool {
     if path.len() <= 3 { return false }
     let c = path.byte(0)
     let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
     letter && path.byte(1) == 58 && (path.byte(2) == 92 || path.byte(2) == 47)
+}
+
+priv fn is_absolute_media_path(path: str) -> bool {
+    path.starts_with("/") || is_windows_drive_path(path) || is_windows_drive_root(path)
 }
 
 priv fn safe_upload_filename(file: str) -> bool {
@@ -136,12 +162,16 @@ priv fn has_traversal_segment(normalized: str) -> bool {
     false
 }
 
-priv fn trim_alias_prefix(raw: str) -> str {
-    let s = raw.trim().replace("\\", "/")
-    while s.len() > 1 && s.ends_with("/") {
+priv fn normalize_media_slashes(raw: str) -> str {
+    let s = raw.replace("\\", "/")
+    while s.len() > 1 && !is_windows_drive_root(s) && s.ends_with("/") {
         s = s[0..s.len() - 1].clone()
     }
     s
+}
+
+priv fn trim_alias_prefix(raw: str) -> str {
+    normalize_media_slashes(raw.trim())
 }
 
 priv fn parse_media_alias(from_raw: str, to_raw: str) -> Option<MediaAlias> {
@@ -149,6 +179,7 @@ priv fn parse_media_alias(from_raw: str, to_raw: str) -> Option<MediaAlias> {
     let to = trim_alias_prefix(to_raw)
     if has_unsafe_media_chars(from) || has_unsafe_media_chars(to) { return .None }
     if has_traversal_segment(from) || has_traversal_segment(to) { return .None }
+    if !is_absolute_media_path(from) || !is_absolute_media_path(to) { return .None }
     .Some(MediaAlias { from, to })
 }
 
@@ -213,9 +244,39 @@ priv fn media_index_path(store: MediaStore) -> str {
     std.path.join(store.config.dir, "index.json")
 }
 
+priv fn ensure_private_dir(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    if std.os.target() is .Windows {
+        return (try std.sys.Fs.make_dir_all(path)).is_ok()
+    }
+    let clean = path.clone()
+    while clean.len() > 1 && clean.ends_with("/") {
+        clean = clean[0..clean.len() - 1].clone()
+    }
+    if (try std.sys.Fs.lstat(clean)) is .Ok(info) {
+        return info.kind == .Dir
+    }
+    if (try std.path.parent(clean)) is .Ok(parent) && !parent.is_empty() && parent != clean {
+        if !(std.sys.Fs.exists(parent) ?? false) && !ensure_private_dir(parent) { return false }
+    }
+    if (try std.sys.Fs.create_dir_mode(clean, 448)).is_ok() { return true }
+    if (try std.sys.Fs.lstat(clean)) is .Ok(info) { return info.kind == .Dir }
+    false
+}
+
+priv fn sweep_orphaned_pending_uploads(media_dir: str) needs { std.sys.Fs } {
+    if media_dir.is_empty() { return }
+    let .Ok(entries) = try std.sys.Fs.list(media_dir) else { return }
+    for entry in entries {
+        if entry.kind != .File || !entry.name.starts_with("pending-") { continue }
+        if (try std.sys.Fs.remove(std.path.join(media_dir, entry.name))).is_err() { continue }
+    }
+}
+
 priv fn load_media_store(home: str, cfg: std.json.Value) -> MediaStore needs { std.sys.Fs, std.sys.Env } {
     let store = MediaStore { config: parse_media_config(home, cfg) }
     if store.config.dir.is_empty() { return store }
+    sweep_orphaned_pending_uploads(store.config.dir)
     let index_path = media_index_path(store)
     let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(index_path, MAX_MEDIA_INDEX_BYTES) else { return store }
     let .Ok(idx) = try std.json.decode<MediaIndex>(std.text.from_utf8_lossy(bytes.view_of())) else { return store }
@@ -229,15 +290,50 @@ priv fn load_media_store(home: str, cfg: std.json.Value) -> MediaStore needs { s
 
 priv fn save_media_index(store: MediaStore) -> bool needs { std.sys.Fs } {
     if store.config.dir.is_empty() { return false }
-    if (try std.sys.Fs.make_dir_all(store.config.dir)).is_err() { return false }
+    if !ensure_private_dir(store.config.dir) { return false }
     let idx = MediaIndex { items: store.uploads.clone() }
     (try std.sys.Fs.write_atomic(media_index_path(store), bytes_of(std.json.encode(idx)))).is_ok()
 }
 
 priv fn is_readable_media_file(path: str) -> bool needs { std.sys.Fs } {
-    if media_type(path).is_empty() || !(std.sys.Fs.exists(path) ?? false) { return false }
-    let .Ok(info) = try std.sys.Fs.stat(path) else { return false }
-    info.kind == .File || info.kind == .Symlink
+    if media_type(path).is_empty() { return false }
+    let .Ok(info) = try std.sys.Fs.lstat(path) else { return false }
+    info.kind == .File
+}
+
+priv fn no_symlink_under_root(root: str, full_path: str) -> bool needs { std.sys.Fs } {
+    let norm_root = normalize_media_slashes(root)
+    let norm_full = normalize_media_slashes(full_path)
+    if norm_root.is_empty() || norm_full.is_empty() { return false }
+    if has_unsafe_media_chars(norm_root) || has_unsafe_media_chars(norm_full) { return false }
+    if has_traversal_segment(norm_root) || has_traversal_segment(norm_full) { return false }
+    let rem = ""
+    if norm_root == "/" || is_windows_drive_root(norm_root) {
+        if !norm_full.starts_with(norm_root) || norm_full.len() <= norm_root.len() { return false }
+        rem = norm_full[norm_root.len()..norm_full.len()].clone()
+    } else {
+        if !norm_full.starts_with(norm_root) { return false }
+        if norm_full.len() <= norm_root.len() || norm_full.byte(norm_root.len()) != 47 { return false }
+        rem = norm_full[norm_root.len() + 1..norm_full.len()].clone()
+    }
+    if rem.is_empty() { return false }
+    let segs: Vec<str> = []
+    for seg in rem.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." { return false }
+        segs.push(seg.clone())
+    }
+    if segs.is_empty() { return false }
+    let cur = norm_root.clone()
+    for i in 0..segs.len() {
+        cur = if cur.ends_with("/") { "$cur${segs[i]}" } else { "$cur/${segs[i]}" }
+        let .Ok(info) = try std.sys.Fs.lstat(cur) else { return false }
+        if i + 1 < segs.len() {
+            if info.kind != .Dir { return false }
+        } else {
+            if info.kind != .File { return false }
+        }
+    }
+    true
 }
 
 priv fn map_media_alias(alias: MediaAlias, norm_raw: str) -> str {
@@ -245,18 +341,22 @@ priv fn map_media_alias(alias: MediaAlias, norm_raw: str) -> str {
     let to = trim_alias_prefix(alias.to)
     if has_unsafe_media_chars(from) || has_unsafe_media_chars(to) { return "" }
     if has_traversal_segment(from) || has_traversal_segment(to) { return "" }
+    if !is_absolute_media_path(from) || !is_absolute_media_path(to) { return "" }
     let mapped = ""
-    if from == "/" {
-        if !norm_raw.starts_with("/") { return "" }
-        mapped = if to == "/" { norm_raw.clone() } else { "$to$norm_raw" }
+    if from == "/" || is_windows_drive_root(from) {
+        if !norm_raw.starts_with(from) { return "" }
+        let rem = norm_raw[from.len()..norm_raw.len()].clone()
+        if rem.is_empty() { return "" }
+        mapped = if to.ends_with("/") { "$to$rem" } else { "$to/$rem" }
     } else {
         if !norm_raw.starts_with(from) { return "" }
         if norm_raw.len() > from.len() && norm_raw.byte(from.len()) != 47 { return "" }
         let rem = norm_raw[from.len()..norm_raw.len()].clone()
-        mapped = if to == "/" {
-            if rem.is_empty() { "/" } else { rem }
+        if to.ends_with("/") {
+            let trimmed = if rem.starts_with("/") { rem[1..rem.len()].clone() } else { rem }
+            mapped = if trimmed.is_empty() { to.clone() } else { "$to$trimmed" }
         } else {
-            "$to$rem"
+            mapped = "$to$rem"
         }
     }
     if has_unsafe_media_chars(mapped) || has_traversal_segment(mapped) { return "" }
@@ -264,29 +364,34 @@ priv fn map_media_alias(alias: MediaAlias, norm_raw: str) -> str {
     mapped
 }
 
-priv fn resolve_media_file(store: MediaStore, raw_path: str) -> str needs { std.sys.Fs } {
-    if has_unsafe_media_chars(raw_path) { return "" }
-    if raw_path.starts_with("http://") || raw_path.starts_with("https://") || is_proxy_media(raw_path) { return "" }
+priv fn resolve_media_entry(store: MediaStore, raw_path: str) -> ResolvedMediaFile needs { std.sys.Fs } {
+    if has_unsafe_media_chars(raw_path) { return ResolvedMediaFile {} }
+    if raw_path.starts_with("http://") || raw_path.starts_with("https://") || is_proxy_media(raw_path) { return ResolvedMediaFile {} }
     let norm = raw_path.replace("\\", "/")
-    if has_traversal_segment(norm) || media_type(norm).is_empty() { return "" }
+    if has_traversal_segment(norm) || media_type(norm).is_empty() { return ResolvedMediaFile {} }
     let direct_allowed = raw_path.starts_with("/") || (std.os.target() is .Windows && is_windows_drive_path(raw_path))
     if direct_allowed && is_readable_media_file(raw_path) {
-        return raw_path.clone()
+        return ResolvedMediaFile { path: raw_path.clone(), rootDir: "" }
     }
     for alias in store.config.pathAliases {
         let mapped = map_media_alias(alias, norm)
-        if !mapped.is_empty() && is_readable_media_file(mapped) {
-            return mapped
+        let root = trim_alias_prefix(alias.to)
+        if !mapped.is_empty() && no_symlink_under_root(root, mapped) && is_readable_media_file(mapped) {
+            return ResolvedMediaFile { path: mapped, rootDir: root }
         }
     }
-    ""
+    ResolvedMediaFile {}
+}
+
+priv fn resolve_media_file(store: MediaStore, raw_path: str) -> str needs { std.sys.Fs } {
+    resolve_media_entry(store, raw_path).path
 }
 
 priv fn stage_media_upload(media_dir: str, ticket: str, mime: str, bytes: [u8]) -> str needs { std.sys.Fs } {
     if media_dir.is_empty() || !valid_media_id(ticket) { return "" }
     let ext = media_ext_for_mime(mime)
     if ext.is_empty() { return "" }
-    if (try std.sys.Fs.make_dir_all(media_dir)).is_err() { return "" }
+    if !ensure_private_dir(media_dir) { return "" }
     let pending = std.path.join(media_dir, "pending-$ticket.$ext")
     if (try std.sys.Fs.write_atomic(pending, bytes)).is_err() { return "" }
     pending
@@ -327,13 +432,17 @@ needs { std.sys.Fs, std.sys.Random } {
         discard_staged_upload(staged_path)
         return .None
     }
+    if size_bytes > store.config.maxBytes || store.config.maxItems == 0 {
+        discard_staged_upload(staged_path)
+        return .None
+    }
     let ext = media_ext_for_mime(meta.mime)
     if ext.is_empty() {
         discard_staged_upload(staged_path)
         return .None
     }
     let uploads_dir = media_uploads_dir(store)
-    if (try std.sys.Fs.make_dir_all(uploads_dir)).is_err() {
+    if !ensure_private_dir(uploads_dir) {
         discard_staged_upload(staged_path)
         return .None
     }
@@ -365,20 +474,42 @@ needs { std.sys.Fs, std.sys.Random } {
     commit_staged_upload(mut store, staged, meta, bytes.len(), now)
 }
 
-priv fn register_media_handle(mut store: MediaStore, path: str, name: str, mime: str) -> str needs { std.sys.Random } {
-    for h in store.handles {
-        if h.path == path { return h.id.clone() }
+priv fn register_resolved_media_handle(mut store: MediaStore, resolved: ResolvedMediaFile, name: str, mime: str) -> str
+needs { std.sys.Random } {
+    for i in 0..store.handles.len() {
+        if store.handles[i].path == resolved.path {
+            let hit = store.handles[i].clone()
+            if hit.rootDir.is_empty() && !resolved.rootDir.is_empty() {
+                hit.rootDir = resolved.rootDir.clone()
+            }
+            if i + 1 < store.handles.len() {
+                let next: Vec<MediaHandle> = []
+                for j in 0..store.handles.len() {
+                    if j != i { next.push(store.handles[j].clone()) }
+                }
+                next.push(hit.clone())
+                store.handles = move next
+            } else {
+                store.handles[i] = hit.clone()
+            }
+            return hit.id
+        }
     }
     let id = random_key()
     if !valid_media_id(id) { return "" }
     if store.handles.len() >= MAX_MEDIA_HANDLES {
         store.handles = store.handles[1..store.handles.len()].to_vec()
     }
-    let label = if name.is_empty() { file_name(path) } else { name.clone() }
+    let label = if name.is_empty() { file_name(resolved.path) } else { name.clone() }
     store.handles.push(MediaHandle {
-        id: id.clone(), path: path.clone(), name: label, mime: mime.clone(), maxBytes: media_limit_for_mime(mime)
+        id: id.clone(), path: resolved.path.clone(), name: label, mime: mime.clone(),
+        maxBytes: media_limit_for_mime(mime), rootDir: resolved.rootDir.clone()
     })
     id
+}
+
+priv fn register_media_handle(mut store: MediaStore, path: str, name: str, mime: str) -> str needs { std.sys.Random } {
+    register_resolved_media_handle(mut store, ResolvedMediaFile { path: path.clone(), rootDir: "" }, name, mime)
 }
 
 priv fn attach_thread_media(mut store: MediaStore, mut page: Transcript, machine: str, thread_id: str)
@@ -393,7 +524,7 @@ needs { std.sys.Fs, std.sys.Random } {
                 if stored.machine != machine || stored.threadId != origin || stored.messageId != msg_id { continue }
                 if !safe_upload_filename(stored.file) { continue }
                 let full_path = std.path.join(uploads_dir, stored.file)
-                if !is_readable_media_file(full_path) { continue }
+                if !no_symlink_under_root(uploads_dir, full_path) || !is_readable_media_file(full_path) { continue }
                 let url = media_proxy_url(stored.id)
                 let exists = for j in 0..page.items[i].media.len() {
                     if page.items[i].media[j].source == url { break true }
@@ -406,34 +537,57 @@ needs { std.sys.Fs, std.sys.Random } {
                 }
             }
             for entry in move matched {
-                if page.items[i].media.len() >= 32 { break }
-                page.items[i].media.push(move entry)
+                let filled = for j in 0..page.items[i].media.len() {
+                    if !page.items[i].media[j].source.is_empty() { continue }
+                    let existing_name = page.items[i].media[j].name
+                    let same = if !existing_name.is_empty() && !entry.name.is_empty() {
+                        existing_name == entry.name
+                    } else if existing_name.is_empty() || entry.name.is_empty() {
+                        !entry.mime.is_empty() && page.items[i].media[j].mime == entry.mime
+                    } else {
+                        false
+                    }
+                    if same {
+                        page.items[i].media[j].source = entry.source.clone()
+                        if page.items[i].media[j].name.is_empty() && !entry.name.is_empty() {
+                            page.items[i].media[j].name = entry.name.clone()
+                        }
+                        if page.items[i].media[j].mime.is_empty() && !entry.mime.is_empty() {
+                            page.items[i].media[j].mime = entry.mime.clone()
+                        }
+                        break true
+                    }
+                } else { false }
+                if !filled {
+                    if page.items[i].media.len() >= 32 { break }
+                    page.items[i].media.push(move entry)
+                }
             }
         }
         for j in 0..page.items[i].media.len() {
             let src = page.items[i].media[j].source.clone()
             if src.is_empty() || src.starts_with("http://") ||
                 src.starts_with("https://") || is_proxy_media(src) { continue }
-            let resolved = resolve_media_file(store, src)
-            if resolved.is_empty() { continue }
+            let resolved = resolve_media_entry(store, src)
+            if resolved.path.is_empty() { continue }
             let existing_mime = page.items[i].media[j].mime.clone()
             let mime = if existing_mime.starts_with("image/") || existing_mime.starts_with("video/") {
                 existing_mime
             } else {
-                media_type(resolved)
+                media_type(resolved.path)
             }
             if mime.is_empty() { continue }
             let existing_name = page.items[i].media[j].name.clone()
-            let id = register_media_handle(mut store, resolved, existing_name, mime)
+            let id = register_resolved_media_handle(mut store, resolved, existing_name, mime)
             if id.is_empty() { continue }
             page.items[i].media[j].source = media_proxy_url(id)
             page.items[i].media[j].mime = mime
-            if page.items[i].media[j].name.is_empty() { page.items[i].media[j].name = file_name(resolved) }
+            if page.items[i].media[j].name.is_empty() { page.items[i].media[j].name = file_name(resolved.path) }
         }
     }
 }
 
-priv fn serve_media(e: Engine, query: str) -> http.Response needs { std.sys.Fs } {
+priv fn resolve_media_serve_target(e: Engine, query: str) -> Result<MediaServeTarget, u16> {
     let params = http.parse_query_pairs(query) ?? []
     let id = ""
     let count: u64 = 0
@@ -444,17 +598,20 @@ priv fn serve_media(e: Engine, query: str) -> http.Response needs { std.sys.Fs }
         }
     }
     if count != 1 || !valid_media_id(id) {
-        return http.Response.status(400)
+        return .Err(400)
     }
     let path = ""
     let name = ""
     let max_bytes: u64 = MAX_IMAGE
+    let root_dir = ""
     for u in e.mediaStore.uploads {
         if u.id == id {
             if !e.mediaStore.config.dir.is_empty() && safe_upload_filename(u.file) {
-                path = std.path.join(media_uploads_dir(e.mediaStore), u.file)
+                let uploads_dir = media_uploads_dir(e.mediaStore)
+                path = std.path.join(uploads_dir, u.file)
                 name = u.name.clone()
                 max_bytes = media_limit_for_mime(u.mime)
+                root_dir = uploads_dir
             }
             break
         }
@@ -465,23 +622,57 @@ priv fn serve_media(e: Engine, query: str) -> http.Response needs { std.sys.Fs }
                 path = h.path.clone()
                 name = h.name.clone()
                 max_bytes = h.maxBytes
+                root_dir = h.rootDir.clone()
                 break
             }
         }
     }
-    if path.is_empty() { return http.Response.status(404) }
+    if path.is_empty() { return .Err(404) }
     let mime = media_type(path)
+    if !(mime.starts_with("image/") || mime.starts_with("video/")) {
+        return .Err(404)
+    }
+    .Ok(MediaServeTarget {
+        path,
+        name,
+        mime: mime.clone(),
+        maxBytes: std.num.min(max_bytes, media_limit_for_mime(mime)),
+        rootDir: root_dir
+    })
+}
+
+priv fn read_and_serve_media(target: MediaServeTarget) -> http.Response needs { std.sys.Fs } {
+    if target.path.is_empty() || has_unsafe_media_chars(target.path) || has_traversal_segment(target.path.replace("\\", "/")) {
+        return http.Response.status(404)
+    }
+    let mime = media_type(target.path)
     if !(mime.starts_with("image/") || mime.starts_with("video/")) {
         return http.Response.status(404)
     }
-    let limit = std.num.min(max_bytes, media_limit_for_mime(mime))
-    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(path, limit) else {
+    if !target.rootDir.is_empty() && !no_symlink_under_root(target.rootDir, target.path) {
         return http.Response.status(404)
     }
-    let safe_name = sanitize_media_filename(name, mime)
+    let .Ok(info) = try std.sys.Fs.lstat(target.path) else {
+        return http.Response.status(404)
+    }
+    if info.kind != .File {
+        return http.Response.status(404)
+    }
+    let limit = std.num.min(target.maxBytes, media_limit_for_mime(mime))
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(target.path, limit) else {
+        return http.Response.status(404)
+    }
+    let safe_name = sanitize_media_filename(target.name, mime)
     http.Response.bytes(200, bytes.into_vec())
         .with_content_type(mime)
         .with_header("Cache-Control", "no-store")
         .with_header("X-Content-Type-Options", "nosniff")
         .with_header("Content-Disposition", "inline; filename=\"$safe_name\"")
+}
+
+priv fn serve_media(e: Engine, query: str) -> http.Response needs { std.sys.Fs } {
+    match resolve_media_serve_target(e, query) {
+        .Ok(target) => read_and_serve_media(target),
+        .Err(status) => http.Response.status(status),
+    }
 }

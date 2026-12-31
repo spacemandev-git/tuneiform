@@ -69,7 +69,11 @@ priv fn dispatch_api(store: std.sync.Mutex<Engine>, req: http.Request, id: u32, 
 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let origin = req.header("origin") ?? ""
     if id == 8 {
-        return store.with { mut e => serve_media(e, std.text.from_utf8_slice(req.query()) ?? "") }
+        let query = std.text.from_utf8_slice(req.query()) ?? ""
+        return match store.with({ mut e => resolve_media_serve_target(e, query) }) {
+            .Ok(target) => read_and_serve_media(target),
+            .Err(status) => http.Response.status(status),
+        }
     }
     if id == 7 {
         if (!remote && origin.is_empty()) || (req.header("content-type") ?? "") != "application/octet-stream" ||

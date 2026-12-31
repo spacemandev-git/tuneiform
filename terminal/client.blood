@@ -44,14 +44,39 @@ priv fn fetch_page(target: Target, body: str, file: str) -> Transcript needs { h
     page
 }
 
+// Resolve `<config_home>/media-cache` without touching non-shareable `std.sys.Env`
+// from the background worker task.
+priv fn worker_media_cache_dir() -> str needs { std.sys.Process } {
+    let cmd = if std.os.target() is .Windows {
+        let c = std.sys.command("cmd.exe")
+        c.args.push("/c")
+        c.args.push("if defined TUNEIFORM_HOME (echo %TUNEIFORM_HOME%) else if defined HOME (echo %HOME%\\.tuneiform) else if defined USERPROFILE (echo %USERPROFILE%\\.tuneiform)")
+        c
+    } else {
+        let c = std.sys.command("/bin/sh")
+        c.args.push("-c")
+        c.args.push(r#"if [ -n "$TUNEIFORM_HOME" ]; then printf "%s" "$TUNEIFORM_HOME"; elif [ -n "$HOME" ]; then printf "%s/.tuneiform" "$HOME"; fi"#)
+        c
+    }
+    cmd.timeout_ns = 2_000_000_000
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = result else { return "" }
+    if !(out.status is .Code { code: 0 }) { return "" }
+    let base = if std.os.target() is .Windows { out.stdout.trim() } else { out.stdout }
+    if base.is_empty() || has_unsafe_media_chars(base) || !is_absolute_media_path(base) { return "" }
+    std.path.join(base, "media-cache")
+}
+
 priv fn exchange(requests: std.sync.Channel<Fetch>, replies: std.sync.Channel<Received>) needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let media_cache = ""
     while !std.tasks.scope_cancelled() {
         let .Ok(req) = try requests.recv() else { break }
         let reply = Received { targetRev: req.targetRev, serial: req.serial }
         if req.pictureRev != 0 {
             reply.pictureRev = req.pictureRev
             if is_proxy_media(req.file) && req.body.starts_with("video/") {
-                let msg = if download_proxy_media(req.file, "", req.body, req.target) is .Some(local_path) {
+                if media_cache.is_empty() { media_cache = worker_media_cache_dir() }
+                let msg = if download_proxy_media_to(req.file, "", req.body, req.target, media_cache) is .Some(local_path) {
                     open_local_video(local_path)
                 } else {
                     "Video unavailable. Check the source."
