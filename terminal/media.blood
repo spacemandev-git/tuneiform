@@ -68,7 +68,7 @@ priv fn item_media(item: std.json.Value, text: str) -> Vec<Media> {
 
 // Only the interface reads a user-selected file. The server accepts bytes,
 // never an instruction to open an arbitrary file on the operator's machine.
-priv fn queue_upload(mut e: Engine, body: [u8], now: u64) -> http.Response needs { std.sys.Random } {
+priv fn queue_upload(mut e: Engine, body: [u8], now: u64) -> http.Response needs { std.sys.Random, std.sys.Fs } {
     let n: u64 = 0
     while n < body.len() && n < 64000 && body[n] != 10 { n += 1 }
     if n >= 64000 || n + 1 >= body.len() { return error_reply("Missing attachment data.") }
@@ -85,13 +85,18 @@ priv fn queue_upload(mut e: Engine, body: [u8], now: u64) -> http.Response needs
     if t.kind != "thread" || !t.reply || t.version != str_field(cmd, "version") || !t.questions.is_empty() {
         return error_reply("Thread changed or read-only. Reopen it before sending.")
     }
-    if e.demo { return json_reply(200, "{\"delivery\":\"demo\"}") }
+    let text = str_field(cmd, "text").trim()
+    if text.len() > 8000 { return error_reply("Message too long.") }
+    let task_id = str_field(cmd, "taskId")
+    let reply_text = if text.is_empty() { "Sent attachment." } else { text.clone() }
+    if e.demo {
+        resolve_linked_question(mut e, id, task_id, reply_text, now)
+        return json_reply(200, "{\"delivery\":\"demo\"}")
+    }
     if t.machine != e.t3.primary || !e.t3.tools.contains("t3_attachment_prepare_upload") ||
         !e.t3.tools.contains("t3_thread_send_attachments") || e.data.connection != "connected" {
         return error_reply("Attachments require a direct connection to the thread’s T3 server.")
     }
-    let text = str_field(cmd, "text").trim()
-    if text.len() > 8000 { return error_reply("Message too long.") }
     for job in e.conversations {
         if job.upload.is_some() { return error_reply("Another upload is queued.") }
     }
@@ -103,7 +108,7 @@ priv fn queue_upload(mut e: Engine, body: [u8], now: u64) -> http.Response needs
     let args = "\"threadId\":${quote(t.threadId)},\"clientRequestId\":${quote(ticket)}"
     if !text.is_empty() { args.push(",\"message\":${quote(text)}") }
     e.conversations.push(ConversationJob { generation: e.generation, ticket: ticket.clone(), id,
-        machine: t.machine.clone(), threadId: t.threadId.clone(),
+        machine: t.machine.clone(), threadId: t.threadId.clone(), taskId: task_id, replyText: reply_text,
         expires: now + 180000, tool: "t3_thread_send_attachments", args, upload: .Some(move upload) })
     json_reply(200, "{\"ticket\":${quote(ticket)}}")
 }
