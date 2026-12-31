@@ -876,7 +876,7 @@ priv fn desktop_frame(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) -> bool 
     true
 }
 
-priv fn desktop(launch_state: LaunchState, updates: std.sync.Channel<str>, sounds: std.sync.Channel<bool>, link: Link, capture: str, move owned: Option<std.sys.IoChild>) -> u8
+priv fn desktop(launch_state: LaunchState, updates: std.sync.Channel<str>, sounds: std.sync.Channel<str>, link: Link, capture: str, move owned: Option<std.sys.IoChild>) -> u8
 needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     defer close_owned(move owned)
     let r = if capture.is_empty() { ui.app.Runner.open<u64, Event>() } else { ui.app.Runner.open_headless<u64, Event>() }
@@ -893,6 +893,7 @@ needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sy
         }
     }
     load_theme(mut s.view, launch_state.initial.demo)
+    load_sound_prefs(mut s.view, launch_state.initial.demo)
     let rendered: u64 = 0
     let titlebar = false
     let .Some(mark) = brand_image() else { return 1 }
@@ -943,13 +944,18 @@ needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sy
             r.invalidate_all()
         }
         let self_update = if s.view.editing == .Update && !s.view.request.is_empty() { s.view.selected.clone() } else { "" }
+        let arrived = false
         if poll_board(link, mut poll, mut s.data, mut s.view, std.perf.now_ns()) {
             track_live(mut s)
             s.offline = poll.misses >= 2
             if !self_update.is_empty() && s.view.request.is_empty() { absorb_card(mut inbox_alert, s.data, self_update) }
-            // Headless screenshots stay silent.
-            if capture.is_empty() && track_inbox(mut inbox_alert, s.data, s.offline) { let _ = sounds.try_send(true) }
+            arrived = track_inbox(mut inbox_alert, s.data, s.offline)
             r.invalidate_all()
+        }
+        // Headless screenshots stay silent, including previews.
+        if capture.is_empty() {
+            let sound = pending_sound(mut s.view, arrived)
+            if !sound.is_empty() { let _ = sounds.try_send(move sound) }
         }
         if capture.is_empty() && has_thinking_visible(s.data, s.view) {
             let now = std.perf.now_ns()
@@ -1029,6 +1035,10 @@ needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sy
                 else if value == s.view.mcp.command { "Command copied" } else { "JSON copied" }
             r.invalidate_all()
         }
+        if s.view.soundSave {
+            flush_sound_prefs(mut s.view, launch_state.initial.demo)
+            r.invalidate_all()
+        }
         if s.view.theme.save {
             flush_theme(mut s.view, launch_state.initial.demo)
             r.invalidate_all()
@@ -1051,7 +1061,7 @@ needs { ui.WindowHost, AppKit, std.sys.Env, std.sys.Process, std.sys.Stdio, http
     defer std.sync.Channel.release(move panelRequests)
     let panelReplies = std.sync.Channel.new<PanelReply>(1)
     defer std.sync.Channel.release(move panelReplies)
-    let sounds = std.sync.Channel.new<bool>(1)
+    let sounds = std.sync.Channel.new<str>(1)
     defer std.sync.Channel.release(move sounds)
     let status: u8 = 0
     scope {

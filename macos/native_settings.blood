@@ -86,7 +86,8 @@ priv fn settings_shortcuts(mut v: ui.View<Event>, s: Desktop) {
     let services = s.view.settings.tab == "services"
     let remote_tab = s.view.settings.tab == "remote" && !s.data.demo
     if !services && !remote_tab {
-        for i in 0..4 {
+        for ch in "nbt".chars() { v.key(.Char { ch }, ui.Mods {}, .Key { code: ch }) }
+        for i in 0..10 {
             let ch = '0' + i.to_u32()
             v.key(.Char { ch }, ui.Mods {}, .Key { code: ch })
         }
@@ -341,20 +342,23 @@ priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
     let remote_tab = s.view.settings.tab == "remote" && !s.data.demo
     let active_modal = !s.view.theme.open && !s.view.mcp.open
     let width = std.num.min(640.0, content_width(v.width()))
-    let panel = v.style(modal_panel_style(p, ui.Insets.all(16.0), active_modal, active_modal, true))
+    // Keep the connection actions in reach at the minimum window height.
+    let tight = !services && !remote_tab && v.height() < 600.0
+    let pad = ui.Insets.xy(16.0, if tight { 10.0 } else { 16.0 })
+    let panel = v.style(modal_panel_style(p, pad, active_modal, active_modal, true))
     let tile = v.style(ui.Style {
         bg: rgb(p.base), border: .Some(border_subtle(p)), border_w: 1.0,
-        radius: CARD_RADIUS, pad: ui.Insets.xy(12.0, 11.0)
+        radius: CARD_RADIUS, pad: ui.Insets.xy(12.0, if tight { 5.0 } else { 11.0 })
     })
     let title = strong(mut v, p.text, 18.0)
     let label = strong(mut v, p.text, 14.0)
     let dim = type_style(mut v, p.subtle, 13.0)
-    let max_h: f32 = if services || remote_tab { 540.0 } else if s.data.demo { 324.0 } else { 444.0 }
+    let max_h: f32 = if services || remote_tab { 540.0 } else if s.data.demo { 460.0 } else { 580.0 }
     let layer = v.style(ui.Style { overlay: active_modal, blocks_input: false })
     v.row("settings", ui.Box { justify: .Center, align: .Center, h: .Fill, style: layer }) { mut v =>
         settings_shortcuts(mut v, s)
         v.col("panel", ui.Box { style: panel, w: .Fixed { pt: width }, h: .Fill,
-            max_h, gap: 12.0 }) { mut v =>
+            max_h, gap: if tight { 8.0 } else { 12.0 } }) { mut v =>
             v.row("heading", ui.Box { gap: 10.0, align: .Center }) { mut v =>
                 v.text("title", "Settings", title)
                 if s.data.demo { v.text("demo", "Demo only", dim) }
@@ -362,7 +366,7 @@ priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
                 panel_button(mut v, p, "close", "Esc   Close", .Key { code: terminal.KEY_ESCAPE })
             }
             settings_tabs(mut v, p, s.view.settings.tab, s.data.services.len(), s.data.demo)
-            v.scroll("details", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+            v.scroll("details", ui.Box { h: .Fill, gap: if tight { 6.0 } else { 10.0 } }) { mut v =>
                 if remote_tab {
                     settings_remote(mut v, s, p, tile)
                 } else if services {
@@ -395,6 +399,27 @@ priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
                             v.rect("color-$i", ui.Box { style, w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 } })
                         }
                         panel_button(mut v, p, "theme", "$name   ▾", .Key { code: 'Y' })
+                    }
+                    v.col("notifications", ui.Box { style: tile, gap: 6.0 }) { mut v =>
+                        let enabled = s.view.sound.enabled
+                        v.row("heading", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            v.text("title", "Inbox sound", label)
+                            v.spacer("gap", .Fill, .Hug)
+                            panel_button(mut v, p, "toggle", if enabled { "On" } else { "Off" }, .Key { code: 'n' }, enabled)
+                            v.describe(if enabled { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, "Inbox sound  n")
+                            if enabled { panel_button(mut v, p, "test", "Test", .Key { code: 't' }) }
+                        }
+                        v.row("presets", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            let names = sound_names()
+                            for i in 0..names.len() {
+                                let name = names[i]
+                                let active = enabled && s.view.sound.sound == name
+                                panel_button(mut v, p, name, name, .Key { code: '4' + i.to_u32() }, active)
+                                v.describe(if active { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, name)
+                            }
+                        }
+                        let help = if s.data.demo { "Demo only" } else { "Plays when a new item arrives in Inbox. Saved on this device." }
+                        v.text_box("help", help, .Fill, .Hug, dim)
                     }
                     if !s.data.demo { settings_connection(mut v, s, p, tile) }
                 }

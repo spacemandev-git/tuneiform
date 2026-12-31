@@ -170,3 +170,81 @@ test "the demo inbox seeds at once and announces later arrivals" {
     assert track_inbox(mut alert, s, false)
     assert !track_inbox(mut alert, s, false)
 }
+
+test "local inbox sound preferences round trip, recover from malformed files and stay isolated in demo" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("TUNEIFORM_HOME", "profile")
+        let v = View {}
+        load_sound_prefs(mut v, false)
+        assert v.sound.enabled && v.sound.sound == "Glass"
+        choose_sound(mut v, false, "Hero")
+        toggle_sound(mut v, false)
+        assert !v.sound.enabled && v.soundSave && v.soundTest.is_empty()
+        flush_sound_prefs(mut v, false)
+        assert !v.soundSave && v.message.is_empty()
+        let demo = View {}
+        load_sound_prefs(mut demo, true)
+        assert demo.sound.enabled && demo.sound.sound == "Glass"
+        choose_sound(mut demo, true, "Pop")
+        assert !demo.soundSave && save_sound_prefs(demo, true)
+        let saved = View {}
+        load_sound_prefs(mut saved, false)
+        assert !saved.sound.enabled && saved.sound.sound == "Hero" && saved.soundTest.is_empty()
+        for bad in ["{", "null", r#"{"enabled":"no","sound":"Pop"}"#] {
+            std.sys.write_text("profile/notifications.json", bad)?
+            load_sound_prefs(mut saved, false)
+            assert saved.sound.enabled && saved.sound.sound == "Glass"
+        }
+    }
+}
+
+test "custom sound paths take precedence and missing choices fall back without unmuting" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("TUNEIFORM_HOME", "profile")
+        let v = View {}
+        let path = "my chime.wav"
+        std.sys.write_text(path, "custom")?
+        v.sound = SoundPrefs { sound: path.clone() }
+        assert save_sound_prefs(v, false)
+        load_sound_prefs(mut v, false)
+        assert v.sound.sound == path && mac_sound_paths(v.sound.sound)[0] == path
+        cycle_sound(mut v, false)
+        assert v.sound.sound == "Glass" && v.soundTest == "Glass"
+        for invalid in ["missing.caf", "Unknown", "", "profile"] {
+            v.sound = SoundPrefs { enabled: false, sound: invalid.clone() }
+            assert save_sound_prefs(v, false)
+            load_sound_prefs(mut v, false)
+            assert !v.sound.enabled && v.sound.sound == "Glass"
+        }
+        let paths = mac_sound_paths("Submarine")
+        assert paths.len() == 4 && paths[0] == "/System/Library/Sounds/Submarine.aiff"
+        for i in 0..3 { assert paths[i + 1] == "/System/Library/Sounds/${sound_names()[i]}.aiff" }
+        assert mac_sound_paths("Ping").len() == 3 && mac_sound_paths("missing.caf")[0] == paths[1]
+        assert windows_sound(path) == "Asterisk" && windows_sound("Ping") == "Exclamation"
+        assert windows_sound("Pop") == "Beep" && windows_sound("Tink") == "Beep"
+        assert windows_sound("Hero") == "Hand" && windows_sound("Submarine") == "Question"
+    }
+}
+
+test "muting suppresses arrivals without deferring them and previews play once" {
+    let v = View {}
+    let alert = InboxAlert {}
+    let s = alert_board([])
+    assert !track_inbox(mut alert, s, false)
+    toggle_sound(mut v, true)
+    choose_sound(mut v, true, "Unknown")
+    assert !v.sound.enabled && v.sound.sound == "Glass"
+    s.cards.push(alert_card("A", "1", "Open"))
+    assert pending_sound(mut v, track_inbox(mut alert, s, false)).is_empty()
+    preview_sound(mut v)
+    assert pending_sound(mut v, false) == "Glass" && !v.sound.enabled
+    assert pending_sound(mut v, false).is_empty()
+    toggle_sound(mut v, true)
+    assert v.sound.enabled && pending_sound(mut v, false) == "Glass"
+    assert pending_sound(mut v, track_inbox(mut alert, s, false)).is_empty()
+    cycle_sound(mut v, true)
+    assert pending_sound(mut v, false) == "Ping"
+    s.cards.push(alert_card("B", "1", "Open"))
+    assert pending_sound(mut v, track_inbox(mut alert, s, false)) == "Ping"
+    assert pending_sound(mut v, track_inbox(mut alert, s, false)).is_empty()
+}

@@ -101,6 +101,11 @@ test "native settings demo hides live connections and keeps retention controls r
         let .Some(slot) = r.take_slot(0) else { assert false; return }
         assert slot.session.scene.rect_of(details.child("connection")).is_none()
         assert slot.session.scene.rect_of(details.child("board")).is_none()
+        let presets = details.child("notifications").child("presets")
+        for name in sound_names() {
+            let .Some(rect) = slot.session.scene.rect_of(presets.child(name)) else { assert false; return }
+            assert rect.x > 30.0 && rect.right() < 450.0
+        }
         let controls = details.child("inbox").child("retention")
         for d in [7u64, 30, 90, 0] {
             let .Some(rect) = slot.session.scene.rect_of(controls.child("days-$d")) else { assert false; return }
@@ -203,5 +208,51 @@ test "native settings Services & MCP tab copies Tailscale URLs, wraps at max zoo
         r.restore_slot(0, move zoomed)
         desktop_click(mut r, mut s, details.child("board").child("actions").child("register"))
         assert !s.view.settings.open && s.view.editing == .BoardTools
+    }
+}
+
+test "native settings previews all six inbox sounds and toggles automatic notifications" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { compact: true, data: demo_snapshot(2_000_000_000) }
+        open_settings(mut s.view, s.data)
+        assert desktop_frame(mut r, mut s)
+        let card = ui.key("root").child("settings").child("panel").child("details").child("notifications")
+        let heading = card.child("heading")
+        let toggle = heading.child("toggle")
+        let preview = heading.child("test")
+        let presets = card.child("presets")
+        let .Some(on) = r.take_slot(0) else { assert false; return }
+        let d = on.session.scene.slab.v.decl
+        assert fleet_text(d, heading.child("title")) == "Inbox sound"
+        assert fleet_text(d, toggle) == "On" && fleet_text(d, preview) == "Test"
+        for name in sound_names() { assert fleet_text(d, presets.child(name)) == name }
+        r.restore_slot(0, move on)
+        desktop_click(mut r, mut s, toggle)
+        assert !s.view.sound.enabled && s.view.soundTest.is_empty()
+        let .Some(off) = r.take_slot(0) else { assert false; return }
+        assert fleet_text(off.session.scene.slab.v.decl, toggle) == "Off"
+        assert off.session.scene.rect_of(preview).is_none()
+        r.restore_slot(0, move off)
+        desktop_click(mut r, mut s, toggle)
+        assert s.view.sound.enabled && s.view.soundTest == "Glass"
+        desktop_click(mut r, mut s, toggle)
+        for name in sound_names() {
+            desktop_click(mut r, mut s, presets.child(name))
+            assert s.view.sound.enabled && s.view.sound.sound == name && s.view.soundTest == name
+            s.view.soundTest = ""
+        }
+        desktop_click(mut r, mut s, preview)
+        assert s.view.soundTest == "Tink" && !s.view.soundSave
+        settings_chord(mut r, mut s, 0, 'n')
+        assert !s.view.sound.enabled && s.view.soundTest.is_empty()
+        settings_chord(mut r, mut s, 0, 't')
+        assert !s.view.sound.enabled && s.view.soundTest == "Tink"
+        settings_chord(mut r, mut s, 0, 'b')
+        assert s.view.sound.enabled && s.view.soundTest == "Glass"
+        settings_chord(mut r, mut s, 0, '8')
+        assert s.view.soundTest == "Submarine" && s.view.request.is_empty()
     }
 }
