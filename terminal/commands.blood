@@ -107,7 +107,7 @@ priv fn editor_title(s: Snapshot, v: View) -> str {
             "$cue · $scope · $how"
         } else { "New task · Board only" },
         .Dispatch => "Start a paid T3 thread for this task? Type launch to confirm",
-        .Update => "Stage: open / doing / waiting / review / done / dropped",
+        .Update => "Select stage",
         .Reply => "Write a reply",
         .Remove => "Remove task from board",
         .Rename => "Rename thread · Ctrl+U clears",
@@ -207,6 +207,7 @@ priv fn multiline_input(editing: Editing) -> bool {
 }
 
 priv fn paste_input(mut v: View, text: str) {
+    if v.editing == .Update { return }
     let multi = multiline_input(v.editing)
     let cr = false
     for ch in text.chars() {
@@ -384,8 +385,6 @@ priv fn submit(mut v: View, s: Snapshot) {
             if c.id != v.selected || c.version != v.revision { continue }
             if v.editing == .Dispatch && value == "launch" {
                 data = std.json.encode(Dispatch { id: c.id.clone(), version: c.version.clone() })
-            } else if v.editing == .Update {
-                data = std.json.encode(Update { id: c.id.clone(), version: c.version.clone(), state: value.clone(), text: "Stage changed to $value" })
             } else if v.editing == .Reply {
                 data = std.json.encode(Reply { id: c.id.clone(), version: c.version.clone(), text: value.clone(), decision: c.kind == "local" && c.reason == "Question", notify: !c.linked.is_empty() && c.reason == "Question" })
             }
@@ -405,6 +404,7 @@ priv fn submitted(mut v: View, message: str) {
     let removed = v.request.contains("\"type\":\"remove\"")
     v.request = ""
     v.message = message.clone()
+    if v.editing == .Update { finish_edit(mut v); return }
     if removed {
         // A conflict closes the confirmation too. Its version is now stale.
         if message == "Saved" {
@@ -433,6 +433,7 @@ priv fn submitted(mut v: View, message: str) {
 }
 
 priv fn edit(mut v: View, s: Snapshot, code: u32) {
+    if v.editing == .Update { stage_key(mut v, s, code); return }
     if multiline_input(v.editing) && scroll_input(mut v.draftScroll, code) { return }
     if v.editing == .Answer { question_key(mut v, s, code); return }
     if v.editing == .BoardTools {

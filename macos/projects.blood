@@ -233,6 +233,10 @@ priv fn choose_project(mut s: Desktop, name: str) {
 }
 
 priv fn project_option(mut v: ui.View<Event>, p: AppPalette, name: str, title: str, selected: bool, highlighted: bool) {
+    menu_option(mut v, p, "project-$name", title, selected, highlighted, .Project { name: name.clone() })
+}
+
+priv fn menu_option(mut v: ui.View<Event>, p: AppPalette, key: str, title: str, selected: bool, highlighted: bool, move event: Event) {
     let style = v.style(ui.Style {
         color: rgb(if highlighted { 0xffffff } else { p.text }),
         bg: rgb(if highlighted { p.primary } else { p.tile }),
@@ -241,7 +245,7 @@ priv fn project_option(mut v: ui.View<Event>, p: AppPalette, name: str, title: s
         font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
     })
     let mark = if selected { "✓  " } else { "     " }
-    v.button_box("project-$name", "$mark$title", .Fill, .Fixed { pt: 32.0 }, style, .Project { name: name.clone() })
+    v.button_box(key, "$mark$title", .Fill, .Fixed { pt: 32.0 }, style, move event)
     v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, title)
 }
 
@@ -307,6 +311,14 @@ priv fn destination_results(mut v: ui.View<Event>, s: Desktop, p: AppPalette) {
     }
 }
 
+priv fn menu_panel(mut v: ui.View<Event>, p: AppPalette) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: rgb(p.tile), radius: CARD_RADIUS, border_w: 1.0, border: .Some(border_subtle(p)),
+        pad: ui.Insets.all(6.0), shadow_blur: 14.0, shadow_dy: 6.0,
+        shadow_alpha: if is_light_palette(p) { 0.18 } else { 0.4 }
+    })
+}
+
 priv fn project_menu(mut v: ui.View<Event>, s: Desktop) {
     let p = active_palette(s)
     let overlay = v.style(ui.Style { overlay: true, blocks_input: true })
@@ -317,11 +329,7 @@ priv fn project_menu(mut v: ui.View<Event>, s: Desktop) {
         v.rect("backdrop", ui.Box.fill())
         v.on_click(.DismissProjects)
         v.decorative()
-        let panel = v.style(ui.Style {
-            bg: rgb(p.tile), radius: CARD_RADIUS, border_w: 1.0, border: .Some(border_subtle(p)),
-            pad: ui.Insets.all(6.0), shadow_blur: 14.0, shadow_dy: 6.0,
-            shadow_alpha: if is_light_palette(p) { 0.18 } else { 0.4 }
-        })
+        let panel = menu_panel(mut v, p)
         if s.view.editing == .Brief {
             let inset = (content_width(v.width()) - task_input_width(v.width())) * 0.5
             let pad = ui.Insets { left: inset, right: inset }

@@ -1,0 +1,129 @@
+namespace tuneiform
+
+priv fn stage_board() -> Snapshot {
+    let t = test_card("local", "Running", "Atlas")
+    t.kind = "local"
+    t.status = "doing"
+    t.reply = true
+    Snapshot { cards: [move t] }
+}
+
+test "stage picker starts on the local task's current stage and respects busy editors" {
+    let s = stage_board()
+    let v = View { message: "Saved", draft: "old" }
+    start_stage(mut v, test_card("thread", "Running", "Atlas"))
+    assert v.editing == .None && v.message == "Action unavailable for this card"
+    v.request = "pending"
+    start_stage(mut v, s.cards[0])
+    assert v.editing == .None && v.request == "pending"
+    v.request = ""
+    v.reader.query = .Some(ThreadQuery { type: "message", id: "local" })
+    start_stage(mut v, s.cards[0])
+    assert v.editing == .None
+    v.reader.query = .None
+    v.editing = .Reply
+    start_stage(mut v, s.cards[0])
+    assert v.editing == .Reply && v.draft == "old"
+    v.editing = .None
+    start_stage(mut v, s.cards[0])
+    assert v.editing == .Update && v.selected == "local" && v.revision == "1" && v.choice == 1
+    assert v.draft.is_empty() && v.message.is_empty() && editor_title(s, v) == "Select stage"
+    assert stage_index("unknown") == 0 && stage_label("unknown") == "unknown"
+    edit(mut v, s, 'x')
+    paste_input(mut v, "done")
+    choose_stage(mut v, s, "invalid")
+    assert v.choice == 1 && v.draft.is_empty() && v.request.is_empty()
+    edit(mut v, s, terminal.KEY_ESCAPE)
+    assert v.editing == .None && v.selected.is_empty() && v.request.is_empty()
+}
+
+test "stage arrows wrap and Enter or space applies the highlighted stage" {
+    let s = stage_board()
+    for apply in [terminal.KEY_ENTER, ' '] {
+        let v = View {}
+        start_stage(mut v, s.cards[0])
+        edit(mut v, s, terminal.KEY_UP)
+        assert v.choice == 0
+        edit(mut v, s, terminal.KEY_LEFT)
+        assert v.choice == 5
+        edit(mut v, s, terminal.KEY_DOWN)
+        assert v.choice == 0
+        edit(mut v, s, terminal.KEY_RIGHT)
+        assert v.choice == 1
+        let keys: Vec<u32> = ['k', 'h', 'j', 'l', 'j']
+        for code in keys { edit(mut v, s, code) }
+        assert v.choice == 2 && v.request.is_empty()
+        edit(mut v, s, apply)
+        assert v.request == std.json.encode(Update { id: "local", version: "1", state: "waiting", text: "Stage changed to waiting" })
+        assert v.message == "Updating stage…"
+        submitted(mut v, "Saved")
+        assert v.editing == .None && v.request.is_empty()
+    }
+}
+
+test "all six stage shortcuts apply directly and the current stage closes without writing" {
+    let s = stage_board()
+    let expected: Vec<str> = ["open", "doing", "waiting", "review", "done", "dropped"]
+    for i in 0..expected.len() {
+        let v = View {}
+        start_stage(mut v, s.cards[0])
+        edit(mut v, s, '1' + i.to_u32())
+        let state = expected[i]
+        if state == "doing" {
+            assert v.editing == .None && v.request.is_empty() && v.message.is_empty()
+        } else {
+            assert v.request == std.json.encode(Update { id: "local", version: "1", state: state.clone(), text: "Stage changed to $state" })
+        }
+    }
+}
+
+test "stage selection rejects a changed version, missing task or replacement thread" {
+    for change in ["version", "missing", "kind"] {
+        let s = stage_board()
+        let v = View {}
+        start_stage(mut v, s.cards[0])
+        if change == "version" { s.cards[0].version = "2" }
+        else if change == "missing" { s.cards.clear() }
+        else { s.cards[0].kind = "thread" }
+        edit(mut v, s, '5')
+        assert v.editing == .None && v.request.is_empty()
+        assert v.message == "This item has changed. Reopen it to see the latest update."
+    }
+}
+
+test "board and reader stage pickers expose six clickable options without a text caret" {
+    provide { std.sys.Host } {
+        let s = stage_board()
+        for reader in [false, true] {
+            for width in [40u64, 64, 80] {
+                let v = View {}
+                if reader { open_card(mut v, s.cards[0]) }
+                let rows = visible(s, v)
+                let g = terminal.new_grid(width, 16)
+                let hits: Vec<Hit> = []
+                input(mut v, s, rows, 'v')
+                assert v.editing == .Update
+                render(mut g, s, mut v, rows, "", false, mut hits)
+                assert hits.len() == 6
+                for y in 0..g.rows { assert !role_row(g, y).contains("▏") }
+                assert role_row(g, 13).contains("Stage · Atlas")
+                let labels: Vec<str> = ["1 Open", "2 Doing", "3 Waiting", "4 Review", "5 Done", "6 Dropped"]
+                for i in 0..hits.len() {
+                    assert hits[i].code == '1' + i.to_u32() && hits[i].y == 14
+                    if width >= 64 { assert role_row(g, 14).contains(labels[i]) }
+                }
+                if width == 40 { assert role_row(g, 14).contains("2Doi") && role_row(g, 14).contains("5Don") }
+                if width == 80 { assert role_row(g, 14).contains("2 Doing ✓") }
+                assert terminal.cell_style(g, hits[1].x, 14).bg == focus()
+                stage_click(mut v, s, hits, 0, 0)
+                assert v.editing == .None && v.request.is_empty()
+                input(mut v, s, rows, 'v')
+                stage_click(mut v, s, hits, hits[3].x, 14)
+                assert v.request == std.json.encode(Update { id: "local", version: "1", state: "review", text: "Stage changed to review" })
+                stage_click(mut v, s, hits, hits[4].x, 14)
+                render(mut g, s, mut v, rows, "", false, mut hits)
+                assert role_row(g, 15).contains("Updating stage…") && v.request.contains("review")
+            }
+        }
+    }
+}

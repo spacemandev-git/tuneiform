@@ -1,0 +1,101 @@
+namespace tuneiform
+
+priv fn check_stage_menu(mut r: ui.app.Runner<u64, Event>, s: Desktop) {
+    let .Some(slot) = r.take_slot(0) else { assert false; return }
+    let scene = slot.session.scene
+    let menu = ui.key("root").child("stages").child("anchor").child("choices")
+    assert scene.slab.v.fields.is_empty()
+    let p = active_palette(s)
+    let stages = local_stages()
+    for i in 0..stages.len() {
+        let stage = stages[i]
+        let id = menu.child("stage-$stage")
+        assert scene.rect_of(id).is_some()
+        let .Some(node) = scene.slab.v.decl.find(id) else { assert false; return }
+        let style = scene.slab.v.decl.style_of(node.to_u64())
+        assert style.bg == rgb(if i == s.view.choice { p.primary } else { p.tile })
+        let caption = fleet_text(scene.slab.v.decl, id)
+        assert caption.contains(stage_label(stage)) && caption.contains("✓") == (stage == "doing")
+    }
+    r.restore_slot(0, move slot)
+}
+
+test "native stage dropdown opens over the thread and applies one stage by click" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: stage_board(), compact: true }
+        open_card(mut s.view, s.data.cards[0])
+        let root = ui.key("root")
+        let trigger = root.child("navigation").child("stage")
+        let menu = root.child("stages").child("anchor").child("choices")
+        assert desktop_frame(mut r, mut s)
+        desktop_click(mut r, mut s, trigger)
+        assert s.view.editing == .Update && s.view.choice == 1 && s.view.draft.is_empty()
+        check_stage_menu(mut r, s)
+        assert has_node(mut r, root.child("behind").child("timeline"))
+        click_control(mut r, mut s, menu.child("stage-review"))
+        let expected = std.json.encode(Update { id: "local", version: "1", state: "review", text: "Stage changed to review" })
+        assert s.view.request == expected && s.view.message == "Updating stage…"
+        assert desktop_frame(mut r, mut s)
+        assert !has_node(mut r, menu) && has_node(mut r, root.child("saving").child("status"))
+        desktop_click(mut r, mut s, root.child("saving").child("hide"))
+        assert s.view.request == expected && s.view.editing == .None && s.view.reader.id == "local"
+    }
+}
+
+test "native stage dropdown dismisses on current stage, backdrop or escape without writing" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: stage_board() }
+        open_card(mut s.view, s.data.cards[0])
+        let trigger = ui.key("root").child("navigation").child("stage")
+        let overlay = ui.key("root").child("stages")
+        assert desktop_frame(mut r, mut s)
+        for action in ["current", "backdrop", "margin", "escape"] {
+            desktop_click(mut r, mut s, trigger)
+            check_stage_menu(mut r, s)
+            if action == "current" {
+                click_control(mut r, mut s, overlay.child("anchor").child("choices").child("stage-doing"))
+                assert desktop_frame(mut r, mut s)
+            } else if action == "backdrop" {
+                desktop_click(mut r, mut s, overlay.child("backdrop"))
+            } else if action == "margin" { click_at(mut r, mut s, 4.0, 4.0) }
+            else { board_key(mut r, mut s, 27) }
+            assert s.view.editing == .None && s.view.reader.id == "local" && s.view.request.is_empty()
+            assert !has_node(mut r, overlay) && has_node(mut r, trigger)
+        }
+    }
+}
+
+test "native stage dropdown accepts arrows and Enter in the thread and digits over the board" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: stage_board(), compact: true }
+        open_card(mut s.view, s.data.cards[0])
+        assert desktop_frame(mut r, mut s)
+        desktop_click(mut r, mut s, ui.key("root").child("navigation").child("stage"))
+        board_key(mut r, mut s, 63232)
+        assert s.view.choice == 0
+        check_stage_menu(mut r, s)
+        board_key(mut r, mut s, 63233)
+        assert s.view.choice == 1
+        board_key(mut r, mut s, 63235)
+        assert s.view.choice == 2 && s.view.request.is_empty()
+        board_key(mut r, mut s, 13)
+        assert s.view.request == std.json.encode(Update { id: "local", version: "1", state: "waiting", text: "Stage changed to waiting" })
+        submitted(mut s.view, "Saved")
+        s.view.reader = Reader {}
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        board_key(mut r, mut s, 'v')
+        check_stage_menu(mut r, s)
+        board_key(mut r, mut s, '6')
+        assert s.view.request == std.json.encode(Update { id: "local", version: "1", state: "dropped", text: "Stage changed to dropped" })
+    }
+}

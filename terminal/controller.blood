@@ -125,12 +125,12 @@ priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.s
             start_reply(mut v, s)
             return
         }
-        if code == 'e' || code == 't' || code == 'o' || code == 'v' {
+        if code == 'v' { start_stage(mut v, c); return }
+        if code == 'e' || code == 't' || code == 'o' {
             v.selected = c.id.clone()
             v.revision = c.version.clone()
             if code == 'o' { v.message = open_link(c.link) }
             else if code == 't' && c.dispatch { v.editing = .Dispatch }
-            else if code == 'v' && c.kind == "local" { v.editing = .Update }
             else if code == 'e' && !c.questions.is_empty() { v.editing = .Answer }
             else if code == 'e' && c.reply { v.editing = .Reply }
             else { v.message = "Action unavailable for this card" }

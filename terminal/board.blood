@@ -456,8 +456,7 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
                 if agent && t.attempt > 0 && uint_field(cmd, "attempt") != t.attempt {
                     return error_reply("The dispatch attempt changed. Check your assignment.")
                 }
-                let stages: Vec<str> = ["open", "doing", "waiting", "review", "done", "dropped"]
-                if !stages.contains(status) ||
+                if !local_stages().contains(status) ||
                     (agent && (status == "open" || status == "dropped" || t.lane == "Done" || t.reason == "Question")) {
                     return error_reply("The operator must resolve questions, reopen or drop work.")
                 }

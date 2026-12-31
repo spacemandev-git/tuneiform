@@ -642,6 +642,7 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
             }
             return
         }
+        if v.editing == .Update { draw_stage_picker(mut g, s, v, footer, mut hits); return }
         if v.editing == .Remove { draw_remove(mut g, s, v, footer); return }
         let help = if !v.message.is_empty() { v.message.clone() } else { "$prompt    Enter save    Esc cancel" }
         let hint = if draft.lines.is_empty() { "" } else if draft.lines.len() > draft.height { "Ctrl+N newline   ↑↓ scroll" }
@@ -656,6 +657,36 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
         return
     }
     draw_footer(mut g, s, v, rows, footer, offline, mut hits)
+}
+
+priv fn draw_stage_picker(mut g: terminal.Grid, s: Snapshot, v: View, footer: u64, mut hits: Vec<Hit>) {
+    // Only the picker owns clicks, including digits also used by board lanes.
+    hits.clear()
+    let stages = local_stages()
+    let current = ""
+    let title = "Select stage"
+    if card_by_id(s, v.selected) is .Some(c) {
+        title = "Stage · ${c.group} / ${c.title}"
+        current = c.status.clone()
+    }
+    // Six full labels, their numbers, action padding and gaps need 64 columns.
+    let compact = g.cols < 64
+    if compact { title = "${stage_label(stages[v.choice])} · $title" }
+    label(mut g, 1, footer, g.cols - 2, title, mint(), true)
+    let x: u64 = 1
+    for i in 0..stages.len() {
+        let name = stage_label(stages[i])
+        // Keep Doing and Done distinct even on a 40-column terminal.
+        let short = if name.starts_with("Do") { 3u64 } else { 2 }
+        let chip = if compact { "${i + 1}${name[0..short]}" } else { "${i + 1} $name" }
+        let needed = if compact { 39u64 } else { 64 }
+        if stages[i] == current && g.cols >= needed + ui.tokens.str_width_with(" ✓", g.width_method) { chip.push(" ✓") }
+        action(mut g, mut hits, mut x, footer + 1, '1' + i.to_u32(), chip, i == v.choice)
+    }
+    let hint = if !v.request.is_empty() { v.message.clone() }
+        else if g.cols < 48 { "←→ choose  1–6/Enter apply  Esc cancel" }
+        else { "←→ choose    1–6 / Enter apply    Esc cancel" }
+    label(mut g, 1, footer + 2, g.cols - 2, hint, muted())
 }
 
 // Board and Reader share this three-row confirmation. It takes no text.

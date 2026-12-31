@@ -1,0 +1,77 @@
+namespace tuneiform
+
+priv fn local_stages() -> Vec<str> {
+    ["open", "doing", "waiting", "review", "done", "dropped"]
+}
+
+priv fn stage_label(state: str) -> str {
+    match state {
+        "open" => "Open",
+        "doing" => "Doing",
+        "waiting" => "Waiting",
+        "review" => "Review",
+        "done" => "Done",
+        "dropped" => "Dropped",
+        _ => state.clone(),
+    }
+}
+
+priv fn stage_index(state: str) -> u64 {
+    let stages = local_stages()
+    for i in 0..stages.len() { if stages[i] == state { return i } }
+    0
+}
+
+priv fn start_stage(mut v: View, t: Card) {
+    if !v.request.is_empty() || v.editing != .None || sending(v.reader) { return }
+    if t.kind != "local" { v.message = "Action unavailable for this card"; return }
+    v.message = ""
+    v.selected = t.id.clone()
+    v.revision = t.version.clone()
+    v.choice = stage_index(t.status)
+    v.draft = ""
+    v.editing = .Update
+}
+
+priv fn choose_stage(mut v: View, s: Snapshot, state: str) {
+    if v.editing != .Update || !v.request.is_empty() || !local_stages().contains(state) { return }
+    for c in s.cards {
+        if c.id != v.selected || c.version != v.revision || c.kind != "local" { continue }
+        if c.status == state { finish_edit(mut v); return }
+        v.request = std.json.encode(Update {
+            id: c.id.clone(), version: c.version.clone(), state: state.clone(), text: "Stage changed to $state"
+        })
+        v.message = "Updating stage…"
+        return
+    }
+    finish_edit(mut v)
+    v.message = "This item has changed. Reopen it to see the latest update."
+}
+
+priv fn stage_key(mut v: View, s: Snapshot, code: u32) {
+    if code == terminal.KEY_ESCAPE { finish_edit(mut v); return }
+    let stages = local_stages()
+    let n = stages.len()
+    if code == terminal.KEY_UP || code == 'k' || code == terminal.KEY_LEFT || code == 'h' {
+        v.choice = if v.choice == 0 { n - 1 } else { v.choice - 1 }
+    } else if code == terminal.KEY_DOWN || code == 'j' || code == terminal.KEY_RIGHT || code == 'l' {
+        v.choice = (v.choice + 1) % n
+    } else if code >= '1' && code <= '6' {
+        let idx = (code - '1').to_u64()
+        v.choice = idx
+        choose_stage(mut v, s, stages[idx])
+    } else if code == terminal.KEY_ENTER || code == ' ' {
+        choose_stage(mut v, s, stages[v.choice % n])
+    }
+}
+
+priv fn stage_click(mut v: View, s: Snapshot, hits: Vec<Hit>, x: u64, y: u64) {
+    if !v.request.is_empty() { return }
+    for hit in hits {
+        if hit.code >= '1' && hit.code <= '6' && y == hit.y && x >= hit.x && x < hit.x + hit.w {
+            edit(mut v, s, hit.code)
+            return
+        }
+    }
+    finish_edit(mut v)
+}

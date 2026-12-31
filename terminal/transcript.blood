@@ -95,6 +95,7 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
     else if !target.questions.is_empty() { action(mut g, mut hits, mut x, 3, 'e', "e Answer", true) }
     else if target.reply { action(mut g, mut hits, mut x, 3, 'e', "e Reply", true) }
     action(mut g, mut hits, mut x, 3, 'c', "c Catch up", r.summary)
+    if t.kind == "local" { action(mut g, mut hits, mut x, 3, 'v', "v Stage", v.editing == .Update) }
     if can_finish(t) { action(mut g, mut hits, mut x, 3, 'd', "✓ d Done", true) }
     if target.children > 0 || subagent(target) { action(mut g, mut hits, mut x, 3, 'F', "F Family") }
     if can_message_parent(s, target) { action(mut g, mut hits, mut x, 3, 'P', "P Message parent") }
@@ -192,6 +193,8 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
     shade(mut g, 0, footer, w, g.rows - footer, panel())
     if v.editing == .Answer && question_controls(mut g, s, mut v, mut hits, footer) {
         // The question card owns the footer while choosing an answer.
+    } else if v.editing == .Update {
+        draw_stage_picker(mut g, s, v, footer, mut hits)
     } else if v.editing == .Remove {
         draw_remove(mut g, s, v, footer)
     } else if v.editing != .None {
