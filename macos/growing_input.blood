@@ -96,27 +96,30 @@ priv fn reconcile_composer(mut s: Desktop) {
     let _ = caret_solid(mut s)
 }
 
-priv struct ComposerPage { rows: Vec<DraftLine>, top: u64, count: u64, maxTop: u64, caret: u64 }
+// `count` rows hold text. `visible` is the height of the box in rows, which
+// is larger while a short draft leaves blank rows below its last line.
+priv struct ComposerPage { rows: Vec<DraftLine>, top: u64, count: u64, visible: u64, maxTop: u64, caret: u64 }
 
 priv fn composer_page(c: ComposerState, text: str, caret: u64, width: f32, step: f32, limit: u64) -> ComposerPage {
     let cols = (std.num.max(1.0, (width - 32.0) / step)).to_u64()
     let rows = draft_lines(text, cols)
     let at = draft_row(rows, caret)
     let count = std.num.min(rows.len(), limit)
+    let visible = std.num.clamp(rows.len(), INPUT_MIN_LINES, limit)
     let maxTop = rows.len() - count
     let top = std.num.min(c.top, maxTop)
     if !c.manual { top = std.num.clamp(top, std.u64.saturating_sub(at + 1, count), at) }
-    ComposerPage { rows: move rows, top, count, maxTop, caret: at }
+    ComposerPage { rows: move rows, top, count, visible, maxTop, caret: at }
 }
 
 priv fn composer_thumb(page: ComposerPage) -> f32 {
-    let length = page.count.to_f32() * 20.0
-    std.num.max(14.0, length * page.count.to_f32() / page.rows.len().to_f32())
+    let length = page.visible.to_f32() * 20.0
+    std.num.max(14.0, length * page.visible.to_f32() / page.rows.len().to_f32())
 }
 
 priv fn composer_point(mut c: ComposerState, text: str, page: ComposerPage, ev: ui.InputEvent, step: f32) {
     let y = ev.y - 7.0
-    let height = page.count.to_f32() * 20.0
+    let height = page.visible.to_f32() * 20.0
     if c.bar {
         let thumb = composer_thumb(page)
         let fraction = std.num.clamp((y - thumb * 0.5) / (height - thumb), 0.0, 1.0)
@@ -124,6 +127,7 @@ priv fn composer_point(mut c: ComposerState, text: str, page: ComposerPage, ev: 
         c.manual = true
         return
     }
+    // A click in the blank rows below a short draft lands on its last line.
     let row = if y < 0.0 { std.u64.saturating_sub(page.top, 1) }
         else { std.num.min(page.rows.len() - 1, page.top + (std.num.min(y, height) / 20.0).to_u64()) }
     let x = std.f32.round(std.num.max(0.0, ev.x - 10.0) / step).to_u64()
@@ -295,9 +299,8 @@ priv fn growing_input(mut v: ui.View<Event>, s: Desktop, key: str, placeholder: 
     let c = s.compose
     let font = ui.Font { face: ui.FACE_MONO, size_pt: 14.0, line_height: 20.0 }
     let step = std.num.max(7.0, v.measure_text("MMMMMMMMMM", font) / 10.0)
-    let task = task_input(s.view.editing)
-    let limit = if task { TASK_INPUT_LINES } else { std.num.clamp((v.height() / 140.0).to_u64(), 2, 6) }
-    let width = if task { task_input_width(v.width()) }
+    let limit = INPUT_MAX_LINES
+    let width = if task_input(s.view.editing) { task_input_width(v.width()) }
         else if c.width > 0.0 { c.width } else { std.num.max(60.0, v.width() - 240.0) }
     let lo = std.num.min(c.edit.anchor, c.edit.caret)
     let hi = std.num.max(c.edit.anchor, c.edit.caret)
@@ -314,7 +317,7 @@ priv fn growing_input(mut v: ui.View<Event>, s: Desktop, key: str, placeholder: 
         border: if c.focused { rgb(p.accent) } else { .Some(border_subtle(p)) },
         pad: ui.Insets { left: 10.0, top: 7.0, right: 16.0, bottom: 7.0 }
     })
-    let height = 20.0 * page.count.to_f32()
+    let height = 20.0 * page.visible.to_f32()
     v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: height + 14.0 }, style }) { mut v =>
         if page.maxTop > 0 {
             let thumb = composer_thumb(page)

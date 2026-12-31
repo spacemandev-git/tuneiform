@@ -38,8 +38,11 @@ priv fn draft_layout(g: terminal.Grid, v: View, outer: u64 = 0) -> DraftLayout {
         }
     }
     if task && !v.picker.open && v.request.is_empty() { layout.lines[layout.lines.len() - 1].push("▏") }
-    let limit = if task { TASK_INPUT_LINES } else { std.num.min(6, g.rows / 4) }
-    layout.height = std.num.min(layout.lines.len(), limit)
+    // A reply keeps nine rows for the header, history and help. On a very
+    // short screen it stays at the minimum and scrolls sooner.
+    let limit = if task { TASK_INPUT_LINES }
+        else { std.num.clamp(std.u64.saturating_sub(g.rows, 9), INPUT_MIN_LINES, INPUT_MAX_LINES) }
+    layout.height = std.num.clamp(layout.lines.len(), INPUT_MIN_LINES, limit)
     move layout
 }
 
@@ -50,16 +53,19 @@ priv fn draw_draft(mut g: terminal.Grid, mut v: View, layout: DraftLayout, top: 
         return
     }
     let height = layout.height
-    let overflow = layout.lines.len() - height
+    // A short draft leaves blank rows below the text, so the box can be taller.
+    let overflow = std.u64.saturating_sub(layout.lines.len(), height)
     v.draftScroll = std.num.min(overflow, v.draftScroll)
     let start = overflow - v.draftScroll
-    let thumb = std.num.max(1, height * height / layout.lines.len())
+    let thumb = std.num.clamp(height * height / std.num.max(1, layout.lines.len()), 1, height)
     let at = start * (height - thumb) / std.num.max(1, overflow)
     let width = w - 2 * layout.inset
     let bar = w - layout.inset - 1
     shade(mut g, layout.inset, top, width, height, focus())
     for row in 0..height {
-        label(mut g, layout.inset + 1, top + row, width - 2, layout.lines[start + row], ink())
+        if start + row < layout.lines.len() {
+            label(mut g, layout.inset + 1, top + row, width - 2, layout.lines[start + row], ink())
+        }
         if overflow > 0 {
             let active = row >= at && row < at + thumb
             label(mut g, bar, top + row, 1, if active { "▌" } else { "│" }, if active { blue() } else { muted() })
