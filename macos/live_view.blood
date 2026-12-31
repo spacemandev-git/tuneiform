@@ -34,7 +34,9 @@ priv fn live_section(mut v: ui.View<Event>, p: AppPalette, key: str, title: str,
 }
 
 // Share a tag across stages so each task travels as one card.
-priv fn live_tile(mut v: ui.View<Event>, p: AppPalette, c: Card, family: FamilyCounts, narrow: bool, moving: bool) {
+priv fn live_tile(mut v: ui.View<Event>, p: AppPalette, s: Desktop, c: Card, family: FamilyCounts, narrow: bool) {
+    let moving = s.moving.contains(c.id)
+    let thinking = !moving && card_thinking(s.data, c)
     let tint = lane_tone(p, c.lane)
     let accent = live_type(mut v, tint, 12.0)
     let heading = strong(mut v, p.text, 16.0)
@@ -53,7 +55,7 @@ priv fn live_tile(mut v: ui.View<Event>, p: AppPalette, c: Card, family: FamilyC
         v.shared("work-${c.id}")
         v.row("open", ui.Box { gap: 15.0, align: if moving { .Start } else { .Center } }) { mut v =>
             v.on_click(.OpenCard { id: c.id.clone() })
-            v.describe(0u8, "${role_label(c)} · ${c.group} · ${c.title} · ${c.lane}")
+            v.describe(0u8, tile_description(c, thinking))
             if main { native_avatar(mut v, "avatar", c.id, if narrow || moving { 40.0 } else { 60.0 }) }
             v.col("info", ui.Box { gap: 5.0, min_h: 60.0 }) { mut v =>
                 v.row("meta", ui.Box { gap: 10.0, align: .Center }) { mut v =>
@@ -62,7 +64,8 @@ priv fn live_tile(mut v: ui.View<Event>, p: AppPalette, c: Card, family: FamilyC
                     if !moving && !c.agent.is_empty() { v.text_box("agent", c.agent, .Fill, .Fixed { pt: 16.0 }, dim) }
                     else { v.spacer("gap", .Fill, .Hug) }
                     if !moving && !narrow && !c.host.is_empty() { v.text("machine", shortened(c.host, 18), dim) }
-                    if !moving { v.text("time", age(c.age), dim) }
+                    if thinking { thinking_pill(mut v, p, "thinking", s.view.pulse, narrow) }
+                    else if !moving { v.text("time", age(c.age), dim) }
                 }
                 let title = board_title(c)
                 v.text_box("task", if moving { shortened(title, 17) } else { title }, .Fill, .Hug, heading)
@@ -85,7 +88,9 @@ priv fn live_tile(mut v: ui.View<Event>, p: AppPalette, c: Card, family: FamilyC
     }
 }
 
-priv fn live_short(mut v: ui.View<Event>, p: AppPalette, c: Card, moving: bool, families: Map<str, FamilyCounts>, earlier: bool = false) {
+priv fn live_short(mut v: ui.View<Event>, p: AppPalette, s: Desktop, c: Card, families: Map<str, FamilyCounts>, earlier: bool = false) {
+    let moving = !earlier && s.moving.contains(c.id)
+    let thinking = !moving && card_thinking(s.data, c)
     let dim = live_type(mut v, lane_tone(p, c.lane), 11.5)
     let title = strong(mut v, p.text, 13.0)
     let main = main_agent(c)
@@ -102,14 +107,15 @@ priv fn live_short(mut v: ui.View<Event>, p: AppPalette, c: Card, moving: bool, 
         if !earlier { v.shared("work-${c.id}") }
         v.row("open", ui.Box { gap: 9.0, align: .Center }) { mut v =>
             v.on_click(.OpenCard { id: c.id.clone() })
-            v.describe(0u8, "${role_label(c)} · ${c.group} · ${c.title} · ${c.lane}")
+            v.describe(0u8, tile_description(c, thinking))
             if main { native_avatar(mut v, "avatar", c.id, 20.0) }
             v.col("item", ui.Box { gap: 3.0 }) { mut v =>
                 v.row("meta", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
                     if c.kind == "thread" { native_role(mut v, p, c) }
                     if project_heading(c) { v.spacer("gap", .Fill, .Hug) }
                     else { v.text_box("group", c.group, .Fill, .Fixed { pt: 16.0 }, dim) }
-                    v.text("age", age(c.age), dim)
+                    if thinking { thinking_pill(mut v, p, "thinking", s.view.pulse, true) }
+                    else { v.text("age", age(c.age), dim) }
                 }
                 v.text_box("title", board_title(c), .Fill, .Hug, title)
             }
@@ -229,7 +235,7 @@ priv fn live_done(mut v: ui.View<Event>, p: AppPalette, s: Desktop, rows: Vec<u6
         let c = s.data.cards[i]
         if c.lane != "Done" { continue }
         if seen == 3 { break }
-        live_short(mut v, p, c, s.moving.contains(c.id), families)
+        live_short(mut v, p, s, c, families)
         seen += 1
     }
 }
@@ -266,13 +272,13 @@ priv fn native_live(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, width: f3
                     if stats.queued == 0 {
                         v.text("queue-empty", "Queue clear", quiet)
                     } else {
-                        for i in rows { if s.data.cards[i].lane == "Queued" { live_short(mut v, p, s.data.cards[i], s.moving.contains(s.data.cards[i].id), families) } }
+                        for i in rows { if s.data.cards[i].lane == "Queued" { live_short(mut v, p, s, s.data.cards[i], families) } }
                     }
                     live_section(mut v, p, "backlog", "Backlog", "${stats.backlog}", p.subtle)
                     if stats.backlog == 0 {
                         v.text("backlog-empty", "No backlog tasks", quiet)
                     } else {
-                        for i in rows { if s.data.cards[i].lane == "Backlog" { live_short(mut v, p, s.data.cards[i], s.moving.contains(s.data.cards[i].id), families) } }
+                        for i in rows { if s.data.cards[i].lane == "Backlog" { live_short(mut v, p, s, s.data.cards[i], families) } }
                     }
                     if !right { live_fleet(mut v, p, s) }
                 }
@@ -296,8 +302,8 @@ priv fn native_live(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, width: f3
                         live_section(mut v, p, "lane-${c.lane}", title, "$n", lane_tone(p, c.lane))
                         previous = c.lane.clone()
                     }
-                    if c.lane == "Done" { live_short(mut v, p, c, !right && s.moving.contains(c.id), families, right) }
-                    else { live_tile(mut v, p, c, families.get_cloned(family_owner(c)) ?? FamilyCounts {}, narrow, s.moving.contains(c.id)) }
+                    if c.lane == "Done" { live_short(mut v, p, s, c, families, right) }
+                    else { live_tile(mut v, p, s, c, families.get_cloned(family_owner(c)) ?? FamilyCounts {}, narrow) }
                 }
                 if !left { live_fleet(mut v, p, s) }
             }

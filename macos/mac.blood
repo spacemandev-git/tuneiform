@@ -265,9 +265,11 @@ priv fn list_page(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
                 v.row(c.id, ui.Box { align: .Center, gap: 12.0, style }) { mut v =>
                     v.col("open", ui.Box { gap: 7.0 }) { mut v =>
                         v.on_click(.Pick { index: i })
-                        let role = if c.kind == "thread" { "   ·   ${role_label(c)}" } else { "" }
+                        let activity = if card_thinking(s.data, c) { "${thinking_badge(s.view.pulse)}   ·   " } else { "" }
+                        let reason = if c.reason.is_empty() { "" } else { "${c.reason}   ·   " }
+                        let role = if c.kind == "thread" { "${role_label(c)}   ·   " } else { "" }
                         let host = if c.host.is_empty() { "" } else { "   ·   ${c.host}" }
-                        v.text_box("heading", "${c.reason}$role   ·   ${c.group}$host   ·   ${age(c.age)}", .Fill, .Hug, heading)
+                        v.text_box("heading", "$activity$reason$role${c.group}$host   ·   ${age(c.age)}", .Fill, .Hug, heading)
                         v.text_box("title", c.title, .Fill, .Hug, body)
                         lines_of(mut v, c.detail, text_cols, 3, muted_text)
                     }
@@ -847,6 +849,7 @@ needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sy
         next: std.perf.now_ns() + if launch_state.initialOffline { 1_000_000_000 } else { overview_interval(s.data) },
         misses: if launch_state.initialOffline { 2 } else { 0 }
     }
+    let last_pulse = std.perf.now_ns()
     while true {
         if updates.try_recv() is .Ok(message) { s.view.updateStatus = move message; r.invalidate_all() }
         if apply_target_switch(mut s.view, mut poll, mut s.data, mut owned, launch_state.initial.demo, std.perf.now_ns()) {
@@ -858,6 +861,14 @@ needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sy
             track_live(mut s)
             s.offline = poll.misses >= 2
             r.invalidate_all()
+        }
+        if capture.is_empty() && has_thinking_visible(s.data, s.view) {
+            let now = std.perf.now_ns()
+            if now >= last_pulse + PULSE_NS {
+                s.view.pulse += 1
+                last_pulse = now
+                r.invalidate_all()
+            }
         }
         if rendered != s.view.pictureRev || (s.image.is_none() && s.view.preview.is_some()) {
             let _ = r.with_window(1, { mut win =>

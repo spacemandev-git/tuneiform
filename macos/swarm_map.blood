@@ -146,8 +146,11 @@ priv fn agent_node(mut v: ui.View<Event>, s: Desktop, p: AppPalette, node: Swarm
     let role = swarm_role(c, node)
     let color: u32 = if main { p.secondary } else if node.depth > 1 { p.positive } else { p.accent }
     let badge = strong(mut v, color, 12.0)
-    let status = if needs_decision(c) { "Needs you" } else { c.lane.clone() }
-    let accent = type_style(mut v, if needs_decision(c) { p.caution } else { lane_tone(p, c.lane) }, 12.0)
+    let decision = needs_decision(c)
+    let thinking = !decision && card_thinking(s.data, c)
+    let status = if decision { "Needs you" } else if thinking { "Thinking" } else { c.lane.clone() }
+    let tone = if decision { p.caution } else if thinking { p.accent } else { lane_tone(p, c.lane) }
+    let accent = type_style(mut v, tone, 12.0)
     let title = strong(mut v, p.text, 14.0)
     let detail = type_style(mut v, p.subtle, 12.0)
     let project = if c.host.is_empty() { c.group.clone() } else { "${c.group}   ·   ${c.host}" }
@@ -160,7 +163,8 @@ priv fn agent_node(mut v: ui.View<Event>, s: Desktop, p: AppPalette, node: Swarm
             v.row("meta", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, gap: 6.0 }) { mut v =>
                 if main { native_avatar(mut v, "avatar", c.id, 20.0) }
                 v.text_box("role", role, .Fill, .Fixed { pt: 16.0 }, badge)
-                v.text("stage", "●  $status", accent)
+                let glyph = if thinking { thinking_glyph(s.view.pulse) } else { "●" }
+                v.text("stage", "$glyph  $status", accent)
             }
             v.col("title", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
                 lines_of(mut v, board_title(c), std.num.max(12, ((width - 26.0) / 8.2).to_u64()), 2, title)

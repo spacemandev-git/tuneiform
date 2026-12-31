@@ -20,6 +20,19 @@ priv fn native_role(mut v: ui.View<Event>, p: AppPalette, c: Card) {
     v.text("role", role_label(c), style)
 }
 
+priv fn thinking_pill(mut v: ui.View<Event>, p: AppPalette, key: str, pulse: u64, compact: bool = false) {
+    let style = v.style(ui.Style {
+        color: rgb(p.accent), bg: .Some(badge_bg(p, p.accent)), radius: SUBTLE_RADIUS,
+        pad: ui.Insets.xy(6.0, 2.0), font: ui.Font { size_pt: 11.5, face: ui.FACE_SEMIBOLD }
+    })
+    v.text_box(key, thinking_badge(pulse, compact), .Hug, .Fixed { pt: 16.0 }, style)
+}
+
+priv fn tile_description(c: Card, thinking: bool) -> str {
+    let activity = if thinking { " · Thinking" } else { "" }
+    "${role_label(c)} · ${c.group} · ${c.title} · ${c.lane}$activity"
+}
+
 priv fn board_columns(width: f32) -> u64 { std.num.max(1, (width / 265.0).to_u64()) }
 
 priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<StageRow>, width: f32) {
@@ -72,11 +85,12 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
                         let style = tile_style(mut v, p, s.view.cursor == i, main)
                         let family = families.get_cloned(family_owner(c)) ?? FamilyCounts {}
                         let waiting = !c.waitReason.is_empty()
+                        let thinking = card_thinking(s.data, c)
                         v.col(c.id, ui.Box { style, gap: 5.0, h: .Fixed { pt: height } }) { mut v =>
                             v.shared("work-${c.id}")
                             v.col("open", ui.Box { h: .Fill, gap: 5.0 }) { mut v =>
                                 v.on_click(.Pick { index: i })
-                                v.describe(0u8, "${role_label(c)} · ${c.group} · ${c.title} · ${c.lane}")
+                                v.describe(0u8, tile_description(c, thinking))
                                 v.row("info", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
                                     if main { native_avatar(mut v, "avatar", c.id, 20.0) }
                                     if c.urgent { v.text("priority", "▲", alert) }
@@ -84,6 +98,7 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
                                     if project_heading(c) { v.spacer("gap", .Fill, .Hug) }
                                     else { v.text_box("group", "·   ${c.group}", .Fill, .Fixed { pt: 16.0 }, dim) }
                                     if needs_decision(c) { v.text("decision", "Needs you", alert) }
+                                    else if thinking { thinking_pill(mut v, p, "thinking", s.view.pulse, chars < 26) }
                                     else if !c.reason.is_empty() && c.reason != c.lane && !waiting { v.text("reason", c.reason, project) }
                                     else { v.text("age", age(c.age), dim) }
                                 }

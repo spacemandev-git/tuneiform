@@ -1,0 +1,144 @@
+namespace tuneiform
+
+priv fn native_thinking_board() -> Snapshot {
+    let task = test_card("task", "Running", "Atlas")
+    task.kind = "local"
+    task.linked = "source"
+    task.reason = "Quiet"
+    let question = asking("question")
+    question.lane = "Waiting"
+    Snapshot { demo: true, cards: [
+        thinking_card("source"), task, thinking_card("idle", "idle"), question, test_card("done", "Done", "Atlas")
+    ] }
+}
+
+test "native Kanban and Live mark the running thread and its linked task only" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: native_thinking_board(), view: View { pulse: 2, collapsed: [], liveDone: true } }
+        let content = ui.key("root").child("body").child("content")
+        let rails = content.child("live").child("rails")
+        for live in [false, true] {
+            s.view.mode = if live { .Live } else { .Kanban }
+            r.invalidate_all()
+            assert desktop_frame(mut r, mut s)
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let scene = slot.session.scene
+            for c in s.data.cards {
+                let short = live && c.lane == "Done"
+                let parent = if live { rails.child(if short { "summary" } else { "feed" }) }
+                    else { content.child("board").child("${c.lane}-0") }
+                let open = parent.child(c.id).child("open")
+                let info = open.child(if short { "item" } else { "info" })
+                let meta = if live { info.child("meta") } else { info }
+                let .Some(row) = scene.rect_of(meta) else { assert false; return }
+                let pill = meta.child("thinking")
+                if c.id == "source" || c.id == "task" {
+                    let .Some(rect) = scene.rect_of(pill) else { assert false; return }
+                    assert rect.h == 16.0 && rect.right() <= row.right() + 1.0
+                    assert fleet_text(scene.slab.v.decl, pill) == thinking_badge(2, !live)
+                } else { assert scene.rect_of(pill).is_none() }
+                if !live && c.id == "question" { assert scene.rect_of(meta.child("decision")).is_some() }
+            }
+        }
+        let _ = s.moving.insert("source")
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        let .Some(moving) = r.take_slot(0) else { assert false; return }
+        defer r.restore_slot(0, move moving)
+        let meta = rails.child("feed").child("source").child("open").child("info").child("meta")
+        assert moving.session.scene.rect_of(meta).is_some()
+        assert moving.session.scene.rect_of(meta.child("thinking")).is_none()
+    }
+}
+
+test "native Swarm and Inbox show the current thinking frame and preserve waiting and done states" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: native_thinking_board(), view: View { mode: .Swarm, mapDone: true, pulse: 4 } }
+        for c in mut s.data.cards { c.inbox = "Open" }
+        assert desktop_frame(mut r, mut s)
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        for c in s.data.cards {
+            if c.kind != "thread" { continue }
+            let .Some(node) = rendered_agent(slot.session.scene, c.id) else { assert false; return }
+            let stage = fleet_text(slot.session.scene.slab.v.decl, node.child("meta").child("stage"))
+            if c.id == "source" { assert stage == "⠼  Thinking" }
+            else if c.id == "question" { assert stage == "●  Needs you" }
+            else { assert stage == "●  ${c.lane}" }
+        }
+        r.restore_slot(0, move slot)
+        s.view.page = .Inbox
+        s.view.pulse += 1
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        let .Some(inbox) = r.take_slot(0) else { assert false; return }
+        defer r.restore_slot(0, move inbox)
+        let items = ui.key("root").child("body").child("content").child("items")
+        for c in s.data.cards {
+            let heading = fleet_text(inbox.session.scene.slab.v.decl, items.child(c.id).child("open").child("heading"))
+            assert heading.starts_with("⠴ Thinking   ·   ") == (c.id == "source" || c.id == "task")
+            if c.id == "source" { assert heading.starts_with("⠴ Thinking   ·   Main agent") }
+        }
+    }
+}
+
+test "native thread keeps the thinking row at the live edge in both orders" {
+    provide { ui.WindowHost } {
+        for newest in [false, true] {
+            let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            let s = Desktop { data: Snapshot { cards: [thinking_card("t")] }, view: thinking_reader(newest), compact: newest }
+            cache_lines(mut s.view.reader)
+            let _ = history_frame(mut r, mut s)
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let scene = slot.session.scene
+            let header = ui.key("root").child("heading").child("thinking")
+            assert fleet_text(scene.slab.v.decl, header) == thinking_badge(3, newest)
+            let post = history_id(s.view).child("post-0")
+            let edge = post.child("thinking-live")
+            assert fleet_text(scene.slab.v.decl, edge) == "⠸   Thinking…"
+            let .Some(row) = scene.rect_of(edge) else { assert false; return }
+            let .Some(message) = scene.rect_of(post.child("panel")) else { assert false; return }
+            assert if newest { row.bottom() <= message.y } else { row.y >= message.bottom() }
+            assert scene.rect_of(history_id(s.view).child("post-1").child("thinking-live")).is_none()
+        }
+    }
+}
+
+test "native thread distinguishes an empty live page, older history, board log, private request and sending" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: Snapshot { cards: [thinking_card("t")] } }
+        for state in ["empty", "older", "board", "private", "sending"] {
+            s.view = thinking_reader(false)
+            match state {
+                "empty" => s.view.reader.page.items.clear(),
+                "older" => s.view.reader.positions = [4],
+                "board" => s.view.reader.view = "board",
+                "private" => s.view.reader.privateRequest = true,
+                _ => s.view.reader.query = .Some(ThreadQuery { type: "message", id: "t" }),
+            }
+            cache_lines(mut s.view.reader)
+            r.invalidate_all()
+            assert desktop_frame(mut r, mut s)
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let scene = slot.session.scene
+            let header = ui.key("root").child("heading").child("thinking")
+            assert scene.rect_of(header).is_some() == (state == "empty" || state == "older")
+            let history = history_id(s.view)
+            assert scene.rect_of(history.child("thinking-live")).is_some() == (state == "empty")
+            assert scene.rect_of(history.child("post-0").child("thinking-live")).is_none()
+        }
+    }
+}

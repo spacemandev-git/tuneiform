@@ -18,7 +18,16 @@ priv fn message_badge(mut v: ui.View<Event>, p: AppPalette, edge: str, latest: b
     v.text("edge", edge, badge)
 }
 
-priv fn message_panel(mut v: ui.View<Event>, p: AppPalette, r: Reader, i: u64, width: f32, selection: NativeSelection) {
+priv fn thinking_live(mut v: ui.View<Event>, p: AppPalette, pulse: u64) {
+    let style = v.style(ui.Style {
+        color: rgb(p.accent), bg: .Some(badge_bg(p, p.accent)), radius: SUBTLE_RADIUS,
+        pad: ui.Insets.xy(10.0, 5.0), font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
+    })
+    v.text("thinking-live", "${thinking_glyph(pulse)}   Thinking…", style)
+}
+
+priv fn message_panel(mut v: ui.View<Event>, p: AppPalette, s: Desktop, i: u64, width: f32, thinking: bool) {
+    let r = s.view.reader
     let m = r.page.items[i]
     let edge = message_edge(r, i)
     let latest = i == 0 && r.positions.is_empty()
@@ -31,7 +40,9 @@ priv fn message_panel(mut v: ui.View<Event>, p: AppPalette, r: Reader, i: u64, w
         border: .Some(border_subtle(p)), border_w: 1.0,
         pad: ui.Insets.all(16.0), radius: CARD_RADIUS
     })
-    v.col("post-$i", ui.Box { pad: ui.Insets { left: inset } }) { mut v =>
+    // Keep the live row inside the newest post's scroll anchor in either order.
+    v.col("post-$i", ui.Box { pad: ui.Insets { left: inset }, gap: 10.0 }) { mut v =>
+        if latest && thinking && s.view.newestFirst { thinking_live(mut v, p, s.view.pulse) }
         v.col("panel", ui.Box { gap: 8.0, style }) { mut v =>
             v.row("by", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                 if mine {
@@ -42,9 +53,10 @@ priv fn message_panel(mut v: ui.View<Event>, p: AppPalette, r: Reader, i: u64, w
                 if mine { v.text("author", author_label(m), by) }
                 else { message_badge(mut v, p, edge, latest) }
             }
-            rich_body(mut v, p, r.lines[i], width - inset, 15.0, selection)
+            rich_body(mut v, p, r.lines[i], width - inset, 15.0, s.selection)
             if m.nextTextOffset.is_some() { v.text("long", "More text available above", dim) }
         }
+        if latest && thinking && !s.view.newestFirst { thinking_live(mut v, p, s.view.pulse) }
     }
 }
 
@@ -146,7 +158,7 @@ priv fn reader_view_switch(mut v: ui.View<Event>, p: AppPalette, r: Reader, has_
     }
 }
 
-priv fn thread_actions(mut v: ui.View<Event>, p: AppPalette, t: Card, target: Card, s: Desktop) {
+priv fn thread_actions(mut v: ui.View<Event>, p: AppPalette, t: Card, target: Card, s: Desktop, thinking: bool) {
     let r = s.view.reader
     let dim = type_style(mut v, p.subtle, 13.0)
     v.row("navigation", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
@@ -172,6 +184,10 @@ priv fn thread_actions(mut v: ui.View<Event>, p: AppPalette, t: Card, target: Ca
     let title = strong(mut v, p.text, 21.0)
     v.row("heading", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
         v.text_box("subject", target.title, .Fill, .Hug, title)
+        if thinking {
+            let compact = v.width() < 760.0
+            thinking_pill(mut v, p, "thinking", s.view.pulse, compact)
+        }
         if target.kind == "thread" && target.canRename && s.view.editing == .None && s.view.request.is_empty() {
             panel_button(mut v, p, "rename", "Rename", .RenameThread { id: target.id.clone() })
             v.describe(0u8, "Rename thread")
@@ -254,9 +270,10 @@ priv fn thread_view(mut v: ui.View<Event>, s: Desktop) {
         return
     }
     let target = recipient(s.data, r) ?? t.clone()
+    let thinking = reader_thinking(s.data, r, t, target)
     let renaming = s.view.editing == .Rename
     if renaming { thread_title_editor(mut v, s, p) }
-    else { thread_actions(mut v, p, t, target, s) }
+    else { thread_actions(mut v, p, t, target, s, thinking) }
     let media = available_media(r)
     if !renaming && !media.is_empty() {
         let index = r.mediaIndex % media.len()
@@ -276,7 +293,7 @@ priv fn thread_view(mut v: ui.View<Event>, s: Desktop) {
     v.col("timeline", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
         history_jump_bar(mut v, s, .Top)
         v.scroll(history_key(s.view), ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
-            if history_bottom(s.view) && !r.page.items.is_empty() { v.spacer("lead", .Fill, .Fill) }
+            if history_bottom(s.view) && (!r.page.items.is_empty() || thinking) { v.spacer("lead", .Fill, .Fill) }
             if s.image is .Some(id) && s.view.preview is .Some(img) {
                 let w = std.num.min(img.w.to_f32(), width - 25.0)
                 v.image("preview", ui.Size { w, h: w * img.h.to_f32() / img.w.to_f32() }, id)
@@ -286,9 +303,12 @@ priv fn thread_view(mut v: ui.View<Event>, s: Desktop) {
             if s.view.newestFirst && !r.positions.is_empty() { history_newer_control(mut v, p) }
             for position in 0..r.page.items.len() {
                 let i = message_index(r.page.items.len(), position, s.view.newestFirst)
-                message_panel(mut v, p, r, i, body_width, s.selection)
+                message_panel(mut v, p, s, i, body_width, thinking)
             }
-            if r.page.items.is_empty() { v.text("empty", if r.query.is_some() { "Loading history…" } else { "No messages yet." }, dim) }
+            if r.page.items.is_empty() {
+                if thinking && r.positions.is_empty() { thinking_live(mut v, p, s.view.pulse) }
+                else { v.text("empty", if r.query.is_some() { "Loading history…" } else { "No messages yet." }, dim) }
+            }
             if !s.view.newestFirst && !r.positions.is_empty() { history_newer_control(mut v, p) }
             if s.view.newestFirst && r.page.earlierPosition.is_some() { history_older_control(mut v, p) }
         }
