@@ -1,0 +1,275 @@
+namespace tuneiform
+
+test "tailscale_service_url validates schemes, tailnet hosts, and safe paths" {
+    assert tailscale_service_url("https://ultralight-heart.tail5dda0c.ts.net/") == "https://ultralight-heart.tail5dda0c.ts.net/"
+    assert tailscale_service_url("https://ultralight-heart.tail5dda0c.ts.net:3443/") == "https://ultralight-heart.tail5dda0c.ts.net:3443/"
+    assert tailscale_service_url("https://ultralight-heart.tail5dda0c.ts.net:17401/mcp") == "https://ultralight-heart.tail5dda0c.ts.net:17401/mcp"
+    assert tailscale_service_url("http://100.81.79.84:8080/api/v1") == "http://100.81.79.84:8080/api/v1"
+    assert tailscale_service_url("tcp://ultralight-heart.tail5dda0c.ts.net:5999") == "tcp://ultralight-heart.tail5dda0c.ts.net:5999"
+    assert tailscale_service_url("tcp://100.81.79.84:5999") == "tcp://100.81.79.84:5999"
+    assert tailscale_service_url("tcp://[fd7a:115c:a1e0::7538:4f55]:5999") == "tcp://[fd7a:115c:a1e0::7538:4f55]:5999"
+
+    // Reject non-tailnet hosts, unsafe characters, bad schemes, and path traversal.
+    assert tailscale_service_url("") == ""
+    assert tailscale_service_url("https://example.com/") == ""
+    assert tailscale_service_url("http://127.0.0.1:3000/") == ""
+    assert tailscale_service_url("ftp://studio.example.ts.net:21") == ""
+    assert tailscale_service_url("https://user:pass@studio.example.ts.net/") == ""
+    assert tailscale_service_url("https://studio.example.ts.net/?token=abc") == ""
+    assert tailscale_service_url("https://studio.example.ts.net/#frag") == ""
+    assert tailscale_service_url("https://studio.example.ts.net/%2e%2e") == ""
+    assert tailscale_service_url("https://studio.example.ts.net/a/../b") == ""
+    assert tailscale_service_url("https://studio.example.ts.net/a//b") == ""
+    assert tailscale_service_url("tcp://studio.example.ts.net:0") == ""
+    assert tailscale_service_url("tcp://studio.example.ts.net:99999") == ""
+    assert tailscale_service_url("tcp://studio.example.ts.net:5999/extra") == ""
+    assert tailscale_service_url("https://studio.example.ts.net/\n") == ""
+}
+
+test "format_uptime, uptime_label, and tailscale_live_uptime handle all ranges and skew" {
+    assert format_uptime(-1) == ""
+    assert uptime_label(-1) == ""
+    assert format_uptime(0) == "0s"
+    assert uptime_label(45) == "Up 45s"
+    assert format_uptime(60) == "1m"
+    assert uptime_label(3599) == "Up 59m"
+    assert format_uptime(3600) == "1h 0m"
+    assert uptime_label(73140) == "Up 20h 19m"
+    assert format_uptime(86400) == "1d 0h"
+    assert uptime_label(93600) == "Up 1d 2h"
+
+    let sampled = "2026-12-30T20:00:00Z"
+    let base_ms = time_of(sampled)
+    assert tailscale_live_uptime(100, sampled, base_ms, base_ms + 15_000, false) == 115
+    assert tailscale_live_uptime(100, "", base_ms, base_ms + 25_000, false) == 125
+    // Stale or negative does not advance.
+    assert tailscale_live_uptime(100, sampled, base_ms, base_ms + 15_000, true) == 100
+    assert tailscale_live_uptime(-1, sampled, base_ms, base_ms + 15_000, false) == -1
+    // Clock skew caps elapsed increment at 600s.
+    assert tailscale_live_uptime(100, sampled, base_ms, base_ms + 3_600_000, false) == 700
+}
+
+test "probe_parse_tailscale_serve and Linux ss + ps assemble realistic Heart services" {
+    let serve_json = r#"{
+        "TCP": {
+            "443": { "HTTPS": true },
+            "3443": { "HTTPS": true },
+            "17401": { "HTTPS": true },
+            "17402": { "HTTPS": true },
+            "8443": { "HTTPS": true },
+            "5999": { "TCPForward": "localhost:5999" },
+            "9999": { "HTTPS": true }
+        },
+        "Web": {
+            "ultralight-heart.tail5dda0c.ts.net:443": {
+                "Handlers": { "/": { "Proxy": "http://127.0.0.1:3773" } }
+            },
+            "ultralight-heart.tail5dda0c.ts.net:3443": {
+                "Handlers": { "/": { "Proxy": "http://127.0.0.1:3000" } }
+            },
+            "ultralight-heart.tail5dda0c.ts.net:17401": {
+                "Handlers": { "/mcp": { "Proxy": "http://127.0.0.1:17401/mcp" } }
+            },
+            "ultralight-heart.tail5dda0c.ts.net:17402": {
+                "Handlers": { "/": { "Proxy": "http://127.0.0.1:17402" } }
+            },
+            "ultralight-heart.tail5dda0c.ts.net:8443": {
+                "Handlers": { "/": { "Proxy": "http://127.0.0.1:7460" } }
+            },
+            "ultralight-heart.tail5dda0c.ts.net:9999": {
+                "Handlers": { "/": { "Proxy": "http://127.0.0.1:19999" } }
+            }
+        }
+    }"#
+    let routes = probe_parse_tailscale_serve(serve_json, "ultralight-heart.tail5dda0c.ts.net.")
+    assert routes.len() == 7
+
+    // Notice tailscale0 frontend listeners MUST be ignored even though port 17401/19999 appear there.
+    let ss_out = std.text.join([
+        "LISTEN 0 4096 100.81.79.84%tailscale0:17401 0.0.0.0:*",
+        "LISTEN 0 4096 [fd7a:115c:a1e0::7538:4f55]%tailscale0:19999 [::]:*",
+        "LISTEN 0 4096 100.81.79.84%tailscale0:9999 0.0.0.0:*",
+        "LISTEN 0 4096 127.0.0.1:3000 0.0.0.0:* users:((\"forgejo\",pid=54556,fd=19))",
+        "LISTEN 0 511 0.0.0.0:3773 0.0.0.0:* users:((\"t3\",pid=160801,fd=28))",
+        "LISTEN 0 1024 127.0.0.1:17401 0.0.0.0:* users:((\"tuneiform\",pid=1028506,fd=15))",
+        "LISTEN 0 1024 127.0.0.1:17402 0.0.0.0:* users:((\"tuneiform\",pid=1028506,fd=6))",
+        "LISTEN 0 511 127.0.0.1:7460 0.0.0.0:* users:((\"node-MainThread\",pid=1454846,fd=21))",
+        "LISTEN 0 5 127.0.0.1:5999 0.0.0.0:* users:((\"Xvnc\",pid=1844,fd=12))"
+    ], "\n")
+
+    let listeners = probe_parse_linux_ss(ss_out)
+    assert listeners.len() == 6
+    assert probe_find_listener(listeners.view_of(), 19999).is_none()
+    assert probe_find_listener(listeners.view_of(), 9999).is_none()
+
+    let ps_out = std.text.join([
+        "   1844  1-01:09:46 Xvnc",
+        "  54556    23:35:55 forgejo",
+        " 160801    20:24:17 t3",
+        "1028506    03:46:49 tuneiform",
+        "1454846       16:21 node-MainThread"
+    ], "\n")
+    let uptimes = probe_parse_ps_etime(ps_out)
+    assert uptimes.get_cloned(1844) == .Some((90586, "Xvnc"))
+    assert uptimes.get_cloned(54556) == .Some((84955, "forgejo"))
+    assert uptimes.get_cloned(1454846) == .Some((981, "node-MainThread"))
+
+    let services = probe_assemble_tailscale_services(routes, listeners, uptimes, true)
+    // Port 9999 (local 19999) is inactive and omitted!
+    assert services.len() == 6
+    // Sorted by lowercase name, then URL: forgejo, node, t3, tuneiform (17401), tuneiform (17402), Xvnc
+    assert services[0].name == "forgejo" && services[0].url == "https://ultralight-heart.tail5dda0c.ts.net:3443/" && services[0].uptimeSeconds == 84955
+    assert services[1].name == "node" && services[1].url == "https://ultralight-heart.tail5dda0c.ts.net:8443/" && services[1].uptimeSeconds == 981
+    assert services[2].name == "t3" && services[2].url == "https://ultralight-heart.tail5dda0c.ts.net/" && services[2].uptimeSeconds == 73457
+    assert services[3].name == "tuneiform" && services[3].url == "https://ultralight-heart.tail5dda0c.ts.net:17401/mcp" && services[3].uptimeSeconds == 13609
+    assert services[4].name == "tuneiform" && services[4].url == "https://ultralight-heart.tail5dda0c.ts.net:17402/" && services[4].uptimeSeconds == 13609
+    assert services[5].name == "Xvnc" && services[5].url == "tcp://ultralight-heart.tail5dda0c.ts.net:5999" && services[5].protocol == "TCP" && services[5].uptimeSeconds == 90586
+
+    // Degraded fallback when listener inspection failed keeps routes with uptimeSeconds = -1.
+    let degraded = probe_assemble_tailscale_services(
+        probe_parse_tailscale_serve(serve_json, "ultralight-heart.tail5dda0c.ts.net"),
+        [],
+        Map.new(),
+        false
+    )
+    assert degraded.len() == 7
+    for s in degraded { assert s.uptimeSeconds == -1 }
+}
+
+test "macOS lsof, Windows JSON listeners, static/text serve, and service name cleanup" {
+    let lsof_out = "p401\ncnode\nn127.0.0.1:3000\nn100.81.79.84:17403\np502\ncT3 Code\nn*:3773\np603\ncpython3\nn[::1]:8000 (LISTEN)\n"
+    let mac_listeners = probe_parse_macos_lsof(lsof_out)
+    assert mac_listeners.len() == 3
+    assert probe_find_listener(mac_listeners.view_of(), 17403).is_none()
+    assert probe_find_listener(mac_listeners.view_of(), 3000) == .Some(ProbeListener { port: 3000, pid: 401, name: "node" })
+    assert probe_find_listener(mac_listeners.view_of(), 3773) == .Some(ProbeListener { port: 3773, pid: 502, name: "T3 Code" })
+    assert probe_find_listener(mac_listeners.view_of(), 8000) == .Some(ProbeListener { port: 8000, pid: 603, name: "python3" })
+
+    // Windows single-object and array JSON parsing.
+    let win_single = r#"{"port":3773,"pid":900,"name":"t3.exe","uptimeSeconds":4200,"localAddress":"127.0.0.1"}"#
+    let (wl1, wu1) = probe_parse_windows_listeners(win_single)
+    assert wl1.len() == 1 && wl1[0].port == 3773 && wu1.get_cloned(900) == .Some((4200, "t3.exe"))
+
+    let win_arr = r#"[{"port":3000,"pid":100,"name":"forgejo.exe","uptimeSeconds":7200,"localAddress":"0.0.0.0"},{"port":17401,"pid":200,"name":"tailscaled.exe","uptimeSeconds":9999,"localAddress":"100.81.79.84"}]"#
+    let (wl2, wu2) = probe_parse_windows_listeners(win_arr)
+    assert wl2.len() == 1 && wl2[0].port == 3000 && wu2.get_cloned(100) == .Some((7200, "forgejo.exe"))
+
+    assert probe_clean_service_name("/usr/bin/node-MainThread --secret=foo", "https:8443") == "node"
+    assert probe_clean_service_name("C:\\Apps\\forgejo.exe", "https:3443") == "forgejo"
+    assert probe_clean_service_name("", "tcp:5999") == "tcp:5999"
+
+    // Static / Text / HTTP serve routes remain active with uptime -1.
+    let static_json = r#"{
+        "TCP": { "80": { "HTTP": true }, "443": { "HTTPS": true } },
+        "Web": {
+            "mac.tail.ts.net:80": { "Handlers": { "/docs": { "Path": "/var/www/docs" } } },
+            "mac.tail.ts.net:443": { "Handlers": { "/health": { "Text": "ok" } } }
+        }
+    }"#
+    let static_routes = probe_parse_tailscale_serve(static_json, "mac.tail.ts.net")
+    let assembled = probe_assemble_tailscale_services(static_routes, [], Map.new(), true)
+    assert assembled.len() == 2
+    assert assembled[0].name == "static" && assembled[0].url == "http://mac.tail.ts.net/docs" && assembled[0].protocol == "HTTP" && assembled[0].uptimeSeconds == -1
+    assert assembled[1].name == "text" && assembled[1].url == "https://mac.tail.ts.net/health" && assembled[1].protocol == "HTTPS" && assembled[1].uptimeSeconds == -1
+}
+
+test "probe decode, gpu_snapshot live uptime, local fallback, and offline host pruning" {
+    let sampled_iso = "2026-12-30T20:00:00Z"
+    let sampled_ms = time_of(sampled_iso)
+    let read_ms = sampled_ms + 30_000
+
+    let probe_sample = ProbeSample {
+        version: 1,
+        host: "heart",
+        os: "linux",
+        sampledAt: sampled_iso.clone(),
+        intervalSeconds: 10,
+        source: "none",
+        tailscaleSource: "tailscale-serve",
+        tailscaleSampledAt: sampled_iso.clone(),
+        tailscaleServices: [
+            ProbeTailscaleService { name: "forgejo", url: "https://heart.tail.ts.net:3443/", protocol: "HTTPS", active: true, uptimeSeconds: 3600 },
+            ProbeTailscaleService { name: "dead", url: "https://heart.tail.ts.net:9999/", protocol: "HTTPS", active: false, uptimeSeconds: 100 },
+            ProbeTailscaleService { name: "bad", url: "https://evil.example.com/", protocol: "HTTPS", active: true, uptimeSeconds: 100 }
+        ]
+    }
+    let encoded = bytes_of(std.json.encode(probe_sample))
+    let .Some(decoded) = gpu_decode_probe(encoded.view_of()) else { assert false; return }
+    assert decoded.tailscaleSource == "tailscale-serve"
+    assert decoded.tailscaleServices.len() == 1
+    assert decoded.tailscaleServices[0].name == "forgejo"
+
+    let e = Engine { demo: false, port: 7400, localT3: "local-mac" }
+    e.gpu.samples.insert("heart-env", GpuRecord { sample: decoded, receivedAt: sampled_ms + 2_000 })
+    // Local fallback when local machine has no probe sample.
+    e.localTailscaleServices = [
+        ProbeTailscaleService { name: "t3", url: "https://mac.tail.ts.net/", protocol: "HTTPS", active: true, uptimeSeconds: 1000 }
+    ]
+    e.localTailscaleSampledAt = sampled_iso.clone()
+    e.localTailscaleReceivedAt = sampled_ms + 1_000
+
+    let s = Snapshot {
+        connection: "connected",
+        hosts: [
+            Node { id: "local-mac", name: "mac-studio", status: "live", model: "M4", error: "", cpu: 10, memory: 20, ram: 32, cores: 12, free: 500 },
+            Node { id: "heart-env", name: "heart", status: "live", model: "Ryzen", error: "", cpu: 20, memory: 30, ram: 64, cores: 16, free: 400 },
+            Node { id: "down-env", name: "offline-box", status: "offline", model: "Intel", error: "down", cpu: 0, memory: 0, ram: 16, cores: 8, free: 100,
+                tailscaleServices: [TailscaleService { id: "down-env/https://old.tail.ts.net/", host: "offline-box", machine: "down-env", name: "stale", url: "https://old.tail.ts.net/", protocol: "HTTPS", uptimeSeconds: 50 }] }
+        ]
+    }
+    gpu_snapshot(e, mut s, read_ms)
+    // Local fallback populated on local-mac with +30s live uptime.
+    assert s.hosts[0].tailscaleServices.len() == 1
+    assert s.hosts[0].tailscaleServices[0].name == "t3" && s.hosts[0].tailscaleServices[0].uptimeSeconds == 1030
+    // Probe services populated on heart-env with +30s live uptime.
+    assert s.hosts[1].tailscaleServices.len() == 1
+    assert s.hosts[1].tailscaleServices[0].name == "forgejo" && s.hosts[1].tailscaleServices[0].uptimeSeconds == 3630
+    // Offline host cleared.
+    assert s.hosts[2].tailscaleServices.is_empty()
+    // Aggregated snapshot sorted by host ("heart" before "mac-studio").
+    assert s.tailscaleServices.len() == 2
+    assert s.tailscaleServices[0].host == "heart" && s.tailscaleServices[1].host == "mac-studio"
+}
+
+test "TUI Settings Services and Fleet views render Tailscale services and copy URL" {
+    provide { std.sys.Host } {
+        let s = demo_snapshot(2_000_000_000)
+        assert s.tailscaleServices.len() == 3
+        // Settings -> Services shows Tailscale services and copies URL with 'y'.
+        for w in [40u64, 62, 100] {
+            let g = terminal.new_grid(w, 16)
+            let hits: Vec<Hit> = []
+            let v = View {}
+            input(mut v, s, [], 's')
+            assert v.settings.open && v.settings.tab == "services"
+            render(mut g, s, mut v, [], "", false, mut hits)
+            for hit in hits { assert hit.x + hit.w <= w && hit.y < g.rows }
+            let all = ""
+            for y in 0..g.rows { all.push(role_row(g, y)) }
+            assert all.contains("Tailscale")
+            // Index 0 starts on T3 MCP servers; navigate into Tailscale services (index 4).
+            panel_key(mut v, s, 'y')
+            assert v.mcp.copy == service_url(s.services[0])
+            v.mcp.copy = ""
+            for _ in 0..s.services.len() { panel_key(mut v, s, terminal.KEY_DOWN) }
+            assert v.settings.serviceCursor == s.services.len()
+            render(mut g, s, mut v, [], "", false, mut hits)
+            let ts_screen = ""
+            for y in 0..g.rows { ts_screen.push(role_row(g, y)) }
+            assert ts_screen.contains("Tailscale · Active") && ts_screen.contains("Up 3h 40m")
+            panel_key(mut v, s, 'y')
+            assert v.mcp.copy == s.tailscaleServices[0].url
+        }
+
+        // Fleet detail view lists Tailscale services with uptime and URL.
+        let dg = terminal.new_grid(120, 26)
+        let dhits: Vec<Hit> = []
+        let dv = View { page: .Fleet, cursor: 0, detail: true }
+        render(mut dg, s, mut dv, visible(s, dv), "", false, mut dhits)
+        let dbody = ""
+        for y in 2..25 { dbody.push(role_row(dg, y)) }
+        assert dbody.contains("Tailscale services · 2")
+        assert dbody.contains("forgejo") && dbody.contains("Up 5h 12m") && dbody.contains("https://studio.example.ts.net:3443/")
+        assert dbody.contains("t3") && dbody.contains("Up 1d 2h") && dbody.contains("https://studio.example.ts.net/")
+    }
+}

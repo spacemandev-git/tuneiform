@@ -1,0 +1,104 @@
+namespace tuneiform
+
+priv fn ts_scene_draw(state: Desktop, mut v: ui.View<Event>) {
+    paint(1, state, mut v)
+}
+
+priv fn ts_scene_on(mut state: Desktop, move ev: Event, move cmds: ui.Cmds<Event>) -> ui.Cmds<Event> {
+    apply_event(mut state, move ev, mut cmds)
+    cmds
+}
+
+test "native Settings Services renders Tailscale services with URL, uptime, Copy URL, and Open controls" {
+    let s = Desktop { data: demo_snapshot(2_000_000_000) }
+    s.data.tailscaleServices.push(TailscaleService {
+        id: "nova/tcp://nova.example.ts.net:5999",
+        host: "nova",
+        machine: "nova",
+        name: "Xvnc",
+        url: "tcp://nova.example.ts.net:5999",
+        protocol: "TCP",
+        uptimeSeconds: 90586
+    })
+    open_settings_tab(mut s.view, s.data, "services")
+    s.view.panelBusy = false
+
+    let scene = ui.Scene.open<Event>(2048, 1024.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, ts_scene_draw)
+
+    let details = ui.key("root").child("settings").child("panel").child("details")
+    let ts_list = details.child("tailscale-services")
+    let d = scene.slab.v.decl
+    assert fleet_text(d, details.child("tailscale-header").child("title")) == "Tailscale services"
+    assert fleet_text(d, details.child("tailscale-header").child("count")) == "4"
+
+    let t3_id = "studio/https://studio.example.ts.net/"
+    let t3_row = ts_list.child(t3_id)
+    assert fleet_text(d, t3_row.child("details").child("meta").child("name")) == "t3"
+    assert fleet_text(d, t3_row.child("details").child("meta").child("host")) == "studio"
+    assert fleet_text(d, t3_row.child("details").child("meta").child("uptime")) == "Up 1d 2h"
+    assert fleet_text(d, t3_row.child("details").child("url")) == "https://studio.example.ts.net/"
+    assert scene.rect_of(t3_row.child("actions").child("open")).is_some()
+    assert scene.rect_of(t3_row.child("actions").child("copy")).is_some()
+
+    // TCP service shows Copy URL but omits Open ↗.
+    let vnc_id = "nova/tcp://nova.example.ts.net:5999"
+    let vnc_row = ts_list.child(vnc_id)
+    assert fleet_text(d, vnc_row.child("details").child("meta").child("name")) == "Xvnc"
+    assert fleet_text(d, vnc_row.child("details").child("meta").child("uptime")) == "Up 1d 1h"
+    assert scene.rect_of(vnc_row.child("actions").child("open")).is_none()
+    assert scene.rect_of(vnc_row.child("actions").child("copy")).is_some()
+
+    // Clicking Copy URL sets s.view.mcp.copy; clicking Open ↗ sets s.pendingTarget.
+    scene.input_with(mut s, .Activate { id: t3_row.child("actions").child("copy") }, ts_scene_draw, ts_scene_on)
+    assert s.view.mcp.copy == "https://studio.example.ts.net/"
+    s.view.mcp.copy = ""
+
+    scene.input_with(mut s, .Activate { id: t3_row.child("actions").child("open") }, ts_scene_draw, ts_scene_on)
+    assert s.pendingTarget == "https://studio.example.ts.net/"
+    s.pendingTarget = ""
+
+    scene.input_with(mut s, .Activate { id: vnc_row.child("actions").child("copy") }, ts_scene_draw, ts_scene_on)
+    assert s.view.mcp.copy == "tcp://nova.example.ts.net:5999"
+    s.view.mcp.copy = ""
+
+    // Stale CopyTailscaleUrl event sets message and does not copy.
+    let cmds = ui.Cmds.new<Event>()
+    apply_event(mut s, .CopyTailscaleUrl { id: t3_id, url: "https://studio.example.ts.net:9999/" }, mut cmds)
+    assert s.view.mcp.copy.is_empty() && s.view.message.contains("changed")
+}
+
+test "native Fleet machine cards render active Tailscale services and support Copy URL and Open" {
+    let s = Desktop { data: demo_snapshot(2_000_000_000), view: View { page: .Fleet } }
+    let scene = ui.Scene.open<Event>(2048, 1280.0, 860.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, ts_scene_draw)
+
+    let items = ui.key("root").child("body").child("content").child("items")
+    let studio = items.child("studio")
+    let nova = items.child("nova")
+    let d = scene.slab.v.decl
+
+    let ts_sec = studio.child("tailscale-services")
+    assert fleet_text(d, ts_sec.child("heading").child("title")) == "Tailscale services"
+    assert fleet_text(d, ts_sec.child("heading").child("count")) == "2"
+
+    let forgejo_id = "studio/https://studio.example.ts.net:3443/"
+    let forgejo_row = ts_sec.child(forgejo_id)
+    assert fleet_text(d, forgejo_row.child("details").child("meta").child("name")) == "forgejo"
+    assert fleet_text(d, forgejo_row.child("details").child("meta").child("uptime")) == "Up 5h 12m"
+    assert fleet_text(d, forgejo_row.child("details").child("url")) == "https://studio.example.ts.net:3443/"
+
+    // nova has no active Tailscale services -> section omitted.
+    assert d.find(nova.child("tailscale-services")).is_none()
+
+    // Clicking Copy URL on Fleet page copies without toggling card expansion.
+    scene.input_with(mut s, .Activate { id: forgejo_row.child("actions").child("copy") }, ts_scene_draw, ts_scene_on)
+    assert s.view.mcp.copy == "https://studio.example.ts.net:3443/"
+    assert !s.view.detail
+    s.view.mcp.copy = ""
+
+    scene.input_with(mut s, .Activate { id: forgejo_row.child("actions").child("open") }, ts_scene_draw, ts_scene_on)
+    assert s.pendingTarget == "https://studio.example.ts.net:3443/"
+}

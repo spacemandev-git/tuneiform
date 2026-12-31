@@ -1,5 +1,48 @@
 namespace tuneiform
 
+priv fn tailscale_service_tui_row(mut g: terminal.Grid, svc: TailscaleService, y: u64) {
+    let w = g.cols
+    let url = tailscale_service_url(svc.url)
+    let up = uptime_label(svc.uptimeSeconds)
+    label(mut g, 1, y, 1, "●", mint())
+    let host_w = std.num.min(14, std.u64.saturating_sub(w, 26))
+    label(mut g, 3, y, host_w, svc.host, muted())
+    let name_x = 3 + host_w + 1
+    let name_w = std.num.min(14, std.u64.saturating_sub(w, name_x + 12))
+    label(mut g, name_x, y, name_w, svc.name, ink(), true)
+    let next_x = name_x + name_w + 1
+    if !up.is_empty() && next_x + 10 < w {
+        let up_w = std.num.min(11, std.u64.saturating_sub(w, next_x + 1))
+        label(mut g, next_x, y, up_w, up, mint())
+        next_x += up_w + 1
+    }
+    if next_x + 2 < w {
+        let tail = if w >= 72 && !url.is_empty() { url } else { svc.protocol.clone() }
+        label(mut g, next_x, y, w - next_x - 1, tail, blue())
+    }
+}
+
+priv fn tailscale_service_tui_details(mut g: terminal.Grid, svc: TailscaleService, top: u64, bottom: u64, copy: bool, mut hits: Vec<Hit>) {
+    let width = g.cols - 4
+    let up = uptime_label(svc.uptimeSeconds)
+    label(mut g, 2, top, width, "${svc.host} / ${svc.name}    ${svc.protocol}", mint())
+    let caption = if !up.is_empty() { "Tailscale · Active · $up" } else { "Tailscale · Active" }
+    let url = tailscale_service_url(svc.url)
+    label(mut g, 2, top + 1, width, caption, ink())
+    if copy && !url.is_empty() {
+        let x = g.cols - 14
+        action(mut g, mut hits, mut x, top + 1, 'y', "y Copy URL", true)
+    }
+    if url.is_empty() { return }
+    let pos: u64 = 0
+    for y in top + 2..bottom {
+        if pos == url.len() { break }
+        let end = if y + 1 == bottom { url.len() } else { literal_break(url, pos, width, g.width_method).end }
+        label(mut g, 2, y, width, url[pos..end], blue())
+        pos = end
+    }
+}
+
 priv fn draw_settings_services(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: Vec<Hit>, gap: u64) {
     let w = g.cols
     let h = g.rows
@@ -18,12 +61,22 @@ priv fn draw_settings_services(mut g: terminal.Grid, s: Snapshot, mut v: View, m
         }
         top += 1 + gap
     }
-    let total = s.services.len()
+    let mcp_n = s.services.len()
+    let ts_n = s.tailscaleServices.len()
+    let total = mcp_n + ts_n
     let cursor: u64 = if total == 0 { 0 } else { std.num.min(v.settings.serviceCursor, total - 1) }
     v.settings.serviceCursor = cursor
-    let heading = if !s.boardTools.is_empty() && s.boardTools != REGISTERING && w >= 54 {
-        "T3 MCP servers   ·   Board tools ${s.boardTools}"
-    } else { "T3 MCP servers" }
+    let heading = if ts_n == 0 {
+        if !s.boardTools.is_empty() && s.boardTools != REGISTERING && w >= 54 {
+            "T3 MCP servers   ·   Board tools ${s.boardTools}"
+        } else { "T3 MCP servers" }
+    } else if mcp_n == 0 {
+        "Tailscale services"
+    } else if w >= 56 {
+        "T3 MCP servers ($mcp_n)   ·   Tailscale services ($ts_n)"
+    } else {
+        "MCP ($mcp_n) · Tailscale ($ts_n)"
+    }
     let pos = if total == 0 { 0 } else { cursor + 1 }
     label(mut g, 2, top, w - 14, heading, ink(), true)
     label(mut g, w - 11, top, 10, "$pos / $total", muted())
@@ -37,7 +90,11 @@ priv fn draw_settings_services(mut g: terminal.Grid, s: Snapshot, mut v: View, m
         let room = footer - top
         let detail_h: u64 = if room >= 4 { 3 } else { 0 }
         if detail_h > 0 {
-            let url = service_url(s.services[cursor])
+            let url = if cursor < mcp_n {
+                service_url(s.services[cursor])
+            } else {
+                tailscale_service_url(s.tailscaleServices[cursor - mcp_n].url)
+            }
             if !url.is_empty() {
                 let width = w - 4
                 let count = (std.text.str_width(url) + width - 1) / width
@@ -51,11 +108,19 @@ priv fn draw_settings_services(mut g: terminal.Grid, s: Snapshot, mut v: View, m
             let y = top + i - start
             if i == cursor { shade(mut g, 0, y, w, 1, focus()) }
             hits.push(Hit { x: 0, y, w, code: SERVICE_PICK_BASE + i.to_u32() })
-            service_row(mut g, s.services[i], y)
+            if i < mcp_n {
+                service_row(mut g, s.services[i], y)
+            } else {
+                tailscale_service_tui_row(mut g, s.tailscaleServices[i - mcp_n], y)
+            }
         }
         if detail_h > 0 {
             shade(mut g, 0, bottom, w, detail_h, panel())
-            service_details(mut g, s.services[cursor], bottom, footer, v.request.is_empty(), mut hits)
+            if cursor < mcp_n {
+                service_details(mut g, s.services[cursor], bottom, footer, v.request.is_empty(), mut hits)
+            } else {
+                tailscale_service_tui_details(mut g, s.tailscaleServices[cursor - mcp_n], bottom, footer, v.request.is_empty(), mut hits)
+            }
         }
     }
     let status = if !v.message.is_empty() { v.message.clone() }

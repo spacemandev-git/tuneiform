@@ -1,0 +1,584 @@
+namespace tuneiform
+
+priv const PROBE_MAX_TAILSCALE_SERVICES: u64 = 32
+priv const PROBE_TAILSCALE_INTERVAL_S: u64 = 30
+
+@derive(std.Eq, std.Show)
+priv struct ProbeTailscaleSnapshot {
+    source: str = "none",
+    sampledAt: str = "",
+    services: Vec<ProbeTailscaleService> = []
+}
+
+@derive(std.Eq, std.Show)
+priv struct ProbeListener {
+    port: u16,
+    pid: i64 = -1,
+    name: str = ""
+}
+
+@derive(std.Eq, std.Show)
+priv struct ProbeServeRoute {
+    url: str = "",
+    protocol: str = "",
+    externalPort: u16 = 0,
+    localPort: u16 = 0,
+    fallbackName: str = "",
+    alwaysActive: bool = false
+}
+
+priv fn probe_split_host_port(addr: str) -> Option<(str, u16)> {
+    let s = addr.trim()
+    if s.is_empty() { return .None }
+    let colon: i64 = -1
+    for i in 0..s.len() {
+        if s.byte(i) == 58u8 { colon = i.to_i64() }
+    }
+    if colon <= 0 { return .None }
+    let c = colon.to_u64()
+    let host = s[0..c].trim()
+    let port_str = s[c + 1..s.len()].trim()
+    if host.is_empty() || !probe_is_uint_token(port_str) { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(port_str)
+    let .Some(port) = parsed else { return .None }
+    if port == 0 || port > 65535 { return .None }
+    .Some((host, port.to_u16()))
+}
+
+// Accept only loopback or wildcard binds so tailscaled's own Tailscale
+// interface listeners (e.g. 100.81.79.84%tailscale0:17401) are never matched.
+priv fn probe_is_local_bind_host(host: str) -> bool {
+    let low = std.text.lower(host.trim())
+    if low.is_empty() { return false }
+    if low.contains("%") {
+        let .Ok(pct) = try low.find("%") else { return false }
+        let ip_part = low[0..pct].trim()
+        let iface = low[pct + 1..low.len()].trim()
+        if iface != "lo" && iface != "lo0" { return false }
+        low = ip_part
+    }
+    low == "127.0.0.1" || low == "::1" || low == "[::1]" ||
+        low == "0.0.0.0" || low == "::" || low == "[::]" ||
+        low == "*" || low == "localhost" ||
+        low == "::ffff:127.0.0.1" || low == "[::ffff:127.0.0.1]"
+}
+
+priv fn probe_is_loopback_upstream(host: str) -> bool {
+    let low = std.text.lower(host.trim())
+    low == "127.0.0.1" || low == "localhost" || low == "::1" || low == "[::1]" || low == "0.0.0.0"
+}
+
+priv fn probe_parse_loopback_port(raw: str) -> u16 {
+    let s = raw.trim()
+    if s.is_empty() { return 0 }
+    if s.starts_with("http+insecure://") {
+        let normalized = "https://${s[16..s.len()]}"
+        if (try http.parse_url(normalized)) is .Ok(u) && u.port > 0 && probe_is_loopback_upstream(u.host) {
+            return u.port
+        }
+        return 0
+    }
+    if s.starts_with("http://") || s.starts_with("https://") {
+        if (try http.parse_url(s)) is .Ok(u) && u.port > 0 && probe_is_loopback_upstream(u.host) {
+            return u.port
+        }
+        return 0
+    }
+    let bare = if s.starts_with("tcp://") { s[6..s.len()].clone() } else { s.clone() }
+    if probe_split_host_port(bare) is .Some((host, port)) {
+        if probe_is_loopback_upstream(host) { return port }
+    }
+    0
+}
+
+priv fn probe_parse_tailscale_serve(serve_json: str, self_host: str) -> Vec<ProbeServeRoute> {
+    let routes: Vec<ProbeServeRoute> = []
+    let host = std.text.lower(self_host.trim())
+    if host.ends_with(".") { host = host[0..host.len() - 1].clone() }
+    if !tailnet_host(host) { return routes }
+    let .Ok(doc) = try std.json.Value.parse(serve_json) else { return routes }
+    if !doc.is_object() { return routes }
+
+    let tcp_obj = field(doc, "TCP")
+    let web_obj = field(doc, "Web")
+
+    if web_obj is .Object { keys, values } {
+        let prefix = "$host:"
+        for i in 0..keys.len() {
+            let key_low = std.text.lower(keys[i].trim())
+            if !key_low.starts_with(prefix) { continue }
+            let port_str = key_low[prefix.len()..key_low.len()].clone()
+            if !probe_is_uint_token(port_str) { continue }
+            let port_opt: Option<u64> = try std.num.parse_u64(port_str)
+            let .Some(port) = port_opt else { continue }
+            if port == 0 || port > 65535 || "$port" != port_str { continue }
+            let tcp_entry = field(tcp_obj, "$port")
+            let (scheme, protocol) = if bool_field(tcp_entry, "HTTPS") {
+                ("https", "HTTPS")
+            } else if bool_field(tcp_entry, "HTTP") {
+                ("http", "HTTP")
+            } else {
+                continue
+            }
+            let standard = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
+            let .Object { keys: mounts, values: handlers } = field(values[i], "Handlers") else { continue }
+            for j in 0..mounts.len() {
+                let mount = mounts[j]
+                let raw_url = if standard { "$scheme://$host$mount" } else { "$scheme://$host:$port$mount" }
+                let url = tailscale_service_url(raw_url)
+                if url.is_empty() { continue }
+                let h = handlers[j]
+                let proxy = str_field(h, "Proxy").trim()
+                let path_serve = str_field(h, "Path").trim()
+                let text_serve = str_field(h, "Text").trim()
+                let fallback = "${std.text.lower(protocol)}:$port"
+                if !proxy.is_empty() {
+                    let lport = probe_parse_loopback_port(proxy)
+                    routes.push(ProbeServeRoute {
+                        url,
+                        protocol: protocol.clone(),
+                        externalPort: port.to_u16(),
+                        localPort: lport,
+                        fallbackName: fallback,
+                        alwaysActive: lport == 0
+                    })
+                } else if !path_serve.is_empty() {
+                    routes.push(ProbeServeRoute {
+                        url,
+                        protocol: protocol.clone(),
+                        externalPort: port.to_u16(),
+                        localPort: 0,
+                        fallbackName: "static",
+                        alwaysActive: true
+                    })
+                } else if !text_serve.is_empty() {
+                    routes.push(ProbeServeRoute {
+                        url,
+                        protocol: protocol.clone(),
+                        externalPort: port.to_u16(),
+                        localPort: 0,
+                        fallbackName: "text",
+                        alwaysActive: true
+                    })
+                }
+            }
+        }
+    }
+
+    if tcp_obj is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let port_str = keys[i].trim()
+            let fwd = str_field(values[i], "TCPForward").trim()
+            if fwd.is_empty() || !probe_is_uint_token(port_str) { continue }
+            let port_opt: Option<u64> = try std.num.parse_u64(port_str)
+            let .Some(port) = port_opt else { continue }
+            if port == 0 || port > 65535 || "$port" != port_str { continue }
+            let url = tailscale_service_url("tcp://$host:$port")
+            if url.is_empty() { continue }
+            let lport = probe_parse_loopback_port(fwd)
+            routes.push(ProbeServeRoute {
+                url,
+                protocol: "TCP",
+                externalPort: port.to_u16(),
+                localPort: lport,
+                fallbackName: "tcp:$port",
+                alwaysActive: lport == 0
+            })
+        }
+    }
+
+    routes
+}
+
+priv fn probe_listener_score(l: ProbeListener) -> u64 {
+    let score: u64 = 0
+    if l.pid > 0 { score += 2 }
+    if !l.name.trim().is_empty() { score += 1 }
+    score
+}
+
+priv fn probe_merge_listener(mut out: Vec<ProbeListener>, item: ProbeListener) {
+    if item.port == 0 { return }
+    for i in 0..out.len() {
+        if out[i].port == item.port {
+            if probe_listener_score(item) > probe_listener_score(out[i]) {
+                out[i] = item.clone()
+            }
+            return
+        }
+    }
+    out.push(item.clone())
+}
+
+priv fn probe_split_ws(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8 || line.byte(i) == 13u8) { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && line.byte(i) != 32u8 && line.byte(i) != 9u8 && line.byte(i) != 13u8 { i += 1 }
+        out.push(line[start..i].clone())
+    }
+    out
+}
+
+priv fn probe_parse_ss_users(line: str) -> (i64, str) {
+    let .Ok(u_pos) = try line.find("users:(") else { return (-1, "") }
+    let tail = line[u_pos + 7..line.len()].clone()
+    let name = ""
+    let pid: i64 = -1
+    if (try tail.find("(\"")) is .Ok(q_pos) {
+        let name_start = q_pos + 2
+        if (try tail.find_from("\"", name_start)) is .Ok(q_end) {
+            name = tail[name_start..q_end].clone()
+        }
+    }
+    if (try tail.find("pid=")) is .Ok(p_pos) {
+        let cur = p_pos + 4
+        let start = cur
+        while cur < tail.len() && tail.byte(cur) >= 48u8 && tail.byte(cur) <= 57u8 { cur += 1 }
+        if cur > start {
+            let parsed: Option<i64> = try std.num.parse_i64(tail[start..cur].clone())
+            if parsed is .Some(v) && v > 0 { pid = v }
+        }
+    }
+    (pid, name)
+}
+
+priv fn probe_parse_linux_ss(stdout: str) -> Vec<ProbeListener> {
+    let out: Vec<ProbeListener> = []
+    for line in stdout.lines() {
+        let tokens = probe_split_ws(line)
+        if tokens.len() < 5 || tokens[0] != "LISTEN" { continue }
+        let .Some((host, port)) = probe_split_host_port(tokens[3]) else { continue }
+        if !probe_is_local_bind_host(host) { continue }
+        let (pid, name) = probe_parse_ss_users(line)
+        probe_merge_listener(mut out, ProbeListener { port, pid, name })
+    }
+    out
+}
+
+priv fn probe_parse_macos_lsof(stdout: str) -> Vec<ProbeListener> {
+    let out: Vec<ProbeListener> = []
+    let cur_pid: i64 = -1
+    let cur_comm = ""
+    for raw_line in stdout.lines() {
+        let line = if raw_line.ends_with("\r") { raw_line[0..raw_line.len() - 1].clone() } else { raw_line.clone() }
+        if line.is_empty() { continue }
+        let tag = line.byte(0)
+        let val = line[1..line.len()].clone()
+        if tag == 112u8 {
+            let parsed: Option<i64> = try std.num.parse_i64(val.trim())
+            cur_pid = match parsed {
+                .Some(v) => if v > 0 { v } else { -1 },
+                .None => -1
+            }
+            cur_comm = ""
+        } else if tag == 99u8 {
+            cur_comm = val.trim()
+        } else if tag == 110u8 {
+            let addr = val.trim()
+            if addr.ends_with(" (LISTEN)") {
+                addr = addr[0..addr.len() - 9].trim()
+            }
+            let .Some((host, port)) = probe_split_host_port(addr) else { continue }
+            if !probe_is_local_bind_host(host) { continue }
+            probe_merge_listener(mut out, ProbeListener { port, pid: cur_pid, name: cur_comm.clone() })
+        }
+    }
+    out
+}
+
+// Parse POSIX `ps` etime formats: mm:ss, hh:mm:ss, or dd-hh:mm:ss.
+priv fn probe_parse_etime_str(raw: str) -> i64 {
+    let s = raw.trim()
+    if s.is_empty() { return -1 }
+    let days: i64 = 0
+    let has_days = false
+    let rest = s.clone()
+    if (try s.find("-")) is .Ok(dash) {
+        let d_str = s[0..dash].trim()
+        rest = s[dash + 1..s.len()].trim()
+        if !probe_is_uint_token(d_str) || rest.contains("-") { return -1 }
+        let d_opt: Option<i64> = try std.num.parse_i64(d_str)
+        let .Some(d_val) = d_opt else { return -1 }
+        days = d_val
+        has_days = true
+    }
+    let parts = rest.split(":")
+    if parts.len() == 2 && !has_days {
+        if !probe_is_uint_token(parts[0]) || !probe_is_uint_token(parts[1]) { return -1 }
+        let m_opt: Option<i64> = try std.num.parse_i64(parts[0])
+        let s_opt: Option<i64> = try std.num.parse_i64(parts[1])
+        let (.Some(m), .Some(sec)) = (m_opt, s_opt) else { return -1 }
+        return m * 60 + sec
+    }
+    if parts.len() == 3 {
+        if !probe_is_uint_token(parts[0]) || !probe_is_uint_token(parts[1]) || !probe_is_uint_token(parts[2]) {
+            return -1
+        }
+        let h_opt: Option<i64> = try std.num.parse_i64(parts[0])
+        let m_opt: Option<i64> = try std.num.parse_i64(parts[1])
+        let s_opt: Option<i64> = try std.num.parse_i64(parts[2])
+        let (.Some(h), .Some(m), .Some(sec)) = (h_opt, m_opt, s_opt) else { return -1 }
+        return days * 86400 + h * 3600 + m * 60 + sec
+    }
+    -1
+}
+
+priv fn probe_parse_ps_etime(stdout: str) -> Map<i64, (i64, str)> {
+    let out: Map<i64, (i64, str)> = Map.new()
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let n = line.len()
+        let i: u64 = 0
+        while i < n && line.byte(i) != 32u8 && line.byte(i) != 9u8 { i += 1 }
+        let pid_str = line[0..i].clone()
+        while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1 }
+        let et_start = i
+        while i < n && line.byte(i) != 32u8 && line.byte(i) != 9u8 { i += 1 }
+        let et_str = line[et_start..i].clone()
+        while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1 }
+        let comm = if i < n { line[i..n].trim() } else { "" }
+        if !probe_is_uint_token(pid_str) { continue }
+        let pid_opt: Option<i64> = try std.num.parse_i64(pid_str)
+        let .Some(pid) = pid_opt else { continue }
+        if pid <= 0 { continue }
+        let secs = probe_parse_etime_str(et_str)
+        if secs >= 0 || !comm.is_empty() {
+            out.insert(pid, (secs, comm))
+        }
+    }
+    out
+}
+
+priv fn probe_parse_windows_listener_item(
+    item: std.json.Value,
+    mut listeners: Vec<ProbeListener>,
+    mut uptimes: Map<i64, (i64, str)>
+) {
+    if !item.is_object() { return }
+    let local_addr = str_field(item, "localAddress").trim()
+    if !local_addr.is_empty() && !probe_is_local_bind_host(local_addr) { return }
+    let port_u64 = field(item, "port").as_u64() ?? 0
+    if port_u64 == 0 || port_u64 > 65535 { return }
+    let pid = field(item, "pid").as_i64() ?? -1
+    let name = str_field(item, "name").trim()
+    let raw_up = field(item, "uptimeSeconds").as_i64() ?? -1
+    let uptime = if raw_up < 0 { -1 } else { raw_up }
+    probe_merge_listener(mut listeners, ProbeListener { port: port_u64.to_u16(), pid, name: name.clone() })
+    if pid > 0 {
+        uptimes.insert(pid, (uptime, name))
+    }
+}
+
+priv fn probe_parse_windows_listeners(stdout: str) -> (Vec<ProbeListener>, Map<i64, (i64, str)>) {
+    let listeners: Vec<ProbeListener> = []
+    let uptimes: Map<i64, (i64, str)> = Map.new()
+    let trimmed = stdout.trim()
+    if trimmed.is_empty() { return (move listeners, move uptimes) }
+    let .Ok(doc) = try std.json.Value.parse(trimmed) else { return (move listeners, move uptimes) }
+    if doc.is_array() {
+        for i in 0..doc.len() {
+            probe_parse_windows_listener_item(doc.at(i) ?? .Null, mut listeners, mut uptimes)
+        }
+    } else if doc.is_object() {
+        probe_parse_windows_listener_item(doc, mut listeners, mut uptimes)
+    }
+    (move listeners, move uptimes)
+}
+
+priv fn probe_clean_service_name(comm: str, fallback: str) -> str {
+    let base = probe_base_name(comm)
+    if base.ends_with("-MainThread") && base.len() > 11 {
+        base = base[0..base.len() - 11].trim()
+    } else if base.ends_with("_MainThread") && base.len() > 11 {
+        base = base[0..base.len() - 11].trim()
+    }
+    if base.len() > 4 && std.text.lower(base).ends_with(".exe") {
+        base = base[0..base.len() - 4].trim()
+    }
+    let clean = terminal.sanitize_visible(base).trim()
+    if clean.is_empty() { fallback.clone() } else { clean }
+}
+
+priv fn probe_find_listener(listeners: [ProbeListener], port: u16) -> Option<ProbeListener> {
+    for i in 0..listeners.len() {
+        if listeners[i].port == port { return .Some(listeners[i].clone()) }
+    }
+    .None
+}
+
+priv fn probe_assemble_tailscale_services(
+    routes: Vec<ProbeServeRoute>,
+    listeners: Vec<ProbeListener>,
+    uptimes: Map<i64, (i64, str)>,
+    listeners_known: bool
+) -> Vec<ProbeTailscaleService> {
+    let services: Vec<ProbeTailscaleService> = []
+    for route in routes {
+        let dup = for existing in services {
+            if existing.url == route.url { break true }
+        } else { false }
+        if dup { continue }
+
+        if route.localPort > 0 {
+            if probe_find_listener(listeners.view_of(), route.localPort) is .Some(l) {
+                let raw_name = l.name.clone()
+                let uptime: i64 = -1
+                if l.pid > 0 && uptimes.get_cloned(l.pid) is .Some(info) {
+                    uptime = info.0
+                    if raw_name.is_empty() && !info.1.is_empty() {
+                        raw_name = info.1.clone()
+                    }
+                }
+                let name = probe_clean_service_name(raw_name, route.fallbackName)
+                services.push(ProbeTailscaleService {
+                    name,
+                    url: route.url.clone(),
+                    protocol: route.protocol.clone(),
+                    active: true,
+                    uptimeSeconds: uptime
+                })
+            } else if !listeners_known {
+                services.push(ProbeTailscaleService {
+                    name: route.fallbackName.clone(),
+                    url: route.url.clone(),
+                    protocol: route.protocol.clone(),
+                    active: true,
+                    uptimeSeconds: -1
+                })
+            }
+        } else if route.alwaysActive {
+            services.push(ProbeTailscaleService {
+                name: route.fallbackName.clone(),
+                url: route.url.clone(),
+                protocol: route.protocol.clone(),
+                active: true,
+                uptimeSeconds: -1
+            })
+        }
+    }
+
+    services.sort_by { a, b =>
+        let an = std.text.lower(a.name)
+        let bn = std.text.lower(b.name)
+        if an != bn {
+            if an < bn { .Less } else { .Greater }
+        } else if a.url != b.url {
+            if a.url < b.url { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+    if services.len() > PROBE_MAX_TAILSCALE_SERVICES {
+        return services.slice(0, PROBE_MAX_TAILSCALE_SERVICES)
+    }
+    services
+}
+
+priv fn probe_target_pids_csv(routes: [ProbeServeRoute], listeners: [ProbeListener]) -> str {
+    let pids: Vec<i64> = []
+    for i in 0..routes.len() {
+        let lp = routes[i].localPort
+        if lp == 0 { continue }
+        if probe_find_listener(listeners, lp) is .Some(l) && l.pid > 0 && !pids.contains(l.pid) {
+            pids.push(l.pid)
+        }
+    }
+    let parts: Vec<str> = []
+    for pid in pids { parts.push("$pid") }
+    std.text.join(parts, ",")
+}
+
+priv const PROBE_WINDOWS_LISTENERS_SCRIPT: str = r"$ErrorActionPreference='SilentlyContinue'; $now=[DateTime]::UtcNow; $conns=Get-NetTCPConnection -State Listen | Where-Object { $_.LocalAddress -in @('127.0.0.1','::1','0.0.0.0','::') }; $procs=@{}; foreach($p in Get-Process){ $procs[$p.Id]=$p }; $out=@(); foreach($c in $conns){ $pid=[int]$c.OwningProcess; $name=''; $up=-1; if($procs.ContainsKey($pid)){ $p=$procs[$pid]; $name=$p.ProcessName; try { $up=[int64][Math]::Floor(($now - $p.StartTime.ToUniversalTime()).TotalSeconds); if($up -lt 0){ $up=-1 } } catch {} }; $out += [PSCustomObject]@{ port=[int]$c.LocalPort; pid=$pid; name=$name; uptimeSeconds=$up; localAddress=$c.LocalAddress } }; if($out.Count -eq 0){ '[]' } else { ConvertTo-Json -InputObject @($out) -Compress }"
+
+priv fn probe_run_tailscale_cli(cli: str, move args: Vec<str>, cli_env: [str]) -> ProbeCmdResult
+needs { std.sys.Process } {
+    if cli_env.len() > 0 {
+        probe_run_cmd_with_env(cli, move args, cli_env)
+    } else {
+        probe_run_cmd(cli, move args)
+    }
+}
+
+priv fn probe_sample_tailscale_services(cli: str = "", cli_env: [str] = []) -> ProbeTailscaleSnapshot
+needs { std.sys.Process, std.sys.Clock } {
+    let sampled_at = probe_now_rfc3339()
+    let program = if cli.is_empty() { "tailscale" } else { cli.clone() }
+    let status_out = match probe_run_tailscale_cli(program, ["status", "--json", "--peers=false"], cli_env) {
+        .Ok { stdout } => stdout,
+        _ => return ProbeTailscaleSnapshot { source: "none", sampledAt: sampled_at, services: [] }
+    }
+    let .Ok(status_doc) = try std.json.Value.parse(status_out) else {
+        return ProbeTailscaleSnapshot { source: "none", sampledAt: sampled_at, services: [] }
+    }
+    let .Ok(self_host) = serve_host(status_doc, false) else {
+        return ProbeTailscaleSnapshot { source: "none", sampledAt: sampled_at, services: [] }
+    }
+    let serve_out = match probe_run_tailscale_cli(program, ["serve", "status", "--json"], cli_env) {
+        .Ok { stdout } => stdout,
+        _ => return ProbeTailscaleSnapshot { source: "none", sampledAt: sampled_at, services: [] }
+    }
+    let routes = probe_parse_tailscale_serve(serve_out, self_host)
+    if routes.is_empty() {
+        return ProbeTailscaleSnapshot { source: "tailscale-serve", sampledAt: sampled_at, services: [] }
+    }
+
+    let has_local = for r in routes {
+        if r.localPort > 0 { break true }
+    } else { false }
+
+    let listeners: Vec<ProbeListener> = []
+    let uptimes: Map<i64, (i64, str)> = Map.new()
+    let listeners_known = false
+
+    if has_local {
+        match std.os.target() {
+            .Linux => {
+                if probe_run_cmd("ss", ["-ltnpH"]) is .Ok { stdout } {
+                    listeners = probe_parse_linux_ss(stdout)
+                    listeners_known = true
+                }
+                if listeners_known {
+                    let csv = probe_target_pids_csv(routes.view_of(), listeners.view_of())
+                    if !csv.is_empty() && probe_run_cmd("ps", ["-o", "pid=,etime=,comm=", "-p", csv]) is .Ok { stdout } {
+                        uptimes = probe_parse_ps_etime(stdout)
+                    }
+                }
+            },
+            .MacOs => {
+                if probe_run_cmd("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"]) is .Ok { stdout } {
+                    listeners = probe_parse_macos_lsof(stdout)
+                    listeners_known = true
+                }
+                if listeners_known {
+                    let csv = probe_target_pids_csv(routes.view_of(), listeners.view_of())
+                    if !csv.is_empty() && probe_run_cmd("ps", ["-o", "pid=,etime=,comm=", "-p", csv]) is .Ok { stdout } {
+                        uptimes = probe_parse_ps_etime(stdout)
+                    }
+                }
+            },
+            .Windows => {
+                let args: Vec<str> = ["-NoProfile", "-NonInteractive", "-Command", PROBE_WINDOWS_LISTENERS_SCRIPT]
+                if probe_run_cmd("powershell", move args) is .Ok { stdout } {
+                    let (wl, wu) = probe_parse_windows_listeners(stdout)
+                    listeners = move wl
+                    uptimes = move wu
+                    listeners_known = true
+                }
+            },
+            .Wasm => {}
+        }
+    }
+
+    let services = probe_assemble_tailscale_services(routes, listeners, uptimes, listeners_known)
+    ProbeTailscaleSnapshot {
+        source: "tailscale-serve",
+        sampledAt: probe_now_rfc3339(),
+        services: move services
+    }
+}

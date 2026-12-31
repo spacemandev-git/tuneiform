@@ -17,7 +17,7 @@ priv enum Event {
     HighlightDestination { name: str, offset: f32 }, ScrollDestinations { offset: f32 },
     Models { action: ModelAction }, Folders { action: NativeFolderAction },
     Remote { action: RemoteAction },
-    JumpHistory { edge: HistoryEdge }, OpenTarget { target: str }, CopyServiceUrl { id: str, url: str },
+    JumpHistory { edge: HistoryEdge }, OpenTarget { target: str }, CopyServiceUrl { id: str, url: str }, CopyTailscaleUrl { id: str, url: str },
     SelectText { body: ui.Id, drag: ui.DragEvent, action: ClickAction }, CopySelection, ClearSelection,
     RemoveAttachment, OpenMedia { source: str, mime: str }
 }
@@ -168,6 +168,7 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
         .OpenMedia { source, mime } => open_media(mut state, source, mime),
         .RemoveAttachment => remove_attachment(mut state.view),
         .CopyServiceUrl { id, url } => copy_service_url(mut state, id, url),
+        .CopyTailscaleUrl { id, url } => copy_tailscale_url(mut state, id, url),
         .SelectText { body, drag, action } => drag_text(mut state, body, drag, action),
         .ClearSelection => {},
         .CopySelection => state.selection.copy = true,
@@ -1138,7 +1139,7 @@ needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sy
             s.view.message = if !ui.engine.host_clipboard_write(r.window_handle(1), value) { "Clipboard unavailable" }
                 else if !s.view.settings.remoteToken.is_empty() && value == s.view.settings.remoteToken { "Token copied" }
                 else if value.contains(" ") && (value.starts_with("https://") || value.starts_with("http://")) { "URL & token copied" }
-                else if value.starts_with("https://") || value.starts_with("http://") { "URL copied" }
+                else if value.starts_with("https://") || value.starts_with("http://") || value.starts_with("tcp://") { "URL copied" }
                 else if value == s.view.mcp.command { "Command copied" } else { "JSON copied" }
             r.invalidate_all()
         }

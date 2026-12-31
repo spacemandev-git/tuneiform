@@ -58,7 +58,10 @@ priv struct GpuSample {
     diskError: str = "",
     diskSampledAt: str = "",
     diskIntervalSeconds: u64 = DISK_DEFAULT_INTERVAL,
-    disks: Vec<DiskVolume> = []
+    disks: Vec<DiskVolume> = [],
+    tailscaleSource: str = "",
+    tailscaleSampledAt: str = "",
+    tailscaleServices: Vec<ProbeTailscaleService> = []
 }
 
 priv struct GpuRecord {
@@ -332,7 +335,10 @@ priv fn gpu_decode_probe(raw: [u8]) -> Option<GpuSample> {
         diskError: terminal.sanitize_visible(str_field(doc, "diskError").trim()),
         diskSampledAt: terminal.sanitize_visible(str_field(doc, "diskSampledAt").trim()),
         diskIntervalSeconds: if disk_interval > 0 { disk_interval } else { DISK_DEFAULT_INTERVAL },
-        disks: disk_decode_volumes(doc)
+        disks: disk_decode_volumes(doc),
+        tailscaleSource: terminal.sanitize_visible(str_field(doc, "tailscaleSource").trim()),
+        tailscaleSampledAt: terminal.sanitize_visible(str_field(doc, "tailscaleSampledAt").trim()),
+        tailscaleServices: tailscale_decode_services(doc)
     }
     let items = list_field(doc, "gpus")
     let limit = std.num.min(items.len(), GPU_MAX_DEVICES)
@@ -385,6 +391,46 @@ priv fn gpu_host_view(record: GpuRecord, poll_interval: u64, now: u64) -> GpuHos
     }
 }
 
+priv fn tailscale_host_services(
+    h: Node,
+    raw: Vec<ProbeTailscaleService>,
+    sampled_at: str,
+    received_at: u64,
+    now: u64,
+    stale: bool
+) -> Vec<TailscaleService> {
+    let out: Vec<TailscaleService> = []
+    for item in raw {
+        if !item.active { continue }
+        let url = tailscale_service_url(item.url)
+        if url.is_empty() { continue }
+        let protocol = tailscale_protocol_name(item.protocol, url)
+        if protocol.is_empty() { continue }
+        let uptime = tailscale_live_uptime(item.uptimeSeconds, sampled_at, received_at, now, stale)
+        out.push(TailscaleService {
+            id: tailscale_service_id(h.id, url),
+            host: h.name.clone(),
+            machine: h.id.clone(),
+            name: item.name.clone(),
+            url,
+            protocol,
+            uptimeSeconds: uptime
+        })
+    }
+    tailscale_sort_services(mut out)
+    out
+}
+
+priv fn gpu_aggregate_tailscale(mut s: Snapshot) {
+    let all_ts: Vec<TailscaleService> = []
+    for h in s.hosts {
+        if h.status != "live" { continue }
+        for svc in h.tailscaleServices { all_ts.push(svc.clone()) }
+    }
+    tailscale_sort_services(mut all_ts)
+    s.tailscaleServices = move all_ts
+}
+
 priv fn gpu_snapshot(e: Engine, mut s: Snapshot, now: u64) {
     if e.demo {
         for h in mut s.hosts {
@@ -392,8 +438,10 @@ priv fn gpu_snapshot(e: Engine, mut s: Snapshot, now: u64) {
                 h.cpuInfo = .None
                 h.gpu = .None
                 h.disks = .None
+                h.tailscaleServices = []
             }
         }
+        gpu_aggregate_tailscale(mut s)
         return
     }
     if e.gpu.config.disabled {
@@ -401,7 +449,17 @@ priv fn gpu_snapshot(e: Engine, mut s: Snapshot, now: u64) {
             h.cpuInfo = .None
             h.gpu = .None
             h.disks = .None
+            if h.status == "live" && !e.localT3.is_empty() && h.id == e.localT3 && !e.localTailscaleServices.is_empty() {
+                let age_ms = if now >= e.localTailscaleReceivedAt { now - e.localTailscaleReceivedAt } else { 0 }
+                let stale = e.localTailscaleReceivedAt > 0 && age_ms > 120_000
+                h.tailscaleServices = tailscale_host_services(
+                    h, e.localTailscaleServices, e.localTailscaleSampledAt, e.localTailscaleReceivedAt, now, stale
+                )
+            } else {
+                h.tailscaleServices = []
+            }
         }
+        gpu_aggregate_tailscale(mut s)
         return
     }
     for h in mut s.hosts {
@@ -409,18 +467,42 @@ priv fn gpu_snapshot(e: Engine, mut s: Snapshot, now: u64) {
             h.cpuInfo = .None
             h.gpu = .None
             h.disks = .None
+            h.tailscaleServices = []
             continue
         }
+        let probe_reported_ts = false
         if e.gpu.samples.get_cloned(h.id) is .Some(record) {
             h.cpuInfo = record.sample.cpu.clone()
             h.gpu = .Some(gpu_host_view(record, e.gpu.config.intervalSeconds, now))
             h.disks = disk_host_view(record, now)
+            let has_ts_source = !record.sample.tailscaleSource.is_empty() && record.sample.tailscaleSource != "none"
+            if has_ts_source || !record.sample.tailscaleServices.is_empty() {
+                probe_reported_ts = true
+                let age_ms = if now >= record.receivedAt { now - record.receivedAt } else { 0 }
+                let interval_s = std.num.max(PROBE_TAILSCALE_INTERVAL_S, std.num.max(e.gpu.config.intervalSeconds, record.sample.intervalSeconds))
+                let stale = age_ms > interval_s * 3000
+                h.tailscaleServices = tailscale_host_services(
+                    h, record.sample.tailscaleServices, record.sample.tailscaleSampledAt, record.receivedAt, now, stale
+                )
+            }
         } else {
             h.cpuInfo = .None
             h.gpu = .None
             h.disks = .None
         }
+        if !probe_reported_ts {
+            if !e.localT3.is_empty() && h.id == e.localT3 && !e.localTailscaleServices.is_empty() {
+                let age_ms = if now >= e.localTailscaleReceivedAt { now - e.localTailscaleReceivedAt } else { 0 }
+                let stale = e.localTailscaleReceivedAt > 0 && age_ms > 120_000
+                h.tailscaleServices = tailscale_host_services(
+                    h, e.localTailscaleServices, e.localTailscaleSampledAt, e.localTailscaleReceivedAt, now, stale
+                )
+            } else {
+                h.tailscaleServices = []
+            }
+        }
     }
+    gpu_aggregate_tailscale(mut s)
 }
 
 priv fn gpu_fetch_one(url: str) -> Option<GpuSample> needs { http.Client } {

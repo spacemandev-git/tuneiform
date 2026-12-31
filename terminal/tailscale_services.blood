@@ -1,0 +1,195 @@
+namespace tuneiform
+
+priv const TAILSCALE_MAX_SERVICES: u64 = 32
+priv const TAILSCALE_MAX_UPTIME_SKEW_S: i64 = 600
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct ProbeTailscaleService {
+    name: str = "",
+    url: str = "",
+    protocol: str = "",
+    active: bool = true,
+    uptimeSeconds: i64 = -1
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct TailscaleService {
+    id: str = "",
+    host: str = "",
+    machine: str = "",
+    name: str = "",
+    url: str = "",
+    protocol: str = "",
+    uptimeSeconds: i64 = -1
+}
+
+priv fn tailscale_service_id(machine: str, url: str) -> str {
+    "$machine/$url"
+}
+
+priv fn tailscale_safe_path(path: str) -> bool {
+    if path.is_empty() { return true }
+    if !path.starts_with("/") || path.contains("//") || path.contains("..") { return false }
+    for ch in path.chars() {
+        let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '/' || ch == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn tailscale_parse_tcp_authority(rest: str) -> Option<(str, u16)> {
+    if rest.is_empty() || rest.contains("/") { return .None }
+    let colon: i64 = -1
+    for i in 0..rest.len() {
+        if rest.byte(i) == 58u8 { colon = i.to_i64() }
+    }
+    if colon <= 0 { return .None }
+    let c = colon.to_u64()
+    let host = rest[0..c].clone()
+    let port_str = rest[c + 1..rest.len()].clone()
+    if host.is_empty() || port_str.is_empty() { return .None }
+    if host.starts_with("[") && !host.ends_with("]") { return .None }
+    if !host.starts_with("[") && host.contains(":") { return .None }
+    let port_opt: Option<u64> = try std.num.parse_u64(port_str)
+    let .Some(port) = port_opt else { return .None }
+    if port == 0 || port > 65535 || "$port" != port_str { return .None }
+    .Some((host, port.to_u16()))
+}
+
+priv fn tailscale_service_url(raw: str) -> str {
+    if !valid_thread_title(raw) { return "" }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.contains("@") ||
+        trimmed.contains("?") || trimmed.contains("#") || trimmed.contains("%") ||
+        trimmed.contains("\\") || trimmed.contains("..") {
+        return ""
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        let .Ok(u) = try http.parse_url(trimmed) else { return "" }
+        if u.host.is_empty() || u.port == 0 || !tailnet_host(u.host) { return "" }
+        if !tailscale_safe_path(u.target) { return "" }
+        return trimmed
+    }
+    if trimmed.starts_with("tcp://") {
+        let rest = trimmed[6..trimmed.len()].clone()
+        let .Some((host, _port)) = tailscale_parse_tcp_authority(rest) else { return "" }
+        if !tailnet_host(host) { return "" }
+        return trimmed
+    }
+    ""
+}
+
+priv fn tailscale_protocol_name(raw: str, url: str) -> str {
+    let up = std.text.upper(raw.trim())
+    match up {
+        "HTTPS" | "HTTP" | "TCP" => up,
+        _ => {
+            if url.starts_with("https://") { "HTTPS" }
+            else if url.starts_with("http://") { "HTTP" }
+            else if url.starts_with("tcp://") { "TCP" }
+            else { "" }
+        }
+    }
+}
+
+priv fn tailscale_fallback_name(protocol: str, url: str) -> str {
+    let low = std.text.lower(protocol)
+    if url.starts_with("tcp://") {
+        if tailscale_parse_tcp_authority(url[6..url.len()].clone()) is .Some((_, port)) {
+            return "$low:$port"
+        }
+        return low
+    }
+    if (try http.parse_url(url)) is .Ok(u) && u.port > 0 {
+        return "$low:${u.port}"
+    }
+    low
+}
+
+priv fn format_uptime(seconds: i64) -> str {
+    if seconds < 0 { return "" }
+    if seconds < 60 { return "${seconds}s" }
+    if seconds < 3600 { return "${seconds / 60}m" }
+    if seconds < 86400 {
+        let h = seconds / 3600
+        let m = (seconds % 3600) / 60
+        return "${h}h ${m}m"
+    }
+    let d = seconds / 86400
+    let h = (seconds % 86400) / 3600
+    "${d}d ${h}h"
+}
+
+priv fn uptime_label(seconds: i64) -> str {
+    if seconds < 0 { return "" }
+    "Up ${format_uptime(seconds)}"
+}
+
+priv fn tailscale_decode_services(doc: std.json.Value) -> Vec<ProbeTailscaleService> {
+    let out: Vec<ProbeTailscaleService> = []
+    let raw = field(doc, "tailscaleServices")
+    if !raw.is_array() { return out }
+    let items = list_field(doc, "tailscaleServices")
+    for item in items {
+        if out.len() >= TAILSCALE_MAX_SERVICES { break }
+        if !item.is_object() { continue }
+        let active = field(item, "active").as_bool() ?? true
+        if !active { continue }
+        let url = tailscale_service_url(str_field(item, "url"))
+        if url.is_empty() { continue }
+        let dup = for existing in out {
+            if existing.url == url { break true }
+        } else { false }
+        if dup { continue }
+        let protocol = tailscale_protocol_name(str_field(item, "protocol"), url)
+        if protocol.is_empty() { continue }
+        let clean_name = terminal.sanitize_visible(str_field(item, "name").trim()).trim()
+        let name = if clean_name.is_empty() { tailscale_fallback_name(protocol, url) } else { clean_name }
+        let raw_up = field(item, "uptimeSeconds").as_i64() ?? -1
+        let uptime = if raw_up < 0 { -1 } else { raw_up }
+        out.push(ProbeTailscaleService {
+            name,
+            url,
+            protocol,
+            active: true,
+            uptimeSeconds: uptime
+        })
+    }
+    out
+}
+
+priv fn tailscale_live_uptime(raw_uptime: i64, sampled_at: str, received_at: u64, now: u64, stale: bool) -> i64 {
+    if raw_uptime < 0 || stale { return raw_uptime }
+    let sampled_ms = time_of(sampled_at)
+    let elapsed_s: i64 = if sampled_ms > 0 && now >= sampled_ms {
+        ((now - sampled_ms) / 1000).to_i64()
+    } else if received_at > 0 && now >= received_at {
+        ((now - received_at) / 1000).to_i64()
+    } else {
+        0
+    }
+    if elapsed_s < 0 { elapsed_s = 0 }
+    if elapsed_s > TAILSCALE_MAX_UPTIME_SKEW_S { elapsed_s = TAILSCALE_MAX_UPTIME_SKEW_S }
+    raw_uptime + elapsed_s
+}
+
+priv fn tailscale_sort_services(mut items: Vec<TailscaleService>) {
+    items.sort_by { a, b =>
+        let ah = std.text.lower(a.host)
+        let bh = std.text.lower(b.host)
+        if ah != bh {
+            if ah < bh { .Less } else { .Greater }
+        } else {
+            let an = std.text.lower(a.name)
+            let bn = std.text.lower(b.name)
+            if an != bn {
+                if an < bn { .Less } else { .Greater }
+            } else if a.url != b.url {
+                if a.url < b.url { .Less } else { .Greater }
+            } else {
+                .Equal
+            }
+        }
+    }
+}

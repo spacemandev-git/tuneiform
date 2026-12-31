@@ -39,7 +39,8 @@ priv struct Node {
     canAddProject: bool = false, windows: bool = false,
     @std.Json(omit_empty) cpuInfo: Option<CpuInfo> = .None,
     @std.Json(omit_empty) gpu: Option<GpuHost> = .None,
-    @std.Json(omit_empty) disks: Option<DiskHost> = .None
+    @std.Json(omit_empty) disks: Option<DiskHost> = .None,
+    @std.Json(omit_empty) tailscaleServices: Vec<TailscaleService> = []
 }
 
 @derive(std.Json)
@@ -93,6 +94,7 @@ priv struct Snapshot {
     remoteAccess: bool = false, remoteStatus: str = "", remoteUrl: str = "",
     demo: bool = false, swarm: bool = false, queued: u64 = 0, slots: u64 = 0, connection: str = "", error: str = "",
     projects: Vec<Project> = [], cards: Vec<Card> = [], hosts: Vec<Node> = [], services: Vec<Endpoint> = [],
+    @std.Json(omit_empty) tailscaleServices: Vec<TailscaleService> = [],
     notes: Vec<Note> = []
 }
 

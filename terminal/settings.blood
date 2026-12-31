@@ -136,13 +136,14 @@ priv fn settings_key(mut v: View, s: Snapshot, code: u32) {
     let services = v.settings.tab == "services"
     let remote_tab = v.settings.tab == "remote" && !s.demo
     if services {
+        let total = s.tailscaleServices.len() + s.services.len()
         if code >= SERVICE_PICK_BASE {
             let idx = (code - SERVICE_PICK_BASE).to_u64()
-            if idx < s.services.len() { v.settings.serviceCursor = idx }
+            if idx < total { v.settings.serviceCursor = idx }
             return
         }
-        if !s.services.is_empty() {
-            let last = s.services.len() - 1
+        if total > 0 {
+            let last = total - 1
             v.settings.serviceCursor = std.num.min(v.settings.serviceCursor, last)
             if (code == terminal.KEY_UP || code == 'k') && v.settings.serviceCursor > 0 { v.settings.serviceCursor -= 1; return }
             if (code == terminal.KEY_DOWN || code == 'j') && v.settings.serviceCursor < last { v.settings.serviceCursor += 1; return }
@@ -198,9 +199,14 @@ priv fn settings_key(mut v: View, s: Snapshot, code: u32) {
         return
     }
     if services {
-        if code == 'y' && !s.services.is_empty() {
-            let idx = std.num.min(v.settings.serviceCursor, s.services.len() - 1)
-            let url = service_url(s.services[idx])
+        let total = s.services.len() + s.tailscaleServices.len()
+        if code == 'y' && total > 0 {
+            let idx = std.num.min(v.settings.serviceCursor, total - 1)
+            let url = if idx < s.services.len() {
+                service_url(s.services[idx])
+            } else {
+                tailscale_service_url(s.tailscaleServices[idx - s.services.len()].url)
+            }
             if !url.is_empty() { v.mcp.copy = url }
             return
         }

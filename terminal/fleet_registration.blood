@@ -175,11 +175,31 @@ needs { http.Client, std.sys.Fs, std.sys.Random } {
     result
 }
 
+priv fn refresh_local_tailscale_services(store: std.sync.Mutex<Engine>, cli: str) -> u64
+needs { std.sys.Process, std.sys.Clock } {
+    let generation: Option<u64> = store.with { mut e =>
+        if e.demo || e.data.connection != "connected" || e.localT3.is_empty() { return .None }
+        .Some(e.generation)
+    }
+    let .Some(gen) = generation else { return 3000 }
+    let snap = probe_sample_tailscale_services(cli, [])
+    let now = clock_ms()
+    store.with { mut e =>
+        if e.generation == gen {
+            e.localTailscaleServices = move snap.services
+            e.localTailscaleSampledAt = move snap.sampledAt
+            e.localTailscaleReceivedAt = now
+        }
+    }
+    30000
+}
+
 priv fn fleet_worker(store: std.sync.Mutex<Engine>, stopping: std.sync.Atomic<bool>, cli: str)
 needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     if store.with({ mut e => e.demo }) { return }
     let routesDue: u64 = 0
     let diskDue: u64 = 0
+    let tsDue: u64 = 0
     while !stopping.load(.Acquire) && !std.tasks.scope_cancelled() {
         let route = store.with { mut e => next_route(mut e, clock_ms()) }
         if route is .Some(job) { sync_route(store, job, cli) }
@@ -208,6 +228,7 @@ needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process
         let now = clock_ms()
         if now >= diskDue { diskDue = now + refresh_local_disk(store) }
         if now >= routesDue { routesDue = now + if refresh_service_routes(store, cli) { 30000 } else { 1500 } }
+        if now >= tsDue { tsDue = now + refresh_local_tailscale_services(store, cli) }
         if (try std.tasks.sleep(std.time.Duration { ns: 250_000_000 })).is_err() { break }
     }
 }

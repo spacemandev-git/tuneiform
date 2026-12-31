@@ -21,7 +21,17 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
             disks: [
                 DiskVolume { mount: "/", fsType: "apfs", totalGb: 1000.0, usedGb: 330.0, freeGb: 670.0, readOnly: false, network: false }
             ]
-        })
+        }),
+        tailscaleServices: [
+            TailscaleService {
+                id: "studio/https://studio.example.ts.net:3443/", host: "studio", machine: "studio",
+                name: "forgejo", url: "https://studio.example.ts.net:3443/", protocol: "HTTPS", uptimeSeconds: 18720
+            },
+            TailscaleService {
+                id: "studio/https://studio.example.ts.net/", host: "studio", machine: "studio",
+                name: "t3", url: "https://studio.example.ts.net/", protocol: "HTTPS", uptimeSeconds: 93600
+            }
+        ]
     })
     s.hosts.push(Node {
         id: "forge-01", name: "forge-01", model: "AMD Ryzen 9", status: "live", cpu: 45, memory: 39, cores: 32, ram: 128, free: 570, diskTotal: 2000, slots: 17, error: "", history: [],
@@ -40,7 +50,13 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
                 DiskVolume { mount: "/", fsType: "ext4", totalGb: 2000.0, usedGb: 1430.0, freeGb: 570.0, readOnly: false, network: false },
                 DiskVolume { mount: "/data", fsType: "xfs", totalGb: 4000.0, usedGb: 3720.0, freeGb: 280.0, readOnly: false, network: false }
             ]
-        })
+        }),
+        tailscaleServices: [
+            TailscaleService {
+                id: "forge-01/https://forge-01.example.ts.net:17401/mcp", host: "forge-01", machine: "forge-01",
+                name: "tuneiform", url: "https://forge-01.example.ts.net:17401/mcp", protocol: "HTTPS", uptimeSeconds: 13200
+            }
+        ]
     })
     s.hosts.push(Node {
         id: "nova", name: "nova", model: "Apple M3 Max", status: "live", cpu: 8, memory: 49, cores: 16, ram: 64, free: 470, diskTotal: 1000, slots: 14, error: "", history: [],
@@ -86,6 +102,12 @@ priv fn demo_snapshot(now: u64) -> Snapshot {
         s.services.push(Endpoint { id: "${h.id}/$name", name, host: h.name.clone(), machine: h.id.clone(),
             transport: if bridge { "stdio" } else { "HTTP" }, enabled: true, tailscaleUrl: url })
     }
+    let demo_ts: Vec<TailscaleService> = []
+    for h in s.hosts {
+        for svc in h.tailscaleServices { demo_ts.push(svc.clone()) }
+    }
+    tailscale_sort_services(mut demo_ts)
+    s.tailscaleServices = move demo_ts
     s.cards.push(Card {
         id: "t3:nova:retry", title: "Choose a retry policy for failed jobs", group: "Relay", project: "Relay",
         lane: "Waiting", inbox: "Open", reason: "Question", agent: "coordinator",

@@ -331,6 +331,65 @@ priv fn pool_summary(mut v: ui.View<Event>, p: AppPalette, s: Desktop, width: f3
     }
 }
 
+priv fn fleet_tailscale_services_section(mut v: ui.View<Event>, p: AppPalette, selection: NativeSelection, h: Node) {
+    if h.tailscaleServices.is_empty() { return }
+    let compact = v.width() < 720.0
+    let heading = strong(mut v, p.subtle, if compact { 11.5 } else { 12.5 })
+    let dim = type_style(mut v, p.subtle, if compact { 11.5 } else { 12.0 })
+    let name_style = strong(mut v, p.accent, if compact { 12.5 } else { 13.0 })
+    let positive = strong(mut v, p.positive, if compact { 11.5 } else { 12.5 })
+    let mono = mono_type(mut v, p.text, if compact { 11.5 } else { 12.5 })
+    let item_style = v.style(ui.Style {
+        bg: rgb(p.base), border: .Some(border_subtle(p)), border_w: 1.0,
+        radius: SUBTLE_RADIUS, pad: ui.Insets.xy(10.0, 7.0), snap_children: true
+    })
+    let btn_style = v.style(ui.Style {
+        bg: rgb(p.raised), hover_bg: .Some(control_hover(p)), color: rgb(p.text),
+        radius: CONTROL_RADIUS, pad: ui.Insets.xy(if compact { 6.0 } else { 8.0 }, 5.0),
+        font: ui.Font { size_pt: if compact { 11.5 } else { 12.0 }, face: ui.FACE_MEDIUM }, animate: true
+    })
+    v.col("tailscale-services", ui.Box { gap: 6.0 }) { mut v =>
+        paint_selection(mut v, p, selection)
+        v.row("heading", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            paint_selection(mut v, p, selection)
+            v.text("title", "Tailscale services", heading)
+            v.text("count", "${h.tailscaleServices.len()}", dim)
+        }
+        for i in 0..h.tailscaleServices.len() {
+            let svc = h.tailscaleServices[i]
+            let url = tailscale_service_url(svc.url)
+            let up = uptime_label(svc.uptimeSeconds)
+            let is_web = url.starts_with("https://") || url.starts_with("http://")
+            let row_key = if !svc.id.is_empty() { svc.id.clone() } else { "svc-$i" }
+            v.row(row_key, ui.Box { gap: 8.0, align: .Center, style: item_style }) { mut v =>
+                v.col("details", ui.Box { gap: 3.0 }) { mut v =>
+                    paint_selection(mut v, p, selection)
+                    v.row("meta", ui.Box { gap: 7.0, align: .Center }) { mut v =>
+                        paint_selection(mut v, p, selection)
+                        v.text("dot", "●", positive)
+                        v.text("name", svc.name, name_style)
+                        if !svc.protocol.is_empty() { v.text("protocol", svc.protocol, dim) }
+                        if !up.is_empty() { v.text("uptime", up, positive) }
+                    }
+                    if !url.is_empty() {
+                        v.text_box("url", url, .Fill, .Hug, mono)
+                    }
+                }
+                if !url.is_empty() {
+                    v.row("actions", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                        if is_web {
+                            v.button_styled("open", "Open ↗", btn_style, .OpenTarget { target: url.clone() })
+                            v.describe(0u8, "Open ${svc.name} on ${h.name}")
+                        }
+                        v.button_styled("copy", "Copy URL", btn_style, .CopyTailscaleUrl { id: svc.id.clone(), url: url.clone() })
+                        v.describe(0u8, "Copy Tailscale URL for ${svc.name} on ${h.name}")
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn fleet_machine(mut v: ui.View<Event>, p: AppPalette, s: Desktop, h: Node, expanded: bool = false) {
     let data = s.data
     let selection = s.selection
@@ -360,6 +419,9 @@ priv fn fleet_machine(mut v: ui.View<Event>, p: AppPalette, s: Desktop, h: Node,
                 usage_history_chart(mut v, p, selection, "cpu-chart", "CPU", h, 1, p.accent, bars)
                 usage_history_chart(mut v, p, selection, "ram-chart", "RAM", h, 2, p.secondary, bars)
             }
+        }
+        if !h.tailscaleServices.is_empty() {
+            fleet_tailscale_services_section(mut v, p, selection, h)
         }
     }
     if !h.error.is_empty() { v.text_box("error", h.error, .Fill, .Hug, type_style(mut v, p.caution, 13.0)) }
