@@ -36,10 +36,10 @@ test "Settings fits beside startup progress, opens from status pill, and exposes
                 assert hit.x + hit.w <= w && hit.y < h
                 keys.push(hit.code)
             }
-            for code in [terminal.KEY_ESCAPE, 'g', 's', 'Y', 'F', 'n', 'q', 'b', 't', '1', '2', '3', '0', 'c', 'u', 'y'] {
+            for code in [terminal.KEY_ESCAPE, 'g', 's', 'Y', 'F', 'z', 'l', 'n', 'q', 'b', 't', '1', '2', '3', '0', 'c', 'u', 'y'] {
                 assert keys.contains(code)
             }
-            let sound_row: u64 = if h < 16 { 3 } else { 5 }
+            let sound_row: u64 = if h < 13 { 3 } else if h < 17 { 4 } else { 6 }
             assert role_row(g, sound_row).contains("q Questions only: Off")
             panel_key(mut v, s, 'q')
             assert v.sound.questionsOnly
@@ -47,9 +47,9 @@ test "Settings fits beside startup progress, opens from status pill, and exposes
             assert role_row(g, sound_row).contains("q Questions only: On")
             panel_key(mut v, s, 'q')
             assert !v.sound.questionsOnly
-            let top: u64 = if h < 16 { 5 } else { 8 }
+            let top: u64 = if h < 13 { 5 } else if h < 17 { 6 } else { 9 }
             assert role_row(g, top).contains("Hide Done inbox items after 30 days")
-            assert role_row(g, top + 2).contains("T3 threads stay unchanged")
+            if h >= 13 { assert role_row(g, top + 2).contains("T3 threads stay unchanged") }
             if w >= 52 { assert role_row(g, top + 4).contains("Tuneiform: <task>") }
             panel_key(mut v, s, terminal.KEY_TAB)
             assert v.settings.tab == "services"
@@ -102,7 +102,7 @@ test "Settings wraps long URLs without changing copy, preserves the theme and re
         assert !v.theme.open && v.settings.open
         let large = terminal.new_grid(160, 36)
         render(mut large, s, mut v, [], "", false, mut hits)
-        assert v.settings.scroll == 0 && !role_row(large, 14).contains("scroll")
+        assert v.settings.scroll == 0 && !role_row(large, 15).contains("scroll")
         panel_key(mut v, s, 'u')
         assert !v.settings.open && v.editing == .Disconnect
     }
@@ -126,7 +126,7 @@ test "Settings hides unavailable and live-only actions" {
         s.demo = true
         input(mut demo, s, [], ',')
         render(mut g, s, mut demo, [], "", false, mut hits)
-        assert !demo.panelBusy && hits.len() == 13 && role_row(g, 8).contains("temporary")
+        assert !demo.panelBusy && hits.len() == 15 && role_row(g, 8).contains("temporary")
         for hit in hits { assert hit.code != 'M' && hit.code != 'c' && hit.code != 'u' && hit.code != 'y' }
         panel_key(mut demo, s, 's')
         render(mut g, s, mut demo, [], "", false, mut hits)

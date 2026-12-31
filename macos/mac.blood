@@ -2,7 +2,7 @@ namespace tuneiform
 
 priv enum Event {
     Theme { code: u32 },
-    ChooseFont { name: str },
+    ChooseFont { name: str }, ChooseFontSize { size: str }, ChooseLineSpacing { spacing: str },
     Navigate { action: NavAction }, Queue { action: QueueAction }, Review { action: ReviewAction },
     Blocker { id: str }, Dependency { id: str }, Triage { filter: str },
     OpenCardMenu { id: str, anchor: ui.Id }, DismissCardMenu, CardMenuAction { command: CardCommand },
@@ -107,6 +107,8 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
             else if code == 'Y' && !state.projectMenu { open_theme(mut state.view) }
         },
         .ChooseFont { name } => choose_font(mut state.view, state.data.demo, name),
+        .ChooseFontSize { size } => choose_font_size(mut state.view, state.data.demo, size),
+        .ChooseLineSpacing { spacing } => choose_line_spacing(mut state.view, state.data.demo, spacing),
         .Navigate { action } => {
             if state.projectMenu { return }
             let opened = state.view.nav.open
@@ -725,7 +727,7 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
             }
         }
         style_fields(mut v, p, s.caretBlinkOn)
-        style_fonts(mut v, s.view.font.font, s.customFontReady)
+        style_fonts(mut v, s.view.font, s.customFontReady)
         return
     }
     if !s.view.theme.open && !compact_setup && !s.view.folders.open && !s.view.queue.open &&
@@ -747,7 +749,7 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
             if stage_open { stage_menu(mut v, s) }
         }
         style_fields(mut v, p, s.caretBlinkOn)
-        style_fonts(mut v, s.view.font.font, s.customFontReady)
+        style_fonts(mut v, s.view.font, s.customFontReady)
         return
     }
     v.col("root", ui.Box { style: root, h: .Fill, gap }) { mut v =>
@@ -809,7 +811,7 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
         }
     }
     style_fields(mut v, p, s.caretBlinkOn)
-    style_fonts(mut v, s.view.font.font, s.customFontReady)
+    style_fonts(mut v, s.view.font, s.customFontReady)
 }
 
 priv fn content(mut v: ui.View<Event>, s: Desktop, width: f32, height: f32) {

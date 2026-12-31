@@ -1,27 +1,73 @@
 namespace tuneiform
 
 priv const DEFAULT_FONT: str = "System Sans"
+priv const DEFAULT_FONT_SIZE: str = "Medium"
+priv const DEFAULT_LINE_SPACING: str = "1.35x"
 
 priv fn font_names() -> Vec<str> {
     ["System Sans", "Avenir Next", "Helvetica Neue", "Georgia", "SF Mono"]
 }
 
+priv fn font_size_names() -> Vec<str> {
+    ["Small", "Medium", "Large", "XL"]
+}
+
+priv fn line_spacing_names() -> Vec<str> {
+    ["1.0x", "1.2x", "1.35x", "1.5x"]
+}
+
 @derive(std.Json)
-priv struct FontPrefs { font: str = "System Sans" }
+priv struct FontPrefs {
+    font: str = "System Sans",
+    size: str = "Medium",
+    spacing: str = "1.35x"
+}
 
 priv fn valid_font(name: str) -> bool {
     font_names().contains(name)
+}
+
+priv fn valid_font_size(size: str) -> bool {
+    font_size_names().contains(size)
+}
+
+priv fn font_size_scale(size: str) -> f32 {
+    match size {
+        "Small" => 0.90,
+        "Medium" => 1.00,
+        "Large" => 1.12,
+        "XL" => 1.25,
+        _ => 1.00
+    }
+}
+
+priv fn valid_line_spacing(spacing: str) -> bool {
+    line_spacing_names().contains(spacing)
+}
+
+priv fn line_spacing_scale(spacing: str) -> f32 {
+    match spacing {
+        "1.0x" => 1.0,
+        "1.2x" => 1.2,
+        "1.35x" => 1.35,
+        "1.5x" => 1.5,
+        _ => 1.35
+    }
 }
 
 priv fn read_font_prefs(home: str) -> FontPrefs needs { std.sys.Fs } {
     let file = std.path.join(home, "font.json")
     let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(file, 4096) else { return FontPrefs {} }
     let .Ok(prefs) = try std.json.decode<FontPrefs>(std.text.from_utf8_lossy(bytes.view_of())) else { return FontPrefs {} }
-    if valid_font(prefs.font) { move prefs } else { FontPrefs {} }
+    FontPrefs {
+        font: if valid_font(prefs.font) { prefs.font } else { DEFAULT_FONT },
+        size: if valid_font_size(prefs.size) { prefs.size } else { DEFAULT_FONT_SIZE },
+        spacing: if valid_line_spacing(prefs.spacing) { prefs.spacing } else { DEFAULT_LINE_SPACING }
+    }
 }
 
 priv fn write_font_prefs(home: str, prefs: FontPrefs) -> bool needs { std.sys.Fs } {
-    if !valid_font(prefs.font) { return false }
+    if !valid_font(prefs.font) || !valid_font_size(prefs.size) || !valid_line_spacing(prefs.spacing) { return false }
     if !(std.sys.Fs.exists(home) ?? false) && (try std.sys.Fs.create_dir_mode(home, 448)).is_err() { return false }
     let text = std.json.encode(prefs)
     (try std.sys.Fs.write_atomic(std.path.join(home, "font.json"), bytes_of(text))).is_ok()

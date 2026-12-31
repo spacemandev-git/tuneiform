@@ -9,12 +9,12 @@ priv fn font_scene_on(mut state: Desktop, move ev: Event, move cmds: ui.Cmds<Eve
     cmds
 }
 
-test "native settings General renders font tile with all five presets and updates font on click" {
+test "native settings General renders font, size, and line spacing controls and updates on click and shortcuts" {
     let s = Desktop { data: demo_snapshot(2_000_000_000) }
     s.data.demo = false
     open_settings(mut s.view, s.data)
     s.view.panelBusy = false
-    assert s.view.font.font == "System Sans" && !s.view.fontSave
+    assert s.view.font.font == "System Sans" && s.view.font.size == "Medium" && s.view.font.spacing == "1.35x" && !s.view.fontSave
 
     let w = ui.Scene.open<Event>(1024, 960.0, 680.0)
     let sh = ui.FakeShell {}
@@ -23,23 +23,48 @@ test "native settings General renders font tile with all five presets and update
     let font_tile = ui.key("root").child("settings").child("panel").child("details").child("font")
     let heading = font_tile.child("heading")
     let presets = font_tile.child("presets")
+    let sizes_row = font_tile.child("size-row").child("sizes")
+    let spacings_row = font_tile.child("spacing-row").child("spacings")
     assert fleet_text(w.slab.v.decl, heading.child("title")) == "Font"
     assert fleet_text(w.slab.v.decl, heading.child("current")) == "System Sans"
+    assert fleet_text(w.slab.v.decl, font_tile.child("help")) == "Default: System Sans · Medium · 1.35x · Saved on this device."
     for name in font_names() {
         assert w.rect_of(presets.child(name)).is_some()
         assert fleet_text(w.slab.v.decl, presets.child(name)) == name
+    }
+    for sz in font_size_names() {
+        assert w.rect_of(sizes_row.child(sz)).is_some()
+        assert fleet_text(w.slab.v.decl, sizes_row.child(sz)) == sz
+    }
+    for sp in line_spacing_names() {
+        assert w.rect_of(spacings_row.child(sp)).is_some()
+        assert fleet_text(w.slab.v.decl, spacings_row.child(sp)) == sp
     }
 
     for target in ["Avenir Next", "Georgia", "SF Mono", "System Sans"] {
         w.input_with(mut s, .Activate { id: presets.child(target) }, font_scene_draw, font_scene_on)
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, font_scene_draw)
-        assert s.view.font.font == target && s.view.fontSave
+        assert s.view.font.font == target && s.view.font.size == "Medium" && s.view.font.spacing == "1.35x" && s.view.fontSave
         assert fleet_text(w.slab.v.decl, heading.child("current")) == target
         s.view.fontSave = false
     }
 
-    // Compact 720x500 layout and 1.5x-zoomed 480x333 layout keep all five font presets inside the panel bounds
-    // in both System Sans and SF Mono (widest monospace preset).
+    for target_size in ["Small", "Large", "XL", "Medium"] {
+        w.input_with(mut s, .Activate { id: sizes_row.child(target_size) }, font_scene_draw, font_scene_on)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, font_scene_draw)
+        assert s.view.font.size == target_size && s.view.font.font == "System Sans" && s.view.font.spacing == "1.35x" && s.view.fontSave
+        s.view.fontSave = false
+    }
+
+    for target_spacing in ["1.0x", "1.2x", "1.5x", "1.35x"] {
+        w.input_with(mut s, .Activate { id: spacings_row.child(target_spacing) }, font_scene_draw, font_scene_on)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, font_scene_draw)
+        assert s.view.font.spacing == target_spacing && s.view.font.font == "System Sans" && s.view.font.size == "Medium" && s.view.fontSave
+        s.view.fontSave = false
+    }
+
+    // Compact 720x500 layout and 1.5x-zoomed 480x333 layout keep all font, size, and spacing buttons
+    // inside the panel bounds in both System Sans and SF Mono (widest monospace preset).
     let sizes: Vec<(f32, f32)> = [(720.0, 500.0), (480.0, 333.0)]
     for font_name in ["SF Mono", "System Sans"] {
         s.view.font.font = font_name.clone()
@@ -48,22 +73,62 @@ test "native settings General renders font tile with all five presets and update
             let sh2 = ui.FakeShell {}
             let _ = compact.step_with(s, mut sh2, ui.OutlineText {}, font_scene_draw)
             let .Some(panel_rect) = compact.rect_of(ui.key("root").child("settings").child("panel")) else { assert false; return }
+            let tight_wide = size.0 >= 720.0
+            let p_parent = if tight_wide { font_tile.child("font-row").child("presets") } else { presets }
+            let sz_parent = if tight_wide { font_tile.child("typography").child("sizes") } else { sizes_row }
+            let sp_parent = if tight_wide { font_tile.child("typography").child("spacings") } else { spacings_row }
             for name in font_names() {
-                let .Some(btn_rect) = compact.rect_of(presets.child(name)) else { assert false; return }
+                let .Some(btn_rect) = compact.rect_of(p_parent.child(name)) else { assert false; return }
                 assert btn_rect.x >= panel_rect.x && btn_rect.right() <= panel_rect.right()
+            }
+            for sz in font_size_names() {
+                let .Some(btn_rect) = compact.rect_of(sz_parent.child(sz)) else { assert false; return }
+                assert btn_rect.x >= panel_rect.x && btn_rect.right() <= panel_rect.right()
+            }
+            for sp in line_spacing_names() {
+                let .Some(btn_rect) = compact.rect_of(sp_parent.child(sp)) else { assert false; return }
+                assert btn_rect.x >= panel_rect.x && btn_rect.right() <= panel_rect.right()
+            }
+            // Mirror native_settings_tests max-zoom geometry checks at 480x333.
+            if !tight_wide {
+                let details = ui.key("root").child("settings").child("panel").child("details")
+                let sound_presets = details.child("notifications").child("presets")
+                for name in sound_names() {
+                    let .Some(rect) = compact.rect_of(sound_presets.child(name)) else { assert false; return }
+                    assert rect.x > 30.0 && rect.right() < 450.0
+                }
+                let retention = details.child("inbox").child("retention")
+                for d in [7u64, 30, 90, 0] {
+                    let .Some(rect) = compact.rect_of(retention.child("days-$d")) else { assert false; return }
+                    assert rect.x > 30.0 && rect.x + rect.w < 450.0 && rect.y + rect.h < 320.0
+                }
             }
         }
     }
 
-    // Shift+F on Settings General queues 'F' and cycles the font.
+    // Shift+F, z, and l on Settings General cycle font, size, and line spacing independently.
     w.input_with(mut s, .Key { key: .Char { ch: 'f' }, mods: ui.Mods { shift: true } }, font_scene_draw, font_scene_on)
     assert s.actions.len() == 1 && s.actions[0] == 'F'
     settings_key(mut s.view, s.data, s.actions[0])
     s.actions.clear()
-    assert s.view.font.font == "Avenir Next" && s.view.fontSave
+    assert s.view.font.font == "Avenir Next" && s.view.font.size == "Medium" && s.view.font.spacing == "1.35x" && s.view.fontSave
+    s.view.fontSave = false
+
+    w.input_with(mut s, .Key { key: .Char { ch: 'z' }, mods: ui.Mods {} }, font_scene_draw, font_scene_on)
+    assert s.actions.len() == 1 && s.actions[0] == 'z'
+    settings_key(mut s.view, s.data, s.actions[0])
+    s.actions.clear()
+    assert s.view.font.font == "Avenir Next" && s.view.font.size == "Large" && s.view.font.spacing == "1.35x" && s.view.fontSave
+    s.view.fontSave = false
+
+    w.input_with(mut s, .Key { key: .Char { ch: 'l' }, mods: ui.Mods {} }, font_scene_draw, font_scene_on)
+    assert s.actions.len() == 1 && s.actions[0] == 'l'
+    settings_key(mut s.view, s.data, s.actions[0])
+    s.actions.clear()
+    assert s.view.font.font == "Avenir Next" && s.view.font.size == "Large" && s.view.font.spacing == "1.5x" && s.view.fontSave
 }
 
-test "style_fonts remaps custom and SF Mono faces while preserving mono blocks and System Sans default" {
+test "style_fonts remaps faces, scales font sizes with 10pt floor, and applies breathable line_height" {
     let p = app_palette("Graphite")
     let cases: Vec<(str, bool, u8, u8, u8, u8, u8)> = [
         ("System Sans", false, ui.FACE_REGULAR, ui.FACE_MEDIUM, ui.FACE_SEMIBOLD, ui.FACE_BOLD, ui.FACE_LIGHT),
@@ -75,7 +140,7 @@ test "style_fonts remaps custom and SF Mono faces while preserving mono blocks a
     ]
     let v = ui.View.new<Event>(64, 720.0, 500.0)
     for item in cases {
-        let font_name = item.0
+        let prefs = FontPrefs { font: item.0.clone(), size: "Large", spacing: "1.5x" }
         let custom_ready = item.1
         v.begin()
         let reg = v.style(ui.Style { color: rgb(p.text), font: ui.Font { size_pt: 14.0, face: ui.FACE_REGULAR } })
@@ -96,7 +161,7 @@ test "style_fonts remaps custom and SF Mono faces while preserving mono blocks a
             v.field("input", "Hint", "typed", ui.FieldSpec {}, { move value => Event.Text { value: move value } })
         }
         style_fields(mut v, p)
-        style_fonts(mut v, font_name, custom_ready)
+        style_fonts(mut v, prefs, custom_ready)
 
         let root = ui.key("root")
         let checks: Vec<(str, u8)> = [
@@ -114,8 +179,35 @@ test "style_fonts remaps custom and SF Mono faces while preserving mono blocks a
             let idx = node.to_u64()
             assert v.decl.font[idx].face == pair.1
             assert v.decl.style_of(idx).font.face == pair.1
+            assert v.decl.font[idx].line_height > 0.0
+            assert v.decl.style_of(idx).font.line_height == v.decl.font[idx].line_height
         }
+        let .Some(reg_node) = v.decl.find(root.child("reg")) else { assert false; return }
+        let reg_font = v.decl.font[reg_node.to_u64()]
+        assert std.f32.abs(reg_font.size_pt - 14.0 * 1.12) < 0.01
+        assert std.f32.abs(reg_font.line_height - reg_font.size_pt * 1.75) < 0.01
     }
+
+    // Verify 10pt floor for Small size and strictly monotonic spacing helpers.
+    assert scaled_font_pt(0.0, "XL") == 0.0
+    assert scaled_font_pt(11.0, "Small") == 10.0
+    assert std.f32.abs(scaled_font_pt(15.0, "Small") - 13.5) < 0.01
+    assert std.f32.abs(scaled_font_pt(15.0, "Medium") - 15.0) < 0.01
+    assert std.f32.abs(scaled_font_pt(15.0, "Large") - 16.8) < 0.01
+    assert std.f32.abs(scaled_font_pt(15.0, "XL") - 18.75) < 0.01
+
+    assert scaled_line_height(15.0, 21.0, "1.0x") < scaled_line_height(15.0, 21.0, "1.2x")
+    assert scaled_line_height(15.0, 21.0, "1.2x") < scaled_line_height(15.0, 21.0, "1.35x")
+    assert scaled_line_height(15.0, 21.0, "1.35x") < scaled_line_height(15.0, 21.0, "1.5x")
+    assert prose_row_gap(15.0, "1.0x") < prose_row_gap(15.0, "1.2x")
+    assert prose_row_gap(15.0, "1.2x") < prose_row_gap(15.0, "1.35x")
+    assert prose_row_gap(15.0, "1.35x") < prose_row_gap(15.0, "1.5x")
+    assert prose_block_gap("1.0x") < prose_block_gap("1.2x")
+    assert prose_block_gap("1.2x") < prose_block_gap("1.35x")
+    assert prose_block_gap("1.35x") < prose_block_gap("1.5x")
+    assert prose_paragraph_gap("1.0x") < prose_paragraph_gap("1.2x")
+    assert prose_paragraph_gap("1.2x") < prose_paragraph_gap("1.35x")
+    assert prose_paragraph_gap("1.35x") < prose_paragraph_gap("1.5x")
 }
 
 test "live_type uses sans-serif FACE_REGULAR by default instead of monospace" {
@@ -200,15 +292,103 @@ test "compact 720x500 Settings General keeps connection controls visible without
     }
 }
 
-test "active_font remaps measurement faces consistently with style_fonts" {
+test "active_font remaps faces, scales font size, and computes line height consistently with style_fonts" {
     let s = Desktop {}
     let med = ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM }
-    assert active_font(s, med).face == ui.FACE_MEDIUM
-    s.view.font.font = "SF Mono"
-    assert active_font(s, med).face == ui.FACE_MONO
-    s.view.font.font = "Georgia"
+    let def_font = active_font(s, med)
+    assert def_font.face == ui.FACE_MEDIUM
+    assert std.f32.abs(def_font.size_pt - 12.0) < 0.01
+    assert std.f32.abs(def_font.line_height - scaled_line_height(12.0, 0.0, "1.35x")) < 0.01
+
+    s.view.font = FontPrefs { font: "SF Mono", size: "XL", spacing: "1.5x" }
+    let xl_mono = active_font(s, med)
+    assert xl_mono.face == ui.FACE_MONO
+    assert std.f32.abs(xl_mono.size_pt - 15.0) < 0.01
+    assert std.f32.abs(xl_mono.line_height - scaled_line_height(15.0, 0.0, "1.5x")) < 0.01
+
+    s.view.font = FontPrefs { font: "Georgia", size: "Small", spacing: "1.0x" }
     s.customFontReady = true
-    assert active_font(s, med).face == FONT_USER_MEDIUM
+    let sm_georgia = active_font(s, med)
+    assert sm_georgia.face == FONT_USER_MEDIUM
+    assert std.f32.abs(sm_georgia.size_pt - 10.8) < 0.01
+    assert std.f32.abs(sm_georgia.line_height - scaled_line_height(10.8, 0.0, "1.0x")) < 0.01
+
     s.customFontReady = false
     assert active_font(s, med).face == ui.FACE_MEDIUM
+}
+
+test "markdown prose and thread spacing breathe more at 1.35x and 1.5x and scale cleanly across font sizes" {
+    let md = "First paragraph with **bold words** and `inline_code` that wraps comfortably across multiple lines in a narrow thread card.\n\nSecond paragraph with plain text that also wraps across multiple lines so line height and paragraph gaps are clearly measurable."
+    let heights_by_spacing: Vec<f32> = []
+    for sp in ["1.0x", "1.2x", "1.35x", "1.5x"] {
+        let s = table_test_desktop(md, true)
+        s.view.font = FontPrefs { font: "System Sans", size: "Medium", spacing: sp.clone() }
+        let scene = table_test_scene(720.0, 900.0)
+        table_test_frame(mut scene, s)
+        let content_id = history_id(s.view).child("post-0").child("panel").child("content")
+        let .Some(rect) = scene.rect_of(content_id) else { assert false; return }
+        heights_by_spacing.push(rect.h)
+    }
+    assert heights_by_spacing[0] < heights_by_spacing[1]
+    assert heights_by_spacing[1] < heights_by_spacing[2]
+    assert heights_by_spacing[2] < heights_by_spacing[3]
+
+    // Verify font size scaling is applied once (no double-scaling) and increases rendered height monotonically.
+    let heights_by_size: Vec<f32> = []
+    let expected_pts: Vec<(str, f32)> = [
+        ("Small", 13.5),
+        ("Medium", 15.0),
+        ("Large", 16.8),
+        ("XL", 18.75),
+    ]
+    for item in expected_pts {
+        let s = table_test_desktop(md, true)
+        s.view.font = FontPrefs { font: "System Sans", size: item.0.clone(), spacing: "1.35x" }
+        let scene = table_test_scene(720.0, 900.0)
+        table_test_frame(mut scene, s)
+        let content_id = history_id(s.view).child("post-0").child("panel").child("content")
+        let .Some(rect) = scene.rect_of(content_id) else { assert false; return }
+        heights_by_size.push(rect.h)
+
+        // Paragraph 2 is single-span plain text ("body") — check its final styled size_pt is scaled exactly once.
+        let para2_body = content_id.index(2).child("prose").child("body")
+        let .Some(node) = scene.slab.v.decl.find(para2_body) else { assert false; return }
+        let f = scene.slab.v.decl.font[node.to_u64()]
+        assert std.f32.abs(f.size_pt - item.1) < 0.01
+        assert std.f32.abs(f.line_height - scaled_line_height(item.1, (15.0 + 6.0) * font_size_scale(item.0), "1.35x")) < 0.01
+    }
+    assert heights_by_size[0] < heights_by_size[1]
+    assert heights_by_size[1] < heights_by_size[2]
+    assert heights_by_size[2] < heights_by_size[3]
+
+    // Verify spacing between messages in a thread increases with line spacing, and Markdown tables stay within card bounds at Small and XL.
+    let gap_10: f32 = 0.0
+    let gap_15: f32 = 0.0
+    for sp in ["1.0x", "1.5x"] {
+        let s = table_test_desktop("First message", true)
+        s.view.reader.page.items.push(Message { author: "You", text: "Second message" })
+        cache_lines(mut s.view.reader)
+        s.view.font = FontPrefs { font: "System Sans", size: "Medium", spacing: sp.clone() }
+        let scene = table_test_scene(720.0, 900.0)
+        table_test_frame(mut scene, s)
+        let hist = history_id(s.view)
+        let .Some(p0) = scene.rect_of(hist.child("post-0")) else { assert false; return }
+        let .Some(p1) = scene.rect_of(hist.child("post-1")) else { assert false; return }
+        let gap = p0.y - p1.bottom()
+        if sp == "1.0x" { gap_10 = gap } else { gap_15 = gap }
+    }
+    assert gap_15 > gap_10
+
+    let table_md = "| Service | Status | Notes |\n| :--- | :---: | :--- |\n| Board | Ready | Handles **scaled** fonts cleanly |\n| Fleet | Ready | Keeps `metrics` aligned |"
+    for sz in ["Small", "Medium", "Large", "XL"] {
+        let s = table_test_desktop(table_md, true)
+        s.view.font = FontPrefs { font: "System Sans", size: sz.clone(), spacing: "1.35x" }
+        let scene = table_test_scene(720.0, 900.0)
+        table_test_frame(mut scene, s)
+        let card_id = history_id(s.view).child("post-0").child("panel")
+        let table_id = card_id.child("content").child("table-0")
+        let .Some(card) = scene.rect_of(card_id) else { assert false; return }
+        let .Some(table) = scene.rect_of(table_id) else { assert false; return }
+        assert table.x >= card.x - 0.5 && table.right() <= card.right() + 1.0
+    }
 }

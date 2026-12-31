@@ -41,10 +41,12 @@ priv fn message_panel(mut v: ui.View<Event>, p: AppPalette, s: Desktop, i: u64, 
     })
     // Your messages sit at the right edge, and all others at the left.
     let pad = if mine { ui.Insets { left: slack } } else { ui.Insets { right: slack } }
+    let spacing_extra = line_spacing_scale(s.view.font.spacing) - 1.0
+    let panel_gap = 8.0 + spacing_extra * 6.0
     // Keep the live row inside the newest post's scroll anchor in either order.
     v.col("post-$i", ui.Box { pad, gap: 10.0 }) { mut v =>
         if latest && thinking && s.view.newestFirst { thinking_live(mut v, p, s.view.pulse) }
-        v.col("panel", ui.Box { gap: 8.0, style }) { mut v =>
+        v.col("panel", ui.Box { gap: panel_gap, style }) { mut v =>
             v.row("by", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                 if mine {
                     message_badge(mut v, p, edge, latest)
@@ -54,7 +56,7 @@ priv fn message_panel(mut v: ui.View<Event>, p: AppPalette, s: Desktop, i: u64, 
                 if mine { v.text("author", author_label(m), by) }
                 else { message_badge(mut v, p, edge, latest) }
             }
-            rich_body(mut v, p, r.lines[i], width, 15.0, s.selection, s.view.font.font, s.customFontReady)
+            rich_body(mut v, p, r.lines[i], width, 15.0, s.selection, s.view.font, s.customFontReady)
             message_attachments(mut v, p, s, m, width)
             if m.nextTextOffset.is_some() { v.text("long", "More text available above", dim) }
         }
@@ -72,7 +74,8 @@ priv fn summary_panel(mut v: ui.View<Event>, p: AppPalette, s: Desktop, t: Card,
         border: .Some(border_subtle(p)), border_w: 1.0,
         pad: ui.Insets.all(16.0), radius: CARD_RADIUS
     })
-    v.col("summary", ui.Box { w: .Fixed { pt: card_w }, style, gap: 12.0 }) { mut v =>
+    let summary_gap = 12.0 + (line_spacing_scale(s.view.font.spacing) - 1.0) * 6.0
+    v.col("summary", ui.Box { w: .Fixed { pt: card_w }, style, gap: summary_gap }) { mut v =>
         selectable_text(mut v, p, selection, "title", "Catch up    ·    Local summary", title)
         let notes = briefing(t, r)
         if notes.is_empty() {
@@ -90,13 +93,13 @@ priv fn summary_panel(mut v: ui.View<Event>, p: AppPalette, s: Desktop, t: Card,
                 let label = strong(mut v, tone, 14.0)
                 v.col("note-$i", ui.Box { style: section, gap: 7.0 }) { mut v =>
                     v.text("by", note.author, label)
-                    rich_body(mut v, p, message_lines(note), width - 24.0, 14.0, selection, s.view.font.font, s.customFontReady)
+                    rich_body(mut v, p, message_lines(note), width - 24.0, 14.0, selection, s.view.font, s.customFontReady)
                 }
                 continue
             }
             v.row("note-$i", ui.Box { gap: 12.0, align: .Baseline }) { mut v =>
                 v.text_box("by", note.author, .Fixed { pt: 92.0 }, .Hug, heading)
-                rich_body(mut v, p, message_lines(note), width - 104.0, 14.0, selection, s.view.font.font, s.customFontReady)
+                rich_body(mut v, p, message_lines(note), width - 104.0, 14.0, selection, s.view.font, s.customFontReady)
             }
         }
     }
@@ -359,9 +362,10 @@ priv fn thread_view(mut v: ui.View<Event>, s: Desktop) {
     let card_w = max_card_width(v.width())
     let slack = std.num.max(0.0, content_width(v.width()) - card_w)
     let body_width = card_w - 48.0
+    let scroll_gap = 10.0 + (line_spacing_scale(s.view.font.spacing) - 1.0) * 8.0
     v.col("timeline", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
         history_jump_bar(mut v, s, .Top)
-        v.scroll(history_key(s.view), ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        v.scroll(history_key(s.view), ui.Box { h: .Fill, gap: scroll_gap }) { mut v =>
             if history_bottom(s.view) && (!r.page.items.is_empty() || live_edge) { v.spacer("lead", .Fill, .Fill) }
             if s.image is .Some(id) && s.view.preview is .Some(img) {
                 let w = std.num.min(img.w.to_f32(), card_w - 25.0)

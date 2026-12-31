@@ -1,59 +1,106 @@
 namespace tuneiform
 
-test "default font is sans-serif System Sans and font_names lists all five presets" {
+test "default font is sans-serif System Sans with Medium size and 1.35x spacing" {
     let v = View {}
     assert DEFAULT_FONT == "System Sans"
-    assert v.font.font == "System Sans" && !v.fontSave
+    assert DEFAULT_FONT_SIZE == "Medium"
+    assert DEFAULT_LINE_SPACING == "1.35x"
+    assert v.font.font == "System Sans" && v.font.size == "Medium" && v.font.spacing == "1.35x" && !v.fontSave
     let names = font_names()
     assert names == ["System Sans", "Avenir Next", "Helvetica Neue", "Georgia", "SF Mono"]
     for name in names { assert valid_font(name) }
     assert !valid_font("") && !valid_font("Comic Sans")
+
+    let sizes = font_size_names()
+    assert sizes == ["Small", "Medium", "Large", "XL"]
+    for sz in sizes { assert valid_font_size(sz) }
+    assert !valid_font_size("") && !valid_font_size("XXL")
+    assert font_size_scale("Small") == 0.90 && font_size_scale("Medium") == 1.00
+    assert font_size_scale("Large") == 1.12 && font_size_scale("XL") == 1.25
+    assert font_size_scale("Unknown") == 1.00
+
+    let spacings = line_spacing_names()
+    assert spacings == ["1.0x", "1.2x", "1.35x", "1.5x"]
+    for sp in spacings { assert valid_line_spacing(sp) }
+    assert !valid_line_spacing("") && !valid_line_spacing("2.0x")
+    assert line_spacing_scale("1.0x") == 1.0 && line_spacing_scale("1.2x") == 1.2
+    assert line_spacing_scale("1.35x") == 1.35 && line_spacing_scale("1.5x") == 1.5
+    assert line_spacing_scale("Unknown") == 1.35
 }
 
-test "font preferences round-trip through font.json, reject unknown names, and stay in memory in demo" {
+test "font preferences round-trip through font.json, sanitize fields independently, preserve legacy JSON, and stay in memory in demo" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Env.TestControl.set("TUNEIFORM_HOME", "profile")
         let v = View {}
         load_font(mut v, false)
-        assert v.font.font == "System Sans"
-        assert write_font_prefs("profile", FontPrefs { font: "Avenir Next" })
-        assert read_font_prefs("profile").font == "Avenir Next"
-        assert !write_font_prefs("profile", FontPrefs { font: "Unknown Font" })
-        assert read_font_prefs("profile").font == "Avenir Next"
+        assert v.font.font == "System Sans" && v.font.size == "Medium" && v.font.spacing == "1.35x"
 
+        assert write_font_prefs("profile", FontPrefs { font: "Avenir Next", size: "Large", spacing: "1.5x" })
+        let read1 = read_font_prefs("profile")
+        assert read1.font == "Avenir Next" && read1.size == "Large" && read1.spacing == "1.5x"
+
+        assert !write_font_prefs("profile", FontPrefs { font: "Unknown Font", size: "Medium", spacing: "1.35x" })
+        assert !write_font_prefs("profile", FontPrefs { font: "Georgia", size: "Giant", spacing: "1.35x" })
+        assert !write_font_prefs("profile", FontPrefs { font: "Georgia", size: "Large", spacing: "3.0x" })
+        let unchanged = read_font_prefs("profile")
+        assert unchanged.font == "Avenir Next" && unchanged.size == "Large" && unchanged.spacing == "1.5x"
+
+        // Updating one typography setting preserves the others.
+        choose_font_size(mut v, false, "XL")
+        choose_line_spacing(mut v, false, "1.2x")
         choose_font(mut v, false, "Georgia")
-        assert v.font.font == "Georgia" && v.fontSave
+        assert v.font.font == "Georgia" && v.font.size == "XL" && v.font.spacing == "1.2x" && v.fontSave
         flush_font_save(mut v, false)
         assert !v.fontSave && v.message.is_empty()
-        assert read_font_prefs("profile").font == "Georgia"
+        let read2 = read_font_prefs("profile")
+        assert read2.font == "Georgia" && read2.size == "XL" && read2.spacing == "1.2x"
 
         let demo = View {}
         load_font(mut demo, true)
-        assert demo.font.font == "System Sans"
+        assert demo.font.font == "System Sans" && demo.font.size == "Medium" && demo.font.spacing == "1.35x"
         choose_font(mut demo, true, "SF Mono")
-        assert demo.font.font == "SF Mono" && !demo.fontSave
+        choose_font_size(mut demo, true, "Small")
+        choose_line_spacing(mut demo, true, "1.5x")
+        assert demo.font.font == "SF Mono" && demo.font.size == "Small" && demo.font.spacing == "1.5x" && !demo.fontSave
         assert save_font_prefs(demo, true)
         assert read_font_prefs("profile").font == "Georgia"
 
         let reloaded = View {}
         load_font(mut reloaded, false)
-        assert reloaded.font.font == "Georgia"
+        assert reloaded.font.font == "Georgia" && reloaded.font.size == "XL" && reloaded.font.spacing == "1.2x"
+
+        // Legacy font.json with only {"font": ...} fills defaults for size and spacing.
+        std.sys.write_text("profile/font.json", r#"{"font":"Helvetica Neue"}"#)?
+        let legacy = read_font_prefs("profile")
+        assert legacy.font == "Helvetica Neue" && legacy.size == "Medium" && legacy.spacing == "1.35x"
+
+        // Invalid fields fall back independently without wiping valid sibling fields.
+        std.sys.write_text("profile/font.json", r#"{"font":"Georgia","size":"Tiny","spacing":"1.5x"}"#)?
+        let partial1 = read_font_prefs("profile")
+        assert partial1.font == "Georgia" && partial1.size == "Medium" && partial1.spacing == "1.5x"
+
+        std.sys.write_text("profile/font.json", r#"{"font":"Comic Sans","size":"Large","spacing":"9.0x"}"#)?
+        let partial2 = read_font_prefs("profile")
+        assert partial2.font == "System Sans" && partial2.size == "Large" && partial2.spacing == "1.35x"
 
         for bad in ["{", "null", r#"{"font":123}"#, r#"{"font":"Not A Real Font"}"#, r#"{"font":""}"#] {
             std.sys.write_text("profile/font.json", bad)?
-            assert read_font_prefs("profile").font == "System Sans"
+            let fallback = read_font_prefs("profile")
+            assert fallback.font == "System Sans" && fallback.size == "Medium" && fallback.spacing == "1.35x"
         }
     }
 }
 
-test "choose_font, cycle_font, and Settings General Shift-F update font and render in settings_tui" {
+test "choose/cycle font, size, and line spacing update state and render in settings_tui" {
     provide { std.sys.Host } {
         let s = Snapshot { demo: true }
         let v = View {}
         open_settings(mut v, s)
-        assert v.font.font == "System Sans"
+        assert v.font.font == "System Sans" && v.font.size == "Medium" && v.font.spacing == "1.35x"
         choose_font(mut v, s.demo, "Invalid Font")
-        assert v.font.font == "System Sans" && !v.fontSave
+        choose_font_size(mut v, s.demo, "Huge")
+        choose_line_spacing(mut v, s.demo, "5.0x")
+        assert v.font.font == "System Sans" && v.font.size == "Medium" && v.font.spacing == "1.35x" && !v.fontSave
 
         let names = font_names()
         for i in 1..names.len() {
@@ -63,30 +110,62 @@ test "choose_font, cycle_font, and Settings General Shift-F update font and rend
         settings_key(mut v, s, 'F')
         assert v.font.font == "System Sans"
 
-        // Only Settings General handles Shift-F.
+        // 'z' cycles Small -> Medium -> Large -> XL -> Small (starting at Medium).
+        for expected in ["Large", "XL", "Small", "Medium"] {
+            settings_key(mut v, s, 'z')
+            assert v.font.size == expected && !v.fontSave
+        }
+
+        // 'l' cycles 1.0x -> 1.2x -> 1.35x -> 1.5x -> 1.0x (starting at 1.35x).
+        for expected in ["1.5x", "1.0x", "1.2x", "1.35x"] {
+            settings_key(mut v, s, 'l')
+            assert v.font.spacing == expected && !v.fontSave
+        }
+
+        // Only Settings General handles Shift-F, z, and l (l on Remote is Use local).
         s.demo = false
         for tab in "sR".chars() {
             settings_key(mut v, s, tab)
             settings_key(mut v, s, 'F')
-            assert v.font.font == "System Sans" && !v.fontSave
+            settings_key(mut v, s, 'z')
+            settings_key(mut v, s, 'l')
+            assert v.font.font == "System Sans" && v.font.size == "Medium" && v.font.spacing == "1.35x" && !v.fontSave
         }
         settings_key(mut v, s, 'g')
         cycle_font(mut v, false)
         assert v.font.font == "Avenir Next" && v.fontSave
+        v.fontSave = false
+        cycle_font_size(mut v, false)
+        assert v.font.font == "Avenir Next" && v.font.size == "Large" && v.fontSave
+        v.fontSave = false
+        cycle_line_spacing(mut v, false)
+        assert v.font.font == "Avenir Next" && v.font.size == "Large" && v.font.spacing == "1.5x" && v.fontSave
 
         let wide = terminal.new_grid(96, 20)
         let hits: Vec<Hit> = []
         draw_settings(mut wide, s, mut v, mut hits)
         assert role_row(wide, 3).contains("F Font: Avenir Next")
         assert role_row(wide, 3).contains("F cycle · applies to desktop app")
-        let btn = for hit in hits { if hit.code == 'F' { break hit } } else { assert false; return }
-        panel_click(mut v, s, hits, btn.x, btn.y)
-        assert v.font.font == "Helvetica Neue"
+        assert role_row(wide, 4).contains("z Size: Large")
+        assert role_row(wide, 4).contains("l Spacing: 1.5x")
+        let btn_f = for hit in hits { if hit.code == 'F' { break hit } } else { assert false; return }
+        panel_click(mut v, s, hits, btn_f.x, btn_f.y)
+        assert v.font.font == "Helvetica Neue" && v.font.size == "Large" && v.font.spacing == "1.5x"
+        let btn_z = for hit in hits { if hit.code == 'z' { break hit } } else { assert false; return }
+        panel_click(mut v, s, hits, btn_z.x, btn_z.y)
+        assert v.font.size == "XL"
+        let btn_l = for hit in hits { if hit.code == 'l' { break hit } } else { assert false; return }
+        panel_click(mut v, s, hits, btn_l.x, btn_l.y)
+        assert v.font.spacing == "1.0x"
 
         let compact = terminal.new_grid(40, 12)
         draw_settings(mut compact, s, mut v, mut hits)
         assert role_row(compact, 2).contains("F Font: Helvetica Neue")
-        let compact_btn = for hit in hits { if hit.code == 'F' { break hit } } else { assert false; return }
-        assert compact_btn.x + compact_btn.w <= compact.cols
+        assert role_row(compact, 7).contains("z Size: XL")
+        assert role_row(compact, 7).contains("l Spacing: 1.0x")
+        for code in "Fzl".chars() {
+            let compact_btn = for hit in hits { if hit.code == code { break hit } } else { assert false; return }
+            assert compact_btn.x + compact_btn.w <= compact.cols
+        }
     }
 }

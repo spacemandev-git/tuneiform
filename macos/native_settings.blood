@@ -87,6 +87,8 @@ priv fn settings_shortcuts(mut v: ui.View<Event>, s: Desktop) {
     let remote_tab = s.view.settings.tab == "remote" && !s.data.demo
     if !services && !remote_tab {
         v.key(.Char { ch: 'f' }, ui.Mods { shift: true }, .Key { code: 'F' })
+        v.key(.Char { ch: 'z' }, ui.Mods {}, .Key { code: 'z' })
+        v.key(.Char { ch: 'l' }, ui.Mods {}, .Key { code: 'l' })
         for ch in "nbqt".chars() { v.key(.Char { ch }, ui.Mods {}, .Key { code: ch }) }
         for i in 0..10 {
             let ch = '0' + i.to_u32()
@@ -351,6 +353,18 @@ priv fn settings_services(mut v: ui.View<Event>, s: Desktop, p: AppPalette, widt
     }
 }
 
+priv fn typography_pill(mut v: ui.View<Event>, p: AppPalette, key: str, caption: str, active: bool, move event: Event, size_pt: f32, pad: ui.Insets) {
+    let style = v.style(ui.Style {
+        bg: if active { .Some(badge_bg(p, p.accent)) } else { rgb(p.raised) },
+        color: rgb(if active { p.accent } else { p.text }),
+        hover_bg: if active { .Some(badge_hover(p, p.accent)) } else { .Some(control_hover(p)) },
+        radius: CONTROL_RADIUS, pad,
+        font: ui.Font { size_pt, face: ui.FACE_MEDIUM }, animate: true
+    })
+    v.button_styled(key, caption, style, move event)
+    v.describe(if active { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, caption)
+}
+
 priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
     let p = active_palette(s)
     let services = s.view.settings.tab == "services"
@@ -419,21 +433,33 @@ priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
                     }
                     let compact_fonts = width < 520.0
                     if tight && !compact_fonts {
-                        v.row("font", ui.Box { style: tile, gap: 6.0, align: .Center }) { mut v =>
-                            v.text("title", "Font", label)
-                            v.spacer("gap", .Fill, .Hug)
-                            v.row("presets", ui.Box { gap: 4.0, align: .Center }) { mut v =>
-                                for name in font_names() {
-                                    let active = s.view.font.font == name
-                                    let style = v.style(ui.Style {
-                                        bg: if active { .Some(badge_bg(p, p.accent)) } else { rgb(p.raised) },
-                                        color: rgb(if active { p.accent } else { p.text }),
-                                        hover_bg: if active { .Some(badge_hover(p, p.accent)) } else { .Some(control_hover(p)) },
-                                        radius: CONTROL_RADIUS, pad: ui.Insets.xy(7.0, 5.0),
-                                        font: ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM }, animate: true
-                                    })
-                                    v.button_styled(name, name, style, .ChooseFont { name: name.clone() })
-                                    v.describe(if active { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, name)
+                        let compact_pad = ui.Insets.xy(6.0, 3.0)
+                        v.col("font", ui.Box { style: tile, gap: 3.0 }) { mut v =>
+                            v.row("font-row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                                v.text("title", "Font", label)
+                                v.spacer("gap", .Fill, .Hug)
+                                v.row("presets", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                                    for name in font_names() {
+                                        let active = s.view.font.font == name
+                                        typography_pill(mut v, p, name, name, active, .ChooseFont { name: name.clone() }, 11.5, compact_pad)
+                                    }
+                                }
+                            }
+                            v.row("typography", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                                v.text("size-label", "Size", dim)
+                                v.row("sizes", ui.Box { gap: 3.0, align: .Center }) { mut v =>
+                                    for sz in font_size_names() {
+                                        let active = s.view.font.size == sz
+                                        typography_pill(mut v, p, sz, sz, active, .ChooseFontSize { size: sz.clone() }, 11.5, compact_pad)
+                                    }
+                                }
+                                v.spacer("gap", .Fill, .Hug)
+                                v.text("spacing-label", "Spacing", dim)
+                                v.row("spacings", ui.Box { gap: 3.0, align: .Center }) { mut v =>
+                                    for sp in line_spacing_names() {
+                                        let active = s.view.font.spacing == sp
+                                        typography_pill(mut v, p, sp, sp, active, .ChooseLineSpacing { spacing: sp.clone() }, 11.5, compact_pad)
+                                    }
                                 }
                             }
                         }
@@ -449,15 +475,27 @@ priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
                                 v.grid("presets", ui.Box { gap: 4.0 }, tracks.view_of()) { mut v =>
                                     for name in font_names() {
                                         let active = s.view.font.font == name
-                                        let style = v.style(ui.Style {
-                                            bg: if active { .Some(badge_bg(p, p.accent)) } else { rgb(p.raised) },
-                                            color: rgb(if active { p.accent } else { p.text }),
-                                            hover_bg: if active { .Some(badge_hover(p, p.accent)) } else { .Some(control_hover(p)) },
-                                            radius: CONTROL_RADIUS, pad: ui.Insets.xy(6.0, 5.0),
-                                            font: ui.Font { size_pt: 11.5, face: ui.FACE_MEDIUM }, animate: true
-                                        })
-                                        v.button_styled(name, name, style, .ChooseFont { name: name.clone() })
-                                        v.describe(if active { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, name)
+                                        typography_pill(mut v, p, name, name, active, .ChooseFont { name: name.clone() }, 11.5, ui.Insets.xy(6.0, 5.0))
+                                    }
+                                }
+                                v.row("size-row", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                                    v.text("label", "Size", dim)
+                                    v.spacer("gap", .Fill, .Hug)
+                                    v.row("sizes", ui.Box { gap: 3.0, align: .Center }) { mut v =>
+                                        for sz in font_size_names() {
+                                            let active = s.view.font.size == sz
+                                            typography_pill(mut v, p, sz, sz, active, .ChooseFontSize { size: sz.clone() }, 11.5, ui.Insets.xy(6.0, 4.0))
+                                        }
+                                    }
+                                }
+                                v.row("spacing-row", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                                    v.text("label", "Spacing", dim)
+                                    v.spacer("gap", .Fill, .Hug)
+                                    v.row("spacings", ui.Box { gap: 3.0, align: .Center }) { mut v =>
+                                        for sp in line_spacing_names() {
+                                            let active = s.view.font.spacing == sp
+                                            typography_pill(mut v, p, sp, sp, active, .ChooseLineSpacing { spacing: sp.clone() }, 11.5, ui.Insets.xy(6.0, 4.0))
+                                        }
                                     }
                                 }
                             } else {
@@ -468,9 +506,31 @@ priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
                                         v.describe(if active { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, name)
                                     }
                                 }
+                                v.row("size-row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                                    v.text("label", "Size", dim)
+                                    v.spacer("gap", .Fill, .Hug)
+                                    v.row("sizes", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                                        for sz in font_size_names() {
+                                            let active = s.view.font.size == sz
+                                            panel_button(mut v, p, sz, sz, .ChooseFontSize { size: sz.clone() }, active)
+                                            v.describe(if active { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, sz)
+                                        }
+                                    }
+                                }
+                                v.row("spacing-row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                                    v.text("label", "Line spacing", dim)
+                                    v.spacer("gap", .Fill, .Hug)
+                                    v.row("spacings", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                                        for sp in line_spacing_names() {
+                                            let active = s.view.font.spacing == sp
+                                            panel_button(mut v, p, sp, sp, .ChooseLineSpacing { spacing: sp.clone() }, active)
+                                            v.describe(if active { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, sp)
+                                        }
+                                    }
+                                }
                             }
                             if !tight {
-                                let help = if s.data.demo { "Demo only" } else { "Default: System Sans · Saved on this device." }
+                                let help = if s.data.demo { "Demo only" } else { "Default: System Sans · Medium · 1.35x · Saved on this device." }
                                 v.text_box("help", help, .Fill, .Hug, dim)
                             }
                         }
