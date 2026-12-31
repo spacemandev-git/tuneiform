@@ -39,7 +39,7 @@ test "native Kanban and Live mark the running thread and its linked task only" {
                 if c.id == "source" || c.id == "task" {
                     let .Some(rect) = scene.rect_of(pill) else { assert false; return }
                     assert rect.h == 16.0 && rect.right() <= row.right() + 1.0
-                    assert fleet_text(scene.slab.v.decl, pill) == thinking_badge(2, !live)
+                    assert fleet_text(scene.slab.v.decl, pill) == thinking_badge(2)
                 } else { assert scene.rect_of(pill).is_none() }
                 if !live && c.id == "question" { assert scene.rect_of(meta.child("decision")).is_some() }
             }

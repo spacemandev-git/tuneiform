@@ -182,6 +182,7 @@ test "native fleet machine notes fit on one line inside the 70% capped card" {
             ]
         })
         let s = Desktop { data, view: View { page: .Fleet } }
+        assert desktop_frame(mut r, mut s)
         let items = ui.key("root").child("body").child("content").child("items")
         let note = items.child("studio").child("capacity").child("disk").child("note")
         for w in [480i64, 720, 900, 940, 1080, 1340] {
