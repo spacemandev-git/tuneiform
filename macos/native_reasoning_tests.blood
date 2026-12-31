@@ -32,9 +32,9 @@ test "native model picker and task editor render and update reasoning level pill
     apply_event(mut s, .Models { action: .Move { code: terminal.KEY_DOWN } }, mut cmds)
     assert s.view.models.cursor == 1
     media_frame(mut scene, s)
-    assert scene.rect_of(picker.child("reasoning").child("level-default")).is_some()
+    assert scene.rect_of(picker.child("reasoning").child("default-option")).is_some()
     assert scene.rect_of(picker.child("reasoning").child("level-high")).is_some()
-    assert media_text(scene, picker.child("reasoning").child("level-default")) == "Default (Medium)"
+    assert media_text(scene, picker.child("reasoning").child("default-option")) == "Default (Medium)"
     assert media_text(scene, picker.child("reasoning").child("level-high")) == "High"
     // Tab cycles reasoning level forward from Default -> Low.
     apply_event(mut s, .Models { action: .CycleReasoning { step: 1 } }, mut cmds)
@@ -56,13 +56,13 @@ test "native model picker and task editor render and update reasoning level pill
     let .Some(reason_rect) = scene.rect_of(input.child("reasoning")) else { assert false; return }
     assert reason_rect.y >= opts_rect.bottom()
     assert scene.rect_of(input.child("reasoning").child("level-low")).is_some()
-    assert scene.rect_of(input.child("reasoning").child("level-default")).is_some()
+    assert scene.rect_of(input.child("reasoning").child("default-option")).is_some()
     // Change reasoning directly on the New task form to "low", then back to Default.
     media_click(mut scene, mut s, input.child("reasoning").child("level-low"))
     assert selected_reasoning(s.view) == "low"
     assert provider_button_label(s.data, s.view) == "Codex · GPT-5.4 · Low"
     media_frame(mut scene, s)
-    media_click(mut scene, mut s, input.child("reasoning").child("level-default"))
+    media_click(mut scene, mut s, input.child("reasoning").child("default-option"))
     assert selected_reasoning(s.view).is_empty()
     assert s.view.modelSelection is .Some(cleared) && cleared.options.is_none()
     assert provider_button_label(s.data, s.view) == "Codex · GPT-5.4"
@@ -81,4 +81,10 @@ test "native model picker and task editor render and update reasoning level pill
     assert !s.view.models.open && s.view.modelReasoning.is_none()
     media_frame(mut scene, s)
     assert scene.rect_of(input.child("reasoning")).is_none()
+    // Even if a provider exposes a reasoning value literally named "default", keys remain distinct.
+    s.view.modelSelection = .Some(ModelSelection { instanceId: "codex-work", model: "gpt-5.4" })
+    s.view.modelReasoning = .Some(ReasoningOption { id: "reasoningEffort", values: ["default", "high"], defaultValue: "default" })
+    media_frame(mut scene, s)
+    assert scene.rect_of(input.child("reasoning").child("default-option")).is_some()
+    assert scene.rect_of(input.child("reasoning").child("level-default")).is_some()
 }

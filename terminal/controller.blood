@@ -186,13 +186,12 @@ priv fn navigate(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) -> bool {
     } else if code == 'p' && (v.page == .Board || v.page == .Inbox || v.page == .Workspace) { cycle_project(mut v, s) }
     else if !rows.is_empty() {
         let last = rows.len() - 1
-        if v.page == .Board && !v.list && v.across > 0 &&
+        if v.page == .Board && v.mode == .Kanban && !v.list && v.across > 0 &&
             (code == terminal.KEY_DOWN || code == terminal.KEY_UP || code == 'j' || code == 'k') {
             vertical(mut v, s, rows, code == terminal.KEY_DOWN || code == 'j')
-        } else if v.page == .Board && !v.list && v.across > 0 && (code == terminal.KEY_RIGHT || code == 'l') {
-            v.cursor = std.num.min(last, v.cursor + 1)
-        } else if v.page == .Board && !v.list && v.across > 0 && code == terminal.KEY_LEFT {
-            if v.cursor > 0 { v.cursor -= 1 }
+        } else if v.page == .Board && v.mode == .Kanban && !v.list && v.across > 0 &&
+            (code == terminal.KEY_RIGHT || code == 'l' || code == terminal.KEY_LEFT || code == 'h') {
+            if kanban_nav_move(s, v, rows, code) is .Some(next) { v.cursor = next }
         } else if code == terminal.KEY_DOWN || code == 'j' { v.cursor = std.num.min(last, v.cursor + 1) }
         else if code == terminal.KEY_UP || code == 'k' { if v.cursor > 0 { v.cursor -= 1 } }
         else if code == terminal.KEY_RIGHT || code == 'l' { side(mut v, s, rows, true) }

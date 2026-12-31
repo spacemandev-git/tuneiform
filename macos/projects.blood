@@ -113,7 +113,7 @@ priv fn task_options(mut v: ui.View<Event>, s: Desktop, p: AppPalette, width: f3
             } else { "Default" }
             v.row("reasoning", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
                 v.text("label", "Reasoning", label)
-                reasoning_pill(mut v, p, "level-default", def_label, current.is_empty(), brief,
+                reasoning_pill(mut v, p, "default-option", def_label, current.is_empty(), brief,
                     .Models { action: .SetTaskReasoning { value: "" } })
                 for val in r.values {
                     reasoning_pill(mut v, p, "level-$val", reasoning_label(val), current == val, brief,

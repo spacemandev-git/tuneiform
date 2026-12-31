@@ -8,14 +8,32 @@ priv fn avatar_seed(seed: str) -> u64 {
     n
 }
 
+priv fn ai_tokens(info: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..info.len() {
+        let b = info.byte(i)
+        let alnum = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if !alnum {
+            if i > start { tokens.push(info[start..i].clone()) }
+            start = i + 1
+        }
+    }
+    if start < info.len() { tokens.push(info[start..info.len()].clone()) }
+    tokens
+}
+
 priv fn match_ai_family(text: str) -> str {
     let info = std.text.lower(text)
+    let tokens = ai_tokens(info)
     if info.contains("claude") || info.contains("opus") || info.contains("sonnet") ||
-        info.contains("haiku") || info.contains("fable") { return "claude" }
-    if info.contains("neon") || info.contains("gemini") || info.contains("antigravity") ||
-        info.contains("carbon") || info.contains("helium") || info.contains("hydrogen") { return "neon" }
+        info.contains("haiku") || info.contains("anthropic") || tokens.contains("fable") { return "claude" }
+    if info.contains("gemini") || info.contains("antigravity") ||
+        tokens.contains("neon") || tokens.contains("carbon") ||
+        tokens.contains("helium") || tokens.contains("hydrogen") { return "neon" }
     if info.contains("astra") || info.contains("codex") || info.contains("gpt") ||
-        info.contains("sol") || info.contains("terra") || info.contains("luna") { return "astra" }
+        info.contains("openai") || tokens.contains("sol") ||
+        tokens.contains("terra") || tokens.contains("luna") { return "astra" }
     ""
 }
 

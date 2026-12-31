@@ -256,7 +256,7 @@ priv fn native_models(mut v: ui.View<Event>, s: Desktop) {
                 } else { "Default" }
                 v.row("reasoning", ui.Box { align: .Center, gap: 6.0, h: .Fixed { pt: 28.0 } }) { mut v =>
                     v.text("label", "Reasoning", rlabel)
-                    reasoning_pill(mut v, p, "level-default", def_label, models.reasoningChoice.is_empty(), true,
+                    reasoning_pill(mut v, p, "default-option", def_label, models.reasoningChoice.is_empty(), true,
                         .Models { action: .Reasoning { value: "" } })
                     for val in r.values {
                         reasoning_pill(mut v, p, "level-$val", reasoning_label(val), models.reasoningChoice == val, true,

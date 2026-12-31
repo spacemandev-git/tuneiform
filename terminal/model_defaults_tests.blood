@@ -8,10 +8,15 @@ priv fn parsed_default(json: str) -> str {
 
 test "T3 default pairs take priority and omitted models retain provider names" {
     assert parse_models(std.json.Value.parse(r#"{"providers":{}}"#) ?? .Null).is_none()
-    assert parsed_default(r#"{"providers":[],"defaultModelSelection":{"instanceId":"a","model":"x"},"defaultProviderInstanceId":"b","defaultModel":"y"}"#) == "a · x"
-    assert parsed_default(r#"{"providers":[],"defaultModelSelection":{"providerInstanceId":"a","model":"x"}}"#) == "a · x"
-    assert parsed_default(r#"{"providers":[],"defaultProviderInstanceId":"b","defaultModel":"y","inheritedProviderInstanceId":"c","inheritedModel":"z"}"#) == "b · y"
+    assert parsed_default(r#"{"providers":[{"canRunChildTask":true,"providerInstanceId":"a","models":[]},{"canRunChildTask":true,"providerInstanceId":"b","models":[]}],"defaultModelSelection":{"instanceId":"a","model":"x"},"defaultProviderInstanceId":"b","defaultModel":"y"}"#) == "a · x"
+    assert parsed_default(r#"{"providers":[{"canRunChildTask":true,"providerInstanceId":"a","models":[]}],"defaultModelSelection":{"providerInstanceId":"a","model":"x"}}"#) == "a · x"
+    assert parsed_default(r#"{"providers":[{"canRunChildTask":true,"providerInstanceId":"b","models":[]},{"canRunChildTask":true,"providerInstanceId":"c","models":[]}],"defaultProviderInstanceId":"b","defaultModel":"y","inheritedProviderInstanceId":"c","inheritedModel":"z"}"#) == "b · y"
     assert parsed_default(r#"{"providers":[{"canRunChildTask":true,"providerInstanceId":"c","displayName":"Lab","models":[{"id":"x","default":true}]}],"inheritedProviderInstanceId":"c","inheritedModel":"z"}"#) == "Lab · z"
+    // Disabled (canRunChildTask: false) or unknown providers in reported_default must NOT be exposed;
+    // parse_models falls through to enabled marked_provider / marked_model / single (or none).
+    assert parsed_default(r#"{"providers":[],"defaultModelSelection":{"instanceId":"a","model":"x"}}"#).is_empty()
+    assert parsed_default(r#"{"providers":[{"canRunChildTask":false,"providerInstanceId":"off","displayName":"Off","models":[{"id":"x"}]},{"canRunChildTask":true,"providerInstanceId":"on","displayName":"On","models":[{"id":"y"}]}],"defaultModelSelection":{"instanceId":"off","model":"x"}}"#) == "On · y"
+    assert parsed_default(r#"{"providers":[{"canRunChildTask":false,"providerInstanceId":"off","models":[{"id":"x"}]},{"canRunChildTask":true,"providerInstanceId":"p1","models":[{"id":"m1"}]},{"canRunChildTask":true,"providerInstanceId":"p2","models":[{"id":"m2","default":true}]}],"defaultProviderInstanceId":"off","defaultModel":"x"}"#) == "p2 · m2"
 }
 
 test "provider and model markers outrank favorites and ambiguous catalogs have no default" {

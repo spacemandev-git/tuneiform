@@ -281,3 +281,32 @@ test "Live rail omits duplicate Running rows, avoids bare model names, and maps 
         assert role_row(g2, 3).contains("Active stream")
     }
 }
+
+test "live_roster filters by actual lane when Waiting and Review precede Running, Queued and Backlog" {
+    let s = Snapshot { cards: [
+        test_card("wait-1", "Waiting", "Atlas"),
+        test_card("run-1", "Running", "Orbit"),
+        test_card("rev-1", "Review", "Prism"),
+        test_card("q-1", "Queued", "Relay"),
+        test_card("b-1", "Backlog", "Atlas")
+    ] }
+    s.cards[0].title = "Wait task"
+    s.cards[1].title = "Run task"
+    s.cards[2].title = "Review task"
+    s.cards[3].title = "Queued task"
+    s.cards[4].title = "Backlog task"
+    let v = View { mode: .Live }
+    let rows = visible(s, v)
+    let stats = live_stats(s, rows)
+    let g = terminal.new_grid(40, 24)
+    let hits: Vec<Hit> = []
+    live_roster(mut g, s, v, rows, stats, 30, 0, 20, mut hits)
+    let text = ""
+    for y in 0..20 { text.push(role_row(g, y)); text.push("\n") }
+    assert text.contains("Run task") && text.contains("Queued task") && text.contains("Backlog task")
+    assert !text.contains("Wait task") && !text.contains("Review task")
+    assert hits.len() == 3
+    assert s.cards[rows[hits[0].index]].id == "run-1"
+    assert s.cards[rows[hits[1].index]].id == "q-1"
+    assert s.cards[rows[hits[2].index]].id == "b-1"
+}

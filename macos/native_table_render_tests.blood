@@ -145,3 +145,37 @@ test "native thread renders blockquoted tables with prefix inset inside the card
     assert table.right() <= card.right() + 1.0
     assert scene.rect_of(table_id.child("row-1").child("cell-1")).is_some()
 }
+
+test "native Markdown table honors column alignment and falls back to monospace when too many columns" {
+    let aligned = std.text.join([
+        "| Left | Mid | Right |",
+        "| :--- | :---: | ---: |",
+        "| a | b | 99 |"
+    ], "\n")
+    let s = table_test_desktop(aligned, false)
+    let scene = table_test_scene(1340.0, 900.0)
+    table_test_frame(mut scene, s)
+    let row = history_id(s.view).child("post-0").child("panel").child("content").child("table-0").child("row-1")
+    let .Some(mid_body) = scene.slab.v.decl.find(row.child("cell-1").child("body")) else { assert false; return }
+    let .Some(right_body) = scene.slab.v.decl.find(row.child("cell-2").child("body")) else { assert false; return }
+    assert scene.slab.v.decl.style_of(mid_body.to_u64()).text_align == .Some(.Center)
+    assert scene.slab.v.decl.style_of(right_body.to_u64()).text_align == .Some(.Right)
+
+    // 25 columns in a 720pt window cannot fit 25*24 + 24 = 624pt inside the ~460pt card -> clean monospace fallback.
+    let headers: Vec<str> = []
+    let rules: Vec<str> = []
+    let vals: Vec<str> = []
+    for c in 0..25u64 {
+        headers.push("c$c")
+        rules.push("---")
+        vals.push("$c")
+    }
+    let wide_md = "| ${std.text.join(headers, " | ")} |\n| ${std.text.join(rules, " | ")} |\n| ${std.text.join(vals, " | ")} |"
+    let s2 = table_test_desktop(wide_md, true)
+    let scene2 = table_test_scene(720.0, 900.0)
+    table_test_frame(mut scene2, s2)
+    let content2 = history_id(s2.view).child("post-0").child("panel").child("content")
+    assert scene2.rect_of(content2.child("table-0")).is_none()
+    let fallback_texts = table_collect_texts(scene2.slab.v.decl, content2)
+    assert fallback_texts.len() == 1 && fallback_texts[0].contains("c0") && fallback_texts[0].contains("─┼─")
+}
