@@ -358,9 +358,14 @@ priv fn commit_board(mut e: Engine, move board: Ledger, reply: str = "{\"ok\":tr
 
 priv fn instruction(board: Ledger, t: Card) -> str {
     let work = if t.title == title_from_body(t.brief) { t.brief.clone() } else { "${t.title}\n\n${t.brief}" }
-    let note = "Work on Tuneiform task ${t.id} in ${t.group}.\n\n$work\n\nWorkspace instructions\n${board.guidance}\n\nOperator decisions"
+    let note = "Work on Tuneiform task ${t.id} in ${t.group}.\n\n$work\n\nWorkspace instructions\n${board.guidance}"
+    let decisions: Vec<str> = []
     for d in board.decisions {
-        if d.project.is_empty() || d.project == t.project { note.push("\n- ${d.text}") }
+        if d.project.is_empty() || d.project == t.project { decisions.push(d.text.clone()) }
+    }
+    if !decisions.is_empty() {
+        note.push("\n\nOperator decisions")
+        for text in decisions { note.push("\n- $text") }
     }
     note.push("\n\nUse the tuneiform MCP server as the record of work. Read task_show for ${t.id} before starting and before handoff. Pass the task ID to delegated agents. Move this card using task_update with progress while working, ask for an operator decision, blocked for dependencies, review for a handoff, or done for verified completion. Include verification and any remaining risks. Only the operator decides or drops work. If board tools are unavailable, ask questions in T3 and submit a final report for review.")
     if t.attempt > 0 {
@@ -440,8 +445,29 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
         else {
             let label = if project.is_empty() { "Workspace" } else { project.clone() }
             for p in e.data.projects { if p.name == project { label = p.title.clone() } }
-            b.decisions.push(Note { id: "$now-${b.decisions.len()}", project: project.clone(), label, text: text.clone() })
+            let seq = b.decisions.len()
+            let note_id = "$now-$seq"
+            while b.decisions.any({ d => d.id == note_id }) {
+                seq += 1
+                note_id = "$now-$seq"
+            }
+            b.decisions.push(Note { id: note_id, project: project.clone(), label, text: text.clone() })
         }
+        return commit_board(mut e, move b)
+    }
+    if kind == "deleteDecision" {
+        let id = str_field(cmd, "id")
+        if id.is_empty() || id == "guide" {
+            return error_reply("Agent instructions cannot be removed.", 400)
+        }
+        let next: Vec<Note> = []
+        let found = false
+        for d in b.decisions {
+            if !found && d.id == id { found = true; continue }
+            next.push(d.clone())
+        }
+        if !found { return error_reply("Decision not found or already removed.") }
+        b.decisions = move next
         return commit_board(mut e, move b)
     }
     if kind == "create" {

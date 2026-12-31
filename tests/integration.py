@@ -1861,13 +1861,15 @@ def test_board():
     assert "do-not-forward" not in json.dumps(s) and "test-only-access" not in json.dumps(api("state"))
     q = next(t for t in s["cards"] if t["questions"])
     command(type="message", **ref(q), text="Skip pending request", status=409)
-    command(type="answer", **ref(q), decision=True, answers={"format": "unsafe"}, status=409)
+    command(type="answer", **ref(q), answers={"format": "unsafe"}, status=409)
     fail_read.set()
-    command(type="answer", **ref(q), decision=True, answers={"format": "CSV"})
+    command(type="answer", **ref(q), answers={"format": "CSV"})
     answered_card = next(t for t in api()["cards"] if t["id"] == q["id"])
     assert not answered_card["questions"] and not answered_card["requestId"]
     assert answered_card["lane"] == "Running" and not answered_card["reason"] and not answered_card["inbox"]
-    command(type="answer", **ref(q), decision=True, answers={"format": "CSV"}, status=409)
+    # Answering a T3 question with default decision (omitted/false) does NOT add a standing decision.
+    assert len(api()["notes"]) == 1 and api()["notes"][0]["id"] == "guide"
+    command(type="answer", **ref(q), answers={"format": "CSV"}, status=409)
     stale = wait_for(lambda data: data if data["connection"] == "error" else None)
     assert stale["projects"] == s["projects"] and stale["slots"] == 0
     assert not any(c["canRename"] for c in stale["cards"])
@@ -1887,8 +1889,33 @@ def test_board():
     assert [m["text"] for m in history(imported)["items"]] == ["Which format?", "Export logs"]
     command(type="reply", **ref(imported), text="OK")
     assert any(name == "task_say" and args["as"] == "operator" for name, args in calls)
+    # Replying to a local Question task (default decision omitted/false) stays on the task log only.
+    one_off_id = command(type="create", title="One-off question", project="t3:east:p", brief="Clarify once")["id"]
+    one_off = next(t for t in api()["cards"] if t["id"] == one_off_id)
+    command(type="update", **ref(one_off), state="waiting", text="Need clarification?", asks=True)
+    one_off = next(t for t in api()["cards"] if t["id"] == one_off_id)
+    assert one_off["reason"] == "Question"
+    command(type="reply", **ref(one_off), text="One-off task clarification")
+    one_off = next(t for t in api()["cards"] if t["id"] == one_off_id)
+    assert one_off["lane"] == "Running" and one_off["detail"] == "One-off task clarification"
+    command(type="reply", **ref(one_off), text="Follow-up note", decision=False)
+    one_off = next(t for t in api()["cards"] if t["id"] == one_off_id)
+    assert len(api()["notes"]) == 1 and api()["notes"][0]["id"] == "guide"
+    command(type="remove", **ref(one_off))
+
     command(type="guide", text="Post every milestone on the board.")
+    command(type="deleteDecision", id="guide", status=400)
+    command(type="deleteDecision", id="", status=400)
+    command(type="deleteDecision", id="missing-decision", status=409)
     command(type="decision", project=None, text="Use the shared API.")
+    command(type="decision", project="t3:east:p", text="East uses CSV.")
+    command(type="decision", project="t3:east:p", text="Temporary east rule.")
+    notes_before_del = api()["notes"]
+    assert len(notes_before_del) == 4
+    temp_note = next(n for n in notes_before_del if n["text"] == "Temporary east rule.")
+    command(type="deleteDecision", id=temp_note["id"])
+    assert len(api()["notes"]) == 3 and not any(n["id"] == temp_note["id"] for n in api()["notes"])
+    command(type="deleteDecision", id=temp_note["id"], status=409)
     local_id = command(type="create", title="Board only", project="Board", brief="Local only")["id"]
     for i in range(5):
         command(type="create", title=f"Job {i}", brief="Test", project="Atlas", target="t3:west:p")
@@ -1920,9 +1947,12 @@ def test_board():
     launches = [args for name, args in calls if name == "t3_thread_launch"]
     assert launches[0]["title"] == "Priority" and launches[0]["workspaceStrategy"] == {"type": "worktree"}
     east = next(r for r in launches if r["title"] == "East")
-    assert east["environmentId"] == "east" and "CSV" in east["message"]
+    assert east["environmentId"] == "east" and "East uses CSV." in east["message"]
     assert "Post every milestone" in east["message"] and "Use the shared API" in east["message"]
-    assert "CSV" not in launches[0]["message"]
+    assert "Temporary east rule." not in east["message"]
+    assert "One-off task clarification" not in east["message"] and "Which format?" not in east["message"]
+    assert "East uses CSV." not in launches[0]["message"] and "Which format?" not in launches[0]["message"]
+    assert "One-off task clarification" not in launches[0]["message"]
     for run in runs.values():
         if not run["east"]:
             run["status"] = "failed" if run["id"] == "run-1" else "completed"

@@ -412,7 +412,8 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
                 send("1\r")
                 expect(b"Saved")
                 assert not current_mark()
-                assert "Five attempts" in snapshot()["notes"][1]["text"]
+                notes_after_answer = snapshot()["notes"]
+                assert len(notes_after_answer) == 1 and notes_after_answer[0]["id"] == "guide", notes_after_answer
                 send("\x1b")
                 expect(b"Open inbox")
                 send("ijj\r")
@@ -430,9 +431,21 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
                 send("\x1b")
                 send("wpdUse the queue é\x7fonly\r")
                 expect(b"Use the queue only")
-                note = snapshot()["notes"][1]
+                notes_after_add = snapshot()["notes"]
+                assert len(notes_after_add) == 2
+                note = notes_after_add[1]
                 assert note["text"] == "Use the queue only"
                 assert note["project"] == model["projects"][0]["name"]
+                # Agent instructions are protected; recorded decisions can be removed with x.
+                send("x")
+                expect(b"cannot be removed")
+                assert len(snapshot()["notes"]) == 2
+                send("j")
+                expect(b"x Remove")
+                send("x")
+                expect(b"Saved")
+                notes_after_delete = snapshot()["notes"]
+                assert len(notes_after_delete) == 1 and notes_after_delete[0]["id"] == "guide", notes_after_delete
                 send("\x1b")
                 expect(b"All projects")
                 send("/color picker\r")

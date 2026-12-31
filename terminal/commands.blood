@@ -20,11 +20,21 @@ priv struct Dispatch { type: str = "dispatch", id: str, version: str }
 @derive(std.Json)
 priv struct Rename { type: str = "rename", id: str, version: str, previousTitle: str, title: str }
 @derive(std.Json)
-priv struct Reply { type: str = "reply", id: str, version: str, text: str, decision: bool, notify: bool = false }
+priv struct Reply { type: str = "reply", id: str, version: str, text: str, decision: bool = false, notify: bool = false }
 @derive(std.Json)
 priv struct Update { type: str = "update", id: str, version: str, text: str, state: str }
 @derive(std.Json)
-priv struct Answer { type: str = "answer", id: str, version: str, answers: Map<str, std.json.Value>, decision: bool = true }
+priv struct Answer { type: str = "answer", id: str, version: str, answers: Map<str, std.json.Value>, decision: bool = false }
+@derive(std.Json)
+priv struct DeleteDecision { type: str = "deleteDecision", id: str }
+
+priv fn delete_decision(mut v: View, s: Snapshot, id: str) {
+    if !v.request.is_empty() || id.is_empty() || id == "guide" { return }
+    let found = for note in s.notes { if note.id == id { break true } } else { false }
+    if !found { return }
+    v.request = std.json.encode(DeleteDecision { id: id.clone() })
+    v.message = "Removing decision…"
+}
 
 priv fn open_link(link: str) -> str needs { std.sys.Process } {
     if !(link.starts_with("https://") || link.starts_with("http://") || link.starts_with("t3-thread://")) {
@@ -117,7 +127,7 @@ priv fn editor_title(s: Snapshot, v: View) -> str {
         },
         .Message => if s.demo { "Demo message · stays in memory" } else { "Message T3 · may start paid work" },
         .Attach => "Image or video · paste a local file path, then Enter to add",
-        .Answer => "Answer and record decision",
+        .Answer => "Answer question",
         .RemoteUrl => "Remote Tuneiform URL · e.g. https://host.ts.net:17402 (or URL + space + token)",
         .RemoteToken => "Remote access token · copy from Settings → Remote on the remote host",
         .None => "",
@@ -140,7 +150,10 @@ priv fn prompt(s: Snapshot, v: View) -> str {
             if v.editing == .Reply {
                 if c.kind == "thread" { return "Send to T3 · ${c.title}" }
                 if c.kind == "external" { return "Post to external board · ${c.title}" }
-                if c.kind == "local" && c.reason == "Question" { return "Record decision + notify linked agent · ${c.title}" }
+                if c.kind == "local" && c.reason == "Question" {
+                    return if !c.linked.is_empty() { "Reply + notify linked agent · ${c.title}" }
+                        else { "Post to task board · ${c.title}" }
+                }
                 return "Post to task board · ${c.title}"
             }
             if !requires_t3(c) && !secret_pending(v.reader) && v.answers.len() < c.questions.len() {
@@ -403,7 +416,7 @@ priv fn submit(mut v: View, s: Snapshot) {
             if v.editing == .Dispatch && value == "launch" {
                 data = std.json.encode(Dispatch { id: c.id.clone(), version: c.version.clone() })
             } else if v.editing == .Reply {
-                data = std.json.encode(Reply { id: c.id.clone(), version: c.version.clone(), text: value.clone(), decision: c.kind == "local" && c.reason == "Question", notify: !c.linked.is_empty() && c.reason == "Question" })
+                data = std.json.encode(Reply { id: c.id.clone(), version: c.version.clone(), text: value.clone(), decision: false, notify: !c.linked.is_empty() && c.reason == "Question" })
             }
             break
         }

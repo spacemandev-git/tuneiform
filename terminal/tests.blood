@@ -737,3 +737,128 @@ test "a board-only draft cannot silently switch to paid work on a refresh" {
     submit(mut v, s)
     assert !v.request.is_empty() && v.request.contains("\"orchestrate\":true")
 }
+
+test "instruction omits empty Operator decisions and includes only matching standing decisions" {
+    let t = test_card("local-1", "Queued", "proj-a")
+    t.group = "Alpha"
+    t.title = "Check metrics"
+    t.brief = "Check metrics"
+
+    let empty_prompt = instruction(Ledger {}, t)
+    assert !empty_prompt.contains("Operator decisions")
+
+    let other_only = Ledger {
+        decisions: [Note { id: "d-other", project: "proj-b", label: "Beta", text: "Beta only rule" }]
+    }
+    let unmatched_prompt = instruction(other_only, t)
+    assert !unmatched_prompt.contains("Operator decisions")
+    assert !unmatched_prompt.contains("Beta only rule")
+
+    let mixed = Ledger {
+        decisions: [
+            Note { id: "d-global", project: "", label: "Workspace", text: "Shared rule" },
+            Note { id: "d-other", project: "proj-b", label: "Beta", text: "Beta only rule" },
+            Note { id: "d-alpha", project: "proj-a", label: "Alpha", text: "Alpha rule" }
+        ]
+    }
+    let matched_prompt = instruction(mixed, t)
+    assert matched_prompt.contains("\n\nOperator decisions\n- Shared rule\n- Alpha rule\n\n")
+    assert !matched_prompt.contains("Beta only rule")
+}
+
+test "Reply and Answer default decision to false and never auto-promote local Question replies" {
+    let c = work_item("local-q", "One", 100, "one", "Need input")
+    record(mut c, "waiting", "Should we restart?", "agent", 200, true)
+    let s = Snapshot {
+        demo: true,
+        projects: [Project { name: "one", title: "One", active: true }],
+        cards: [c.clone()],
+        notes: [Note { id: "guide", project: "", label: "Agent instructions", text: "Guide" }]
+    }
+    let v = View { editing: .Reply, selected: c.id.clone(), revision: c.version.clone(), draft: "Yes, restart once" }
+    submit(mut v, s)
+    let req = std.json.Value.parse(v.request) ?? .Null
+    assert str_field(req, "type") == "reply"
+    assert !bool_field(req, "decision")
+
+    let q_card = test_card("t3:east:q", "Waiting", "one")
+    q_card.questions.push(Question { id: "fmt", title: "Format?", multiple: false, options: ["CSV", "JSON"] })
+    let ans = std.json.Value.parse(answer_data(q_card, [["CSV"]])) ?? .Null
+    assert str_field(ans, "type") == "answer"
+    assert !bool_field(ans, "decision")
+}
+
+test "deleteDecision removes standing decisions, protects guide, and keeps reply opt-in" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let e = Engine { demo: true, port: 7400 }
+        e.data.projects.push(Project { name: "one", title: "One", target: true })
+        let q = work_item("local-q", "One", 100, "one", "Question task")
+        record(mut q, "waiting", "Need answer", "agent", 200, true)
+        let q_ver = q.version.clone()
+        e.ledger.tasks.push(move q)
+
+        // Replying without decision=true does NOT append to b.decisions.
+        let reply_cmd = std.json.Value.parse("{\"type\":\"reply\",\"id\":\"local-q\",\"version\":${quote(q_ver)},\"text\":\"One-off reply\"}") ?? .Null
+        let reply_res = change(mut e, reply_cmd)
+        assert reply_res.status == 200
+        assert e.ledger.decisions.is_empty()
+
+        // Explicit decision records two standing decisions.
+        let d1 = change(mut e, std.json.Value.parse(r#"{"type":"decision","project":null,"text":"Global rule"}"#) ?? .Null)
+        assert d1.status == 200
+        let d2 = change(mut e, std.json.Value.parse(r#"{"type":"decision","project":"one","text":"Project rule"}"#) ?? .Null)
+        assert d2.status == 200
+        assert e.ledger.decisions.len() == 2
+        let first_id = e.ledger.decisions[0].id.clone()
+        let second_id = e.ledger.decisions[1].id.clone()
+        assert first_id != second_id
+
+        // Removing guide or empty id returns 400.
+        assert change(mut e, std.json.Value.parse(r#"{"type":"deleteDecision","id":"guide"}"#) ?? .Null).status == 400
+        assert change(mut e, std.json.Value.parse(r#"{"type":"deleteDecision","id":""}"#) ?? .Null).status == 400
+        assert e.ledger.decisions.len() == 2
+
+        // Removing the first decision succeeds and preserves order of remaining decisions.
+        assert change(mut e, std.json.Value.parse("{\"type\":\"deleteDecision\",\"id\":${quote(first_id)}}") ?? .Null).status == 200
+        assert e.ledger.decisions.len() == 1 && e.ledger.decisions[0].id == second_id
+
+        // Removing the same decision again returns 409.
+        assert change(mut e, std.json.Value.parse("{\"type\":\"deleteDecision\",\"id\":${quote(first_id)}}") ?? .Null).status == 409
+    }
+}
+
+test "TUI Workspace shows x Remove on decisions, protects guide, and dispatches deleteDecision" {
+    provide { std.sys.Host } {
+        let s = sample_board()
+        s.notes.push(Note { id: "dec-1", project: "one", label: "One", text: "Use the queue" })
+        let v = View { page: .Workspace }
+        let rows = visible(s, v)
+        assert rows.len() == 2
+
+        // Cursor on guide: no x remove hint, pressing x warns and leaves request empty.
+        let g = terminal.new_grid(120, 24)
+        let hits: Vec<Hit> = []
+        render(mut g, s, mut v, rows, "", false, mut hits)
+        assert !role_row(g, 23).contains("x remove")
+        input(mut v, s, rows, 'x')
+        assert v.request.is_empty() && v.message.contains("cannot be removed")
+        v.message = ""
+
+        // Move cursor to recorded decision: footer shows x remove, details/row show clickable x Remove.
+        input(mut v, s, rows, 'j')
+        assert v.cursor == 1
+        render(mut g, s, mut v, rows, "", false, mut hits)
+        assert role_row(g, 23).contains("x remove")
+        let x_hit = for hit in hits { if hit.code == 'x' { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
+        assert x_hit.w > 0
+        pointer(mut v, s, hits, x_hit.x, x_hit.y)
+        assert v.request == r#"{"type":"deleteDecision","id":"dec-1"}"#
+        assert v.message == "Removing decision…"
+
+        // Delete key also triggers deleteDecision.
+        v.request = ""
+        v.message = ""
+        input(mut v, s, rows, terminal.KEY_DELETE)
+        assert v.request == r#"{"type":"deleteDecision","id":"dec-1"}"#
+    }
+}
