@@ -164,7 +164,7 @@ priv fn sync_selection(mut runner: ui.app.Runner<u64, Event>, mut s: NativeSelec
     let .Some(slot) = runner.take_slot(0) else { return }
     defer runner.restore_slot(0, move slot)
     let found = slot.session.scene.slab.v.decl.find(s.body)
-    if found.is_none() || slot.session.scene.focused() == ui.key("root").child("composer").child("message") {
+    if found.is_none() || slot.session.scene.focused() == thread_root().child("composer").child("message") {
         s = NativeSelection {}
         slot.session.invalidate()
         return

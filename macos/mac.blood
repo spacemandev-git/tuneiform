@@ -108,7 +108,7 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
                 state.selection = NativeSelection {}
                 state.threadTitle = ui.TextField { value: state.view.draft.clone() }
                 state.threadTitle.select_all()
-                cmds.focus(ui.key("root").child("heading").child("thread-title"))
+                cmds.focus(thread_root().child("heading").child("thread-title"))
             }
         },
         .EditThreadTitle { change } => {
@@ -414,6 +414,8 @@ priv fn toolbar(mut v: ui.View<Event>, s: Desktop) {
     }
 }
 
+priv fn thread_root() -> ui.Id { ui.key("root").child("thread") }
+
 priv fn stage_menu(mut v: ui.View<Event>, s: Desktop) {
     let p = active_palette(s)
     let overlay = v.style(ui.Style { overlay: true, blocks_input: true })
@@ -431,8 +433,8 @@ priv fn stage_menu(mut v: ui.View<Event>, s: Desktop) {
         v.on_click(.Key { code: terminal.KEY_ESCAPE })
         v.decorative()
         let panel = menu_panel(mut v, p)
-        let top: f32 = if s.view.reader.id.is_empty() { 56.0 } else { 40.0 }
-        let pad = ui.Insets { top: vertical_padding(v.height()) + top, right: horizontal_padding(v.width()) }
+        let pad = if s.view.reader.id.is_empty() { ui.Insets {} }
+            else { ui.Insets { top: vertical_padding(v.height()) + 40.0, right: horizontal_padding(v.width()) } }
         v.row("anchor", ui.Box { justify: .End, pad }) { mut v =>
             v.col("choices", ui.Box { w: .Fixed { pt: 180.0 }, style: panel }) { mut v =>
                 for i in 0..stages.len() {
@@ -645,16 +647,7 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
     let compact_setup = s.view.editing == .BoardTools && height < 470.0
     let overlay_modal = !s.view.theme.open && (s.view.mcp.open || s.view.settings.open ||
         (!compact_setup && !s.view.folders.open && (s.view.models.open || s.view.nav.open)))
-    if s.view.editing == .Update && s.view.request.is_empty() {
-        v.stack("root", ui.Box.fill()) { mut v =>
-            v.col("behind", ui.Box { style: root, h: .Fill, gap }) { mut v =>
-                if !s.view.reader.id.is_empty() { thread_view(mut v, s) }
-                else { toolbar(mut v, s); content(mut v, s, width, height) }
-            }
-            stage_menu(mut v, s)
-        }
-        return
-    }
+    let stage_open = s.view.editing == .Update && s.view.request.is_empty()
     if overlay_modal {
         v.stack("root", ui.Box { style: root, h: .Fill }) { mut v =>
             if s.view.mcp.open {
@@ -670,6 +663,18 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
                 modal_overlay(mut v, s, p, width, height, gap, .Navigate { action: .Key { code: terminal.KEY_ESCAPE } })
                 native_navigator(mut v, s)
             }
+        }
+        style_fields(mut v, p)
+        return
+    }
+    if !s.view.theme.open && !compact_setup && !s.view.folders.open && !s.view.queue.open &&
+        !s.view.review.open && !s.view.prerequisites.open && s.view.batch.is_empty() && !s.view.reader.id.is_empty() {
+        v.stack("root", ui.Box.fill()) { mut v =>
+            v.col("thread", ui.Box { style: root, h: .Fill, gap }) { mut v =>
+                if !s.selection.text.is_empty() { v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopySelection) }
+                thread_view(mut v, s)
+            }
+            if stage_open { stage_menu(mut v, s) }
         }
         style_fields(mut v, p)
         return
@@ -706,11 +711,6 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
         if s.view.review.open { native_review(mut v, s); return }
         if s.view.prerequisites.open { native_dependencies(mut v, s); return }
         if !s.view.batch.is_empty() { native_batch(mut v, s); return }
-        if !s.view.reader.id.is_empty() {
-            if !s.selection.text.is_empty() { v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopySelection) }
-            thread_view(mut v, s)
-            return
-        }
         if task_input(s.view.editing) {
             let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(modal_backdrop(p)) })
             v.stack("body", ui.Box.fill()) { mut v =>
@@ -726,10 +726,12 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
             return
         }
         if s.projectMenu { v.on_click(.DismissProjects) }
+        else if stage_open { v.on_click(.Key { code: terminal.KEY_ESCAPE }) }
         toolbar(mut v, s)
         v.stack("body", ui.Box.fill()) { mut v =>
             v.col("content", ui.Box { h: .Fill, gap }) { mut v => content(mut v, s, width, height) }
             if s.projectMenu { project_menu(mut v, s) }
+            if stage_open { stage_menu(mut v, s) }
         }
     }
     style_fields(mut v, p)
@@ -926,9 +928,11 @@ needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sy
             track_live(mut s)
             r.invalidate_all()
         }
+        let self_update = if s.view.editing == .Update && !s.view.request.is_empty() { s.view.selected.clone() } else { "" }
         if poll_board(link, mut poll, mut s.data, mut s.view, std.perf.now_ns()) {
             track_live(mut s)
             s.offline = poll.misses >= 2
+            if !self_update.is_empty() && s.view.request.is_empty() { absorb_card(mut inbox_alert, s.data, self_update) }
             // Headless screenshots stay silent.
             if capture.is_empty() && track_inbox(mut inbox_alert, s.data, s.offline) { let _ = sounds.try_send(true) }
             r.invalidate_all()

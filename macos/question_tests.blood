@@ -23,7 +23,7 @@ test "native decisions keep choices and drafts local until explicit submission" 
         let first = native_question_key(t, t.questions[0])
         let second = native_question_key(t, t.questions[1])
         let last = native_question_key(t, t.questions[2])
-        let panel = ui.key("root").child("question")
+        let panel = thread_root().child("question")
         let actions = panel.child("actions")
         let next = actions.child("confirm")
         click_question_control(mut r, mut s, actions.child("other"))
@@ -68,7 +68,7 @@ test "native private requests expose only a T3 handoff and retain an existing dr
         s.view.draft = "Unsent message"
         s.data.cards[0].reply = true
         s.data.cards[0].link = "t3-thread://example/demo"
-        let root = ui.key("root")
+        let root = thread_root()
         for secret in [true, false] {
             s.view.reader.privateRequest = secret
             if !secret { s.data.cards[0].reason = "T3 request" }

@@ -71,7 +71,7 @@ test "native swarm map folds a branch and opens its helper with the mouse" {
         click_control(mut r, mut s, helper)
         assert s.view.reader.id == "t3:east:helper" && s.view.cursor == 2
         assert desktop_frame(mut r, mut s)
-        desktop_click(mut r, mut s, root.child("navigation").child("back"))
+        desktop_click(mut r, mut s, thread_root().child("navigation").child("back"))
         assert s.view.reader.id.is_empty() && s.view.mode == .Swarm && s.view.cursor == 2 && s.view.mapDone
         click_control(mut r, mut s, mode.child("Kanban"))
         assert s.view.mode == .Kanban

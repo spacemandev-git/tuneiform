@@ -100,7 +100,7 @@ test "native thread keeps the thinking row at the live edge in both orders" {
             let .Some(slot) = r.take_slot(0) else { assert false; return }
             defer r.restore_slot(0, move slot)
             let scene = slot.session.scene
-            let header = ui.key("root").child("heading").child("thinking")
+            let header = thread_root().child("heading").child("thinking")
             assert fleet_text(scene.slab.v.decl, header) == thinking_badge(3, newest)
             let post = history_id(s.view).child("post-0")
             let edge = post.child("thinking-live")
@@ -134,7 +134,7 @@ test "native thread distinguishes an empty live page, older history, board log, 
             let .Some(slot) = r.take_slot(0) else { assert false; return }
             defer r.restore_slot(0, move slot)
             let scene = slot.session.scene
-            let header = ui.key("root").child("heading").child("thinking")
+            let header = thread_root().child("heading").child("thinking")
             assert scene.rect_of(header).is_some() == (state == "empty" || state == "older")
             let history = history_id(s.view)
             assert scene.rect_of(history.child("thinking-live")).is_some() == (state == "empty")

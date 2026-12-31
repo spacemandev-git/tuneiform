@@ -524,8 +524,10 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
                 expect(b"Prepare export")
                 send("eReady for review\r")
                 expect(b"Saved")
-                send("vdone\r")
-                expect(b"Done")
+                send("v")
+                expect(b"5 Done")
+                send("5")
+                expect(b"Saved")
                 assert snapshot()["cards"][0]["lane"] == "Done"
                 send("a")
                 expect(b"Prepare export")

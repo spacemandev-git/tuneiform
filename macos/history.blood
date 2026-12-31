@@ -15,7 +15,7 @@ priv fn history_key(v: View) -> str {
 }
 
 priv fn history_id(v: View) -> ui.Id {
-    ui.key("root").child("timeline").child(history_key(v))
+    thread_root().child("timeline").child(history_key(v))
 }
 
 // Catch up and image previews appear before the messages in both orders.

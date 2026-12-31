@@ -70,7 +70,7 @@ test "drag across a native link, styled text and a code block selects the labels
         assert r.next(mut s, window, paint, apply_event)
         assert s.selection.copy && s.pendingTarget.is_empty()
         assert s.actions.is_empty() && s.view.draft == "Do not send" && s.view.request.is_empty()
-        click_control(mut r, mut s, ui.key("root").child("composer").child("message"))
+        click_control(mut r, mut s, thread_root().child("composer").child("message"))
         sync_selection(mut r, mut s.selection)
         assert s.selection.text.is_empty() && !s.selection.copy
     }

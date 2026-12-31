@@ -45,7 +45,7 @@ priv fn click_control(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, id: ui.I
 }
 
 priv fn click_order(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) needs { ui.WindowHost, std.sys.Process } {
-    click_control(mut r, mut s, ui.key("root").child("heading").child("order"))
+    click_control(mut r, mut s, thread_root().child("heading").child("order"))
     assert s.actions.len() == 1 && s.actions[0] == 's'
     desktop_input(mut s.view, s.data, s.actions[0])
     s.actions.clear()
@@ -165,7 +165,7 @@ test "native page jumps preserve drafts and label only real thread boundaries" {
             })
         }
         cache_lines(mut s.view.reader)
-        let timeline = ui.key("root").child("timeline")
+        let timeline = thread_root().child("timeline")
         // At the live edge (oldest-first, bottom): no jump bars or pagination controls.
         assert history_frame(mut r, mut s) > 0.0 && s.history.atBottom && !s.history.atTop
         assert !has_node(mut r, timeline.child("jump-top")) && !has_node(mut r, timeline.child("jump-latest"))
@@ -225,7 +225,7 @@ test "native thread toolbar merges view switcher and context chips into one row 
         s.view.reader.page.items.push(Message { author: "Agent", text: "Checking build logs." })
         cache_lines(mut s.view.reader)
         let _ = history_frame(mut r, mut s)
-        let root = ui.key("root")
+        let root = thread_root()
         let tools = root.child("tools")
         // Single toolbar row: no separate swarm-actions row and no redundant static mode text.
         assert !has_node(mut r, root.child("swarm-actions"))

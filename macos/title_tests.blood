@@ -12,7 +12,7 @@ test "native thread Rename selects the linked title, respects Cancel and saves w
         s.data.cards[1].threadId = "source"
         s.data.cards[1].questions = [Question { id: "q", title: "Deploy?", multiple: false, options: ["Yes", "No"] }]
         open_card(mut s.view, s.data.cards[0])
-        let root = ui.key("root")
+        let root = thread_root()
         let heading = root.child("heading")
         assert r.next(mut s, window, paint, apply_event)
         let host = r.window_handle(1)
@@ -61,7 +61,7 @@ test "native Rename keeps Save in reach at maximum zoom and rejects an outdated 
         for step in 1..6 { zoom_key(mut r, mut s, '=', true, 1000 + step * 100) }
         assert r.next(mut s, window, paint, apply_event)
         assert r.next(mut s, window, paint, apply_event)
-        let heading = ui.key("root").child("heading")
+        let heading = thread_root().child("heading")
         click_control(mut r, mut s, heading.child("rename"))
         assert s.view.editing == .Rename
         assert r.next(mut s, window, paint, apply_event)
@@ -92,7 +92,7 @@ test "native Rename is unavailable for read-only threads and cannot replace a re
         open_card(mut s.view, s.data.cards[0])
         assert r.next(mut s, window, paint, apply_event)
         let .Some(slot) = r.take_slot(0) else { assert false; return }
-        assert slot.session.scene.rect_of(ui.key("root").child("heading").child("rename")).is_none()
+        assert slot.session.scene.rect_of(thread_root().child("heading").child("rename")).is_none()
         r.restore_slot(0, move slot)
         let cmds = ui.Cmds.new<Event>()
         s.data.cards[0].canRename = true

@@ -1,9 +1,14 @@
 namespace tuneiform
 
+priv fn stage_overlay_id(s: Desktop) -> ui.Id {
+    if s.view.reader.id.is_empty() { ui.key("root").child("body").child("stages") }
+    else { ui.key("root").child("stages") }
+}
+
 priv fn check_stage_menu(mut r: ui.app.Runner<u64, Event>, s: Desktop) {
     let .Some(slot) = r.take_slot(0) else { assert false; return }
     let scene = slot.session.scene
-    let menu = ui.key("root").child("stages").child("anchor").child("choices")
+    let menu = stage_overlay_id(s).child("anchor").child("choices")
     assert scene.slab.v.fields.is_empty()
     let p = active_palette(s)
     let stages = local_stages()
@@ -27,20 +32,20 @@ test "native stage dropdown opens over the thread and applies one stage by click
         r.set_idle_wait_ms(0)
         let s = Desktop { data: stage_board(), compact: true }
         open_card(mut s.view, s.data.cards[0])
-        let root = ui.key("root")
-        let trigger = root.child("navigation").child("stage")
-        let menu = root.child("stages").child("anchor").child("choices")
+        let thread = thread_root()
+        let trigger = thread.child("navigation").child("stage")
+        let menu = stage_overlay_id(s).child("anchor").child("choices")
         assert desktop_frame(mut r, mut s)
         desktop_click(mut r, mut s, trigger)
         assert s.view.editing == .Update && s.view.choice == 1 && s.view.draft.is_empty()
         check_stage_menu(mut r, s)
-        assert has_node(mut r, root.child("behind").child("timeline"))
+        assert has_node(mut r, thread.child("timeline"))
         click_control(mut r, mut s, menu.child("stage-review"))
         let expected = std.json.encode(Update { id: "local", version: "1", state: "review", text: "Stage changed to review" })
         assert s.view.request == expected && s.view.message == "Updating stage…"
         assert desktop_frame(mut r, mut s)
-        assert !has_node(mut r, menu) && has_node(mut r, root.child("saving").child("status"))
-        desktop_click(mut r, mut s, root.child("saving").child("hide"))
+        assert !has_node(mut r, menu) && has_node(mut r, thread.child("saving").child("status"))
+        desktop_click(mut r, mut s, thread.child("saving").child("hide"))
         assert s.view.request == expected && s.view.editing == .None && s.view.reader.id == "local"
     }
 }
@@ -52,8 +57,8 @@ test "native stage dropdown dismisses on current stage, backdrop or escape witho
         r.set_idle_wait_ms(0)
         let s = Desktop { data: stage_board() }
         open_card(mut s.view, s.data.cards[0])
-        let trigger = ui.key("root").child("navigation").child("stage")
-        let overlay = ui.key("root").child("stages")
+        let trigger = thread_root().child("navigation").child("stage")
+        let overlay = stage_overlay_id(s)
         assert desktop_frame(mut r, mut s)
         for action in ["current", "backdrop", "margin", "escape"] {
             desktop_click(mut r, mut s, trigger)
@@ -79,7 +84,7 @@ test "native stage dropdown accepts arrows and Enter in the thread and digits ov
         let s = Desktop { data: stage_board(), compact: true }
         open_card(mut s.view, s.data.cards[0])
         assert desktop_frame(mut r, mut s)
-        desktop_click(mut r, mut s, ui.key("root").child("navigation").child("stage"))
+        desktop_click(mut r, mut s, thread_root().child("navigation").child("stage"))
         board_key(mut r, mut s, 63232)
         assert s.view.choice == 0
         check_stage_menu(mut r, s)
@@ -97,5 +102,80 @@ test "native stage dropdown accepts arrows and Enter in the thread and digits ov
         check_stage_menu(mut r, s)
         board_key(mut r, mut s, '6')
         assert s.view.request == std.json.encode(Update { id: "local", version: "1", state: "dropped", text: "Stage changed to dropped" })
+    }
+}
+
+priv fn scroll_offset_of(mut r: ui.app.Runner<u64, Event>, id: ui.Id) -> f32 {
+    let .Some(slot) = r.take_slot(0) else { assert false; return 0.0 }
+    let offset = slot.session.scene.scroll_of(id)
+    r.restore_slot(0, move slot)
+    offset
+}
+
+test "native stage dropdown preserves thread and board scroll positions" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: stage_board() }
+        for i in 0..30 {
+            let c = test_card("extra-$i", "Doing", "local")
+            c.kind = "local"
+            c.status = "doing"
+            s.data.cards.push(c)
+        }
+        open_card(mut s.view, s.data.cards[0])
+        for i in 0..24 {
+            s.view.reader.page.items.push(Message {
+                author: "Agent",
+                text: "Message $i\nDetail line A\nDetail line B\nDetail line C"
+            })
+        }
+        cache_lines(mut s.view.reader)
+        let before_thread = history_frame(mut r, mut s)
+        assert before_thread > 50.0
+        desktop_click(mut r, mut s, thread_root().child("navigation").child("stage"))
+        assert s.view.editing == .Update
+        assert scroll_offset_of(mut r, history_id(s.view)) == before_thread
+        board_key(mut r, mut s, 27)
+        assert s.view.editing == .None && scroll_offset_of(mut r, history_id(s.view)) == before_thread
+
+        s.view.reader = Reader {}
+        s.view.mode = .Kanban
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        let list = ui.key("root").child("body").child("content").child("board")
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        let .Some(range) = slot.session.scene.scroll_range_of(list) else { assert false; return }
+        assert range.most > 100.0
+        let _ = slot.session.scene.eph.scroll_by(list, 120.0, range.most, slot.session.now_ns())
+        slot.session.invalidate()
+        r.restore_slot(0, move slot)
+        assert desktop_frame(mut r, mut s)
+        let before_board = scroll_offset_of(mut r, list)
+        assert before_board > 50.0
+        board_key(mut r, mut s, 'v')
+        assert s.view.editing == .Update && scroll_offset_of(mut r, list) == before_board
+        board_key(mut r, mut s, 27)
+        assert s.view.editing == .None && scroll_offset_of(mut r, list) == before_board
+    }
+}
+
+test "erasing a reply draft returns to idle so the stage button still opens" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: stage_board() }
+        s.data.cards[0].reply = true
+        open_card(mut s.view, s.data.cards[0])
+        assert desktop_frame(mut r, mut s)
+        assert s.compose.focused && s.view.editing == .None
+        assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_TEXT.to_u64(), 0, 0, 'x') == 1
+        assert desktop_frame(mut r, mut s) && s.view.draft == "x" && s.view.editing == .Reply
+        input_press(mut r, mut s, 127)
+        assert s.view.draft.is_empty() && s.view.editing == .None
+        desktop_click(mut r, mut s, thread_root().child("navigation").child("stage"))
+        assert s.view.editing == .Update
     }
 }

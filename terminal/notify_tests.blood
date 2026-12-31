@@ -98,24 +98,65 @@ test "a brief T3 error does not repeat inbox sounds" {
 }
 
 test "reconnecting or switching boards starts a new silent baseline" {
-    for state in ["disconnected", "authorizing", "offline", "switch"] {
+    for state in ["offline", "switch"] {
         let alert = InboxAlert {}
         let s = alert_board([alert_card("A", "1", "Open")])
         assert !track_inbox(mut alert, s, false) && alert.ready
         if state == "switch" { reset_inbox_alert(mut alert) }
-        else if state == "offline" { assert !track_inbox(mut alert, s, true) }
-        else {
-            s.connection = state.clone()
-            assert !track_inbox(mut alert, s, false)
-            s.connection = "connected"
-        }
-        assert !alert.ready && alert.seen.is_empty()
+        else { assert !track_inbox(mut alert, s, true) }
+        assert !alert.ready && !alert.synced && alert.seen.is_empty()
         // B arrived while away. It joins the baseline with A.
         s.cards.push(alert_card("B", "1", "Open"))
         assert !track_inbox(mut alert, s, false) && alert.ready
         s.cards.push(alert_card("C", "1", "Open"))
         assert track_inbox(mut alert, s, false)
     }
+}
+
+test "a board without T3 still announces local inbox arrivals and connects T3 quietly" {
+    let alert = InboxAlert {}
+    let local1 = alert_card("local-1", "1", "Open")
+    local1.kind = "local"
+    let s = Snapshot { connection: "disconnected", cards: [local1] }
+    assert !track_inbox(mut alert, s, false) && alert.ready && !alert.synced
+    let local2 = alert_card("local-2", "1", "Open")
+    local2.kind = "local"
+    s.cards.push(local2)
+    assert track_inbox(mut alert, s, false)
+    assert !track_inbox(mut alert, s, false)
+
+    // Connecting T3 absorbs existing T3 inbox items silently while future ones sound.
+    let connected = alert_board([s.cards[0].clone(), s.cards[1].clone(), alert_card("t3-1", "1", "Open")])
+    assert !track_inbox(mut alert, connected, false) && alert.synced
+    connected.cards.push(alert_card("t3-2", "1", "Open"))
+    assert track_inbox(mut alert, connected, false)
+
+    // Disconnecting or reauthorizing T3 re-seeds T3 items quietly on reconnect.
+    for state in ["disconnected", "authorizing"] {
+        let away = Snapshot { connection: state.clone(), cards: [s.cards[0].clone(), s.cards[1].clone()] }
+        assert !track_inbox(mut alert, away, false) && !alert.synced
+        connected.cards.push(alert_card("t3-away-$state", "1", "Open"))
+        assert !track_inbox(mut alert, connected, false) && alert.synced
+        connected.cards.push(alert_card("t3-new-$state", "1", "Open"))
+        assert track_inbox(mut alert, connected, false)
+    }
+}
+
+test "absorbing a self-updated card keeps it silent without hiding other arrivals" {
+    let alert = InboxAlert {}
+    let local = alert_card("local-1", "1", "")
+    local.kind = "local"
+    let s = alert_board([local])
+    assert !track_inbox(mut alert, s, false)
+    s.cards[0].version = "2"
+    s.cards[0].inbox = "Open"
+    absorb_card(mut alert, s, "local-1")
+    assert !track_inbox(mut alert, s, false)
+    // A concurrent arrival on another card still sounds.
+    s.cards[0].version = "3"
+    s.cards.push(alert_card("other", "1", "Open"))
+    absorb_card(mut alert, s, "local-1")
+    assert track_inbox(mut alert, s, false)
 }
 
 test "the demo inbox seeds at once and announces later arrivals" {

@@ -211,7 +211,7 @@ test "native reader renders both conversation Markdown and preformatted command 
         runner.invalidate_all()
         assert runner.next(mut s, window, paint, apply_event)
         assert runner.open_error_count() == 0
-        let summary = ui.key("root").child("timeline").child(history_key(s.view)).child("summary")
+        let summary = history_id(s.view).child("summary")
         let .Some(slot) = runner.take_slot(0) else { assert false; return }
         defer runner.restore_slot(0, move slot)
         let note = summary.child("note-0")

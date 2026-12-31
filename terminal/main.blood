@@ -36,10 +36,17 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
         if apply_target_switch(mut v, mut poll, mut data, mut owned, launch_state.initial.demo, host.now()) {
             reset_inbox_alert(mut inbox_alert)
         }
-        if poll_board(link, mut poll, mut data, mut v, host.now()) && track_inbox(mut inbox_alert, data, poll.misses >= 2) {
-            // The bell reaches the operator's own terminal, also over SSH.
-            let _ = host.write(b"\x07")
-            if std.os.target() is .MacOs || std.os.target() is .Windows { let _ = sounds.try_send(true) }
+        let self_update = if v.editing == .Update && !v.request.is_empty() { v.selected.clone() } else { "" }
+        if poll_board(link, mut poll, mut data, mut v, host.now()) {
+            if !self_update.is_empty() && v.request.is_empty() { absorb_card(mut inbox_alert, data, self_update) }
+            if track_inbox(mut inbox_alert, data, poll.misses >= 2) {
+                if (std.os.target() is .MacOs || std.os.target() is .Windows) && (std.sys.Env.var("SSH_TTY") ?? "").is_empty() {
+                    let _ = sounds.try_send(true)
+                } else {
+                    // The bell reaches the operator's own terminal, also over SSH.
+                    let _ = host.write(b"\x07")
+                }
+            }
         }
         if !v.mcp.copy.is_empty() {
             let text = std.mem.take(mut v.mcp.copy)

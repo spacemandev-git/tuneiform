@@ -2,28 +2,47 @@ namespace tuneiform
 
 // Open inbox items this client has already announced. The first complete
 // snapshot is a baseline, so only later arrivals make a sound.
-priv struct InboxAlert { ready: bool = false, seen: Set<str> = Set.new() }
+priv struct InboxAlert { ready: bool = false, synced: bool = false, seen: Set<str> = Set.new() }
 
 priv fn reset_inbox_alert(mut alert: InboxAlert) {
     alert.seen = Set.new()
     alert.ready = false
+    alert.synced = false
 }
 
 // A new run or question changes the version and counts as a new arrival.
 priv fn inbox_key(c: Card) -> str { "${c.id}:${c.version}" }
 
+// Mark a card's current open inbox entry as already seen so changes submitted
+// by this client do not trigger its own arrival sound.
+priv fn absorb_card(mut alert: InboxAlert, s: Snapshot, id: str) {
+    if id.is_empty() { return }
+    for c in s.cards {
+        if c.id == id && c.inbox == "Open" {
+            let _ = alert.seen.insert(inbox_key(c))
+        }
+    }
+}
+
 // True when a snapshot adds open inbox items. Several arrivals in one poll
 // share a single sound.
 priv fn track_inbox(mut alert: InboxAlert, s: Snapshot, offline: bool) -> bool {
-    if offline || (!s.demo && (s.connection == "disconnected" || s.connection == "authorizing")) {
+    if offline {
         reset_inbox_alert(mut alert)
         return false
     }
     // Cards may be missing here. Keep what was seen so recovery stays quiet.
     if !s.demo && (loading_fleet(s) || s.connection == "connecting" || s.connection == "error") { return false }
+    let connected = s.demo || s.connection == "connected"
+    let first_t3_sync = !s.demo && connected && !alert.synced
+    if !connected { alert.synced = false }
+    else if !s.demo { alert.synced = true }
     let arrived = false
     for c in s.cards {
-        if c.inbox == "Open" && alert.seen.insert(inbox_key(c)) { arrived = true }
+        if c.inbox != "Open" { continue }
+        if !connected && c.kind != "local" { continue }
+        let added = alert.seen.insert(inbox_key(c))
+        if added && !(first_t3_sync && c.kind != "local") { arrived = true }
     }
     if !alert.ready {
         alert.ready = true

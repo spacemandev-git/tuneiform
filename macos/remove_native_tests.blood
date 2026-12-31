@@ -7,7 +7,7 @@ test "native removal is available only for unreserved local tasks" {
         r.set_idle_wait_ms(0)
         let s = Desktop { data: sample_board(), compact: true }
         open_card(mut s.view, s.data.cards[0])
-        let remove = ui.key("root").child("navigation").child("remove")
+        let remove = thread_root().child("navigation").child("remove")
         for kind in ["thread", "local"] {
             s.data.cards[0].kind = kind.clone()
             s.data.cards[0].reserved = kind == "local"
@@ -34,7 +34,7 @@ test "native removal confirms the local task without answering its linked thread
         s.data.cards[0].version = "v2"
         s.data.cards[1].questions = [Question { id: "q", title: "Deploy?", multiple: false, options: ["Yes", "No"] }]
         open_card(mut s.view, s.data.cards[0])
-        let root = ui.key("root")
+        let root = thread_root()
         let editor = root.child("editor")
         let actions = editor.child("remove-actions")
         for cancel in [true, false] {
@@ -131,7 +131,7 @@ test "native removal rejects swarm threads and works over a linked secret reques
         start_remove(mut s.view, s.data, s.data.cards[0])
         r.invalidate_all()
         assert desktop_frame(mut r, mut s)
-        let editor = ui.key("root").child("editor")
+        let editor = thread_root().child("editor")
         assert has_node(mut r, editor.child("remove-actions").child("confirm-remove"))
     }
 }

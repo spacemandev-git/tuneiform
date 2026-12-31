@@ -31,7 +31,7 @@ test "native inbox checkmark targets the visible card without opening it and wor
         s.data.cards[1].inbox = "Handled"
         r.invalidate_all()
         assert r.next(mut s, window, paint, apply_event)
-        click_control(mut r, mut s, ui.key("root").child("heading").child("done"))
+        click_control(mut r, mut s, thread_root().child("heading").child("done"))
         assert s.view.request == expected && s.view.reader.id == "B"
     }
 }

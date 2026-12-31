@@ -12,9 +12,9 @@ priv struct ComposerState {
 priv fn composer_id(v: View) -> ui.Id {
     let root = ui.key("root")
     if !v.reader.id.is_empty() && (v.editing == .None || v.editing == .Message || v.editing == .Reply) {
-        return root.child("composer").child("message")
+        return thread_root().child("composer").child("message")
     }
-    let parent = if v.reader.id.is_empty() { root.child("body").child("content") } else { root }
+    let parent = if v.reader.id.is_empty() { root.child("body").child("content") } else { thread_root() }
     parent.child("editor").child("input").child("draft")
 }
 
@@ -158,6 +158,7 @@ priv fn composer_changed(mut s: Desktop) {
     if s.compose.last == s.view.draft { return }
     if task_input(s.compose.kind) { s.view.message = "" }
     if s.view.editing == .None && !s.view.draft.is_empty() { start_reply(mut s.view, s.data) }
+    else if s.view.editing == .Reply && s.view.draft.is_empty() && s.view.attachment.is_empty() { finish_edit(mut s.view) }
     s.compose.last = s.view.draft.clone()
 }
 
