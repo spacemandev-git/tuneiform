@@ -1,4 +1,5 @@
 namespace tuneiform
 
-// Development builds keep updates off. Packaging sets the target on a temporary copy.
+// Development builds keep updates off. Packaging sets the target and team ID on a temporary copy.
 priv const UPDATE_TARGET: str = ""
+priv const UPDATE_TEAM_ID: str = ""

@@ -11,17 +11,105 @@ priv fn stage_update(path: str, bytes: Vec<u8>, mode: u32) -> bool needs { std.s
     (try std.sys.AtomicFile.commit(move file)).is_ok()
 }
 
-priv fn update_bundle_version(folder: str, version: str) -> bool needs { std.sys.Fs } {
-    if !folder.ends_with(".app/Contents/MacOS") { return true }
-    let .Ok(contents) = try std.path.parent(folder) else { return false }
-    let plist = std.path.join(contents, "Info.plist")
-    let info = std.sys.Fs.read_text(plist) ?? ""
-    let updated = info.replace("<string>$VERSION</string>", "<string>$version</string>")
-    updated != info && (try std.sys.Fs.write_atomic(plist, bytes_of(updated))).is_ok()
+priv fn codesign_requirement(teamId: str, bundle: bool) -> str {
+    let id = if bundle { "identifier \"com.github.spacemandev-git.tuneiform\" and " } else { "" }
+    "anchor apple generic and ${id}certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.13] and certificate leaf[subject.OU] = \"$teamId\""
+}
+
+priv fn verify_macos_signature(targetPath: str, teamId: str, bundle: bool) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/codesign")
+    cmd.args.push("--verify")
+    if bundle { cmd.args.push("--deep") }
+    cmd.args.push("--strict")
+    if !teamId.is_empty() {
+        cmd.args.push("-R")
+        cmd.args.push(codesign_requirement(teamId, bundle))
+    }
+    cmd.args.push(targetPath.clone())
+    cmd.timeout_ns = 30_000_000_000
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    result.is_some()
+}
+
+priv fn app_bundle_paths(exePath: str) -> Result<(str, str), str> {
+    let moveMsg = "Move Tuneiform.app to Applications before updating."
+    if exePath.contains("/AppTranslocation/") { return .Err(moveMsg) }
+    let .Ok(macosDir) = try std.path.parent(exePath) else { return .Err(moveMsg) }
+    if !macosDir.ends_with(".app/Contents/MacOS") { return .Err(moveMsg) }
+    let .Ok(contentsDir) = try std.path.parent(macosDir) else { return .Err(moveMsg) }
+    let .Ok(appBundle) = try std.path.parent(contentsDir) else { return .Err(moveMsg) }
+    if appBundle == ".app" || appBundle.ends_with("/.app") { return .Err(moveMsg) }
+    let .Ok(installParent) = try std.path.parent(appBundle) else { return .Err(moveMsg) }
+    if installParent.is_empty() { return .Err(moveMsg) }
+    .Ok((move appBundle, move installParent))
+}
+
+priv fn install_app_bundle_update(path: str, original: std.sys.Stat, asset: ReleaseAsset, bytes: Vec<u8>)
+-> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
+    let (appBundle, installParent) = match app_bundle_paths(path) {
+        .Ok(paths) => move paths,
+        .Err(reason) => return .Err(reason.clone()),
+    }
+    let key = random_key()
+    let work = std.path.join(installParent, ".tuneiform-update-$key")
+    if key.is_empty() || (try std.sys.Fs.create_dir_mode(work, 448)).is_err() {
+        return .Err("Cannot write here. Move Tuneiform.app to a writable folder such as Applications to update.")
+    }
+    let keepBackup = false
+    defer { if !keepBackup { let _ = try std.sys.Fs.remove_tree(work) } }
+    let archive = std.path.join(work, "update.zip")
+    if !stage_update(archive, bytes, 384u32) { return .Err("Could not stage the update.") }
+    let extracted = std.path.join(work, "extracted")
+    if (try std.sys.Fs.create_dir_mode(extracted, 448)).is_err() {
+        return .Err("Could not unpack the update archive.")
+    }
+    let unpack = std.sys.command("/usr/bin/ditto")
+    unpack.args.push("-x")
+    unpack.args.push("-k")
+    unpack.args.push(archive)
+    unpack.args.push(extracted.clone())
+    unpack.timeout_ns = 60_000_000_000
+    let unpacked: Option<std.sys.Output> = try std.sys.Process.run(unpack)
+    if unpacked.is_none() { return .Err("Could not unpack the update archive.") }
+    let candidateApp = std.path.join(extracted, "Tuneiform.app")
+    let .Ok(appStat) = try std.sys.Fs.lstat(candidateApp) else { return .Err("Update archive is missing Tuneiform.app.") }
+    if appStat.kind != .Dir { return .Err("Update archive is missing Tuneiform.app.") }
+    let candidateExe = std.path.join(candidateApp, "Contents/MacOS/Tuneiform")
+    let .Ok(exeStat) = try std.sys.Fs.lstat(candidateExe) else { return .Err("Update archive is missing the Tuneiform executable.") }
+    if exeStat.kind != .File { return .Err("Update archive is missing the Tuneiform executable.") }
+    if !verify_macos_signature(candidateApp, UPDATE_TEAM_ID, true) {
+        return .Err("Update failed code signature verification.")
+    }
+    let tag = asset.tag
+    let version = tag[1..tag.len()]
+    let cmd = std.sys.command(candidateExe)
+    cmd.args.push("--version")
+    cmd.timeout_ns = 5_000_000_000
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if result.is_none() || (result is .Some(response) && response.stdout.trim() != "Tuneiform $version") {
+        return .Err("Update failed its launch or version check.")
+    }
+    let .Ok(current) = try std.sys.Fs.stat(path) else { return .Err("Cannot inspect installed Tuneiform.") }
+    if current != original { return .Err("Installation changed during update. Restart Tuneiform.") }
+    let backup = std.path.join(work, "previous.app")
+    if (try std.sys.Fs.rename(appBundle, backup)).is_err() {
+        return .Err("Could not replace Tuneiform.app. Allow App Management in System Settings or move Tuneiform.app to a writable folder.")
+    }
+    if (try std.sys.Fs.rename(candidateApp, appBundle)).is_err() {
+        if (try std.sys.Fs.rename(backup, appBundle)).is_err() {
+            keepBackup = true
+            return .Err("Update failed. Restore Tuneiform.app from $backup.")
+        }
+        return .Err("Could not replace Tuneiform.app. The previous version is still installed.")
+    }
+    .Ok("Installed $tag. Restart Tuneiform to use it.")
 }
 
 priv fn install_update(path: str, original: std.sys.Stat, asset: ReleaseAsset, bytes: Vec<u8>)
 -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
+    if std.os.target() is .MacOs && UPDATE_TARGET == "macos-arm64-app" {
+        return install_app_bundle_update(path, original, asset, bytes)
+    }
     let .Ok(folder) = try std.path.parent(path) else { return .Err("Unknown installation folder.") }
     let key = random_key()
     let work = std.path.join(folder, ".tuneiform-update-$key")
@@ -34,6 +122,9 @@ priv fn install_update(path: str, original: std.sys.Stat, asset: ReleaseAsset, b
     let candidate = std.path.join(work, if windows { "tuneiform.exe" } else { "tuneiform" })
     let mode = if windows { 493u32 } else { original.mode.to_u32() & 511u32 }
     if !stage_update(candidate, bytes, mode) { return .Err("Could not stage the update.") }
+    if std.os.target() is .MacOs && !verify_macos_signature(candidate, UPDATE_TEAM_ID, false) {
+        return .Err("Update failed code signature verification.")
+    }
     let tag = asset.tag
     let version = tag[1..tag.len()]
     let cmd = std.sys.command(candidate)
@@ -57,9 +148,6 @@ priv fn install_update(path: str, original: std.sys.Stat, asset: ReleaseAsset, b
             return .Err("Update failed. Restore the original from $backup.")
         }
         return .Err("Could not replace Tuneiform. The previous version is still installed.")
-    }
-    if UPDATE_TARGET == "macos-arm64-app" && !update_bundle_version(folder, version) {
-        return .Ok("Installed $tag. Restart Tuneiform. Finder may show the old version.")
     }
     .Ok("Installed $tag. Restart Tuneiform to use it.")
 }
@@ -129,4 +217,23 @@ needs { std.sys.Process, std.tasks.Tasks } {
         let _ = notices.try_send(move message)
         if installed || (try std.tasks.sleep(std.time.Duration { ns: 21_600_000_000_000 })).is_err() { return }
     }
+}
+
+test "codesign requirement pins team id and adds bundle identifier only for app bundles" {
+    let appReq = codesign_requirement("TEAM123456", true)
+    assert appReq ==
+        "anchor apple generic and identifier \"com.github.spacemandev-git.tuneiform\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.13] and certificate leaf[subject.OU] = \"TEAM123456\""
+    let cliReq = codesign_requirement("TEAM123456", false)
+    assert cliReq ==
+        "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.13] and certificate leaf[subject.OU] = \"TEAM123456\""
+    assert !cliReq.contains("identifier ")
+}
+
+test "app bundle path validation accepts installed bundles and rejects translocation and cli paths" {
+    assert app_bundle_paths("/Applications/Tuneiform.app/Contents/MacOS/Tuneiform") is .Ok(paths) &&
+        paths.0 == "/Applications/Tuneiform.app" && paths.1 == "/Applications"
+    assert app_bundle_paths("/private/var/folders/xx/AppTranslocation/123/d/Tuneiform.app/Contents/MacOS/Tuneiform") is .Err(reason) &&
+        reason == "Move Tuneiform.app to Applications before updating."
+    assert app_bundle_paths("/usr/local/bin/tuneiform") is .Err(reason) &&
+        reason == "Move Tuneiform.app to Applications before updating."
 }
