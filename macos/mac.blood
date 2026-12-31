@@ -311,6 +311,7 @@ priv fn list_page(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
                         v.text_box("title", c.title, .Fill, .Hug, body)
                         lines_of(mut v, c.detail, text_cols, 3, muted_text)
                     }
+                    if s.view.page == .Inbox { inbox_decision_link(mut v, p, s, c) }
                     if clear { clear_inbox_control(mut v, p, c) }
                 }
                 continue

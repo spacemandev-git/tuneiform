@@ -467,7 +467,15 @@ priv fn details(mut g: terminal.Grid, s: Snapshot, v: View, index: u64, top: u64
         label(mut g, 2, top, w - 4, if project_heading(c) { c.group.clone() } else { "${c.group}  /  ${c.title}" }, mint())
         let reason = if c.reason == c.lane { "" } else { c.reason.clone() }
         label(mut g, 2, top + 1, w - 4, "${role_label(c)}$child   ${c.lane}   $owner   ${card_host(s, c)}   ${c.branch}   $reason", muted())
-        wrap(mut g, top + 2, bottom, c.detail, .Some(prose))
+        let body_top = top + 2
+        if needs_decision(c) && top + 3 <= bottom {
+            if decision_thread(s, c) is .Some(asking) && asking.id != c.id {
+                let link_hint = if !asking.link.is_empty() { " · o Open in T3" } else { "" }
+                label(mut g, 2, body_top, w - 4, "Asking thread: ${decision_target_label(asking)}  (Enter/W thread$link_hint)", amber(), true)
+                body_top += 1
+            }
+        }
+        wrap(mut g, body_top, bottom, c.detail, .Some(prose))
     }
 }
 
