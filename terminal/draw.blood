@@ -33,6 +33,14 @@ priv fn label(mut g: terminal.Grid, x: u64, y: u64, w: u64, text: str, color: te
     let _ = terminal.put_str_fit(mut g, x, y, width, safe, style, .Right)
 }
 
+// Cards stay at or below 70% of the window. w is the inner grid and outer is
+// the viewport margin on each side of it, so the cap follows the real window.
+priv fn card_max_cols(w: u64, outer: u64 = 0) -> u64 {
+    let full = w + 2 * outer
+    let cap = full * 70 / 100
+    std.num.min(std.u64.saturating_sub(w, 2), std.num.max(28, cap))
+}
+
 priv fn age(minutes: u64) -> str {
     if minutes == 0 { "now" } else if minutes < 60 { "${minutes}m" }
     else if minutes < 1440 { "${minutes / 60}h" } else { "${minutes / 1440}d" }
@@ -389,23 +397,26 @@ priv fn lines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u
     }
 }
 
-priv fn wrap(mut g: terminal.Grid, y: u64, bottom: u64, text: str) {
+priv fn wrap(mut g: terminal.Grid, y: u64, bottom: u64, text: str, limit: Option<u64> = .None) {
     let at: u64 = 0
-    let cols = g.cols - 4
+    let cols = std.num.min(g.cols - 4, limit ?? g.cols)
     for line in y..bottom {
         if at >= text.len() { break }
-        let row = ui.tokens.next_wrapped_line(text, g.cols - 4, mut at)
+        let row = ui.tokens.next_wrapped_line(text, cols, mut at)
         label(mut g, 2, line, cols, text[row.start..row.end], ink())
     }
 }
 
-priv fn details(mut g: terminal.Grid, s: Snapshot, v: View, index: u64, top: u64, bottom: u64, mut hits: Vec<Hit>) {
+// The panel lines up with the full-width list above it. Only its prose wraps
+// at the card width; the one-line headings keep their room for metadata.
+priv fn details(mut g: terminal.Grid, s: Snapshot, v: View, index: u64, top: u64, bottom: u64, mut hits: Vec<Hit>, outer: u64 = 0) {
     let w = g.cols
+    let prose = card_max_cols(w, outer)
     shade(mut g, 0, top, w, bottom - top, panel())
     if v.page == .Workspace {
         let note = s.notes[index]
         label(mut g, 2, top, w - 4, note.label, mint())
-        wrap(mut g, top + 1, bottom, note.text)
+        wrap(mut g, top + 1, bottom, note.text, .Some(prose))
     } else if v.page == .Services {
         service_details(mut g, s.services[index], top, bottom, v.editing == .None && v.request.is_empty(), mut hits)
     } else {
@@ -416,7 +427,7 @@ priv fn details(mut g: terminal.Grid, s: Snapshot, v: View, index: u64, top: u64
         label(mut g, 2, top, w - 4, if project_heading(c) { c.group.clone() } else { "${c.group}  /  ${c.title}" }, mint())
         let reason = if c.reason == c.lane { "" } else { c.reason.clone() }
         label(mut g, 2, top + 1, w - 4, "${role_label(c)}$child   ${c.lane}   $owner   ${c.host}   ${c.branch}   $reason", muted())
-        wrap(mut g, top + 2, bottom, c.detail)
+        wrap(mut g, top + 2, bottom, c.detail, .Some(prose))
     }
 }
 
@@ -455,7 +466,7 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
     }
     if panel_open(v) { draw_panel(mut g, s, mut v, mut hits); return }
     if !v.reader.id.is_empty() {
-        draw_reader(mut g, s, mut v, offline, mut hits)
+        draw_reader(mut g, s, mut v, offline, mut hits, outer)
         return
     }
     let count: u64 = 0
@@ -587,7 +598,7 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
         draw_swarm(mut g, s, v, rows, top, bottom, mut hits)
         board = true
     } else if live {
-        draw_live(mut g, s, v, rows, top, bottom, mut hits)
+        draw_live(mut g, s, v, rows, top, bottom, mut hits, outer)
         board = !rows.is_empty()
     } else if v.page == .Board && !live && !v.list && w >= 64 && bottom >= top + 4 {
         v.across = std.num.max(2, g.cols / 33)
@@ -605,7 +616,7 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
         wrap(mut g, top + 1, footer, prompt)
     } else if !rows.is_empty() {
         if !board { lines(mut g, s, v, rows, top, bottom, mut hits) }
-        if height > 0 { details(mut g, s, v, rows[v.cursor], bottom, footer, mut hits) }
+        if height > 0 { details(mut g, s, v, rows[v.cursor], bottom, footer, mut hits, outer) }
     }
     if task_input(v.editing) {
         draw_task(mut g, s, mut v, draft, footer, mut hits)

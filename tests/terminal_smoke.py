@@ -206,14 +206,15 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
 
                 assert b"[ ] pages" in thread and b"Esc back" in thread
 
-                # On the 145 x 34 screen (2-row top/bottom margin, 2-line idle reader footer) the last reply starts at (16, 27).
+                # On the 145 x 34 screen (2-row top/bottom margin, 2-line idle reader footer) the 101-column card is centered,
+                # so the last reply starts at (25, 27).
                 # The thinking row of this Running thread and two gaps follow it, so this also selects while it animates.
                 # Hold the button through the link and check the highlight before release.
-                send("\x1b[<0;16;27M\x1b[<32;37;27M")
+                send("\x1b[<0;25;27M\x1b[<32;46;27M")
                 drag = expect(b"review complete")
                 # Graphite uses its primary blue for the selected range.
                 assert b"48;2;33;95;203" in drag and b"Summer " in drag, drag
-                send("\x1b[<0;37;27my")
+                send("\x1b[<0;46;27my")
                 # Capture the OSC 52 write at the PTY, never forwarding it to a real terminal.
                 expect(b"\x1b]52;c;" + base64.b64encode(b"Summer review complete") + b"\x07")
                 send("q")

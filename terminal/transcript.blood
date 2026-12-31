@@ -60,7 +60,7 @@ priv fn history_bar(mut g: terminal.Grid, mut hits: Vec<Hit>, v: View, start: u6
     if x + width <= right { label(mut g, x + (right - x - width) / 2, 4, width, status, muted(), true) }
 }
 
-priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: bool, mut hits: Vec<Hit>) {
+priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: bool, mut hits: Vec<Hit>, outer: u64 = 0) {
     let w = g.cols
     let draft = draft_layout(g, v)
     let footer = if v.editing == .None { g.rows - 2 } else { g.rows - 2 - draft.height }
@@ -118,8 +118,11 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
     if r.page.earlierPosition.is_some() { action(mut g, mut hits, mut x, 3, '[', "[ Older") }
     if !r.positions.is_empty() { action(mut g, mut hits, mut x, 3, ']', "] Newer") }
     let media = available_media(r)
-    let margin = if w > 122 { (w - 118) / 2 } else { 2 }
-    let width = w - margin * 2 - 3
+    // The card includes both speaker rails, three cells beyond its text.
+    let card = std.num.min(118, card_max_cols(w, outer))
+    // Compact screens keep the text on the header's left edge.
+    let margin = if w < 64 { 2 } else { (w - card) / 2 }
+    let width = card - 3
     let layout = TranscriptLayout { width, method: g.width_method }
     if r.summary {
         layout.rows.push(TextRow { text: "CATCH UP   /   Local summary", color: lilac(), heading: true })

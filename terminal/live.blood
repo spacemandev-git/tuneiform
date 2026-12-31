@@ -276,8 +276,11 @@ priv fn live_card(mut g: terminal.Grid, t: Card, family: FamilyCounts, selected:
     for j in 0..3 {
         label(mut g, x, y + j, 1, if selected { "▌" } else { "│" }, if selected { mint() } else { border() })
     }
-    let mark: u64 = if main_agent(t) { 9 } else { 0 }
-    if mark > 0 {
+    // A capped card on a compact screen has no room for the full portrait.
+    let small = width < 34
+    let mark: u64 = if !main_agent(t) { 0 } else if small { 4 } else { 9 }
+    if mark > 0 && small { label(mut g, x + 2, y + 1, 3, avatar_glyph(t.id), live_ink(t.id), selected) }
+    else if mark > 0 {
         let art = avatar_rows(t.id)
         for j in 0..3 { label(mut g, x + 2, y + j, 8, art[j], live_ink(t.id, j == 1), selected) }
     }
@@ -300,7 +303,7 @@ priv fn live_card(mut g: terminal.Grid, t: Card, family: FamilyCounts, selected:
 }
 
 priv fn draw_live(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>,
-        top: u64, bottom: u64, mut hits: Vec<Hit>) {
+        top: u64, bottom: u64, mut hits: Vec<Hit>, outer: u64 = 0) {
     if bottom <= top { return }
     let width = g.cols
     let stats = live_stats(s, rows)
@@ -324,6 +327,8 @@ priv fn draw_live(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>,
     if right > 0 { live_usage(mut g, s, right, first, bottom, mut hits) }
     let x = if left > 0 { left + 2 } else { 1 }
     let center = width - x - if right > 0 { right + 2 } else { 1 }
+    let card_w = std.num.min(center, card_max_cols(width, outer))
+    let card_x = x + (center - card_w) / 2
     let step: u64 = if height < 7 { 3 } else { 4 }
     let slots = (height + step - 3) / step
     let start = offset(v.cursor, rows.len(), slots)
@@ -331,7 +336,7 @@ priv fn draw_live(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>,
     for i in start..std.num.min(rows.len(), start + slots) {
         let t = s.cards[rows[i]]
         let family = families.get_cloned(family_owner(t)) ?? FamilyCounts {}
-        live_card(mut g, t, family, i == v.cursor, i, x, first + (i - start) * step, center, mut hits,
+        live_card(mut g, t, family, i == v.cursor, i, card_x, first + (i - start) * step, card_w, mut hits,
             card_thinking(s, t), v.pulse)
     }
 }

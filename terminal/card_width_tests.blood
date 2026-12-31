@@ -1,0 +1,167 @@
+namespace tuneiform
+
+// The window widths, each drawn through the real viewport with its margins.
+priv fn card_windows() -> Vec<u64> { [40, 80, 120, 160, 220] }
+
+// Any leftover cell of an odd split goes to one side.
+priv fn centered(left: u64, right: u64) -> bool { std.num.max(left, right) - std.num.min(left, right) <= 1 }
+
+test "the card cap is 70% of the window and keeps 28 columns on the smallest screen" {
+    for full in 40u64..=320 {
+        let outer = terminal_viewport(full, 34).x.to_u64()
+        let cap = card_max_cols(full - 2 * outer, outer)
+        assert cap == full * 70 / 100 && cap >= 28 && cap <= full - 2 * outer - 2
+    }
+    assert card_max_cols(30) == 28 && card_max_cols(20) == 18 && card_max_cols(1) == 0
+}
+
+test "Kanban tiles stay within the card cap" {
+    let s = demo_snapshot(2_000_000_000)
+    for full in card_windows() {
+        let screen = terminal.new_grid(full, 48)
+        let body = terminal.new_grid(0, 0)
+        let v = View { collapsed: [] }
+        let hits: Vec<Hit> = []
+        let _ = draw_terminal(mut screen, mut body, s, mut v, visible(s, v), "", false, mut hits)
+        let tiles: u64 = 0
+        for hit in hits {
+            if hit.code != 0 || hit.h != 3 { continue }
+            tiles += 1
+            assert hit.w <= full * 70 / 100 && hit.x + hit.w <= body.cols
+        }
+        // The compact board is a list of table rows, not tiles.
+        assert (tiles > 0) == (full >= 80)
+    }
+    // The tile layout begins at 64 columns with two tiles in each row.
+    for w in 64u64..=240 {
+        let g = terminal.new_grid(w, 30)
+        let v = View {}
+        let hits: Vec<Hit> = []
+        render(mut g, s, mut v, visible(s, v), "", false, mut hits)
+        assert v.across >= 2
+        for hit in hits { if hit.code == 0 && hit.h == 3 { assert hit.w <= card_max_cols(w) } }
+    }
+}
+
+test "Live cards stay within the cap, centered between the side rails" {
+    let s = demo_snapshot(2_000_000_000)
+    for hosts in [true, false] {
+        if !hosts { s.hosts.clear() }
+        for full in card_windows() {
+            let screen = terminal.new_grid(full, 34)
+            let body = terminal.new_grid(0, 0)
+            let v = View { mode: .Live }
+            let rows = visible(s, v)
+            let hits: Vec<Hit> = []
+            let _ = draw_terminal(mut screen, mut body, s, mut v, rows, "", false, mut hits)
+            // Rail rows start at column 1. The compute rail is one target.
+            let left: u64 = 1
+            let right = body.cols - 1
+            for hit in hits {
+                if hit.x == 1 && hit.h == 1 && hit.code == 0 { left = hit.x + hit.w + 1 }
+                if hit.code == 'f' && hit.h > 1 { right = hit.x - 1 }
+            }
+            let cards: u64 = 0
+            for hit in hits {
+                if hit.code != 0 || hit.h != 3 { continue }
+                cards += 1
+                let end = hit.x + hit.w
+                assert hit.w <= full * 70 / 100 && hit.w == std.num.min(right - left, card_max_cols(body.cols, (full - body.cols) / 2))
+                assert hit.x >= left && end <= right && centered(hit.x - left, right - end)
+                // The shaded surface covers exactly the clickable cells.
+                let edge = terminal.cell_text(body, hit.x, hit.y)
+                assert edge == "│" || edge == "▌"
+                let card = s.cards[rows[hit.index]]
+                let bg = card_surface(card, hit.index == v.cursor, panel())
+                for y in hit.y..hit.y + 3 {
+                    assert terminal.cell_style(body, hit.x, y).bg == bg && terminal.cell_style(body, end - 1, y).bg == bg
+                    assert terminal.cell_style(body, end, y).bg == canvas()
+                    if hit.x > 0 { assert terminal.cell_style(body, hit.x - 1, y).bg == canvas() }
+                }
+                let probe = View { mode: .Live }
+                provide { std.sys.Host } { pointer(mut probe, s, hits, hit.x, hit.y) }
+                assert probe.reader.id == card.id
+            }
+            assert cards > 0
+        }
+    }
+}
+
+test "a compact Live card shows the small avatar and leaves room for the title" {
+    let g = terminal.new_grid(40, 4)
+    let hits: Vec<Hit> = []
+    let t = thinking_card("t")
+    assert main_agent(t)
+    live_card(mut g, t, FamilyCounts {}, false, 0, 6, 0, 28, mut hits, true)
+    assert role_row(g, 0).contains("Work t") && role_row(g, 0).contains("Thinking")
+    assert role_row(g, 1).contains(avatar_glyph("t")) && role_row(g, 1).contains(role_label(t))
+}
+
+test "reader messages stay within the cap, with links, selection and scrollbar on the same cells" {
+    let s = Snapshot { cards: [thinking_card("t", "waiting")] }
+    for full in card_windows() {
+        let screen = terminal.new_grid(full, 34)
+        let body = terminal.new_grid(0, 0)
+        let v = View { reader: Reader { id: "t" } }
+        // Newest first in the page, so the link is the last row on screen.
+        v.reader.page.items = [
+            Message { author: "Agent", text: "Go [docs](https://docs.example/a)" },
+            Message { author: "You", text: std.text.repeat("words ", 30) },
+            Message { author: "Agent", text: std.text.repeat("x", 3000) }
+        ]
+        let hits: Vec<Hit> = []
+        let area = draw_terminal(mut screen, mut body, s, mut v, [], "", false, mut hits)
+        let w = body.cols
+        let cap = full * 70 / 100
+        assert cap == card_max_cols(w, area.x.to_u64())
+        // Measure all painted cells between the header and the scrollbar.
+        let left = w
+        let right: u64 = 0
+        for y in v.reader.firstRow..body.rows - 2 {
+            for x in 0..w - 2 {
+                if terminal.cell_text(body, x, y) == " " { continue }
+                left = std.num.min(left, x)
+                right = std.num.max(right, x + 1)
+            }
+        }
+        assert left < right && right - left <= cap && right - left <= 118
+        // The speaker rails mark both edges of the card.
+        assert right - left == std.num.min(cap, 118)
+        if w >= 64 { assert centered(left, w - right) } else { assert left == 2 }
+        assert terminal.cell_text(body, w - 2, v.reader.firstRow) == "│"
+        assert v.reader.links.len() == 1
+        let link = v.reader.links[0].clone()
+        assert link.left == left + 5 && link.right == link.left + 4 && link.right <= right
+        assert terminal.cell_text(body, link.left, link.y) == "d"
+        assert link_under(v.reader.links, link.left, link.y) == "https://docs.example/a"
+        assert link_under(v.reader.links, link.left - 1, link.y).is_empty()
+        provide { std.sys.Host } {
+            assert select_text(mut v, body, terminal.MOUSE_PRESS, left + 2, link.y)
+            assert select_text(mut v, body, terminal.MOUSE_DRAG, link.right - 1, link.y)
+        }
+        let _ = draw_terminal(mut screen, mut body, s, mut v, [], "", false, mut hits)
+        assert selected_text(body, v.reader.selection) == "Go docs"
+        let picked = terminal.cell_style(body, left + 2, link.y).bg
+        assert picked == terminal.cell_style(body, link.right - 1, link.y).bg && picked != canvas()
+        assert terminal.cell_style(body, link.right, link.y).bg == canvas()
+    }
+}
+
+test "the list preview wraps its prose within the card cap" {
+    let s = Snapshot { cards: [thinking_card("t")] }
+    s.cards[0].detail = std.text.repeat("x", 900)
+    for full in card_windows() {
+        let screen = terminal.new_grid(full, 34)
+        let body = terminal.new_grid(0, 0)
+        let v = View { list: true, detail: true }
+        let hits: Vec<Hit> = []
+        let _ = draw_terminal(mut screen, mut body, s, mut v, visible(s, v), "", false, mut hits)
+        let prose: u64 = 0
+        for y in 0..body.rows {
+            if !role_row(body, y).starts_with("  xxxx") { continue }
+            prose += 1
+            assert role_row(body, y).trim().len() <= full * 70 / 100
+        }
+        assert prose > 1
+    }
+}
