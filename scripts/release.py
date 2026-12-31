@@ -4,6 +4,7 @@ Run from the repository root on each release machine. Linux targets must
 build inside Debian 12 (see scripts/linux-release.sh) so the executables run
 with glibc 2.34. Publish the collected files with scripts/publish.py.
 """
+import contextlib
 import hashlib
 import os
 from pathlib import Path
@@ -18,9 +19,9 @@ SYSTEM = platform.system()
 GLIBC_LIMIT = (2, 34)
 
 
-def run(*args):
+def run(*args, env=None):
     print("+", " ".join(str(arg) for arg in args), flush=True)
-    subprocess.run([str(arg) for arg in args], cwd=ROOT, check=True)
+    subprocess.run([str(arg) for arg in args], cwd=ROOT, env=env, check=True)
 
 
 def check_glibc(binary):
@@ -39,28 +40,34 @@ def check_glibc(binary):
     print("glibc requirement:", ".".join(map(str, newest)))
 
 
-def check_macos():
-    """Confirm the macOS release is signed, notarized and complete."""
+def check_macos(unpacked):
+    """Confirm the macOS release is signed, notarized and complete.
+
+    Unpacks release/{name}-app.zip into `unpacked` and returns the verified
+    Tuneiform.app/Contents/MacOS/Tuneiform executable path for smoke testing.
+    """
     sys.path.insert(0, str(ROOT / "scripts"))
     import build
 
     _, team_id = build.find_developer_id()
     name = f"tuneiform-v{build.VERSION}-{build.TARGET}"
     release = ROOT / "release"
-    expected = [f"{name}.tar.gz", f"{name}.ota", f"{name}-app.ota", f"{name}-app.zip"]
+    expected = [f"{name}.tar.gz", f"{name}.ota", f"{name}-app.zip"]
     missing = [item for item in expected if not (release / item).is_file() or (release / item).stat().st_size == 0]
     if missing:
         raise SystemExit("Missing or empty macOS release files: " + ", ".join(missing))
 
     tui = ROOT / "terminal" / "tuneiform"
-    gui = ROOT / "terminal" / "tuneiform-mac"
     build.verify_macos_signature(tui, team_id, bundle=False, notarized=False)
     if (release / f"{name}.ota").read_bytes() != tui.read_bytes():
         raise SystemExit(f"release/{name}.ota does not match terminal/tuneiform")
-    if (release / f"{name}-app.ota").read_bytes() != gui.read_bytes():
-        raise SystemExit(f"release/{name}-app.ota does not match terminal/tuneiform-mac")
 
-    for label, binary in (("terminal/tuneiform", tui), ("terminal/tuneiform-mac", gui)):
+    run("/usr/bin/ditto", "-x", "-k", release / f"{name}-app.zip", unpacked)
+    app = unpacked / "Tuneiform.app"
+    app_exe = unpacked / build.APP_EXECUTABLE
+    build.verify_macos_signature(app, team_id, bundle=True, notarized=True)
+
+    for label, binary in (("terminal/tuneiform", tui), ("Tuneiform.app/Contents/MacOS/Tuneiform", app_exe)):
         display = subprocess.run(
             ["/usr/bin/codesign", "--display", "--verbose=2", "--", str(binary)],
             check=True, capture_output=True, text=True,
@@ -69,17 +76,7 @@ def check_macos():
         if f"TeamIdentifier={team_id}" not in info or not re.search(r"^CodeDirectory .*\(runtime\)", info, re.M):
             raise SystemExit(f"{label} is missing Developer ID or Hardened Runtime flags:\n{info}")
 
-    # Verify the signed and notarized Tuneiform.app from the -app.zip update
-    # archive, then confirm terminal/tuneiform-mac matches its sealed executable
-    # (codesign --verify on a bare Mach-O copied out of a bundle fails because
-    # its CodeDirectory seals Info.plist and _CodeSignature/CodeResources).
-    with tempfile.TemporaryDirectory(prefix="tuneiform-release-verify-") as temp:
-        unpacked = Path(temp)
-        run("/usr/bin/ditto", "-x", "-k", release / f"{name}-app.zip", unpacked)
-        app = unpacked / "Tuneiform.app"
-        build.verify_macos_signature(app, team_id, bundle=True, notarized=True)
-        if gui.read_bytes() != (unpacked / build.APP_EXECUTABLE).read_bytes():
-            raise SystemExit("terminal/tuneiform-mac does not match the signed Tuneiform.app executable")
+    return app_exe
 
 
 def main():
@@ -96,13 +93,17 @@ def main():
     run(python, "scripts/build.py", "--package")
     if SYSTEM == "Linux":
         check_glibc(ROOT / "terminal" / "tuneiform")
-    if SYSTEM == "Darwin":
-        check_macos()
-    run(python, "tests/integration.py")
-    run(python, "tests/fleet_serve.py")
-    run(python, "tests/update_smoke.py")
-    if SYSTEM != "Windows":
-        run(python, "tests/terminal_smoke.py")
+    with contextlib.ExitStack() as stack:
+        mac_app = None
+        if SYSTEM == "Darwin":
+            unpacked = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="tuneiform-release-verify-")))
+            mac_app = check_macos(unpacked)
+        run(python, "tests/integration.py")
+        run(python, "tests/fleet_serve.py")
+        run(python, "tests/update_smoke.py")
+        if SYSTEM != "Windows":
+            smoke_env = dict(os.environ, TUNEIFORM_MAC_APP=str(mac_app)) if mac_app else None
+            run(python, "tests/terminal_smoke.py", env=smoke_env)
     release = ROOT / "release"
     print("Release files:")
     for path in sorted(release.glob("tuneiform-*")):

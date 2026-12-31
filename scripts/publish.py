@@ -22,7 +22,7 @@ For your own workspace, run without `--demo`. Press **c** and paste your T3 Code
 
 Linux requires glibc 2.34 or newer. The macOS archive includes Tuneiform.app for Apple Silicon on macOS 15 or newer. Windows support is experimental. macOS builds (`Tuneiform.app` and `tuneiform`) are signed with a Developer ID certificate and notarized by Apple; Linux and Windows builds are unsigned.
 
-If you installed `Tuneiform.app` from v0.16 or earlier and want the signed and notarized app, install `Tuneiform.app` from the macOS archive once; future updates replace the whole bundle and keep the signature intact.
+If you installed `Tuneiform.app` from v0.16 or earlier, install `Tuneiform.app` from the macOS archive once to move to the signed and notarized app; automatic updates afterward replace the whole signed app bundle.
 """
 
 
@@ -30,7 +30,6 @@ def release_files(tag):
     archives = [f"tuneiform-{tag}-{target}.{'zip' if target.startswith('windows') else 'tar.gz'}" for target in TARGETS]
     updates = [
         *[f"tuneiform-{tag}-{target}.ota" for target in TARGETS],
-        f"tuneiform-{tag}-macos-arm64-app.ota",
         f"tuneiform-{tag}-macos-arm64-app.zip",
     ]
     return archives + updates

@@ -21,6 +21,8 @@ import time
 import urllib.request
 
 
+ROOT = Path(__file__).resolve().parent.parent
+
 # Both instants are 01:15 UTC. Chicago changes offset and crosses midnight.
 LOCAL_TIMES = {
     "America/Chicago": (b"2026-01-07 19:15 local", b"2026-07-07 20:15 local"),
@@ -78,12 +80,17 @@ def quit_during_connect(send, expect, proc, port):
 
 
 def smoke_native_shutdown():
+    mac_app = (
+        Path(os.environ["TUNEIFORM_MAC_APP"])
+        if os.environ.get("TUNEIFORM_MAC_APP")
+        else ROOT / "terminal" / "tuneiform-mac"
+    )
     port = free_port()
     with tempfile.TemporaryDirectory() as data:
         capture = Path(data) / "task.png"
         env = dict(smoke_env(port, data), TUNEIFORM_DEMO_SCREENSHOT=str(capture),
                    TUNEIFORM_DEMO_PAGE="new", TUNEIFORM_DEMO_CARD="", TUNEIFORM_DEMO_SEARCH="")
-        subprocess.run(["terminal/tuneiform-mac", "--demo"], env=env, check=True, capture_output=True, timeout=45)
+        subprocess.run([str(mac_app), "--demo"], env=env, check=True, capture_output=True, timeout=45)
         assert capture.stat().st_size > 10_000 and capture.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
         expect_stopped(port)
 
@@ -559,7 +566,9 @@ if __name__ == "__main__":
     print("Passed normal quit and server shutdown during a stalled MCP connection")
     smoke(False, shutdown="forced")
     print("Passed scheduler shutdown after forced exit")
-    if sys.platform == "darwin" and Path("terminal/tuneiform-mac").is_file():
+    if sys.platform == "darwin" and (
+        os.environ.get("TUNEIFORM_MAC_APP") or (ROOT / "terminal" / "tuneiform-mac").is_file()
+    ):
         smoke_native_shutdown()
         print("Passed native New Task capture and server shutdown")
     smoke(False, stall=True)

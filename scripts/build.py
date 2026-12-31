@@ -426,13 +426,13 @@ def package(identity="", team_id="", notarize=False, notary_profile=""):
         # Ship the exact executables verified after extracting the archive.
         shutil.copy2(installed / TUI.name, release / f"{name}.ota")
         if SYSTEM == "macos":
-            shutil.copy2(installed / APP_EXECUTABLE, release / f"{name}-app.ota")
             shutil.copy2(app_zip, release / app_zip.name)
             if identity:
-                # Copy the verified signed binaries back via fresh inodes so downstream
-                # test suites exercise the actual Hardened Runtime executables.
+                # Copy the verified standalone-signed CLI binary back via a fresh inode
+                # so downstream test suites exercise the Hardened Runtime executable.
+                # Do not overwrite bare terminal/tuneiform-mac with the bundle-signed
+                # Mach-O: AMFI SIGKILLs bundle-signed executables run outside their .app.
                 _copy_fresh_inode(installed / TUI.name, TUI)
-                _copy_fresh_inode(installed / APP_EXECUTABLE, GUI)
         print("Verified", archive.name)
 
 
