@@ -167,3 +167,29 @@ test "native history centers the summary and posts and constrains wide previews 
         }
     }
 }
+
+test "native fleet machine notes fit on one line inside the 70% capped card" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let data = demo_snapshot(2_000_000_000)
+        data.hosts[0].disks = .Some(DiskHost {
+            source: "macos-df", ageSeconds: 5,
+            disks: [
+                DiskVolume { mount: "/System/Volumes/Data", fsType: "apfs", totalGb: 1000.0, usedGb: 950.0, freeGb: 50.0 },
+                DiskVolume { mount: "/Volumes/Archive", fsType: "apfs", totalGb: 2000.0, usedGb: 1850.0, freeGb: 150.0 }
+            ]
+        })
+        let s = Desktop { data, view: View { page: .Fleet } }
+        let items = ui.key("root").child("body").child("content").child("items")
+        let note = items.child("studio").child("capacity").child("disk").child("note")
+        for w in [480i64, 720, 900, 940, 1080, 1340] {
+            resize_cards(mut r, mut s, w)
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let .Some(rect) = slot.session.scene.rect_of(note) else { assert false; return }
+            assert rect.h > 0.0 && rect.h <= 22.0
+        }
+    }
+}

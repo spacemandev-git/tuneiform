@@ -100,7 +100,7 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
                                     if project_heading(c) { v.spacer("gap", .Fill, .Hug) }
                                     else { v.text_box("group", "·   ${c.group}", .Fill, .Fixed { pt: 16.0 }, dim) }
                                     if needs_decision(c) { v.text("decision", "Needs you", alert) }
-                                    else if thinking { thinking_pill(mut v, p, "thinking", s.view.pulse, chars < 26) }
+                                    else if thinking { thinking_pill(mut v, p, "thinking", s.view.pulse, chars < 20) }
                                     else if !c.reason.is_empty() && c.reason != c.lane && !waiting { v.text("reason", c.reason, project) }
                                     else { v.text("age", age(c.age), dim) }
                                 }

@@ -29,11 +29,19 @@ priv fn card_thinking(s: Snapshot, c: Card) -> bool {
 }
 
 // An open thread refreshes faster than the board, so trust the active run on
-// its latest page before the card. Task is the opened card, target its thread.
+// its latest page before the card—unless the reader is paused or stale behind
+// a newer finished board snapshot. Task is the opened card, target its thread.
 priv fn reader_thinking(s: Snapshot, r: Reader, task: Card, target: Card) -> bool {
     if r.view == "board" || sending(r) || requires_t3(target) || secret_pending(r) || !target.questions.is_empty() ||
         needs_decision(target) || target.kind != "thread" { return false }
-    if r.positions.is_empty() && !r.page.activeRunId.is_empty() && target.status != "waiting" && !target.settled { return true }
+    if r.positions.is_empty() && !r.page.activeRunId.is_empty() && target.status != "waiting" && !target.settled {
+        let offline = !s.demo && (s.connection == "disconnected" || s.connection == "error")
+        let card_newer = !r.revision.is_empty() && reader_revision(task, target) != r.revision
+        let finished = target.lane == "Done" || target.status == "completed" || target.status == "failed" ||
+            target.status == "interrupted" || target.status == "cancelled" || target.status == "rolled_back"
+        let paused = r.scroll > 0 || r.selection.active
+        if !offline && !card_newer && !(paused && finished) { return true }
+    }
     if task.kind == "local" && !task.orchestrated { return card_thinking(s, task) }
     thread_card_thinking(target)
 }

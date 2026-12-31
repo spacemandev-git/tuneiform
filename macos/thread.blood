@@ -288,13 +288,14 @@ priv fn thread_view(mut v: ui.View<Event>, s: Desktop) {
             control(mut v, p, "open", label, 'm', true)
         }
     }
+    let live_edge = thinking && r.positions.is_empty()
     let card_w = max_card_width(v.width())
     let side = (content_width(v.width()) - card_w) * 0.5
     let body_width = card_w - 48.0
     v.col("timeline", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
         history_jump_bar(mut v, s, .Top)
         v.scroll(history_key(s.view), ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.xy(side, 0.0) }) { mut v =>
-            if history_bottom(s.view) && (!r.page.items.is_empty() || thinking) { v.spacer("lead", .Fill, .Fill) }
+            if history_bottom(s.view) && (!r.page.items.is_empty() || live_edge) { v.spacer("lead", .Fill, .Fill) }
             if s.image is .Some(id) && s.view.preview is .Some(img) {
                 let w = std.num.min(img.w.to_f32(), card_w - 25.0)
                 v.image("preview", ui.Size { w, h: w * img.h.to_f32() / img.w.to_f32() }, id)

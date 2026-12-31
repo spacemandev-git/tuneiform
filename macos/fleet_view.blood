@@ -128,7 +128,8 @@ priv fn native_capacity(mut v: ui.View<Event>, p: AppPalette, cols: Vec<Capacity
     let count: f32 = if two_by_two { 2.0 } else { 4.0 }
     let outer_pad: f32 = if summary { 0.0 } else { 28.0 }
     let inner_pad: f32 = if summary { if compact { 18.0 } else { 28.0 } } else { 0.0 }
-    let col_w = std.num.max(80.0, (content_width(v.width()) - outer_pad - 8.0 * (count - 1.0)) / count - inner_pad)
+    let host_w = if summary { content_width(v.width()) } else { max_card_width(v.width()) }
+    let col_w = std.num.max(80.0, (host_w - outer_pad - 8.0 * (count - 1.0)) / count - inner_pad)
     let style = if summary {
         v.style(ui.Style {
             bg: rgb(p.tile), border: .Some(border_subtle(p)), border_w: 1.0,
@@ -336,7 +337,7 @@ priv fn fleet_machine(mut v: ui.View<Event>, p: AppPalette, h: Node, expanded: b
         native_capacity(mut v, p, host_capacity_columns(h), false)
         if expanded { fleet_machine_detail(mut v, p, h) }
         if !h.history.is_empty() {
-            let bars = std.num.clamp(((content_width(v.width()) - 64.0) / 14.0).to_u64(), 16, 42)
+            let bars = std.num.clamp(((max_card_width(v.width()) - 64.0) / 14.0).to_u64(), 16, 42)
             v.row("history", ui.Box { gap: 14.0 }) { mut v =>
                 usage_history_chart(mut v, p, "cpu-chart", "CPU", h, 1, p.accent, bars)
                 usage_history_chart(mut v, p, "ram-chart", "RAM", h, 2, p.secondary, bars)

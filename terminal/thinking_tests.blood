@@ -398,3 +398,33 @@ test "an open thread without a run in progress has no indicator" {
     draw_reader(mut g, s, mut v, false, mut hits)
     assert !grid_spins(g)
 }
+
+test "a stale page stops showing thinking when paused, superseded or offline" {
+    let finished = test_card("t", "Done", "Atlas")
+    finished.status = "completed"
+    finished.version = "v2"
+    let s = Snapshot { connection: "connected", cards: [finished.clone()] }
+    // Scrolled or text-selected reader with a stale activeRunId stops spinning once Done.
+    let scrolled = thinking_reader(false)
+    scrolled.reader.page.activeRunId = "run-1"
+    scrolled.reader.scroll = 5
+    assert !reader_thinking(s, scrolled.reader, finished, finished) && !has_thinking_visible(s, scrolled)
+    scrolled.reader.scroll = 0
+    scrolled.reader.selection.active = true
+    assert !reader_thinking(s, scrolled.reader, finished, finished) && !has_thinking_visible(s, scrolled)
+    // A newer board revision overrides a stale page even when not scrolled (e.g. image preview open).
+    scrolled.reader.selection.active = false
+    scrolled.reader.revision = "v1/v1/run-1/5"
+    assert !reader_thinking(s, scrolled.reader, finished, finished)
+    // Disconnected or errored snapshots do not trust a stale page activeRunId.
+    scrolled.reader.revision = ""
+    s.connection = "error"
+    assert !reader_thinking(s, scrolled.reader, finished, finished)
+    s.connection = "disconnected"
+    assert !reader_thinking(s, scrolled.reader, finished, finished)
+    // A thread still running on the board keeps thinking even while scrolled.
+    let active = thinking_card("t")
+    let live = Snapshot { connection: "connected", cards: [active.clone()] }
+    scrolled.reader.scroll = 5
+    assert reader_thinking(live, scrolled.reader, active, active) && has_thinking_visible(live, scrolled)
+}
