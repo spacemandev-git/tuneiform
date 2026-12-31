@@ -8,7 +8,7 @@ A terminal and native macOS control board for [T3 Code](https://github.com/pingd
 
 [Watch the five-second Live demo](docs/swarm-demo.mp4) to see tasks move from the queue to active work and completion. The video and screenshots use simulated projects. Run `./tuneiform --demo` to explore them without a T3 account.
 
-**New in v0.18** · Manual task removal and T3 thread archiving (with right-click context menus on Mac), six-stage dropdown selector, live thread thinking indicators, 70% max card widths with left/right chat alignment, centered 50%-width chat composer with auto-focus, blinking cursors, app-wide selectable text, clipboard image paste with inline and pre-send attachment previews, recent Done inbox history, and customizable inbox notification sounds in Settings.
+**New in v0.19** · Multiline 3–6 row text inputs with scrollbars across the app, Provider & Model defaults with reasoning-level selection and inherited-agent orchestration, machine labels and `<used>/<total> slots` across Fleet and card views, parent/subagent container grouping on Kanban and Live, separated Inbox notification clearing vs explicit task/thread closing with open-question progress updates, direct thread navigation and asking-thread links for decision tasks, model-matched AI pixel avatars (Claude, Neon, Astra), structured column-wrapped Markdown tables, configurable UI fonts in Settings (sans-serif default), "Questions only" inbox notification sound mode, and active Tailscale service discovery (URL + live time alive) across fleet machines.
 
 ## Install
 
@@ -16,14 +16,14 @@ Download a [release](https://github.com/spacemandev-git/tuneiform/releases/lates
 
 | Platform | Download | Try the isolated demo from the extracted folder |
 | --- | --- | --- |
-| macOS 15+ on Apple Silicon | [macOS arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.18/tuneiform-v0.18-macos-arm64.tar.gz) | `./tuneiform --demo` or `open Tuneiform.app --args --demo` |
-| Linux on Intel or AMD | [Linux x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.18/tuneiform-v0.18-linux-x64.tar.gz) | `./tuneiform --demo` |
-| Linux on Arm | [Linux arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.18/tuneiform-v0.18-linux-arm64.tar.gz) | `./tuneiform --demo` |
-| Windows on Intel or AMD | [Windows x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.18/tuneiform-v0.18-windows-x64.zip) | `.\tuneiform.exe --demo` in PowerShell |
+| macOS 15+ on Apple Silicon | [macOS arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.19/tuneiform-v0.19-macos-arm64.tar.gz) | `./tuneiform --demo` or `open Tuneiform.app --args --demo` |
+| Linux on Intel or AMD | [Linux x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.19/tuneiform-v0.19-linux-x64.tar.gz) | `./tuneiform --demo` |
+| Linux on Arm | [Linux arm64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.19/tuneiform-v0.19-linux-arm64.tar.gz) | `./tuneiform --demo` |
+| Windows on Intel or AMD | [Windows x64](https://github.com/spacemandev-git/tuneiform/releases/download/v0.19/tuneiform-v0.19-windows-x64.zip) | `.\tuneiform.exe --demo` in PowerShell |
 
 Linux downloads require glibc 2.34 or newer, available on Debian 12 and Ubuntu 22.04 or later. Windows support is experimental.
 
-macOS builds (`Tuneiform.app` and `tuneiform`) are signed with a Developer ID certificate and notarized by Apple, while Linux and Windows builds are unsigned. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.18/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
+macOS builds (`Tuneiform.app` and `tuneiform`) are signed with a Developer ID certificate and notarized by Apple, while Linux and Windows builds are unsigned. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.19/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
 
 ## Connect T3 Code
 
@@ -36,7 +36,7 @@ macOS builds (`Tuneiform.app` and `tuneiform`) are signed with a Developer ID ce
 
 A fresh workspace has no machines, projects or credentials. Tuneiform discovers them through your T3 server, subject to its access rules. The demo uses synthetic data in memory and never connects to your T3 account.
 
-**Upgrading to v0.18?** Close both interfaces and stop any separate `tuneiform --server` before starting the new version. Restart a standalone server first if you use one. Keep the same data directory and port to reuse your sign-in and board.
+**Upgrading to v0.19?** Close both interfaces and stop any separate `tuneiform --server` before starting the new version. Restart a standalone server first if you use one. Keep the same data directory and port to reuse your sign-in and board.
 
 **Automatic updates** are available in packaged builds that include the updater. The original v0.13 downloads need one manual upgrade. For a new install, extract the archive. The `.ota` and `-macos-arm64-app.zip` files are for the updater.
 
