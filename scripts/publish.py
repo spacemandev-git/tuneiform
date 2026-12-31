@@ -16,17 +16,23 @@ ROOT = Path(__file__).resolve().parent.parent
 TARGETS = ("windows-x64", "macos-arm64", "linux-x64", "linux-arm64")
 NOTES = """Extract the archive for your operating system and CPU. Run `./tuneiform --demo` on macOS or Linux, or `.\\tuneiform.exe --demo` in Windows PowerShell.
 
-The `.ota` files are executable updates for existing installations. For a new installation, download the `.zip` or `.tar.gz` archive.
+The `.ota` and `-macos-arm64-app.zip` files are updates for existing installations. For a new installation, download the `.zip` or `.tar.gz` archive.
 
 For your own workspace, run without `--demo`. Press **c** and paste your T3 Code MCP URL. Selecting a writable T3 project and creating a task queues real work automatically. Pause dispatch in Workspace.
 
-Linux requires glibc 2.34 or newer. The macOS archive includes Tuneiform.app for Apple Silicon on macOS 15 or newer. Windows support is experimental. These native Blood builds are unsigned.
+Linux requires glibc 2.34 or newer. The macOS archive includes Tuneiform.app for Apple Silicon on macOS 15 or newer. Windows support is experimental. macOS builds (`Tuneiform.app` and `tuneiform`) are signed with a Developer ID certificate and notarized by Apple; Linux and Windows builds are unsigned.
+
+If you installed `Tuneiform.app` from v0.16 or earlier and want the signed and notarized app, install `Tuneiform.app` from the macOS archive once; future updates replace the whole bundle and keep the signature intact.
 """
 
 
 def release_files(tag):
     archives = [f"tuneiform-{tag}-{target}.{'zip' if target.startswith('windows') else 'tar.gz'}" for target in TARGETS]
-    updates = [f"tuneiform-{tag}-{target}.ota" for target in TARGETS] + [f"tuneiform-{tag}-macos-arm64-app.ota"]
+    updates = [
+        *[f"tuneiform-{tag}-{target}.ota" for target in TARGETS],
+        f"tuneiform-{tag}-macos-arm64-app.ota",
+        f"tuneiform-{tag}-macos-arm64-app.zip",
+    ]
     return archives + updates
 
 

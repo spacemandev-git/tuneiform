@@ -23,7 +23,7 @@ Download a [release](https://github.com/spacemandev-git/tuneiform/releases/lates
 
 Linux downloads require glibc 2.34 or newer, available on Debian 12 and Ubuntu 22.04 or later. Windows support is experimental.
 
-These builds are unsigned and the macOS app is unnotarized. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.16/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
+macOS builds (`Tuneiform.app` and `tuneiform`) are signed with a Developer ID certificate and notarized by Apple. Linux and Windows builds are unsigned. Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/spacemandev-git/tuneiform/releases/download/v0.16/SHA256SUMS.txt) before installing. Use `shasum -a 256` on macOS, `sha256sum` on Linux or `Get-FileHash` in PowerShell.
 
 ## Connect T3 Code
 
@@ -38,9 +38,9 @@ A fresh workspace has no machines, projects or credentials. Tuneiform discovers 
 
 **Upgrading to v0.16?** Close both interfaces and stop any separate `tuneiform --server` before starting the new version. Restart a standalone server first if you use one. Keep the same data directory and port to reuse your sign-in and board.
 
-**Automatic updates** are available in packaged builds that include the updater. The original v0.13 downloads need one manual upgrade. For a new install, extract the archive. The `.ota` files are for the updater.
+**Automatic updates** are available in packaged builds that include the updater. The original v0.13 downloads need one manual upgrade. For a new install, extract the archive. The `.ota` and `-macos-arm64-app.zip` files are for the updater.
 
-The terminal and Mac window each check the [latest stable release](https://github.com/spacemandev-git/tuneiform/releases/latest) on launch and every six hours. Each updates its own executable. **Settings** shows the result. Restart the updated interface to use it. Restart any standalone server separately. The updater checks the file size and SHA-256 digest from GitHub, then runs the staged executable with `--version` before replacing the installed copy. It requires a writable installation folder.
+The terminal and Mac window each check the [latest stable release](https://github.com/spacemandev-git/tuneiform/releases/latest) on launch and every six hours. Each updates its own installation. **Settings** shows the result. Restart the updated interface to use it. Restart any standalone server separately. The updater checks the file size and SHA-256 digest from GitHub, then runs the staged executable with `--version` before replacing the installed copy. On macOS, `Tuneiform.app` updates replace the entire signed bundle after verifying its SHA-256 digest and Developer ID signature. It requires a writable installation folder.
 
 Run `./tuneiform --check-updates` to check without installing or `./tuneiform --update` to install now. Use `.\tuneiform.exe` in PowerShell. Set `TUNEIFORM_AUTO_UPDATE=0` to disable background checks. Demo mode, standalone servers, MCP tools and development builds skip automatic checks.
 
@@ -339,7 +339,7 @@ python3 tests/terminal_smoke.py  # macOS and Linux
 python3 scripts/build.py --package
 ```
 
-On macOS, `python3 scripts/build.py --mac` builds only the window. Start it with `./terminal/tuneiform-mac --demo`. Set `BLOOD` to a custom compiler path and `BLOOD_ROOT` to the extracted toolchain directory if necessary.
+On macOS, `python3 scripts/build.py --mac` builds only the window. Start it with `./terminal/tuneiform-mac --demo`. `python3 scripts/build.py --package` signs and notarizes on macOS by default; pass `--unsigned` for an unsigned local development package. Set `BLOOD` to a custom compiler path and `BLOOD_ROOT` to the extracted toolchain directory if necessary.
 
 Releases are built on the maintainers' own machines, one per target, and published together. See [Releasing](docs/releasing.md).
 

@@ -11,6 +11,7 @@ import platform
 import re
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 SYSTEM = platform.system()
@@ -38,6 +39,43 @@ def check_glibc(binary):
     print("glibc requirement:", ".".join(map(str, newest)))
 
 
+def check_macos():
+    """Confirm the macOS release is signed, notarized and complete."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import build
+
+    _, team_id = build.find_developer_id()
+    name = f"tuneiform-v{build.VERSION}-{build.TARGET}"
+    release = ROOT / "release"
+    expected = [f"{name}.tar.gz", f"{name}.ota", f"{name}-app.ota", f"{name}-app.zip"]
+    missing = [item for item in expected if not (release / item).is_file() or (release / item).stat().st_size == 0]
+    if missing:
+        raise SystemExit("Missing or empty macOS release files: " + ", ".join(missing))
+
+    tui = ROOT / "terminal" / "tuneiform"
+    gui = ROOT / "terminal" / "tuneiform-mac"
+    build.verify_macos_signature(tui, team_id, bundle=False, notarized=False)
+
+    # Verify the signed and notarized Tuneiform.app from the -app.zip update
+    # archive, then confirm terminal/tuneiform-mac matches its sealed executable
+    # (codesign --verify on a bare Mach-O copied out of a bundle fails because
+    # its CodeDirectory seals Info.plist and _CodeSignature/CodeResources).
+    with tempfile.TemporaryDirectory(prefix="tuneiform-release-verify-") as temp:
+        unpacked = Path(temp)
+        run("/usr/bin/ditto", "-x", "-k", release / f"{name}-app.zip", unpacked)
+        app = unpacked / "Tuneiform.app"
+        build.verify_macos_signature(app, team_id, bundle=True, notarized=True)
+        if gui.read_bytes() != (unpacked / build.APP_EXECUTABLE).read_bytes():
+            raise SystemExit("terminal/tuneiform-mac does not match the signed Tuneiform.app executable")
+        display = subprocess.run(
+            ["/usr/bin/codesign", "--display", "--verbose=2", str(gui)],
+            check=True, capture_output=True, text=True,
+        )
+        info = (display.stdout or "") + (display.stderr or "")
+        if f"TeamIdentifier={team_id}" not in info or "runtime" not in info:
+            raise SystemExit(f"terminal/tuneiform-mac is missing Developer ID or Hardened Runtime flags:\n{info}")
+
+
 def main():
     env = os.environ
     # Portable code for every CPU of the target, and no updates against the
@@ -47,9 +85,13 @@ def main():
     if SYSTEM == "Linux":
         env.setdefault("BLOOD_NO_RELR", "1")
     python = sys.executable
+    # On macOS, never pass --unsigned or --skip-notarize; releases must be
+    # signed with Developer ID and notarized by Apple.
     run(python, "scripts/build.py", "--package")
     if SYSTEM == "Linux":
         check_glibc(ROOT / "terminal" / "tuneiform")
+    if SYSTEM == "Darwin":
+        check_macos()
     run(python, "tests/integration.py")
     run(python, "tests/fleet_serve.py")
     run(python, "tests/update_smoke.py")
