@@ -1,0 +1,271 @@
+namespace tuneiform
+
+priv fn rc_thread(id: str, lane: str, project: str, group: str, title: str) -> Card {
+    let c = test_card(id, lane, project)
+    c.group = group.clone()
+    c.title = title.clone()
+    c.threadId = id.clone()
+    c.reply = true
+    c.link = "t3-thread://west/$id"
+    c
+}
+
+priv fn rc_local(id: str, lane: str, project: str, group: str, title: str) -> Card {
+    let c = test_card(id, lane, project)
+    c.kind = "local"
+    c.group = group.clone()
+    c.title = title.clone()
+    c.reply = true
+    c.link = ""
+    c.status = match lane {
+        "Done" => "done",
+        "Review" => "review",
+        "Waiting" => "waiting",
+        "Running" => "doing",
+        _ => "open",
+    }
+    c
+}
+
+test "writable_project_thread resolves linked live thread, unique orchestrator, unique running main agent, and covered direct thread" {
+    let linked_live = rc_thread("t3:west:linked", "Running", "t3:west:atlas", "Atlas", "Linked Agent")
+    let orch = rc_thread("t3:west:orch", "Waiting", "t3:west:atlas", "Atlas", "Atlas Orchestrator")
+    orch.orchestrator = true
+    let task_linked = rc_local("local-linked", "Done", "t3:west:atlas", "Atlas", "Finished linked task")
+    task_linked.linked = linked_live.id.clone()
+    let s1 = Snapshot { cards: [linked_live.clone(), orch.clone(), task_linked.clone()] }
+    // 1. Linked live writable non-settled thread takes precedence.
+    assert writable_project_thread(s1, task_linked) is .Some(c) && c.id == "t3:west:linked"
+
+    // 2. If linked thread is settled, fall back to unique live non-Done writable orchestrator.
+    s1.cards[0].settled = true
+    assert writable_project_thread(s1, task_linked) is .Some(c2) && c2.id == "t3:west:orch"
+
+    // 3. Two live orchestrators in the same project -> ambiguous (.None).
+    let orch2 = rc_thread("t3:west:orch2", "Running", "t3:west:atlas", "Atlas", "Second Orch")
+    orch2.orchestrator = true
+    let unlinked = rc_local("local-open", "Running", "Atlas", "Atlas", "Unlinked work")
+    let s_ambig = Snapshot { cards: [orch.clone(), orch2, unlinked.clone()] }
+    assert writable_project_thread(s_ambig, unlinked).is_none()
+
+    // 4. No orchestrator -> unique Running non-settled writable main-agent thread in same project.
+    let main_run = rc_thread("t3:west:main", "Running", "t3:west:atlas", "Atlas", "Main Agent")
+    let main_wait = rc_thread("t3:west:wait", "Waiting", "t3:west:atlas", "Atlas", "Waiting Agent")
+    let sub_run = rc_thread("t3:west:sub", "Running", "t3:west:atlas", "Atlas", "Subagent")
+    sub_run.parent = main_run.id.clone()
+    let other_proj = rc_thread("t3:west:other", "Running", "t3:west:orbit", "Orbit", "Orbit Agent")
+    let s_main = Snapshot { cards: [main_run.clone(), main_wait.clone(), sub_run.clone(), other_proj.clone(), unlinked.clone()] }
+    assert writable_project_thread(s_main, unlinked) is .Some(c3) && c3.id == "t3:west:main"
+
+    // 5. Covered direct main-agent thread still resolves without double-counting its covering local task.
+    let covered = rc_thread("t3:west:cov", "Running", "t3:west:orbit", "Orbit", "Covered Direct")
+    covered.covered = true
+    let cover_local = rc_local("local-cov", "Running", "t3:west:orbit", "Orbit", "Covered Direct")
+    cover_local.linked = covered.id.clone()
+    let orbit_unlinked = rc_local("local-orbit", "Review", "Orbit", "Orbit", "Orbit Review")
+    let s_cov = Snapshot { cards: [covered, cover_local, orbit_unlinked.clone()] }
+    assert writable_project_thread(s_cov, orbit_unlinked) is .Some(c4) && c4.id == "t3:west:cov"
+
+    // 6. Two Running main-agent threads in same project -> .None.
+    let main_run2 = rc_thread("t3:west:main2", "Running", "t3:west:atlas", "Atlas", "Second Main")
+    let s_two_main = Snapshot { cards: [main_run.clone(), main_run2, unlinked.clone()] }
+    assert writable_project_thread(s_two_main, unlinked).is_none()
+
+    // 7. Only read-only, settled, Waiting, or subagent threads -> .None.
+    let ro_run = rc_thread("t3:west:ro", "Running", "t3:west:atlas", "Atlas", "Read-only Main")
+    ro_run.reply = false
+    let settled_run = rc_thread("t3:west:set", "Running", "t3:west:atlas", "Atlas", "Settled Main")
+    settled_run.settled = true
+    let s_none = Snapshot { cards: [ro_run, settled_run, main_wait, sub_run, other_proj, unlinked.clone()] }
+    assert writable_project_thread(s_none, unlinked).is_none()
+}
+
+test "composer_access classifies LiveThread, BoardQuestion, ExternalBoard, BoardNoteActive, and BlockedNoInput" {
+    let live = rc_thread("t3:west:live", "Running", "t3:west:atlas", "Atlas", "Live")
+    assert composer_access(live, .None) == .LiveThread
+    live.lane = "Done"
+    assert composer_access(live, .None) == .LiveThread
+    live.settled = true
+    assert composer_access(live, .None) == .BlockedNoInput
+    live.settled = false
+    live.reply = false
+    assert composer_access(live, .None) == .BlockedNoInput
+
+    let q = rc_local("local-q", "Waiting", "t3:west:atlas", "Atlas", "Question")
+    q.reason = "Question"
+    assert composer_access(q, .None) == .BoardQuestion
+    q.lane = "Done"
+    assert composer_access(q, .None) == .BlockedNoInput
+    assert composer_access(q, .Reply) == .BlockedNoInput
+
+    let open_local = rc_local("local-open", "Running", "t3:west:atlas", "Atlas", "Open Task")
+    assert composer_access(open_local, .None) == .BlockedNoInput
+    assert composer_access(open_local, .Reply) == .BoardNoteActive
+    open_local.lane = "Done"
+    assert composer_access(open_local, .None) == .BlockedNoInput
+    assert composer_access(open_local, .Reply) == .BlockedNoInput
+
+    let ext = test_card("ext-1", "Running", "Atlas")
+    ext.kind = "external"
+    ext.reply = true
+    assert composer_access(ext, .None) == .ExternalBoard
+    ext.lane = "Done"
+    assert composer_access(ext, .None) == .BlockedNoInput
+}
+
+test "start_reply and submit guard Done local tasks, settled threads, and read-only subagents while allowing board notes" {
+    provide { std.sys.Host } {
+        let done_task = rc_local("local-done", "Done", "t3:west:atlas", "Atlas", "Finished Task")
+        let open_task = rc_local("local-open", "Running", "t3:west:atlas", "Atlas", "Open Task")
+        let settled_thread = rc_thread("t3:west:settled", "Done", "t3:west:atlas", "Atlas", "Settled")
+        settled_thread.settled = true
+        let parent = rc_thread("t3:west:parent", "Running", "t3:west:atlas", "Atlas", "Parent")
+        let ro_sub = rc_thread("t3:west:sub", "Running", "t3:west:atlas", "Atlas", "Subagent")
+        ro_sub.parent = parent.id.clone()
+        ro_sub.reply = false
+        let s = Snapshot { cards: [done_task.clone(), open_task.clone(), settled_thread.clone(), parent, ro_sub.clone()] }
+
+        // Done local task: start_reply, 'e', and Enter all refuse to open .Reply.
+        let v_done = View {}
+        open_card(mut v_done, done_task)
+        start_reply(mut v_done, s)
+        assert v_done.editing == .None && v_done.message == "This task is finished."
+        reader_key(mut v_done, s, 'e')
+        assert v_done.editing == .None
+        reader_key(mut v_done, s, terminal.KEY_ENTER)
+        assert v_done.editing == .None
+
+        // Settled thread: start_reply and 'p' attach refuse.
+        let v_set = View {}
+        open_card(mut v_set, settled_thread)
+        start_reply(mut v_set, s)
+        assert v_set.editing == .None && v_set.message == "This thread is settled and read-only."
+        reader_key(mut v_set, s, 'p')
+        assert v_set.editing == .None
+
+        // Read-only subagent: start_reply refuses.
+        let v_ro = View {}
+        open_card(mut v_ro, ro_sub)
+        start_reply(mut v_ro, s)
+        assert v_ro.editing == .None && v_ro.message == "This thread is read-only here."
+
+        // Open unlinked local task: Enter does NOT open .Reply, explicit 'e' DOES with board-note prompt.
+        let v_open = View {}
+        open_card(mut v_open, open_task)
+        reader_key(mut v_open, s, terminal.KEY_ENTER)
+        assert v_open.editing == .None
+        reader_key(mut v_open, s, 'e')
+        assert v_open.editing == .Reply && v_open.selected == "local-open"
+        assert prompt(s, v_open).contains("Board note · saved to task log only (does not message an agent)")
+
+        // If the task becomes Done mid-draft, submit refuses to emit a reply request.
+        v_open.draft = "Late note"
+        s.cards[1].lane = "Done"
+        submit(mut v_open, s)
+        assert v_open.request.is_empty() && v_open.message == "This task is finished."
+
+        // If a thread becomes settled mid-draft, submit refuses to send a message.
+        let v_msg = View {
+            reader: Reader { id: "t3:west:settled", view: "messages" },
+            editing: .Message, selected: "t3:west:settled", revision: "t3:west:settled", draft: "Too late"
+        }
+        submit(mut v_msg, s)
+        assert v_msg.reader.query.is_none() && v_msg.message == "This thread is settled and read-only."
+    }
+}
+
+test "TUI reader hides e Reply on Done/settled/read-only cards, labels open unlinked local as e Board note, and jumps via g" {
+    provide { std.sys.Host } {
+        let orch = rc_thread("t3:west:orch", "Running", "t3:west:atlas", "Atlas", "Atlas Lead")
+        orch.orchestrator = true
+        let parent = rc_thread("t3:west:parent", "Running", "t3:west:atlas", "Atlas", "Feature Parent")
+        let ro_sub = rc_thread("t3:west:sub", "Running", "t3:west:atlas", "Atlas", "Worker Sub")
+        ro_sub.parent = parent.id.clone()
+        ro_sub.reply = false
+        let settled = rc_thread("t3:west:settled", "Done", "t3:west:atlas", "Atlas", "Old Thread")
+        settled.settled = true
+        settled.attachments = true
+        let done_local = rc_local("local-done", "Done", "t3:west:atlas", "Atlas", "Done Task")
+        let open_local = rc_local("local-open", "Running", "t3:west:atlas", "Atlas", "Open Task")
+        let linked_local = rc_local("local-linked", "Running", "t3:west:atlas", "Atlas", "Linked Task")
+        linked_local.linked = orch.id.clone()
+        let question_local = rc_local("local-q", "Waiting", "t3:west:atlas", "Atlas", "Question Task")
+        question_local.reason = "Question"
+
+        let s = Snapshot {
+            cards: [orch, parent, ro_sub.clone(), settled.clone(), done_local.clone(),
+                open_local.clone(), linked_local.clone(), question_local.clone()]
+        }
+
+        // 1. Done local task: hides e Reply & e Board note, shows g Go to thread and status hint; 'g' opens orch.
+        let v_done = View {}
+        open_card(mut v_done, done_local)
+        let g = terminal.new_grid(120, 24)
+        let hits: Vec<Hit> = []
+        draw_reader(mut g, s, mut v_done, false, mut hits)
+        let bar = role_row(g, 3)
+        let status = role_row(g, 22)
+        assert !bar.contains("e Reply") && !bar.contains("e Board note") && bar.contains("g Go to thread")
+        assert status.contains("This task is finished.")
+        reader_key(mut v_done, s, 'g')
+        assert v_done.reader.id == "t3:west:orch" && v_done.reader.view == "messages"
+
+        // 2. Open unlinked local task: shows g Go to thread + e Board note, hides e Reply, shows unlinked hint.
+        let v_open = View {}
+        open_card(mut v_open, open_local)
+        let g2 = terminal.new_grid(120, 24)
+        let hits2: Vec<Hit> = []
+        draw_reader(mut g2, s, mut v_open, false, mut hits2)
+        let bar2 = role_row(g2, 3)
+        let status2 = role_row(g2, 22)
+        assert !bar2.contains("e Reply") && bar2.contains("g Go to thread") && bar2.contains("e Board note")
+        assert status2.contains("No T3 thread linked — notes here won't wake an agent.")
+        reader_key(mut v_open, s, 'g')
+        assert v_open.reader.id == "t3:west:orch"
+
+        // 3. Linked local task on Task log (view == "board"): shows l Thread + e Board note, 'g' switches to messages.
+        let v_linked = View {}
+        open_card(mut v_linked, linked_local)
+        v_linked.reader.view = "board"
+        let g3 = terminal.new_grid(120, 24)
+        let hits3: Vec<Hit> = []
+        draw_reader(mut g3, s, mut v_linked, false, mut hits3)
+        let bar3 = role_row(g3, 3)
+        let status3 = role_row(g3, 22)
+        assert !bar3.contains("e Reply") && bar3.contains("l Thread") && bar3.contains("e Board note")
+        assert status3.contains("Viewing the local task log. Switch to Thread to message the agent.")
+        reader_key(mut v_linked, s, 'g')
+        assert v_linked.reader.id == "local-linked" && v_linked.reader.view == "messages"
+
+        // 4. Settled thread: hides e Reply and p Attach, shows settled hint.
+        let v_set = View {}
+        open_card(mut v_set, settled)
+        let g4 = terminal.new_grid(120, 24)
+        let hits4: Vec<Hit> = []
+        draw_reader(mut g4, s, mut v_set, false, mut hits4)
+        let bar4 = role_row(g4, 3)
+        let status4 = role_row(g4, 22)
+        assert !bar4.contains("e Reply") && !bar4.contains("p Attach")
+        assert status4.contains("This thread is settled and read-only.")
+
+        // 5. Read-only subagent: hides e Reply, shows P Message parent and read-only hint.
+        let v_sub = View {}
+        open_card(mut v_sub, ro_sub)
+        let g5 = terminal.new_grid(120, 24)
+        let hits5: Vec<Hit> = []
+        draw_reader(mut g5, s, mut v_sub, false, mut hits5)
+        let bar5 = role_row(g5, 3)
+        let status5 = role_row(g5, 22)
+        assert !bar5.contains("e Reply") && bar5.contains("P Message parent")
+        assert status5.contains("This thread is read-only here.")
+
+        // 6. Active local Question card: keeps e Reply (no e Board note).
+        let v_q = View {}
+        open_card(mut v_q, question_local)
+        let g6 = terminal.new_grid(120, 24)
+        let hits6: Vec<Hit> = []
+        draw_reader(mut g6, s, mut v_q, false, mut hits6)
+        let bar6 = role_row(g6, 3)
+        assert bar6.contains("e Reply") && !bar6.contains("e Board note")
+    }
+}

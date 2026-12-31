@@ -88,27 +88,43 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
     label(mut g, meta, 2, w - 2 - meta, "${role_label(target)}    ${target.lane}   ${target.agent}   ${target.host}$family   ${target.branch}   $reason", tone(target.lane))
     x = 1
     let private = secret_pending(r) || requires_t3(target)
+    let access = composer_access(target, v.editing)
+    let live_linked = has_live_linked_thread(s, r, t)
+    let redirect: Option<Card> = if target.kind == "local" && !live_linked { writable_project_thread(s, t) } else { .None }
+    let parent_msg = target.kind == "thread" && can_message_parent(s, target)
+    let can_answer = !target.questions.is_empty() && !target.settled && !(target.kind == "local" && target.lane == "Done")
+    let has_thread = !t.linked.is_empty() || (has_decision_thread_target(t) &&
+        card_by_id(s, t.waitTarget) is .Some(a) && a.kind == "thread")
     if private { action(mut g, mut hits, mut x, 3, 'e', "e Open in T3", true) }
-    else if !target.questions.is_empty() { action(mut g, mut hits, mut x, 3, 'e', "e Answer", true) }
-    else if target.reply { action(mut g, mut hits, mut x, 3, 'e', "e Reply", true) }
+    else if can_answer { action(mut g, mut hits, mut x, 3, 'e', "e Answer", true) }
+    else if access == .LiveThread || access == .BoardQuestion || access == .ExternalBoard {
+        action(mut g, mut hits, mut x, 3, 'e', "e Reply", true)
+    } else {
+        if parent_msg { action(mut g, mut hits, mut x, 3, 'P', "P Message parent", true) }
+        else if live_linked { action(mut g, mut hits, mut x, 3, 'l', "l Thread", true) }
+        else if redirect.is_some() { action(mut g, mut hits, mut x, 3, 'g', "g Go to thread", true) }
+        if can_add_board_note(target) {
+            action(mut g, mut hits, mut x, 3, 'e', "e Board note", v.editing == .Reply)
+        }
+    }
     action(mut g, mut hits, mut x, 3, 'c', "c Catch up", r.summary)
     if can_finish(t) { action(mut g, mut hits, mut x, 3, 'd', if t.kind == "local" { "✓ d Complete" } else { "d Settle" }, true) }
     if can_archive(t) { action(mut g, mut hits, mut x, 3, 'Z', "Z Archive") }
     if t.kind == "local" { action(mut g, mut hits, mut x, 3, 'v', "v Stage", v.editing == .Update) }
     if target.children > 0 || subagent(target) { action(mut g, mut hits, mut x, 3, 'F', "F Family") }
-    if can_message_parent(s, target) { action(mut g, mut hits, mut x, 3, 'P', "P Message parent") }
+    if parent_msg && (private || can_answer || access == .LiveThread || access == .BoardQuestion || access == .ExternalBoard) {
+        action(mut g, mut hits, mut x, 3, 'P', "P Message parent")
+    }
     if target.prCount > 0 || !target.prUrl.is_empty() { action(mut g, mut hits, mut x, 3, 'V', "V PR review") }
     if target.canQueue { action(mut g, mut hits, mut x, 3, 'Q', "Q Queue") }
     let link = card_link(s, t)
-    let has_thread = !t.linked.is_empty() || (has_decision_thread_target(t) &&
-        card_by_id(s, t.waitTarget) is .Some(a) && a.kind == "thread")
     if r.view != "board" || has_thread {
         action(mut g, mut hits, mut x, 3, 'a', if r.view == "activity" { "a Messages" } else { "a Activity" }, r.view == "activity")
     }
-    if has_thread {
+    if has_thread && !(live_linked && !private && !can_answer && access != .LiveThread && access != .BoardQuestion && access != .ExternalBoard) {
         action(mut g, mut hits, mut x, 3, 'l', if r.view == "board" { "l Thread" } else { "l Task log" }, r.view == "board")
     }
-    if !private && target.attachments && target.reply { action(mut g, mut hits, mut x, 3, 'p', "p Attach") }
+    if !private && access == .LiveThread && target.attachments { action(mut g, mut hits, mut x, 3, 'p', "p Attach") }
     action(mut g, mut hits, mut x, 3, 's', "s ${order_label(v.newestFirst)}")
     action(mut g, mut hits, mut x, 3, 'r', "r Refresh")
     if !link.is_empty() { action(mut g, mut hits, mut x, 3, 'o', if t.kind == "external" { "o Source" } else { "o Open in T3" }) }
@@ -229,15 +245,25 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
         label(mut g, 1, g.rows - 1, w - 2, help, amber())
     } else {
         let place = "$name   ·   page ${r.positions.len() + 1}   ·   ${order_label(v.newestFirst)}"
+        let blocked = !private && !can_answer && access == .BlockedNoInput
         let info = if !r.error.is_empty() { r.error.clone() } else if !v.message.is_empty() { v.message.clone() }
             else if secret_pending(r) { "Private request · Press e to paste the secret in T3." }
             else if requires_t3(target) { "Pending request · Press e to respond in T3." }
             else if r.selection.active { "Selection   ·   y / Ctrl+C copy   Esc clear" }
-            else if thinking { "${thinking_badge(v.pulse)}…   ·   $place" }
-            else if r.query.is_some() && r.page.items.is_empty() { "Loading history…" } else { place.clone() }
+            else if thinking {
+                if blocked { "${thinking_badge(v.pulse)}…   ·   $place   ·   ${composer_blocked_reason(s, r, t, target)}" }
+                else { "${thinking_badge(v.pulse)}…   ·   $place" }
+            }
+            else if blocked { composer_blocked_reason(s, r, t, target) }
+            else if r.query.is_some() && r.page.items.is_empty() { "Loading history…" }
+            else { place.clone() }
         label(mut g, 1, footer, w - 2, info, if r.error.is_empty() { blue() } else { amber() }, true)
         let hints: Vec<str> = ["[ ] pages", "0 latest"]
         if has_continuation(r) { hints.push("+ more") }
+        if blocked && parent_msg { hints.push("P parent") }
+        else if blocked && live_linked { hints.push("l thread") }
+        else if blocked && redirect.is_some() { hints.push("g go to thread") }
+        if blocked && can_add_board_note(target) { hints.push("e board note") }
         if !t.inbox.is_empty() { hints.push("x/z inbox") }
         if t.kind == "local" { hints.push("v stage") }
         if t.dispatch { hints.push("t launch") }
