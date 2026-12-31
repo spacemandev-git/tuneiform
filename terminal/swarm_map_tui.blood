@@ -91,11 +91,17 @@ priv fn swarm_branch(mut g: terminal.Grid, s: Snapshot, v: View, nodes: Vec<Swar
     swarm_edges(mut g, nodes, i, v.cursor, x, y, step, height)
     let open = n.end > i + 1
     let fold = n.children > 0 && v.query.is_empty()
-    let anchor = if fold { if open { "▾" } else { "▸" } } else if n.orphan { "◌" } else { "●" }
+    let thinking = card_thinking(s, c)
+    let anchor = if fold { if open { "▾" } else { "▸" } } else if thinking { thinking_glyph(v.pulse) } else if n.orphan { "◌" } else { "●" }
     let color = if needs_decision(c) { amber() } else { tone(c.lane) }
-    label(mut g, x, y, 1, anchor, if fold { blue() } else { color }, true)
+    label(mut g, x, y, 1, anchor, if fold || thinking { blue() } else { color }, true)
     if open && height > 1 { label(mut g, x, y + 1, 1, "│", blue()) }
     let left = x + 2
+    // The fold arrow keeps its place and hit target. Show the glyph after it.
+    if fold && thinking {
+        label(mut g, left, y, 1, thinking_glyph(v.pulse), blue(), true)
+        left += 2
+    }
     if main_agent(c) {
         label(mut g, left, y, 3, avatar_glyph(c.id), live_ink(c.id))
         left += 4

@@ -27,6 +27,11 @@ priv fn decision_rows(mut layout: TranscriptLayout, target: Card) {
     text_rows(mut layout, question, message_lines(question), false)
 }
 
+priv fn thinking_rows(mut layout: TranscriptLayout, pulse: u64) {
+    layout.rows.push(TextRow { text: "${thinking_badge(pulse)}…", color: blue(), heading: true })
+    layout.rows.push(TextRow { kind: .Gap })
+}
+
 priv fn action(mut g: terminal.Grid, mut hits: Vec<Hit>, mut x: u64, y: u64, code: u32, title: str, active: bool = false) {
     let w = ui.tokens.str_width_with(title, g.width_method) + 2
     if x + w >= g.cols { return }
@@ -80,7 +85,10 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
     }
     let family = if target.parentTitle.is_empty() { "" } else { "   ↳   ${target.parentTitle}" }
     let reason = if target.reason == target.lane { "" } else { target.reason.clone() }
-    label(mut g, 2, 2, w - 4, "${role_label(target)}    ${target.lane}   ${target.agent}   ${target.host}$family   ${target.branch}   $reason", tone(target.lane))
+    let thinking = reader_thinking(s, r, t, target)
+    let meta: u64 = if thinking { 2 + std.text.str_width(thinking_badge(v.pulse)) + 3 } else { 2 }
+    if thinking { label(mut g, 2, 2, w - 4, thinking_badge(v.pulse), blue(), true) }
+    label(mut g, meta, 2, w - 2 - meta, "${role_label(target)}    ${target.lane}   ${target.agent}   ${target.host}$family   ${target.branch}   $reason", tone(target.lane))
     x = 1
     let private = secret_pending(r) || requires_t3(target)
     if private { action(mut g, mut hits, mut x, 3, 'e', "e Open in T3", true) }
@@ -124,6 +132,9 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
     }
     let bottom = bottom_anchor(v)
     if !bottom && !r.summary { decision_rows(mut layout, target) }
+    // The live edge follows the message order, also below a Catch up summary.
+    let live = thinking && r.positions.is_empty()
+    if live && v.newestFirst { thinking_rows(mut layout, v.pulse) }
     if r.page.items.is_empty() {
         let empty = if r.query.is_some() { "Loading history…" } else { "No messages yet." }
         layout.rows.push(TextRow { text: empty, color: muted() })
@@ -135,6 +146,7 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
         if i < r.lines.len() { text_rows(mut layout, msg, r.lines[i], false, edge) }
         else { text_rows(mut layout, msg, message_lines(msg), false, edge) }
     }
+    if live && !v.newestFirst { thinking_rows(mut layout, v.pulse) }
     if bottom { decision_rows(mut layout, target) }
     let media_rows: u64 = if media.is_empty() { 0 } else { 1 }
     let base_top = 4 + media_rows
@@ -189,11 +201,13 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
             else { "Enter send   Ctrl+N newline   Esc back" }
         label(mut g, 1, g.rows - 1, w - 2, help, amber())
     } else {
+        let place = "$name   ·   page ${r.positions.len() + 1}   ·   ${order_label(v.newestFirst)}"
         let info = if !r.error.is_empty() { r.error.clone() } else if !v.message.is_empty() { v.message.clone() }
             else if secret_pending(r) { "Private request · Press e to paste the secret in T3." }
             else if requires_t3(target) { "Pending request · Press e to respond in T3." }
             else if r.selection.active { "Selection   ·   y / Ctrl+C copy   Esc clear" }
-            else if r.query.is_some() && r.page.items.is_empty() { "Loading history…" } else { "$name   ·   page ${r.positions.len() + 1}   ·   ${order_label(v.newestFirst)}" }
+            else if thinking { "${thinking_badge(v.pulse)}…   ·   $place" }
+            else if r.query.is_some() && r.page.items.is_empty() { "Loading history…" } else { place.clone() }
         label(mut g, 1, footer, w - 2, info, if r.error.is_empty() { blue() } else { amber() }, true)
         let hints: Vec<str> = ["[ ] pages", "0 latest"]
         if has_continuation(r) { hints.push("+ more") }

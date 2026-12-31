@@ -373,7 +373,10 @@ priv fn lines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u
             let state = if v.page == .Inbox { c.reason.clone() } else { c.lane.clone() }
             let badge = if active { "▌" } else if c.urgent || c.inbox == "Open" { "!" } else { " " }
             label(mut g, 1, y, 1, badge, if active { mint() } else { amber() })
-            label(mut g, 3, y, 10, state, tone(c.lane))
+            let thinking = card_thinking(s, c)
+            if thinking { label(mut g, 3, y, 1, thinking_glyph(v.pulse), blue(), true) }
+            let from: u64 = if thinking { 5 } else { 3 }
+            label(mut g, from, y, 13 - from, state, tone(c.lane))
             label(mut g, 14, y, 12, role_label(c), role_ink(c), card_role(c) == "Orchestrator")
             let title: u64 = if w >= 80 { 45 } else { 28 }
             if w >= 80 && !project_heading(c) { label(mut g, 28, y, 15, c.group, muted()) }

@@ -1,0 +1,400 @@
+namespace tuneiform
+
+priv fn thinking_card(id: str, status: str = "running") -> Card {
+    let c = test_card(id, "Running", "Atlas")
+    c.status = status.clone()
+    c
+}
+
+priv fn asking(id: str) -> Card {
+    let c = thinking_card(id)
+    c.questions = [Question { id: "q", title: "Which one?", multiple: false, options: [] }]
+    c.reason = "Question"
+    c.reply = true
+    c
+}
+
+// Every card here is in the Running lane, and none of them is thinking.
+priv fn quiet_cards() -> Vec<Card> {
+    let delegated = thinking_card("delegated", "waiting")
+    delegated.pendingChildren = true
+    delegated.activeRunId = "run"
+    let background = thinking_card("background", "completed")
+    background.activeRunId = "run"
+    let settled = thinking_card("settled")
+    settled.settled = true
+    let outside = thinking_card("outside")
+    outside.kind = "external"
+    let unlinked = thinking_card("unlinked")
+    unlinked.kind = "local"
+    [delegated, background, settled, outside, unlinked, asking("asking")]
+}
+
+priv fn grid_has(g: terminal.Grid, text: str) -> bool {
+    for y in 0..g.rows { if role_row(g, y).contains(text) { return true } }
+    false
+}
+
+priv fn grid_spins(g: terminal.Grid) -> bool {
+    for pulse in 0..10 { if grid_has(g, thinking_glyph(pulse)) { return true } }
+    grid_has(g, "Thinking")
+}
+
+// The position of a glyph, which must be bold and blue wherever it is drawn.
+priv fn glyph_at(g: terminal.Grid, glyph: str) -> (u64, u64) {
+    for y in 0..g.rows {
+        for x in 0..g.cols {
+            if terminal.cell_text(g, x, y) != glyph { continue }
+            assert terminal.cell_style(g, x, y).fg == blue() && terminal.cell_style(g, x, y).attr == terminal.ATTR_BOLD
+            return (x, y)
+        }
+    }
+    assert false
+    (0, 0)
+}
+
+test "a thread thinks only while its own run makes progress" {
+    for status in ["running", "starting", "preparing", ""] { assert thread_card_thinking(thinking_card("a", status)) }
+    for status in ["waiting", "completed", "failed", "interrupted", "cancelled", "rolled_back"] {
+        let c = thinking_card("a", status)
+        assert !thread_card_thinking(c)
+        c.activeRunId = "run"
+        assert !thread_card_thinking(c)
+    }
+    // An unlisted status needs an active run.
+    let c = thinking_card("a", "idle")
+    assert !thread_card_thinking(c)
+    c.activeRunId = "run"
+    assert thread_card_thinking(c)
+    for lane in ["Waiting", "Review", "Queued", "Backlog", "Done"] {
+        c.lane = lane.clone()
+        assert !thread_card_thinking(c)
+    }
+    for quiet in quiet_cards() { assert !thread_card_thinking(quiet) }
+    let request = thinking_card("a")
+    request.reason = "T3 request"
+    assert !thread_card_thinking(request)
+    // Without a status, any sign of other work means the thread is waiting.
+    let demo = thinking_card("a", "")
+    demo.activeChildren = 1
+    assert !thread_card_thinking(demo)
+    demo.activeChildren = 0
+    demo.pendingChildren = true
+    assert !thread_card_thinking(demo)
+    demo.pendingChildren = false
+    demo.reason = "Quiet"
+    assert !thread_card_thinking(demo)
+}
+
+test "demo Running threads think and other demo cards do not" {
+    let s = demo_snapshot(2_000_000_000)
+    let count: u64 = 0
+    for c in s.cards {
+        if card_thinking(s, c) { assert c.kind == "thread" && c.lane == "Running"; count += 1 }
+    }
+    assert count > 0
+}
+
+test "a task thinks with its linked thread and only for its own orchestrator run" {
+    let source = thinking_card("source")
+    let task = test_card("task", "Running", "Atlas")
+    task.kind = "local"
+    let s = Snapshot { cards: [source.clone(), task.clone()] }
+    assert !card_thinking(s, task)
+    task.linked = "gone"
+    assert !card_thinking(s, task)
+    task.linked = "source"
+    assert card_thinking(s, task)
+    for change in ["reserved", "lane", "reason", "external"] {
+        let other = task.clone()
+        match change {
+            "reserved" => other.reserved = true,
+            "lane" => other.lane = "Done",
+            "reason" => other.reason = "Blocked",
+            _ => other.kind = "external",
+        }
+        assert !card_thinking(s, other)
+    }
+    task.orchestrated = true
+    assert !card_thinking(s, task)
+    task.runId = "one"
+    s.cards[0].runId = "one"
+    assert card_thinking(s, task)
+    // The latest run no longer counts once another run is active.
+    s.cards[0].activeRunId = "two"
+    assert !card_thinking(s, task)
+    s.cards[0].activeRunId = "one"
+    assert card_thinking(s, task)
+    s.cards[0].status = "waiting"
+    assert !card_thinking(s, task)
+    task.orchestrated = false
+    assert !card_thinking(s, task)
+}
+
+test "an open thread trusts the active run on its latest page" {
+    let s = Snapshot {}
+    let t = thinking_card("t", "completed")
+    let r = Reader { id: "t" }
+    assert !reader_thinking(s, r, t, t)
+    r.page.activeRunId = "run"
+    assert reader_thinking(s, r, t, t)
+    // An older page cannot prove that a run is still active.
+    r.positions = [4]
+    assert !reader_thinking(s, r, t, t)
+    t.status = "running"
+    assert reader_thinking(s, r, t, t)
+    r.positions.clear()
+    r.view = "board"
+    assert !reader_thinking(s, r, t, t)
+    r.view = "activity"
+    assert reader_thinking(s, r, t, t)
+    r.privateRequest = true
+    assert !reader_thinking(s, r, t, t)
+    r.privateRequest = false
+    r.query = .Some(ThreadQuery { id: "t" })
+    assert reader_thinking(s, r, t, t)
+    r.query = .Some(ThreadQuery { type: "message", id: "t" })
+    assert !reader_thinking(s, r, t, t)
+    r.query = .None
+    for quiet in quiet_cards() {
+        if quiet.id == "background" { continue }
+        assert !reader_thinking(s, r, quiet, quiet)
+    }
+    let request = thinking_card("t")
+    request.reason = "T3 request"
+    assert !reader_thinking(s, r, request, request)
+}
+
+test "an open task follows its linked thread but not its own log" {
+    let source = thinking_card("source")
+    let task = test_card("task", "Running", "Atlas")
+    task.kind = "local"
+    task.linked = "source"
+    let s = Snapshot { cards: [source.clone(), task.clone()] }
+    let r = Reader { id: "task" }
+    assert reader_thinking(s, r, task, source)
+    assert !reader_thinking(s, r, task, task)
+    task.reserved = true
+    assert !reader_thinking(s, r, task, source)
+    // The reader shows the shared thread, so any run on it counts there.
+    task.orchestrated = true
+    assert reader_thinking(s, r, task, source)
+}
+
+test "the glyph cycles through ten frames of one cell" {
+    let seen: Set<str> = Set.new()
+    for pulse in 0..10 {
+        let glyph = thinking_glyph(pulse)
+        assert std.text.str_width(glyph) == 1 && seen.insert(glyph.clone())
+        assert thinking_glyph(pulse + 10) == glyph && thinking_badge(pulse, true) == glyph
+        assert thinking_badge(pulse) == "$glyph Thinking"
+    }
+    assert thinking_glyph(0) == "⠋" && thinking_glyph(9) == "⠏"
+}
+
+test "the clock wakes early only while the current page shows a thinking thread" {
+    let s = Snapshot { cards: [thinking_card("t"), test_card("d", "Done", "Atlas")] }
+    for mode in [BoardMode.Kanban, BoardMode.Live, BoardMode.Swarm] {
+        let v = View { mode }
+        assert has_thinking_visible(s, v)
+        v.query = "work d"
+        assert !has_thinking_visible(s, v)
+    }
+    let v = View { collapsed: ["Running"] }
+    assert !has_thinking_visible(s, v)
+    v.collapsed = []
+    v.helpOpen = true
+    assert !has_thinking_visible(s, v)
+    v.helpOpen = false
+    v.theme.open = true
+    assert !has_thinking_visible(s, v)
+    v.theme.open = false
+    for page in [Page.Fleet, Page.Services, Page.Workspace, Page.Inbox] {
+        v.page = page
+        assert !has_thinking_visible(s, v)
+    }
+    s.cards[0].inbox = "Open"
+    assert has_thinking_visible(s, v)
+    v.reader.id = "d"
+    assert !has_thinking_visible(s, v)
+    v.reader.id = "gone"
+    assert !has_thinking_visible(s, v)
+    v.reader.id = "t"
+    assert has_thinking_visible(s, v)
+    v.reader.view = "board"
+    assert !has_thinking_visible(s, v)
+    let quiet = Snapshot { cards: quiet_cards() }
+    assert !has_thinking_visible(quiet, View {})
+}
+
+test "a Kanban tile shows the badge, or the glyph when its second row is taken" {
+    let g = terminal.new_grid(40, 12)
+    let t = thinking_card("t")
+    let _ = task_tile(mut g, t, 1, 0, 30, false, FamilyCounts {}, true, 1)
+    assert glyph_at(g, "⠙") == (3, 1) && role_row(g, 1).contains("⠙ Thinking") && !role_row(g, 2).contains("⠙")
+    for change in ["title", "parent", "reason", "wait"] {
+        let c = thinking_card("t")
+        match change {
+            "title" => c.title = "An important title that needs more room",
+            "parent" => { c.parent = "lead"; c.parentTitle = "Atlas lead" },
+            "reason" => c.reason = "Quiet",
+            _ => c.waitReason = "Waiting for a slot",
+        }
+        terminal.clear(mut g)
+        let family = FamilyCounts { total: 2, decisions: 1 }
+        let width = task_tile(mut g, c, 1, 0, 30, false, family, true, 1)
+        let (x, y) = glyph_at(g, "⠙")
+        assert y == 2 && x == (if main_agent(c) { 7u64 } else { 3 }) && !grid_has(g, "Thinking")
+        assert role_row(g, 2).contains(role_label(c)) && role_row(g, 2).contains("1?") && width > 0
+    }
+    terminal.clear(mut g)
+    let _ = task_tile(mut g, t, 1, 0, 30, false, FamilyCounts {})
+    assert !grid_spins(g)
+}
+
+test "every board view and the inbox mark the thinking thread" {
+    provide { std.sys.Host } {
+        let s = Snapshot { cards: [thinking_card("t"), test_card("d", "Done", "Atlas")] }
+        s.cards[0].inbox = "Open"
+        let views = [View {}, View { list: true }, View { mode: .Live }, View { mode: .Swarm }, View { page: .Inbox }]
+        for v in mut views {
+            v.pulse = 12
+            for width in [40u64, 80, 145] {
+                let g = terminal.new_grid(width, 30)
+                let hits: Vec<Hit> = []
+                render(mut g, s, mut v, visible(s, v), "", false, mut hits)
+                let _ = glyph_at(g, "⠹")
+                assert grid_has(g, "Work t")
+                if v.mode == .Live || (v.page == .Board && v.mode == .Kanban && !v.list && width >= 64) {
+                    assert grid_has(g, "⠹ Thinking")
+                } else if v.page == .Board { assert grid_has(g, "Running") }
+            }
+        }
+    }
+}
+
+test "idle, waiting and finished cards never show the indicator" {
+    provide { std.sys.Host } {
+        let s = Snapshot { cards: quiet_cards() }
+        s.cards.push(test_card("done", "Done", "Atlas"))
+        s.cards.push(test_card("review", "Review", "Atlas"))
+        for c in mut s.cards { c.inbox = "Open" }
+        let views = [View { collapsed: [] }, View { list: true, collapsed: [] }, View { mode: .Live, liveDone: true },
+            View { mode: .Swarm, mapDone: true }, View { page: .Inbox }]
+        for v in mut views {
+            let g = terminal.new_grid(145, 48)
+            let hits: Vec<Hit> = []
+            let rows = visible(s, v)
+            assert !rows.is_empty()
+            render(mut g, s, mut v, rows, "", false, mut hits)
+            assert !grid_spins(g)
+        }
+    }
+}
+
+test "the Live roster keeps the age beside the glyph" {
+    let s = Snapshot { cards: [thinking_card("t")] }
+    s.cards[0].title = "A long title that fills the whole roster row"
+    let rows: Vec<u64> = [0]
+    let g = terminal.new_grid(40, 16)
+    let hits: Vec<Hit> = []
+    live_roster(mut g, s, View {}, rows, live_stats(s, rows), 24, 0, 16, mut hits)
+    assert glyph_at(g, "⠋") == (18, 1) && role_row(g, 1).contains("⠋ 3m")
+    s.cards[0].status = "waiting"
+    terminal.clear(mut g)
+    live_roster(mut g, s, View {}, rows, live_stats(s, rows), 24, 0, 16, mut hits)
+    assert !grid_spins(g) && role_row(g, 1).contains("3m")
+}
+
+test "a thinking parent on the swarm map keeps its fold arrow and target" {
+    let parent = thinking_card("lead")
+    let child = thinking_card("child")
+    child.parent = "lead"
+    let s = Snapshot { cards: [parent, child] }
+    link_children(mut s)
+    let v = View { mode: .Swarm }
+    for width in [40u64, 80, 145] {
+        let g = terminal.new_grid(width, 16)
+        let hits: Vec<Hit> = []
+        draw_swarm(mut g, s, v, visible(s, v), 0, 16, mut hits)
+        let fold = swarm_hit(hits, 0, 'C')
+        assert terminal.cell_text(g, fold.x, fold.y) == "▾"
+        assert terminal.cell_text(g, fold.x + 2, fold.y) == "⠋" && role_row(g, fold.y).contains("Work lead")
+        let leaf = swarm_hit(hits, 1)
+        assert terminal.cell_text(g, leaf.x, leaf.y) == "⠋" && role_row(g, leaf.y).contains("Work child")
+    }
+}
+
+priv fn thinking_reader(newestFirst: bool) -> View {
+    let v = View { newestFirst, pulse: 3, reader: Reader { id: "t" } }
+    v.reader.page.items = [Message { author: "Agent", text: "Later reply" }, Message { author: "Agent", text: "Earlier reply" }]
+    v
+}
+
+priv fn row_of(g: terminal.Grid, text: str) -> u64 {
+    for y in 0..g.rows { if role_row(g, y).contains(text) { return y } }
+    assert false
+    0
+}
+
+test "an open thread shows the indicator in its header, live edge and footer" {
+    let s = Snapshot { cards: [thinking_card("t")] }
+    for newestFirst in [false, true] {
+        for width in [40u64, 80, 145] {
+            let v = thinking_reader(newestFirst)
+            let g = terminal.new_grid(width, 24)
+            let hits: Vec<Hit> = []
+            draw_reader(mut g, s, mut v, false, mut hits)
+            assert glyph_at(g, "⠸") == (2, 2) && role_row(g, 2).contains("⠸ Thinking   Main agent")
+            assert role_row(g, 22).contains("⠸ Thinking…   ·   Thread")
+            let edge = row_of(g, "⠸ Thinking…")
+            let newest = row_of(g, "Later reply")
+            let oldest = row_of(g, "Earlier reply")
+            assert if newestFirst { edge < newest && newest < oldest } else { oldest < newest && newest < edge && edge < 22 }
+            // Catch up keeps the message order, so the live edge stays put.
+            v.reader.summary = true
+            let tall = terminal.new_grid(width, 60)
+            draw_reader(mut tall, s, mut v, false, mut hits)
+            let live = row_of(tall, "⠸ Thinking…")
+            assert live < 58 && (live < row_of(tall, "Earlier reply")) == newestFirst
+        }
+    }
+}
+
+test "an open thread hides the live edge on older pages and gives notices the footer" {
+    let s = Snapshot { cards: [thinking_card("t")] }
+    let v = thinking_reader(false)
+    v.reader.positions = [4]
+    let g = terminal.new_grid(80, 24)
+    let hits: Vec<Hit> = []
+    draw_reader(mut g, s, mut v, false, mut hits)
+    assert role_row(g, 2).contains("⠸ Thinking") && row_of(g, "⠸ Thinking…") == 22
+    v.message = "Saved"
+    draw_reader(mut g, s, mut v, false, mut hits)
+    assert role_row(g, 22).contains("Saved") && !role_row(g, 22).contains("Thinking")
+    v.message = ""
+    v.reader.error = "Thread unavailable"
+    draw_reader(mut g, s, mut v, false, mut hits)
+    assert role_row(g, 22).contains("Thread unavailable") && !role_row(g, 22).contains("Thinking")
+}
+
+test "an open thread without a run in progress has no indicator" {
+    let cards = quiet_cards()
+    cards.push(test_card("done", "Done", "Atlas"))
+    for card in cards {
+        let s = Snapshot { cards: [card.clone()] }
+        let v = thinking_reader(false)
+        v.reader.id = card.id.clone()
+        let g = terminal.new_grid(80, 24)
+        let hits: Vec<Hit> = []
+        draw_reader(mut g, s, mut v, false, mut hits)
+        assert !grid_spins(g) && role_row(g, 2).trim().starts_with(role_label(card))
+    }
+    let s = Snapshot { cards: [thinking_card("t")] }
+    let v = thinking_reader(false)
+    v.reader.privateRequest = true
+    let g = terminal.new_grid(80, 24)
+    let hits: Vec<Hit> = []
+    draw_reader(mut g, s, mut v, false, mut hits)
+    assert !grid_spins(g)
+}

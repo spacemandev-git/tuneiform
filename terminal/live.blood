@@ -112,7 +112,9 @@ priv fn live_roster(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, 
             else if subagent(t) && !t.agent.is_empty() { "↳" } else { "" }
         let offset = if mark.is_empty() { 0 } else { std.text.str_width(mark) + 1 }
         if offset > 0 { label(mut g, 2, y, offset, mark, if main_agent(t) { live_ink(t.id) } else { blue() }) }
-        label(mut g, 2 + offset, y, width - 7 - offset, live_rail_label(t), ink())
+        let thinking = width >= offset + 16 && card_thinking(s, t)
+        label(mut g, 2 + offset, y, width - offset - if thinking { 9 } else { 7 }, live_rail_label(t), ink())
+        if thinking { label(mut g, width - 6, y, 1, thinking_glyph(v.pulse), blue(), true) }
         label(mut g, width - 4, y, 5, age(t.age), muted())
         hits.push(Hit { x: 1, y, w: width, index: i })
     }
@@ -267,7 +269,8 @@ priv fn live_usage(mut g: terminal.Grid, s: Snapshot, width: u64, top: u64,
 }
 
 priv fn live_card(mut g: terminal.Grid, t: Card, family: FamilyCounts, selected: bool,
-        index: u64, x: u64, y: u64, width: u64, mut hits: Vec<Hit>) {
+        index: u64, x: u64, y: u64, width: u64, mut hits: Vec<Hit>,
+        thinking: bool = false, pulse: u64 = 0) {
     let accent = tone(t.lane)
     shade(mut g, x, y, width, 3, card_surface(t, selected, panel()))
     for j in 0..3 {
@@ -280,11 +283,12 @@ priv fn live_card(mut g: terminal.Grid, t: Card, family: FamilyCounts, selected:
     }
     let left = x + 2 + mark
     let room = width - 3 - mark
-    let state = if needs_decision(t) { "Needs you" } else { t.lane.clone() }
+    let active = thinking && !needs_decision(t)
+    let state = if needs_decision(t) { "Needs you" } else if active { thinking_badge(pulse) } else { t.lane.clone() }
     let right = if room < 38 { state.clone() } else { "$state  ${age(t.age)}" }
     let tag = std.text.str_width(right)
     label(mut g, left, y, room - tag - 1, board_title(t), ink(), true)
-    label(mut g, left + room - tag, y, tag, right, accent, selected)
+    label(mut g, left + room - tag, y, tag, right, if active { blue() } else { accent }, selected || active)
     let prompt = needs_decision(t) || !t.waitReason.is_empty()
     let detail = live_activity(t)
     let description = if prompt { "› $detail" } else { detail.clone() }
@@ -327,6 +331,7 @@ priv fn draw_live(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>,
     for i in start..std.num.min(rows.len(), start + slots) {
         let t = s.cards[rows[i]]
         let family = families.get_cloned(family_owner(t)) ?? FamilyCounts {}
-        live_card(mut g, t, family, i == v.cursor, i, x, first + (i - start) * step, center, mut hits)
+        live_card(mut g, t, family, i == v.cursor, i, x, first + (i - start) * step, center, mut hits,
+            card_thinking(s, t), v.pulse)
     }
 }
