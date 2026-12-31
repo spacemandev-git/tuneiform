@@ -98,14 +98,101 @@ priv fn set_selected_reasoning(mut v: View, value: str) {
     v.modelSelection = .Some(move sel)
 }
 
+priv fn catalog_contains_model(cat: ModelCatalog, target: LaunchModel) -> bool {
+    if target.instanceId.is_empty() { return false }
+    for row in cat.models {
+        if row.instanceId == target.instanceId && row.model == target.model { return true }
+    }
+    false
+}
+
+priv fn catalog_for_machine(s: Snapshot, v: View) -> Option<ModelCatalog> {
+    let machine = model_machine(s, v)
+    if v.models.open && v.models.machine == machine && v.models.base.defaultModel.is_some() {
+        return .Some(v.models.base.clone())
+    }
+    v.machineCatalogs.get_cloned(machine)
+}
+
+priv fn default_selectable_model(s: Snapshot, v: View) -> Option<LaunchModel> {
+    if using_existing_agent(s, v) || v.modelSelection.is_some() { return .None }
+    let .Some(cat) = catalog_for_machine(s, v) else { return .None }
+    let .Some(def) = cat.defaultModel else { return .None }
+    if def.reasoning.is_none() || !catalog_contains_model(cat, def) { return .None }
+    .Some(def.clone())
+}
+
+priv fn task_reasoning_spec(s: Snapshot, v: View) -> Option<ReasoningOption> {
+    if v.modelSelection.is_some() { return v.modelReasoning.clone() }
+    if default_selectable_model(s, v) is .Some(def) { return def.reasoning.clone() }
+    .None
+}
+
+priv fn model_selection_label(row: LaunchModel, catalog: Option<ModelCatalog>, extra: Vec<LaunchModel>) -> str {
+    let text = model_caption(row.provider, row.label)
+    let multi = if catalog is .Some(cat) {
+        for other in cat.models {
+            if other.provider == row.provider && other.instanceId != row.instanceId { break true }
+        } else { false }
+    } else { false }
+    let multi = multi || for other in extra {
+        if !other.instanceId.is_empty() && other.provider == row.provider && other.instanceId != row.instanceId { break true }
+    } else { false }
+    if multi { "$text · ${row.instanceId}" } else { text }
+}
+
+priv fn set_task_reasoning(mut v: View, s: Snapshot, value: str) {
+    if v.modelSelection.is_some() {
+        set_selected_reasoning(mut v, value)
+        return
+    }
+    let .Some(def) = default_selectable_model(s, v) else { return }
+    let .Some(r) = def.reasoning.clone() else { return }
+    if value.is_empty() { return }
+    if !r.values.contains(value) { return }
+    let opts: Map<str, str> = Map.new()
+    opts.insert(r.id.clone(), value.clone())
+    let catalog = catalog_for_machine(s, v)
+    v.modelReasoning = .Some(move r)
+    v.modelSelection = .Some(ModelSelection {
+        instanceId: def.instanceId.clone(),
+        model: def.model.clone(),
+        options: .Some(move opts)
+    })
+    v.modelLabel = model_selection_label(def, catalog, [])
+}
+
 priv fn model_row_key(row: LaunchModel) -> str {
     if row.instanceId.is_empty() { "" } else { "${row.instanceId}:${row.model}" }
+}
+
+priv fn picker_default_model(v: View) -> Option<LaunchModel> {
+    if v.models.direct { return .None }
+    let .Some(def) = v.models.base.defaultModel else { return .None }
+    if def.reasoning.is_none() || !catalog_contains_model(v.models.base, def) { return .None }
+    .Some(def.clone())
+}
+
+priv fn picker_row_key(v: View, row: LaunchModel) -> str {
+    if !row.instanceId.is_empty() { return model_row_key(row) }
+    if picker_default_model(v) is .Some(def) { return "__default__:${def.instanceId}:${def.model}" }
+    ""
+}
+
+priv fn picker_has_reasoning_models(v: View) -> bool {
+    for item in v.models.options {
+        if !item.instanceId.is_empty() && item.reasoning.is_some() { return true }
+    }
+    false
 }
 
 priv fn highlighted_reasoning(v: View) -> Option<ReasoningOption> {
     if !v.models.open || v.models.cursor >= v.models.options.len() { return .None }
     let row = v.models.options[v.models.cursor]
-    if row.instanceId.is_empty() { return .None }
+    if row.instanceId.is_empty() {
+        if picker_default_model(v) is .Some(def) { return def.reasoning.clone() }
+        return .None
+    }
     row.reasoning.clone()
 }
 
@@ -116,13 +203,8 @@ priv fn sync_picker_reasoning(mut v: View) {
         return
     }
     let row = v.models.options[v.models.cursor]
-    if row.instanceId.is_empty() {
-        v.models.reasoningModelKey = ""
-        v.models.reasoningChoice = ""
-        return
-    }
-    let key = model_row_key(row)
-    let .Some(r) = row.reasoning else {
+    let key = picker_row_key(v, row)
+    let .Some(r) = highlighted_reasoning(v) else {
         v.models.reasoningModelKey = move key
         v.models.reasoningChoice = ""
         return
@@ -135,7 +217,8 @@ priv fn sync_picker_reasoning(mut v: View) {
     }
     v.models.reasoningModelKey = move key
     v.models.reasoningChoice = ""
-    if v.modelSelection is .Some(sel) && sel.instanceId == row.instanceId && sel.model == row.model {
+    if !row.instanceId.is_empty() && v.modelSelection is .Some(sel) &&
+        sel.instanceId == row.instanceId && sel.model == row.model {
         let cur = selected_reasoning_in(sel, .Some(r.clone()))
         if !cur.is_empty() && r.values.contains(cur) { v.models.reasoningChoice = cur }
     }
@@ -144,7 +227,7 @@ priv fn sync_picker_reasoning(mut v: View) {
 priv fn set_picker_reasoning(mut v: View, value: str) {
     let .Some(r) = highlighted_reasoning(v) else { return }
     let row = v.models.options[v.models.cursor]
-    v.models.reasoningModelKey = model_row_key(row)
+    v.models.reasoningModelKey = picker_row_key(v, row)
     if value.is_empty() {
         v.models.reasoningChoice = ""
     } else if r.values.contains(value) {
@@ -433,7 +516,24 @@ priv fn model_pick(mut v: View, s: Snapshot, index: u64) {
         return
     }
     let row = v.models.options[index]
-    if row.instanceId.is_empty() { clear_model(mut v) }
+    if row.instanceId.is_empty() {
+        if picker_default_model(v) is .Some(def) && def.reasoning is .Some(r) &&
+            !v.models.reasoningChoice.is_empty() &&
+            v.models.reasoningModelKey == picker_row_key(v, row) &&
+            r.values.contains(v.models.reasoningChoice) {
+            let map: Map<str, str> = Map.new()
+            map.insert(r.id.clone(), v.models.reasoningChoice.clone())
+            v.modelReasoning = .Some(r.clone())
+            v.modelSelection = .Some(ModelSelection {
+                instanceId: def.instanceId.clone(),
+                model: def.model.clone(),
+                options: .Some(move map)
+            })
+            v.modelLabel = model_selection_label(def, .Some(v.models.base.clone()), v.models.options)
+        } else {
+            clear_model(mut v)
+        }
+    }
     else {
         if v.models.direct { v.orchestrate = false }
         let options: Option<Map<str, str>> = .None
@@ -456,14 +556,7 @@ priv fn model_pick(mut v: View, s: Snapshot, index: u64) {
         }
         v.modelReasoning = row.reasoning.clone()
         v.modelSelection = .Some(ModelSelection { instanceId: row.instanceId.clone(), model: row.model.clone(), options })
-        v.modelLabel = "${row.provider} · ${row.label}"
-        let multi = for other in v.models.base.models {
-            if other.provider == row.provider && other.instanceId != row.instanceId { break true }
-        } else { false }
-        let multi = multi || for other in v.models.options {
-            if !other.instanceId.is_empty() && other.provider == row.provider && other.instanceId != row.instanceId { break true }
-        } else { false }
-        if multi { v.modelLabel.push(" · ${row.instanceId}") }
+        v.modelLabel = model_selection_label(row, .Some(v.models.base.clone()), v.models.options)
     }
     close_models(mut v)
 }

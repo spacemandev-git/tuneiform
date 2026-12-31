@@ -195,15 +195,16 @@ test "draw_models renders and clicks reasoning pills only when the highlighted m
     filter_models(mut v)
     let g = terminal.new_grid(64, 14)
     let hits: Vec<Hit> = []
-    // On fallback row 0, no reasoning bar is drawn.
+    // On fallback row 0 without a default model, show the hint when other models support thinking.
     draw_models(mut g, mut v, mut hits)
-    assert !role_row(g, 11).contains("Reasoning:")
-    assert !role_row(g, 13).contains("reasoning")
+    assert !role_row(g, 11).contains("Thinking:")
+    assert role_row(g, 11).contains("Highlight a model to set thinking level")
+    assert !role_row(g, 13).contains("thinking")
     // Move to GPT-5.4 (supports reasoning).
     model_key(mut v, s, terminal.KEY_DOWN)
     draw_models(mut g, mut v, mut hits)
-    assert role_row(g, 11).contains("Reasoning:") && role_row(g, 11).contains("[Default]")
-    assert role_row(g, 11).contains("High") && role_row(g, 13).contains("←→ reasoning")
+    assert role_row(g, 11).contains("Thinking:") && role_row(g, 11).contains("[Default]")
+    assert role_row(g, 11).contains("High") && role_row(g, 13).contains("←→ thinking")
     // Click the High pill (index 3: 0=Default, 1=low, 2=medium, 3=high).
     let high_hit = for hit in hits {
         if hit.code == terminal.KEY_TAB && hit.index == 3 { break hit }
@@ -213,11 +214,112 @@ test "draw_models renders and clicks reasoning pills only when the highlighted m
     assert v.models.open && v.models.reasoningChoice == "high"
     draw_models(mut g, mut v, mut hits)
     assert role_row(g, 11).contains("[High]")
-    // Moving to a model without reasoning hides the reasoning bar.
+    // Moving to a model without reasoning hides the thinking bar.
     model_key(mut v, s, terminal.KEY_DOWN)
     assert v.models.cursor == 2 && highlighted_reasoning(v).is_none()
     draw_models(mut g, mut v, mut hits)
-    assert !role_row(g, 11).contains("Reasoning:")
+    assert !role_row(g, 11).contains("Thinking:") && !role_row(g, 11).contains("Highlight a model")
+}
+
+test "default_selectable_model and set_task_reasoning enable one-click default thinking and picker row-0 thinking" {
+    let s = launch_options_fixture()
+    let v = View { editing: .Brief, project: "scratch:studio" }
+    let neon = LaunchModel {
+        instanceId: "ag-work", provider: "Antigravity", model: "gemini-4-neon", label: "Gemini Neon",
+        reasoning: .Some(ReasoningOption { id: "thought_level", values: ["low", "medium", "high"], defaultValue: "medium" })
+    }
+    let other_account = LaunchModel {
+        instanceId: "ag-personal", provider: "Antigravity", model: "gemini-4-neon", label: "Gemini Neon"
+    }
+    // Without a catalog, default_selectable_model and task_reasoning_spec are empty.
+    assert default_selectable_model(s, v).is_none() && task_reasoning_spec(s, v).is_none()
+    // If defaultModel is NOT in cat.models (unoffered), it must not be selectable.
+    v.machineCatalogs.insert("studio", ModelCatalog { defaultModel: .Some(neon.clone()), models: [other_account.clone()] })
+    assert default_selectable_model(s, v).is_none() && task_reasoning_spec(s, v).is_none()
+    // When defaultModel has reasoning and is in cat.models, task_reasoning_spec resolves it immediately.
+    v.machineCatalogs.insert("studio", ModelCatalog { defaultModel: .Some(neon.clone()), models: [neon.clone(), other_account.clone()] })
+    assert default_selectable_model(s, v) is .Some(def) && def.model == "gemini-4-neon"
+    assert task_reasoning_spec(s, v) is .Some(spec) && spec.id == "thought_level"
+    // Setting empty value keeps v.modelSelection as .None.
+    set_task_reasoning(mut v, s, "")
+    assert v.modelSelection.is_none()
+    // 1-click "high" locks modelSelection to the default model with thought_level=high and multi-account label.
+    set_task_reasoning(mut v, s, "high")
+    assert v.modelSelection is .Some(locked) && locked.instanceId == "ag-work" && locked.model == "gemini-4-neon"
+    assert selected_reasoning(v) == "high"
+    assert v.modelLabel == "Antigravity · Gemini Neon · ag-work"
+    assert provider_button_label(s, v) == "Antigravity · Gemini Neon · ag-work · High"
+    // Existing orchestrator suppresses default_selectable_model.
+    let s_orch = launch_options_fixture()
+    s_orch.cards[0].project = "t3:studio:p"
+    s_orch.cards[0].orchestrator = true
+    let v_orch = View { editing: .Brief, project: "t3:studio:p", orchestrate: true }
+    v_orch.machineCatalogs.insert("studio", ModelCatalog { defaultModel: .Some(neon.clone()), models: [neon.clone()] })
+    assert using_existing_agent(s_orch, v_orch)
+    assert default_selectable_model(s_orch, v_orch).is_none()
+    // In the picker, row 0 exposes defaultModel's reasoning when not direct and picks it on Enter.
+    let v2 = View { editing: .Brief, project: "scratch:studio" }
+    open_models(mut v2, s)
+    v2.panelBusy = false
+    v2.models.base = ModelCatalog { defaultModel: .Some(neon.clone()), models: [neon.clone()] }
+    filter_models(mut v2)
+    assert v2.models.cursor == 0 && highlighted_reasoning(v2) is .Some(r0) && r0.id == "thought_level"
+    set_picker_reasoning(mut v2, "high")
+    model_pick(mut v2, s, 0)
+    assert !v2.models.open && v2.modelSelection is .Some(picked) && picked.model == "gemini-4-neon"
+    assert selected_reasoning(v2) == "high"
+    // Leaving row 0 at Default clears modelSelection back to T3 default.
+    open_models(mut v2, s)
+    v2.panelBusy = false
+    v2.models.base = ModelCatalog { defaultModel: .Some(neon.clone()), models: [neon.clone()] }
+    filter_models(mut v2)
+    model_key(mut v2, s, terminal.KEY_HOME)
+    assert v2.models.cursor == 0 && v2.models.reasoningChoice.is_empty()
+    model_pick(mut v2, s, 0)
+    assert !v2.models.open && v2.modelSelection.is_none()
+    // Clicking row 0 while cursor is on row 1 with a reasoning choice does not leak row 1's choice onto row 0.
+    open_models(mut v2, s)
+    v2.panelBusy = false
+    v2.models.base = ModelCatalog { defaultModel: .Some(neon.clone()), models: [neon.clone()] }
+    filter_models(mut v2)
+    model_key(mut v2, s, terminal.KEY_DOWN)
+    set_picker_reasoning(mut v2, "high")
+    model_pick(mut v2, s, 0)
+    assert !v2.models.open && v2.modelSelection.is_none()
+}
+
+test "draw_models keeps active choice visible for 8-level reasoning lists on narrow terminals" {
+    let s = launch_options_fixture()
+    let v = View { editing: .Brief, project: "scratch:studio" }
+    open_models(mut v, s)
+    v.panelBusy = false
+    let astra = LaunchModel {
+        instanceId: "codex-work", provider: "Codex", model: "gpt-6.3-astra", label: "GPT-6.3 Astra",
+        reasoning: .Some(ReasoningOption {
+            id: "reasoningEffort",
+            values: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+            defaultValue: "medium"
+        })
+    }
+    v.models.base = ModelCatalog { defaultModel: .Some(astra.clone()), models: [astra] }
+    filter_models(mut v)
+    assert v.models.cursor == 0 && highlighted_reasoning(v).is_some()
+    let g = terminal.new_grid(48, 14)
+    let hits: Vec<Hit> = []
+    // At Default (index 0), leading options fit with a trailing "›".
+    draw_models(mut g, mut v, mut hits)
+    assert role_row(g, 11).contains("Thinking:") && role_row(g, 11).contains("[Default]") && role_row(g, 11).contains("›")
+    // Cycle to the 8th pill ("persistent"); active choice stays visible with leading "‹".
+    set_picker_reasoning(mut v, "persistent")
+    draw_models(mut g, mut v, mut hits)
+    assert role_row(g, 11).contains("‹") && role_row(g, 11).contains("[Persistent]")
+    // Clicking the visible "Ultra" pill (index 6) selects "ultra" accurately even while scrolled.
+    let ultra_hit = for hit in hits {
+        if hit.code == terminal.KEY_TAB && hit.index == 6 { break hit }
+    } else { Hit { x: 0, y: 0, w: 0 } }
+    assert ultra_hit.w > 0 && ultra_hit.y == 11
+    model_click(mut v, s, hits, ultra_hit.x + 1, ultra_hit.y)
+    assert v.models.reasoningChoice == "ultra"
 }
 
 test "orchestrator_prompt instructs project orchestrators to inherit their own provider and model" {
