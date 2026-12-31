@@ -1,10 +1,15 @@
 namespace tuneiform
 
-// Selection belongs to one rendered message (or one section of Catch up).
+@derive(Eq)
+priv enum ClickAction {
+    None, Markdown { target: str }, Pick { index: u64 }, OpenCard { id: str }, Swarm { id: str }, Key { code: u32 }
+}
+
+// A selection belongs to one gesture surface, which may contain many rows.
 // Row coordinates are local so a scroll moves the ink and highlight together.
 priv struct NativeSelection {
     body: ui.Id = ui.Id.none(), drag: Option<ui.DragEvent> = .None, moved: bool = false,
-    target: str = "", copy: bool = false, text: str = "", marks: Vec<TextMark> = [],
+    action: ClickAction = .None, copy: bool = false, text: str = "", marks: Vec<TextMark> = [],
     first: Map<ui.Id, u64> = Map.new(),
     anchor: Option<u64> = .None, caret: u64 = 0, layout: SelectionLayout = SelectionLayout {}
 }
@@ -19,40 +24,66 @@ priv struct TextPiece {
 }
 
 @derive(Copy)
-priv struct TextMark { owner: ui.Id, box: ui.Rect }
+priv struct TextMark { next: Option<u64>, box: ui.Rect }
 
 priv fn paint_selection(mut v: ui.View<Event>, p: AppPalette, selection: NativeSelection) {
     if selection.marks.is_empty() { return }
     let owner = v.scope_id()
-    let .Some(first) = selection.first.lookup(owner) else { return }
+    let .Some(first) = selection.first.get_cloned(owner) else { return }
+    let next: Option<u64> = .Some(first)
     let fill = selection_bg(p)
-    for i in first..selection.marks.len() {
+    while next is .Some(i) {
         let mark = selection.marks[i]
-        if mark.owner != owner { break }
         let _ = v.paint_rect(ui.PaintRect { at: mark.box, fill })
+        next = mark.next
     }
 }
 
-// Blood routes keyboard activation through on_click and pointer gestures
-// through on_drag when both handlers are present on the same node.
-priv fn select_gesture(mut v: ui.View<Event>, body: ui.Id, target: str) {
-    v.on_drag { drag => .Some(Event.SelectText { body, drag, target: target.clone() }) }
+// Keyboard activation still uses on_click. Blood delivers the entire pointer
+// sequence to on_drag, including a stationary down/up pair.
+priv fn select_gesture(mut v: ui.View<Event>, body: ui.Id, action: ClickAction = .None) {
+    v.on_drag { drag => .Some(Event.SelectText { body, drag, action: action.clone() }) }
 }
 
-priv fn drag_text(mut state: Desktop, body: ui.Id, drag: ui.DragEvent, target: str) {
+priv fn selectable_box(mut v: ui.View<Event>, p: AppPalette, selection: NativeSelection, action: ClickAction = .None) {
+    match action {
+        .Pick { index } => v.on_click(.Pick { index }),
+        .OpenCard { id } => v.on_click(.OpenCard { id: id.clone() }),
+        .Swarm { id } => v.on_click(.Swarm { action: .Open { id: id.clone() } }),
+        .Key { code } => v.on_click(.Key { code }),
+        _ => {},
+    }
+    select_gesture(mut v, v.scope_id(), action)
+    paint_selection(mut v, p, selection)
+}
+
+priv fn selectable_text(mut v: ui.View<Event>, p: AppPalette, selection: NativeSelection, key: str, text: str, style: ui.StyleId) {
+    v.col(key, ui.Box {}) { mut v =>
+        selectable_box(mut v, p, selection)
+        v.text_box("text", text, .Fill, .Hug, style)
+    }
+}
+
+priv fn drag_text(mut state: Desktop, body: ui.Id, drag: ui.DragEvent, action: ClickAction) {
     if drag.kind == .Start {
-        state.selection = NativeSelection { body, target: target.clone() }
+        state.selection = NativeSelection { body, action: action.clone() }
         return
     }
     if state.selection.body != body { return }
     if drag.kind == .Cancel { state.selection = NativeSelection {}; return }
-    if std.f32.abs(drag.dx) >= 3.0 || std.f32.abs(drag.dy) >= 3.0 { state.selection.moved = true }
-    if state.selection.moved { state.selection.drag = .Some(drag) }
-    else if drag.kind == .End {
-        if !target.is_empty() && target == state.selection.target && drag.rect.contains(drag.x, drag.y) {
-            state.pendingTarget = target.clone()
-        }
-        state.selection = NativeSelection {}
+    if drag.dx * drag.dx + drag.dy * drag.dy >= 9.0 { state.selection.moved = true }
+    if state.selection.moved { state.selection.drag = .Some(drag); return }
+    if drag.kind != .End { return }
+    let activate = action == state.selection.action && drag.rect.contains(drag.x, drag.y)
+    state.selection = NativeSelection {}
+    if !activate { return }
+    match action {
+        .None => {},
+        .Markdown { target } => if !target.is_empty() { state.pendingTarget = target.clone() },
+        .Pick { index } => pick(mut state, index),
+        .OpenCard { id } => if !state.projectMenu && card_by_id(state.data, id) is .Some(t) { open_card(mut state.view, t) },
+        .Swarm { id } => map_action(mut state, .Open { id: id.clone() }),
+        .Key { code } => state.actions.push(code),
     }
 }
 
@@ -78,25 +109,28 @@ priv fn selection_piece(mut layout: SelectionLayout, host: u64, piece: TextPiece
     }
 }
 
-// Direct children of the body are Markdown lines or entire code blocks.
-// Soft wraps and changes of style share a logical line in the clipboard.
-priv fn selection_layout(d: ui.engine.Decl, shown: ui.engine.Shown, host: u64, at: u64, stamp: ui.Id) -> SelectionLayout needs { ui.WindowHost } {
+// Markdown's direct children are logical lines, including blank spacers.
+// Elsewhere use actual line positions, even across nested rows and columns.
+priv fn selection_layout(d: ui.engine.Decl, shown: ui.engine.Shown, host: u64, at: u64, stamp: ui.Id,
+    markdown: bool = false) -> SelectionLayout needs { ui.WindowHost } {
     let body = shown.presented[at]
     let layout = SelectionLayout { width: body.w, height: body.h, stamp }
-    let row = at + 1
-    while row < d.end[at].to_u64() {
-        let box = shown.presented[row].offset(-body.x, -body.y)
-        if row > at + 1 { layout.text.push("\n") }
-        for i in row + 1..d.end[row].to_u64() {
-            if !(d.kind[i] is .Text) || d.text_len[i] == 0 { continue }
-            let from = d.text_at[i].to_u64()
-            let start = layout.text.len()
-            layout.text.push(std.text.from_utf8_slice(d.bytes.view_of()[from..from + d.text_len[i].to_u64()]) ?? "")
-            let piece = TextPiece { owner: d.id[row], row: box, font: d.font[i], start, end: layout.text.len(),
-                box: shown.presented[i].offset(-body.x, -body.y) }
-            selection_piece(mut layout, host, piece)
+    let previous: Option<ui.Rect> = .None
+    for i in at..d.end[at].to_u64() {
+        let parent = d.parent[i].to_u64()
+        if markdown && parent == at && i > at + 1 { layout.text.push("\n") }
+        if !(d.kind[i] is .Text) || d.text_len[i] == 0 { continue }
+        let box = shown.presented[i].offset(-body.x, -body.y)
+        if !markdown && previous is .Some(last) {
+            if box.y >= last.bottom() || last.y >= box.bottom() { layout.text.push("\n") }
+            else if box.x > last.right() + 0.5 { layout.text.push(" ") }
         }
-        row = d.end[row].to_u64()
+        previous = .Some(box)
+        let from = d.text_at[i].to_u64()
+        let start = layout.text.len()
+        layout.text.push(std.text.from_utf8_slice(d.bytes.view_of()[from..from + d.text_len[i].to_u64()]) ?? "")
+        let row = shown.presented[parent].offset(-body.x, -body.y)
+        selection_piece(mut layout, host, TextPiece { owner: d.id[parent], row, font: d.font[i], start, end: layout.text.len(), box })
     }
     layout
 }
@@ -141,8 +175,10 @@ priv fn highlight_range(mut s: NativeSelection, host: u64) needs { ui.WindowHost
         let b = field.byte_x(std.num.min(hi, part.end) - part.start) ?? part.box.w
         let x = part.box.x - part.row.x + std.num.min(a, b)
         let y = part.box.y - part.row.y
-        if !s.first.contains(part.owner) { let _ = s.first.insert(part.owner, s.marks.len()) }
-        s.marks.push(TextMark { owner: part.owner, box: ui.Rect.new(x, y, std.f32.abs(b - a), part.box.h) })
+        // A nested row may interrupt a parent's run of direct text children.
+        let next = s.first.get_cloned(part.owner)
+        s.first.insert(part.owner, s.marks.len())
+        s.marks.push(TextMark { next, box: ui.Rect.new(x, y, std.f32.abs(b - a), part.box.h) })
     }
 }
 
@@ -150,12 +186,19 @@ priv fn highlight_range(mut s: NativeSelection, host: u64) needs { ui.WindowHost
 // Recheck the rendered text before reusing its caret map or copying.
 priv fn selection_stamp(d: ui.engine.Decl, at: u64) -> ui.Id {
     let stamp = d.id[at]
-    for i in at + 1..d.end[at].to_u64() {
+    for i in at..d.end[at].to_u64() {
         if !(d.kind[i] is .Text) { continue }
         let from = d.text_at[i].to_u64()
         stamp = stamp.index(d.font[i].hash()).child_bytes(d.bytes.view_of()[from..from + d.text_len[i].to_u64()])
     }
     stamp
+}
+
+priv fn field_focused(scene: ui.Scene<Event>) -> bool {
+    let focus = scene.focused()
+    if focus.is_none() { return false }
+    for item in scene.slab.v.fields { if item.id == focus { return true } }
+    false
 }
 
 priv fn sync_selection(mut runner: ui.app.Runner<u64, Event>, mut s: NativeSelection) needs { ui.WindowHost } {
@@ -164,7 +207,7 @@ priv fn sync_selection(mut runner: ui.app.Runner<u64, Event>, mut s: NativeSelec
     let .Some(slot) = runner.take_slot(0) else { return }
     defer runner.restore_slot(0, move slot)
     let found = slot.session.scene.slab.v.decl.find(s.body)
-    if found.is_none() || slot.session.scene.focused() == thread_root().child("composer").child("message") {
+    if found.is_none() || field_focused(slot.session.scene) || slot.session.scene.focused() == thread_root().child("composer").child("message") {
         s = NativeSelection {}
         slot.session.invalidate()
         return
@@ -175,7 +218,7 @@ priv fn sync_selection(mut runner: ui.app.Runner<u64, Event>, mut s: NativeSelec
     let changed = s.layout.width != body.w || s.layout.height != body.h || s.layout.stamp != stamp
     if s.drag.is_none() && !changed { return }
     if changed {
-        let next = selection_layout(slot.session.scene.slab.v.decl, slot.session.scene.slab.shown, host, at, stamp)
+        let next = selection_layout(slot.session.scene.slab.v.decl, slot.session.scene.slab.shown, host, at, stamp, s.action is .Markdown)
         if s.anchor.is_some() && next.text != s.layout.text {
             s = NativeSelection {}
             slot.session.invalidate()
@@ -185,6 +228,12 @@ priv fn sync_selection(mut runner: ui.app.Runner<u64, Event>, mut s: NativeSelec
     }
     if std.mem.take(mut s.drag) is .Some(drag) {
         if s.anchor.is_none() {
+            // Direct banner text can receive a gesture from the surrounding thread.
+            if !body.contains(drag.start_x, drag.start_y) {
+                s = NativeSelection {}
+                slot.session.invalidate()
+                return
+            }
             s.anchor = .Some(selection_hit(s.layout, host, drag.start_x - body.x, drag.start_y - body.y))
         }
         s.caret = selection_hit(s.layout, host, drag.x - body.x, drag.y - body.y)

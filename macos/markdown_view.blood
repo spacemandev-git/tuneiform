@@ -65,7 +65,7 @@ priv fn prose_fragments(mut v: ui.View<Event>, p: AppPalette, line: MdLine, widt
     runs
 }
 
-priv fn inline_text(mut v: ui.View<Event>, p: AppPalette, line: MdLine, width: f32, size: f32, body: ui.Id) {
+priv fn inline_text(mut v: ui.View<Event>, p: AppPalette, line: MdLine, width: f32, size: f32, body: ui.Id, selection: NativeSelection) {
     if line.spans.len() == 1 && !line.spans[0].strike && line.spans[0].target.is_empty() {
         let span = line.spans[0]
         let style = v.style(ui.Style { color: rgb(prose_color(p, line, span)), font: prose_font(line, span, size) })
@@ -78,12 +78,14 @@ priv fn inline_text(mut v: ui.View<Event>, p: AppPalette, line: MdLine, width: f
         let last = first + 1
         while last < runs.len() && runs[last].row == runs[first].row { last += 1 }
         v.row_ix(first, ui.Box { align: .Baseline }) { mut v =>
+            paint_selection(mut v, p, selection)
             for i in first..last {
                 let part = runs[i]
                 let span = line.spans[part.span]
                 let text = span.text[part.start..part.end]
                 if span.strike {
                     v.col_ix(i, ui.Box { w: .Hug }) { mut v =>
+                        paint_selection(mut v, p, selection)
                         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, std.num.min(width, part.width), 1.0),
                             fill: ui.Color.from_rgb(p.subtle, 1.0), pin_y: .Center })
                         v.text("strike", text, part.style)
@@ -93,7 +95,7 @@ priv fn inline_text(mut v: ui.View<Event>, p: AppPalette, line: MdLine, width: f
                 else { v.label_styled(text, part.style) }
                 if !span.target.is_empty() {
                     v.on_click(.OpenTarget { target: span.target.clone() })
-                    select_gesture(mut v, body, span.target)
+                    select_gesture(mut v, body, .Markdown { target: span.target.clone() })
                 }
             }
         }
@@ -127,7 +129,7 @@ priv fn monospace_block(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>
 priv fn rich_body(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>, width: f32, size: f32, selection: NativeSelection) {
     v.col("content", ui.Box { gap: 4.0 }) { mut v =>
         let body = v.scope_id()
-        select_gesture(mut v, body, "")
+        select_gesture(mut v, body, .Markdown { target: "" })
         let i: u64 = 0
         let table_end: u64 = 0
         while i < lines.len() {
@@ -165,7 +167,8 @@ priv fn rich_body(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>, widt
                         v.text_box("prefix", line.prefix, .Fixed { pt: inset }, .Hug, marker)
                     }
                     v.col("prose", ui.Box { gap: 3.0 }) { mut v =>
-                        inline_text(mut v, p, line, std.num.max(48.0, width - inset), size, body)
+                        paint_selection(mut v, p, selection)
+                        inline_text(mut v, p, line, std.num.max(48.0, width - inset), size, body, selection)
                     }
                 }
             }

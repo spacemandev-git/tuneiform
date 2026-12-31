@@ -4,6 +4,7 @@ priv enum Event {
     Theme { code: u32 },
     Navigate { action: NavAction }, Queue { action: QueueAction }, Review { action: ReviewAction },
     Blocker { id: str }, Dependency { id: str }, Triage { filter: str },
+    OpenCardMenu { id: str, anchor: ui.Id }, DismissCardMenu, CardMenuAction { command: CardCommand },
     OpenCard { id: str }, SelectMode { mode: BoardMode }, Swarm { action: MapAction },
     RenameThread { id: str }, EditThreadTitle { change: ui.FieldChange },
     FinishInbox { id: str, version: str },
@@ -15,7 +16,7 @@ priv enum Event {
     Models { action: ModelAction }, Folders { action: NativeFolderAction },
     Remote { action: RemoteAction },
     JumpHistory { edge: HistoryEdge }, OpenTarget { target: str }, CopyServiceUrl { id: str, url: str },
-    SelectText { body: ui.Id, drag: ui.DragEvent, target: str }, CopySelection
+    SelectText { body: ui.Id, drag: ui.DragEvent, action: ClickAction }, CopySelection, ClearSelection
 }
 
 priv struct Desktop {
@@ -29,6 +30,7 @@ priv struct Desktop {
     revealCursor: bool = false,
     revealedTask: str = "",
     projectMenu: bool = false,
+    cardMenu: CardMenuState = CardMenuState {},
     folderHighlight: bool = false,
     destination: DestinationSearch = DestinationSearch {},
     history: HistoryAnchor = HistoryAnchor {},
@@ -36,6 +38,7 @@ priv struct Desktop {
     selection: NativeSelection = NativeSelection {},
     compose: ComposerState = ComposerState {},
     composerIme: bool = false,
+    fieldFocused: bool = false,
     threadTitle: ui.TextField = ui.TextField {},
     zoom: u64 = 1000,
     viewport: Option<ui.Size> = .None,
@@ -77,6 +80,18 @@ priv fn pick(mut state: Desktop, index: u64) {
 }
 
 priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Event>) {
+    if state.cardMenu.open && !(event is .CardMenuAction || event is .DismissCardMenu || event is .OpenCardMenu) {
+        state.cardMenu = CardMenuState {}
+        return
+    }
+    // A new control activation supersedes the old highlight. Composer focus
+    // changes are handled by composer_event so a blur never cancels a drag.
+    if !state.selection.body.is_none() {
+        match event {
+            .SelectText { .. } | .CopySelection | .Compose { .. } | .ZoomIn | .ZoomOut | .ZoomReset => {},
+            _ => state.selection = NativeSelection {},
+        }
+    }
     match move event {
         .Theme { code } => {
             if state.view.theme.open { theme_key(mut state.view, code) }
@@ -96,6 +111,9 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
         .Blocker { id } => open_blocker(mut state.view, state.data, id),
         .Dependency { id } => toggle_dependency(mut state.view, state.data, id),
         .Triage { filter } => choose_triage(mut state.view, filter),
+        .OpenCardMenu { id, anchor } => open_card_menu(mut state, id, anchor),
+        .DismissCardMenu => state.cardMenu = CardMenuState {},
+        .CardMenuAction { command } => card_menu_action(mut state, command),
         .OpenCard { id } => {
             if !state.projectMenu && card_by_id(state.data, id) is .Some(t) { open_card(mut state.view, t) }
         },
@@ -122,7 +140,7 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
         .Swarm { action } => map_action(mut state, move action),
         .SelectMode { mode } => {
             if state.projectMenu || state.view.page != .Board || state.view.editing != .None ||
-                !state.view.reader.id.is_empty() || panel_open(state.view) || state.view.theme.open || state.view.mode == mode { return }
+                !state.view.reader.id.is_empty() || panel_open(state.view) || state.view.theme.open || (state.view.mode == mode && !state.view.list) { return }
             select_mode(mut state.view, mode)
             sync_board_across(mut state)
             state.revealAgent = mode == .Swarm
@@ -137,7 +155,8 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
         .JumpHistory { edge } => state.history.jump = .Some(edge),
         .OpenTarget { target } => state.pendingTarget = move target,
         .CopyServiceUrl { id, url } => copy_service_url(mut state, id, url),
-        .SelectText { body, drag, target } => drag_text(mut state, body, drag, target),
+        .SelectText { body, drag, action } => drag_text(mut state, body, drag, action),
+        .ClearSelection => {},
         .CopySelection => state.selection.copy = true,
         .ChooseStage { stage } => choose_stage(mut state.view, state.data, stage),
         .Project { name } => choose_project(mut state, name),
@@ -257,17 +276,18 @@ priv fn list_page(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
             let index = rows[i]
             let style = tile_style(mut v, p, s.view.cursor == i, s.view.page == .Inbox && main_agent(s.data.cards[index]))
             if s.view.page == .Services {
-                native_service(mut v, p, s.data.services[index], i, style, heading, muted_text)
+                native_service(mut v, p, s.data.services[index], i, style, heading, muted_text, s.selection)
                 continue
             }
-            if s.view.page == .Inbox {
+            if s.view.page == .Inbox || s.view.page == .Board {
                 let c = s.data.cards[index]
                 let finish = can_finish(c)
                 let text_cols = if finish { cols - (if v.width() < 650.0 { 12 } else { 18 }) } else { cols }
                 // The checkmark and thread are siblings with distinct hit areas.
                 v.row(c.id, ui.Box { align: .Center, gap: 12.0, style }) { mut v =>
+                    card_menu_trigger(mut v, c.id)
                     v.col("open", ui.Box { gap: 7.0 }) { mut v =>
-                        v.on_click(.Pick { index: i })
+                        selectable_box(mut v, p, s.selection, .Pick { index: i })
                         let activity = if card_thinking(s.data, c) { "${thinking_badge(s.view.pulse)}   ·   " } else { "" }
                         let reason = if c.reason.is_empty() { "" } else { "${c.reason}   ·   " }
                         let role = if c.kind == "thread" { "${role_label(c)}   ·   " } else { "" }
@@ -281,9 +301,9 @@ priv fn list_page(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
                 continue
             }
             v.col(row_id(s.data, s.view.page, index), ui.Box { gap: 7.0, style }) { mut v =>
-                v.on_click(.Pick { index: i })
+                selectable_box(mut v, p, s.selection, .Pick { index: i })
                 if s.view.page == .Fleet {
-                    fleet_machine(mut v, p, s.data.hosts[index], s.view.detail && s.view.cursor == i)
+                    fleet_machine(mut v, p, s.selection, s.data.hosts[index], s.view.detail && s.view.cursor == i)
                 } else if s.view.page == .Workspace {
                     let note = s.data.notes[index]
                     v.text("scope", note.label, heading)
@@ -561,7 +581,7 @@ priv fn max_card_width(window_width: f32) -> f32 {
 
 priv fn sync_board_across(mut s: Desktop) {
     let width = if s.viewport is .Some(size) { size.w } else if s.compact { 720.0 } else { 1340.0 }
-    s.view.across = if s.view.page == .Board && s.view.mode == .Kanban { board_columns(width) } else { 0 }
+    s.view.across = if s.view.page == .Board && s.view.mode == .Kanban && !s.view.list { board_columns(width) } else { 0 }
 }
 
 priv fn modal_layer(mut v: ui.View<Event>) -> ui.StyleId {
@@ -599,13 +619,19 @@ priv fn modal_overlay(mut v: ui.View<Event>, s: Desktop, p: AppPalette, width: f
 }
 
 priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
+    if !s.selection.text.is_empty() && !s.compose.focused && !s.fieldFocused {
+        v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopySelection)
+        if s.view.editing == .None && !panel_open(s.view) && !s.view.theme.open && !s.projectMenu {
+            v.key(.Escape, ui.Mods {}, .ClearSelection)
+        }
+    }
     // AppKit reports Cmd-Plus on the main keyboard as Cmd-Shift-Equals.
     v.key(.Char { ch: '=' }, ui.Mods { cmd: true, shift: true }, .ZoomIn)
     v.key(.Char { ch: '=' }, ui.Mods { cmd: true }, .ZoomIn)
     v.key(.Char { ch: '+' }, ui.Mods { cmd: true }, .ZoomIn)
     v.key(.Char { ch: '-' }, ui.Mods { cmd: true }, .ZoomOut)
     v.key(.Char { ch: '0' }, ui.Mods { cmd: true }, .ZoomReset)
-    if !panel_open(s.view) && s.view.editing == .None && !s.projectMenu && !s.view.theme.open {
+    if !panel_open(s.view) && s.view.editing == .None && !s.projectMenu && !s.cardMenu.open && !s.view.theme.open {
         if s.view.reader.id.is_empty() {
             v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Key { code: ',' })
             if s.view.page == .Board || s.view.page == .Inbox {
@@ -673,7 +699,16 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
         !s.view.review.open && !s.view.prerequisites.open && s.view.batch.is_empty() && !s.view.reader.id.is_empty() {
         v.stack("root", ui.Box.fill()) { mut v =>
             v.col("thread", ui.Box { style: root, h: .Fill, gap }) { mut v =>
-                if !s.selection.text.is_empty() { v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopySelection) }
+                v.on_click(.ClearSelection)
+                paint_selection(mut v, p, s.selection)
+                // The reader emits its banner directly in this column. Only
+                // accept selections that start inside the banner's text rect.
+                if s.view.editing != .Rename {
+                    if !s.view.reader.error.is_empty() { select_gesture(mut v, thread_root().child("error")) }
+                    else if s.view.editing != .Remove && s.view.editing != .Update && !s.view.message.is_empty() {
+                        select_gesture(mut v, thread_root().child("notice"))
+                    }
+                }
                 thread_view(mut v, s)
             }
             if stage_open { stage_menu(mut v, s) }
@@ -727,13 +762,16 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
             }
             return
         }
-        if s.projectMenu { v.on_click(.DismissProjects) }
+        if s.cardMenu.open { v.on_click(.DismissCardMenu) }
+        else if s.projectMenu { v.on_click(.DismissProjects) }
         else if stage_open { v.on_click(.Key { code: terminal.KEY_ESCAPE }) }
+        else { v.on_click(.ClearSelection) }
         toolbar(mut v, s)
         v.stack("body", ui.Box.fill()) { mut v =>
             v.col("content", ui.Box { h: .Fill, gap }) { mut v => content(mut v, s, width, height) }
             if s.projectMenu { project_menu(mut v, s) }
             if stage_open { stage_menu(mut v, s) }
+            if s.cardMenu.open { card_context_menu(mut v, s) }
         }
     }
     style_fields(mut v, p)
@@ -752,13 +790,13 @@ priv fn content(mut v: ui.View<Event>, s: Desktop, width: f32, height: f32) {
     if !graph && !live && s.view.page == .Board && !s.data.hosts.is_empty() && (s.view.editing == .None || stage_menu_open(s.view)) {
         overview_strip(mut v, s, width, height)
     }
-    if s.view.page == .Fleet && !s.data.hosts.is_empty() { pool_summary(mut v, p, s.data, width) }
+    if s.view.page == .Fleet && !s.data.hosts.is_empty() { pool_summary(mut v, p, s.data, s.selection, width) }
     if s.view.page == .Inbox { native_triage(mut v, s, rows) }
     if s.view.page == .Services && !s.data.boardTools.is_empty() && s.data.boardTools != REGISTERING {
         let status = type_style(mut v, if s.data.boardTools == ENABLED { p.positive } else { p.caution }, 14.0)
-        v.text_box("tools-status", "Board tools    ·    ${s.data.boardTools}", .Fill, .Hug, status)
+        selectable_text(mut v, p, s.selection, "tools-status", "Board tools    ·    ${s.data.boardTools}", status)
     }
-    let groups: Vec<StageRow> = if s.view.page == .Board && !live && !graph { stages(s.data, s.view, rows) } else { [] }
+    let groups: Vec<StageRow> = if s.view.page == .Board && !live && !graph && !s.view.list { stages(s.data, s.view, rows) } else { [] }
     if graph { native_swarm(mut v, s, width) }
     else if live { native_live(mut v, s, rows, width) }
     else if !groups.is_empty() { kanban(mut v, s, rows, groups, width) }
@@ -772,9 +810,9 @@ priv fn content(mut v: ui.View<Event>, s: Desktop, width: f32, height: f32) {
     if task_input(s.view.editing) { return }
     inspector(mut v, s)
     if s.view.editing != .Remove && s.view.editing != .Update && !s.view.message.is_empty() && !(s.view.page == .Services && s.view.message.starts_with("Board tools")) {
-        v.text_box("notice", s.view.message, .Fill, .Hug, notice)
+        selectable_text(mut v, p, s.selection, "notice", s.view.message, notice)
     }
-    else if !s.data.error.is_empty() { v.text("error", s.data.error, notice) }
+    else if !s.data.error.is_empty() { selectable_text(mut v, p, s.selection, "error", s.data.error, notice) }
 }
 
 priv fn desktop_input(mut v: View, data: Snapshot, code: u32) needs { std.sys.Process } {
@@ -822,6 +860,16 @@ priv fn desktop_frame(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) -> bool 
     if s.zoom != old_zoom && !slot.sh.set_ui_scale(s.zoom) { s.zoom = old_zoom }
     let w = slot.session.scene.slab.v.vw
     let h = slot.session.scene.slab.v.vh
+    if s.cardMenu.open {
+        let rect = card_menu_rect(slot.session.scene, s)
+        if rect.is_none() { s.cardMenu = CardMenuState {}; slot.session.invalidate() }
+        else if s.cardMenu.rect != rect { s.cardMenu.rect = rect; slot.session.invalidate() }
+    }
+    let focused = field_focused(slot.session.scene)
+    if s.fieldFocused != focused {
+        s.fieldFocused = focused
+        slot.session.invalidate()
+    }
     let input = composer_id(s.view)
     let field = slot.session.scene.rect_of(input)
     if s.compose.kind != .None && field is .Some(area) {

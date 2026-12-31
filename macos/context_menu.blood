@@ -1,0 +1,124 @@
+namespace tuneiform
+
+priv struct CardMenuState {
+    open: bool = false, cardId: str = "", version: str = "", anchor: ui.Id = ui.Id.none(),
+    rect: Option<ui.Rect> = .None, choice: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum CardCommand { Up, Down, Activate, Open, Stage, Finish, Handle, Snooze, Reopen, Link, Remove }
+
+priv struct CardMenuItem { command: CardCommand, key: str, title: str }
+
+priv fn card_menu_items(c: Card) -> Vec<CardMenuItem> {
+    let items = [CardMenuItem { command: .Open, key: "open", title: "Open" }]
+    if c.kind == "local" { items.push(CardMenuItem { command: .Stage, key: "stage", title: "Change stage…" }) }
+    if can_finish(c) { items.push(CardMenuItem { command: .Finish, key: "finish", title: "Move to Done" }) }
+    if c.inbox == "Open" {
+        items.push(CardMenuItem { command: .Handle, key: "handle", title: "Handle" })
+        items.push(CardMenuItem { command: .Snooze, key: "snooze", title: "Snooze" })
+    } else if c.inbox == "Handled" || c.inbox == "Snoozed" {
+        items.push(CardMenuItem { command: .Reopen, key: "reopen", title: "Reopen" })
+    }
+    if !c.link.is_empty() {
+        let title = if c.kind == "external" { "Open source ↗" } else { "Open in T3 ↗" }
+        items.push(CardMenuItem { command: .Link, key: "link", title })
+    }
+    if can_remove(c) { items.push(CardMenuItem { command: .Remove, key: "remove", title: "Remove task" }) }
+    items
+}
+
+priv fn card_menu_trigger(mut v: ui.View<Event>, id: str) {
+    v.on_right_click(.OpenCardMenu { id: id.clone(), anchor: v.scope_id() })
+}
+
+priv fn open_card_menu(mut s: Desktop, id: str, anchor: ui.Id) {
+    if s.projectMenu || panel_open(s.view) || s.view.theme.open || s.view.editing != .None ||
+        !s.view.reader.id.is_empty() || !s.view.request.is_empty() ||
+        (s.view.page != .Board && s.view.page != .Inbox) { return }
+    let .Some(c) = card_by_id(s.data, id) else { return }
+    s.cardMenu = CardMenuState { open: true, cardId: id.clone(), version: c.version.clone(), anchor }
+}
+
+// Resolve the identity again at activation. A poll may have changed the
+// cursor, the stage or the set of valid operations since the menu opened.
+priv fn card_menu_action(mut s: Desktop, command: CardCommand) {
+    if !s.cardMenu.open { return }
+    let .Some(c) = card_by_id(s.data, s.cardMenu.cardId) else { s.cardMenu = CardMenuState {}; return }
+    if s.cardMenu.version != c.version { s.cardMenu = CardMenuState {}; return }
+    let items = card_menu_items(c)
+    let n = items.len()
+    let current = s.cardMenu.choice % n
+    if command == .Up { s.cardMenu.choice = (current + n - 1) % n; return }
+    if command == .Down { s.cardMenu.choice = (current + 1) % n; return }
+    let chosen = if command == .Activate { items[current].command } else { command }
+    s.cardMenu = CardMenuState {}
+    if s.view.editing != .None || !s.view.request.is_empty() || !items.any({ item => item.command == chosen }) { return }
+    match chosen {
+        .Open => open_card(mut s.view, c),
+        .Stage => start_stage(mut s.view, c),
+        .Finish => finish_inbox(mut s.view, c),
+        .Handle | .Snooze | .Reopen => {
+            let action = if chosen == .Handle { "handle" } else if chosen == .Snooze { "snooze" } else { "reopen" }
+            s.view.request = std.json.encode(Mark { type: "mark", id: c.id.clone(), version: c.version.clone(), action })
+            s.view.message = "Updating board…"
+        },
+        .Link => s.pendingTarget = c.link.clone(),
+        .Remove => start_remove(mut s.view, s.data, c),
+        _ => {},
+    }
+}
+
+// The overlay is a sibling of content. Its coordinates start below both
+// toolbars, while the presented card and viewport use window coordinates.
+priv fn card_menu_rect(scene: ui.Scene<Event>, s: Desktop) -> Option<ui.Rect> {
+    let .Some(area) = scene.rect_of(ui.key("root").child("body")) else { return .None }
+    let .Some(anchor) = scene.rect_of(s.cardMenu.anchor) else { return .None }
+    let .Some(c) = card_by_id(s.data, s.cardMenu.cardId) else { return .None }
+    if s.cardMenu.version != c.version { return .None }
+    let w = std.num.min(196.0, area.w)
+    let h = std.num.min(area.h, 14.0 + 32.0 * card_menu_items(c).len().to_f32())
+    let right = anchor.right() + 6.0
+    let x = if right + w <= area.right() { right } else if anchor.x - w - 6.0 >= area.x { anchor.x - w - 6.0 }
+        else { anchor.right() - w }
+    .Some(ui.Rect.new(std.num.clamp(x - area.x, 0.0, area.w - w), std.num.clamp(anchor.y - area.y, 0.0, area.h - h), w, h))
+}
+
+priv fn card_context_menu(mut v: ui.View<Event>, s: Desktop) {
+    let .Some(c) = card_by_id(s.data, s.cardMenu.cardId) else { return }
+    let p = active_palette(s)
+    let overlay = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("card-menu", ui.Box { h: .Fill, style: overlay }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .DismissCardMenu)
+        v.key(.Up, ui.Mods {}, .CardMenuAction { command: .Up })
+        v.key(.Down, ui.Mods {}, .CardMenuAction { command: .Down })
+        v.key(.Enter, ui.Mods {}, .CardMenuAction { command: .Activate })
+        v.rect("backdrop", ui.Box.fill())
+        v.on_click(.DismissCardMenu)
+        v.on_right_click(.DismissCardMenu)
+        v.decorative()
+        let .Some(rect) = s.cardMenu.rect else { return }
+        let items = card_menu_items(c)
+        let height = (rect.h - 14.0) / items.len().to_f32()
+        let panel = menu_panel(mut v, p)
+        v.row("anchor", ui.Box { pad: ui.Insets { left: rect.x, top: rect.y } }) { mut v =>
+            v.col("choices", ui.Box { w: .Fixed { pt: rect.w }, style: panel }) { mut v =>
+                for i in 0..items.len() {
+                    let item = items[i]
+                    let selected = i == s.cardMenu.choice % items.len()
+                    let caution = item.command == .Remove
+                    let tone = if caution { p.caution } else { p.text }
+                    let style = v.style(ui.Style {
+                        color: rgb(if selected && !caution { 0xffffff } else { tone }),
+                        bg: if selected && caution { .Some(badge_bg(p, tone)) } else if selected { rgb(p.primary) } else { rgb(p.tile) },
+                        hover_bg: if caution { .Some(badge_hover(p, tone)) } else if selected { .Some(primary_hover(p)) } else { .Some(surface_hover(p)) },
+                        radius: SUBTLE_RADIUS, pad: ui.Insets.xy(10.0, 2.0), text_align: .Some(.Left),
+                        font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
+                    })
+                    v.button_box(item.key, item.title, .Fill, .Fixed { pt: height }, style, .CardMenuAction { command: item.command })
+                    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, item.title)
+                }
+            }
+        }
+    }
+}
