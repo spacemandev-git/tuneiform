@@ -230,7 +230,7 @@ Use **Copy URL** (**y**), **Copy token** (**k**) or **Copy pair** (**p**) in **S
 
 ## Storage
 
-- `media/` (configurable via `media.dir` in `config.json` or `TUNEIFORM_MEDIA_DIR`) archives images and videos uploaded through Tuneiform (`uploads/` + `index.json`, bounded by `media.maxBytes`, default 512 MiB, and `media.maxItems`, default 500) so sent attachments stay viewable in thread history across restarts and remote clients. The server also streams media cited in threads over authenticated `GET /api/v1/media?id=<handle>` using server-minted opaque handles (never raw paths).
+- `media/` (configurable via `media.dir` in `config.json` or `TUNEIFORM_MEDIA_DIR`) archives images and videos uploaded through Tuneiform (`uploads/` + `index.json`, bounded by `media.maxBytes`, default 512 MiB, and `media.maxItems`, default 500) so sent attachments stay viewable in thread history across restarts and remote clients. The server also streams media cited in threads over authenticated `GET /api/v1/media?id=<handle>` using server-minted opaque handles (never raw paths). Video playback over `/api/v1/media` is bounded separately from T3's 50 MiB upload limit by `media.maxServeVideoBytes` (default 512 MiB, clamped to 50 MiB–1 GiB; also overridable in MiB via `TUNEIFORM_MAX_SERVE_VIDEO_MB`).
 - For multi-machine clusters with a shared NAS, NFS, or SMB mount, configure `media.pathAliases` in `config.json` (or `TUNEIFORM_MEDIA_ALIASES="from1=to1;from2=to2"`) so paths cited from worker machines resolve on the Tuneiform server:
 
 ```json
@@ -239,6 +239,7 @@ Use **Copy URL** (**y**), **Copy token** (**k**) or **Copy pair** (**p**) in **S
     "dir": "/path/to/tuneiform-media",
     "maxBytes": 536870912,
     "maxItems": 500,
+    "maxServeVideoBytes": 536870912,
     "pathAliases": [
       { "from": "/Users/alice/NAS/team-share", "to": "/mnt/team-share" },
       { "from": "Z:\\team-share", "to": "/mnt/team-share" }
