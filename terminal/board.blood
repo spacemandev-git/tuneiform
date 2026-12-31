@@ -165,6 +165,10 @@ priv fn active_thread(t: Card) -> bool {
     t.lane == "Queued" && t.status != "idle"
 }
 
+priv fn subagent_needs_inbox(t: Card) -> bool {
+    needs_decision(t) || t.reason == "Blocked" || t.reason == "Failed" || t.status == "failed"
+}
+
 priv fn snapshot(e: Engine, now: u64) -> Snapshot {
     let s = e.data.clone()
     s.doneDays = if valid_done_days(e.ledger.doneDays) { e.ledger.doneDays } else { 30 }
@@ -327,11 +331,15 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
         // Wait for link_children and the task handoff before notifying. T3's
         // list has no last-visited marker, so use a local mark for each run.
         if t.kind == "thread" && t.status == "completed" && t.lane == "Done" && t.reason.is_empty() &&
-            !t.settled && !t.snoozed && !t.pendingChildren && t.activeChildren == 0 && !handoffs.contains(t.id) {
+            !subagent(t) && !t.settled && !t.snoozed && !t.pendingChildren && t.activeChildren == 0 && !handoffs.contains(t.id) {
             t.reason = "Done"
             t.detail = "Run completed in T3."
         }
-        if t.reason.is_empty() || t.reason == "Interrupted" || t.settled { t.inbox = ""; continue }
+        if (t.reason.is_empty() && !needs_decision(t) && t.status != "failed") || t.reason == "Interrupted" || t.settled {
+            t.inbox = ""
+            continue
+        }
+        if subagent(t) && !subagent_needs_inbox(t) { t.inbox = ""; continue }
         t.inbox = "Open"
         for mark in e.ledger.marks {
             if mark.id == t.id && mark.version == t.version && (mark.until == 0 || now < mark.until) {

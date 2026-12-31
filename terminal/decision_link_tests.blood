@@ -72,20 +72,31 @@ test "decision_thread resolves direct, linked, source, threadId, and unique orch
     assert decision_thread(snap, tid_task) is .Some(c4) && c4.id == "t3:east:shared-tid"
     assert card_link(snap, tid_task) == "t3-thread://east/shared-tid"
 
-    // 5. Unique active orchestrator resolves when needs_decision(t) is true (ignoring settled ones).
+    // 5. Unique active orchestrator resolves when orchestrated and needs_decision(t) is true (ignoring settled ones).
     let orch_task = work_item("local-orch", "Alpha", 100, "t3:west:proj-a", "Orch question")
+    orch_task.orchestrated = true
     orch_task.reason = "Question"
     assert decision_thread(snap, orch_task) is .Some(c5) && c5.id == "t3:west:orch-a"
     assert card_link(snap, orch_task) == "t3-thread://west/orch-a"
 
-    // Without needs_decision, step 5 does not guess an orchestrator.
+    // Unlinked non-orchestrated Board MCP Question task does NOT guess an unrelated project orchestrator.
+    let mcp_q = work_item("local-mcp-q", "Alpha", 100, "t3:west:proj-a", "MCP question")
+    mcp_q.reason = "Question"
+    assert !mcp_q.orchestrated
+    assert decision_thread(snap, mcp_q).is_none()
+    assert decision_thread_id(snap, mcp_q).is_empty()
+    assert card_link(snap, mcp_q).is_empty()
+
+    // Without needs_decision, step 5 does not guess an orchestrator even when orchestrated.
     let quiet_task = work_item("local-quiet", "Alpha", 100, "t3:west:proj-a", "Quiet task")
+    quiet_task.orchestrated = true
     assert decision_thread(snap, quiet_task).is_none()
     assert decision_thread_id(snap, quiet_task).is_empty()
     assert card_link(snap, quiet_task).is_empty()
 
     // Ambiguous (2 active orchestrators for same project) returns .None.
     let amb_task = work_item("local-amb", "Ambiguous", 100, "t3:west:proj-amb", "Ambiguous question")
+    amb_task.orchestrated = true
     amb_task.reason = "Question"
     assert decision_thread(snap, amb_task).is_none()
     assert decision_thread_id(snap, amb_task).is_empty()
@@ -154,26 +165,40 @@ test "snapshot derives link and waitTarget for orchestrated and decision tasks w
     record(mut orch_task, "doing", "Working", "agent", 200)
 
     let unlinked_q = work_item("local-unlinked-q", "Atlas", 100, "t3:west:atlas", "Needs schema decision")
+    unlinked_q.orchestrated = true
     record(mut unlinked_q, "waiting", "Use SQLite or Postgres?", "agent", 220, true)
+
+    let mcp_q = work_item("local-mcp-q", "Atlas", 100, "t3:west:atlas", "External MCP question")
+    record(mut mcp_q, "waiting", "Which provider should we use?", "agent", 230, true)
 
     let e = Engine {
         demo: true, port: 1,
         data: Snapshot { connection: "connected", cards: [orch] }
     }
-    e.ledger.tasks = [orch_task, unlinked_q]
+    e.ledger.tasks = [orch_task, unlinked_q, mcp_q]
 
     let snap = snapshot(e, 300)
     let .Some(c_orch) = card_by_id(snap, "local-orch-run") else { assert false; return }
     let .Some(c_q) = card_by_id(snap, "local-unlinked-q") else { assert false; return }
+    let .Some(c_mcp) = card_by_id(snap, "local-mcp-q") else { assert false; return }
 
     // Orchestrated task inherits link even when not needing a decision.
     assert c_orch.link == "t3-thread://west/orch"
 
-    // Unlinked decision task gets derived waitReason, waitTarget, and link, while ledger.linked stays empty.
+    // Unlinked orchestrated decision task gets derived waitReason, waitTarget, and link, while ledger.linked stays empty.
     assert c_q.waitReason == "Needs a decision"
     assert c_q.waitTarget == "t3:west:orch"
     assert c_q.link == "t3-thread://west/orch"
     assert e.ledger.tasks[1].linked.is_empty()
+
+    // Unlinked non-orchestrated Board MCP Question task does NOT hijack the project orchestrator.
+    assert decision_thread(snap, c_mcp).is_none()
+    assert c_mcp.waitReason == "Needs a decision"
+    assert c_mcp.waitTarget.is_empty()
+    assert c_mcp.link.is_empty()
+    let v_mcp = View {}
+    open_blocker(mut v_mcp, snap, c_mcp.id)
+    assert v_mcp.reader.id == "local-mcp-q" && v_mcp.reader.view == "board"
 }
 
 test "open_blocker, reader, conversation, and resolve_linked_question handle linked and derived decision threads" {
@@ -195,6 +220,7 @@ test "open_blocker, reader, conversation, and resolve_linked_question handle lin
         record(mut linked_q, "waiting", "Confirm WAL?", "agent", 200, true)
 
         let derived_q = work_item("local-derived-q", "Atlas", 100, "t3:west:atlas", "Derived decision")
+        derived_q.orchestrated = true
         record(mut derived_q, "waiting", "Confirm retention?", "agent", 210, true)
 
         let e = Engine {
@@ -281,6 +307,7 @@ test "TUI reader draws asking thread banner and jumps via W" {
         orch.link = "t3-thread://west/orch"
 
         let task = work_item("local-ask", "Atlas", 100, "t3:west:atlas", "Release question")
+        task.orchestrated = true
         record(mut task, "waiting", "Approve deploy?", "agent", 200, true)
 
         let e = Engine { demo: true, port: 1, data: Snapshot { connection: "connected", cards: [orch] } }
@@ -322,14 +349,23 @@ test "resolve_linked_question rejects unrelated thread for unlinked decision tas
         other.version = "v-other"
 
         let task = work_item("local-ask", "Atlas", 100, "t3:west:atlas", "Approve?")
+        task.orchestrated = true
         record(mut task, "waiting", "Proceed?", "agent", 200, true)
+
+        let mcp_task = work_item("local-mcp-ask", "Atlas", 100, "t3:west:atlas", "External question")
+        record(mut mcp_task, "waiting", "Proceed externally?", "agent", 210, true)
 
         let e = Engine { demo: true, port: 1, data: Snapshot { connection: "connected", cards: [orch, other] } }
         e.ledger.tasks.push(move task)
+        e.ledger.tasks.push(move mcp_task)
 
         // Replying on unrelated thread must NOT clear Question on local-ask.
         resolve_linked_question(mut e, "t3:west:other", "local-ask", "Not for Atlas", 300)
         assert e.ledger.tasks[0].reason == "Question"
+
+        // Replying on the project orchestrator must NOT clear Question on an unlinked non-orchestrated Board MCP task.
+        resolve_linked_question(mut e, "t3:west:orch", "local-mcp-ask", "Wrong thread", 305)
+        assert e.ledger.tasks[1].reason == "Question"
 
         // Replying on the matching asking thread DOES clear Question on local-ask.
         resolve_linked_question(mut e, "t3:west:orch", "local-ask", "Approved", 310)

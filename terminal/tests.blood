@@ -862,3 +862,112 @@ test "TUI Workspace shows x Remove on decisions, protects guide, and dispatches 
         assert v.request == r#"{"type":"deleteDecision","id":"dec-1"}"#
     }
 }
+
+test "subagent inbox only surfaces actionable items and keeps routine Done, Review and Quiet out of Inbox" {
+    let e = Engine { demo: false, port: 7400 }
+    let now: u64 = 10_000_000
+
+    let parent = test_card("t3:w:parent", "Running", "p")
+
+    // Routine subagents that must NOT enter Inbox:
+    let sub_done = test_card("t3:w:sub-done", "Done", "p")
+    sub_done.parent = "t3:w:parent"
+    sub_done.status = "completed"
+    sub_done.detail = "Original summary"
+    sub_done.touched = now - 60_000
+
+    let sub_review = test_card("t3:w:sub-review", "Review", "p")
+    sub_review.parent = "t3:w:parent"
+    sub_review.status = "completed"
+    sub_review.reason = "Review"
+    sub_review.touched = now - 60_000
+
+    let sub_quiet = test_card("t3:w:sub-quiet", "Running", "p")
+    sub_quiet.parent = "t3:w:parent"
+    sub_quiet.status = "running"
+    sub_quiet.touched = now - 130 * 60_000
+
+    // Actionable subagents that MUST enter Inbox:
+    let sub_question = test_card("t3:w:sub-q", "Waiting", "p")
+    sub_question.parent = "t3:w:parent"
+    sub_question.reason = "Question"
+    sub_question.version = "v-q"
+
+    let sub_questions_list = test_card("t3:w:sub-qlist", "Waiting", "p")
+    sub_questions_list.parent = "t3:w:parent"
+    sub_questions_list.questions = [Question { id: "q1", title: "Pick?", multiple: false, options: ["a"] }]
+    sub_questions_list.version = "v-qlist"
+
+    let sub_t3req = test_card("t3:w:sub-t3req", "Waiting", "p")
+    sub_t3req.parent = "t3:w:parent"
+    sub_t3req.reason = "T3 request"
+
+    let sub_blocked = test_card("t3:w:sub-blocked", "Waiting", "p")
+    sub_blocked.parent = "t3:w:parent"
+    sub_blocked.reason = "Blocked"
+
+    let sub_failed = test_card("t3:w:sub-failed", "Waiting", "p")
+    sub_failed.parent = "t3:w:parent"
+    sub_failed.status = "failed"
+    sub_failed.reason = "Failed"
+
+    let sub_snoozed = test_card("t3:w:sub-snoozed", "Waiting", "p")
+    sub_snoozed.parent = "t3:w:parent"
+    sub_snoozed.reason = "Question"
+    sub_snoozed.version = "v-snz"
+
+    // Top-level cards (main agent, fork, local task) keep existing Inbox behavior:
+    let top_done = test_card("t3:w:top-done", "Done", "p")
+    top_done.status = "completed"
+    top_done.touched = now - 60_000
+
+    let top_review = test_card("t3:w:top-review", "Review", "p")
+    top_review.status = "completed"
+    top_review.reason = "Review"
+    top_review.touched = now - 60_000
+
+    let fork_done = test_card("t3:w:fork-done", "Done", "p")
+    fork_done.parent = "t3:w:parent"
+    fork_done.forked = true
+    fork_done.status = "completed"
+    fork_done.touched = now - 60_000
+
+    let local_review = work_item("local-rev", "P", now - 60_000, "p", "Local review")
+    record(mut local_review, "review", "Ready to verify", "agent", now - 30_000)
+
+    e.data.cards = [
+        parent, sub_done, sub_review, sub_quiet,
+        sub_question, sub_questions_list, sub_t3req, sub_blocked, sub_failed, sub_snoozed,
+        top_done, top_review, fork_done
+    ]
+    e.ledger.tasks = [local_review]
+    e.ledger.marks.push(InboxMark { id: "t3:w:sub-snoozed", version: "v-snz", state: "Snoozed", until: now + 60_000 })
+
+    let s = snapshot(e, now)
+
+    // Routine subagents stay out of Inbox; completed subagent does not get synthetic Done reason/detail.
+    let .Some(c_sub_done) = card_by_id(s, "t3:w:sub-done") else { assert false; return }
+    assert c_sub_done.reason.is_empty() && c_sub_done.detail == "Original summary" && c_sub_done.inbox.is_empty()
+    let .Some(c_sub_rev) = card_by_id(s, "t3:w:sub-review") else { assert false; return }
+    assert c_sub_rev.reason == "Review" && c_sub_rev.inbox.is_empty()
+    let .Some(c_sub_quiet) = card_by_id(s, "t3:w:sub-quiet") else { assert false; return }
+    assert c_sub_quiet.reason == "Quiet" && c_sub_quiet.inbox.is_empty()
+
+    // Actionable subagents enter Inbox and honor marks.
+    for id in ["t3:w:sub-q", "t3:w:sub-qlist", "t3:w:sub-t3req", "t3:w:sub-blocked", "t3:w:sub-failed"] {
+        let .Some(c) = card_by_id(s, id) else { assert false; return }
+        assert c.inbox == "Open"
+    }
+    let .Some(c_sub_snz) = card_by_id(s, "t3:w:sub-snoozed") else { assert false; return }
+    assert c_sub_snz.inbox == "Snoozed"
+
+    // Top-level main agent, fork, and local task still enter Inbox as before.
+    let .Some(c_top_done) = card_by_id(s, "t3:w:top-done") else { assert false; return }
+    assert c_top_done.reason == "Done" && c_top_done.detail == "Run completed in T3." && c_top_done.inbox == "Open"
+    let .Some(c_top_rev) = card_by_id(s, "t3:w:top-review") else { assert false; return }
+    assert c_top_rev.inbox == "Open"
+    let .Some(c_fork_done) = card_by_id(s, "t3:w:fork-done") else { assert false; return }
+    assert c_fork_done.reason == "Done" && c_fork_done.inbox == "Open"
+    let .Some(c_local_rev) = card_by_id(s, "local-rev") else { assert false; return }
+    assert c_local_rev.inbox == "Open"
+}
