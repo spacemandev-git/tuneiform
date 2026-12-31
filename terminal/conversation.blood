@@ -53,16 +53,16 @@ priv fn resolve_linked_question(mut e: Engine, thread_card_id: str, task_id: str
 priv fn board_history(t: Card) -> Transcript {
     let page = Transcript {}
     if !t.detail.is_empty() && t.detail != t.brief && (t.log.is_empty() || t.log[t.log.len() - 1].text != t.detail) {
-        page.items.push(Message { author: "Update", text: t.detail.clone() })
+        page.items.push(Message { author: "Update", media: item_media(.Null, t.detail), text: t.detail.clone() })
     }
     for i in 0..t.log.len() {
         let note = t.log[t.log.len() - i - 1]
         let author = if note.label.is_empty() { "Board" } else { note.label.clone() }
-        page.items.push(Message { author, text: note.text.clone() })
+        page.items.push(Message { author, media: item_media(.Null, note.text), text: note.text.clone() })
     }
     if !t.brief.is_empty() {
         let author = if t.source is .Some(origin) { "Brief · ${origin.label}" } else { "Brief" }
-        page.items.push(Message { author, text: t.brief.clone() })
+        page.items.push(Message { author, media: item_media(.Null, t.brief), text: t.brief.clone() })
     }
     page
 }
@@ -162,7 +162,9 @@ priv fn conversation(mut e: Engine, cmd: std.json.Value, now: u64) -> http.Respo
         } else { .None }
         if alt is .Some(target) && target.kind == "thread" {
             if e.demo {
-                return http.Response.json(200, board_history(target)).with_header("Cache-Control", "no-store")
+                let page = board_history(target)
+                attach_thread_media(mut e.mediaStore, mut page, "", target.id)
+                return http.Response.json(200, page).with_header("Cache-Control", "no-store")
             }
             if !target.threadId.is_empty() {
                 source = move target
@@ -171,9 +173,15 @@ priv fn conversation(mut e: Engine, cmd: std.json.Value, now: u64) -> http.Respo
     }
     if !sending && (view == "board" || source.threadId.is_empty() || e.demo) {
         for ext in e.external {
-            if ext.id == id { return http.Response.json(200, board_history(ext)).with_header("Cache-Control", "no-store") }
+            if ext.id == id {
+                let page = board_history(ext)
+                attach_thread_media(mut e.mediaStore, mut page, "", ext.id)
+                return http.Response.json(200, page).with_header("Cache-Control", "no-store")
+            }
         }
-        return http.Response.json(200, board_history(t)).with_header("Cache-Control", "no-store")
+        let page = board_history(t)
+        attach_thread_media(mut e.mediaStore, mut page, "", t.id)
+        return http.Response.json(200, page).with_header("Cache-Control", "no-store")
     }
     if e.demo || e.data.connection != "connected" || source.threadId.is_empty() { return error_reply("T3 is unavailable.") }
     let tool = if sending { "t3_thread_send" } else { "t3_thread_read" }
@@ -222,7 +230,7 @@ priv fn conversation(mut e: Engine, cmd: std.json.Value, now: u64) -> http.Respo
     json_reply(200, "{\"ticket\":${quote(key)}}")
 }
 
-priv struct ConversationCall { session: Session, ticket: str, tool: str, args: str, activity: str, upload: Option<Upload> }
+priv struct ConversationCall { session: Session, ticket: str, tool: str, args: str, activity: str, upload: Option<Upload>, mediaDir: str = "" }
 
 priv fn next_call(mut e: Engine, now: u64) -> Option<ConversationCall> {
     let stale = for j in e.conversations { if j.expires <= now || j.generation != e.generation { break true } } else { false }
@@ -236,20 +244,22 @@ priv fn next_call(mut e: Engine, now: u64) -> Option<ConversationCall> {
         let session = e.t3.clone()
         session.lane = 2
         return .Some(ConversationCall { session, ticket: job.ticket.clone(), tool: job.tool.clone(), args: job.args.clone(),
-            activity: job.activity.clone(), upload: std.mem.take(mut job.upload) })
+            activity: job.activity.clone(), upload: std.mem.take(mut job.upload), mediaDir: e.mediaStore.config.dir.clone() })
     }
     .None
 }
 
-priv fn conversations(store: std.sync.Mutex<Engine>) needs { std.tasks.Tasks, http.Client, std.sys.Clock, std.sys.Fs } {
+priv fn conversations(store: std.sync.Mutex<Engine>) needs { std.tasks.Tasks, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     if store.with({ mut e => e.demo }) { return }
     while !std.tasks.scope_cancelled() {
         let next = store.with { mut e => next_call(mut e, clock_ms()) }
         if next is .Some(call) {
             let sending = call.tool != "t3_thread_read"
             let clear = false
+            let upload_res = UploadResult {}
             let result = if std.mem.take(mut call.upload) is .Some(file) {
-                send_media(mut call.session, call.args, move file)
+                upload_res = send_media(mut call.session, call.args, move file, call.mediaDir, call.ticket)
+                upload_res.page.clone()
             } else {
                 let raw = call_tool(mut call.session, call.tool, call.args)
                 if !sending {
@@ -264,6 +274,7 @@ priv fn conversations(store: std.sync.Mutex<Engine>) needs { std.tasks.Tasks, ht
                 } else if raw.is_null() { Transcript { error: "Delivery unconfirmed. Check T3 before retrying." } }
                 else { Transcript { delivery: field(raw, "delivery").as_str() ?? "sent", messageId: str_field(raw, "messageId") } }
             }
+            let staged_handled = false
             store.with { mut e =>
                 let resolved_thread = ""
                 let resolved_task = ""
@@ -274,12 +285,23 @@ priv fn conversations(store: std.sync.Mutex<Engine>) needs { std.tasks.Tasks, ht
                     if sending {
                         remember_send(e.home, mut e.outgoing, job.machine, job.threadId, result.messageId)
                         if result.error.is_empty() {
+                            if !upload_res.stagedPath.is_empty() && !result.messageId.is_empty() {
+                                let meta = UploadMeta {
+                                    machine: job.machine.clone(), threadId: job.threadId.clone(),
+                                    messageId: result.messageId.clone(), name: upload_res.name.clone(),
+                                    mime: upload_res.mime.clone()
+                                }
+                                let _ = commit_staged_upload(mut e.mediaStore, upload_res.stagedPath, meta,
+                                    upload_res.sizeBytes, clock_ms())
+                                staged_handled = true
+                            }
                             resolved_thread = job.id.clone()
                             resolved_task = job.taskId.clone()
                             resolved_text = job.replyText.clone()
                         }
                     } else {
                         identify_senders(mut result, e.data, job.machine, job.threadId, e.outgoing)
+                        attach_thread_media(mut e.mediaStore, mut result, job.machine, job.threadId)
                     }
                     // Recheck a cleared question without discarding a newer
                     // request or restarting a slow scan on every reader poll.
@@ -291,6 +313,9 @@ priv fn conversations(store: std.sync.Mutex<Engine>) needs { std.tasks.Tasks, ht
                 if !resolved_thread.is_empty() {
                     resolve_linked_question(mut e, resolved_thread, resolved_task, resolved_text, clock_ms())
                 }
+            }
+            if !staged_handled && !upload_res.stagedPath.is_empty() {
+                discard_staged_upload(upload_res.stagedPath)
             }
         } else if (try std.tasks.sleep(std.time.Duration { ns: 50_000_000 })).is_err() { break }
     }

@@ -16,21 +16,23 @@ priv struct MediaCache {
     loaded: Map<str, UploadedMedia> = Map.new(), order: Vec<str> = [], queued: Vec<str> = []
 }
 
+priv struct MediaRequest { target: Target = Target {}, source: str = "" }
+
 @derive(Copy)
 priv struct MediaLink {
-    requests: view std.sync.Channel<str>,
+    requests: view std.sync.Channel<MediaRequest>,
     replies: view std.sync.Channel<DecodedMedia>
 }
 
-// The thread and attachment that the cache last served.
-priv struct MediaSeen { thread: str = "", attachment: str = "" }
+// The thread, attachment and server target that the cache last served.
+priv struct MediaSeen { thread: str = "", attachment: str = "", targetBase: str = "" }
 
-priv fn decode_media(source: str) -> DecodedMedia needs { std.sys.Fs, http.Client } {
-    let .Some(img) = picture(source) else { return DecodedMedia { source: source.clone(), image: .None } }
+priv fn decode_media(source: str, target: Target = Target {}) -> DecodedMedia needs { std.sys.Fs, http.Client } {
+    let .Some(img) = picture(source, target) else { return DecodedMedia { source: source.clone(), image: .None } }
     let w = img.w
     let h = img.h
     // Only a local file is cheap to read again for its original size.
-    if std.num.max(w, h) >= 1200 && !source.contains("://") && picture_bytes(source) is .Some(bytes) {
+    if std.num.max(w, h) >= 1200 && !source.contains("://") && !is_proxy_media(source) && picture_bytes(source, target) is .Some(bytes) {
         if image.probe(bytes.view_of(), image.Caps { max_pixels: 24_000_000 }) is .Some(header) {
             w = header.w
             h = header.h
@@ -39,10 +41,10 @@ priv fn decode_media(source: str) -> DecodedMedia needs { std.sys.Fs, http.Clien
     DecodedMedia { source: source.clone(), image: .Some(move img), w, h }
 }
 
-priv fn media_worker(requests: std.sync.Channel<str>, replies: std.sync.Channel<DecodedMedia>) needs { std.sys.Fs, http.Client } {
+priv fn media_worker(requests: std.sync.Channel<MediaRequest>, replies: std.sync.Channel<DecodedMedia>) needs { std.sys.Fs, http.Client } {
     while !std.tasks.scope_cancelled() {
-        let .Ok(source) = try requests.recv() else { break }
-        if replies.send(decode_media(source)).is_err() { break }
+        let .Ok(req) = try requests.recv() else { break }
+        if replies.send(decode_media(req.source, req.target)).is_err() { break }
     }
 }
 
@@ -125,9 +127,15 @@ priv struct MediaWork { uploads: Vec<DecodedMedia> = [], released: Vec<ui.ImageI
 priv fn poll_media(mut s: Desktop, mut seen: MediaSeen, link: MediaLink) -> MediaWork {
     let work = MediaWork {}
     let wanted = wanted_media(s.view)
+    if seen.targetBase != s.view.target.base {
+        seen.targetBase = s.view.target.base.clone()
+        for old in leave_media_thread(mut s.mediaCache, "") { work.released.push(old) }
+        s.mediaCache.pending = Set.new()
+        s.mediaCache.queued.clear()
+    }
     if seen.thread != s.view.reader.id {
         seen.thread = s.view.reader.id.clone()
-        work.released = leave_media_thread(mut s.mediaCache, s.view.attachment)
+        for old in leave_media_thread(mut s.mediaCache, s.view.attachment) { work.released.push(old) }
     }
     if seen.attachment != s.view.attachment {
         // The file can change before it is attached again, so read it anew.
@@ -151,7 +159,9 @@ priv fn poll_media(mut s: Desktop, mut seen: MediaSeen, link: MediaLink) -> Medi
         else { let _ = cache.pending.remove(source) }
     }
     let sent: u64 = 0
-    while sent < queue.len() && link.requests.try_send(queue[sent].clone()).is_ok() { sent += 1 }
+    while sent < queue.len() && link.requests.try_send(MediaRequest {
+        target: s.view.target.clone(), source: queue[sent].clone()
+    }).is_ok() { sent += 1 }
     cache.queued = queue[sent..queue.len()].to_vec()
     s.mediaCache = move cache
     if !work.uploads.is_empty() || !work.released.is_empty() { work.changed = true }
@@ -187,7 +197,16 @@ priv fn remove_attachment(mut v: View) {
 // refer to the open image. A second click closes the preview.
 priv fn open_media(mut s: Desktop, source: str, mime: str) {
     if source.is_empty() { return }
-    if !mime.starts_with("image/") { s.pendingTarget = source.clone(); return }
+    if !mime.starts_with("image/") {
+        if is_proxy_media(source) && mime.starts_with("video/") {
+            clear_picture(mut s.view)
+            s.view.picture = source.clone()
+            s.view.message = "Downloading video…"
+            return
+        }
+        s.pendingTarget = source.clone()
+        return
+    }
     let list = available_media(s.view.reader)
     let open = s.view.preview.is_some() || !s.view.picture.is_empty()
     let same = open && !list.is_empty() && list[s.view.reader.mediaIndex % list.len()].source == source
@@ -200,12 +219,9 @@ priv fn open_media(mut s: Desktop, source: str, mime: str) {
 
 // Links only open documents. Play an attached local video in its player.
 priv fn open_media_target(target: str) -> str needs { std.sys.Process } {
-    if target.contains("://") || !media_path(target) || !media_type(target).starts_with("video/") { return open_target(target) }
-    let cmd = std.sys.command(if std.os.target() is .MacOs { "open" } else if std.os.target() is .Windows { "explorer.exe" } else { "xdg-open" })
-    cmd.args.push(target.clone())
-    cmd.timeout_ns = 3_000_000_000
-    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-    if result is .Some(out) && out.status is .Code { code: 0 } { "Opened video in system player" } else { "Cannot open video on this machine." }
+    let local_path = target.starts_with("/") || (std.os.target() is .Windows && is_windows_drive_path(target))
+    if target.contains("://") || !local_path || !media_path(target) || !media_type(target).starts_with("video/") { return open_target(target) }
+    open_local_video(target)
 }
 
 priv fn media_chip(mut v: ui.View<Event>, s: Desktop, p: AppPalette, key: str, label: str, width: f32, move open: Option<Event>) {

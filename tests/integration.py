@@ -41,6 +41,8 @@ release = threading.Event()
 fail_read = threading.Event()
 board_fetched = threading.Event()
 sender_fixture = threading.Event()
+media_fixture = threading.Event()
+media_cited_path = ""
 secret_fixture = threading.Event()
 fail_organize = threading.Event()
 archive_fixture = threading.Event()
@@ -434,6 +436,13 @@ class T3(BaseHTTPRequestHandler):
                     return value(dict(thread=dict(activeRunId="live"), items=[]))
                 return value(dict(thread=dict(activeRunId="live"), items=[
                     dict(type="secret_request", runId="live", status="waiting", text="do-not-display")]))
+            if media_fixture.is_set() and not east and args.get("view") == "messages" and args["threadId"] == "a":
+                return value(dict(items=[
+                    dict(type="assistant_message", position=1, itemId="item-cited",
+                         text=f"Saved screenshot: ![shot]({media_cited_path})"),
+                    dict(type="user_message", position=2, itemId="item-upload", messageId="m",
+                         createdBy="user", text="Uploaded media without attachments field"),
+                ]))
             if sender_fixture.is_set() and args.get("view") == "messages" and args["threadId"] in ("a", "b"):
                 own = dict(type="user_message", position=1, sourceThreadId=args["threadId"], itemId="item-local",
                            messageId="m-local", createdBy="agent", creationSource="mcp", text="From Tuneiform")
@@ -621,6 +630,58 @@ def test_conversations(s):
         ("image", "image/png", len(png)), ("file", "video/mp4", len(movie))]
     print("Passed byte-for-byte image/video transfers and failed-upload cleanup")
     print("Passed private history, pagination, long messages, activity, permissions and sending")
+
+
+def fetch_media_raw(path, expected=200):
+    req = Request(local + path, headers={"Origin": local})
+    try:
+        response = urlopen(req, timeout=12)
+    except HTTPError as exc:
+        response = exc
+    with response:
+        body = response.read()
+        assert response.status == expected, (path, response.status, body)
+        return response.headers, body
+
+
+def test_media_store(s, *, restarted=False):
+    global media_cited_path
+    primary = next(t for t in s["cards"] if t["id"] == "t3:west:a")
+    png = Path("docs/terminal.png").read_bytes()
+    with tempfile.TemporaryDirectory() as media_tmp:
+        cited = Path(media_tmp) / "server-shot.png"
+        cited.write_bytes(png)
+        media_cited_path = str(cited)
+        media_fixture.set()
+        try:
+            page = history(primary)
+        finally:
+            media_fixture.clear()
+            media_cited_path = ""
+        items = {m["itemId"]: m for m in page["items"]}
+        cited_media = items["item-cited"]["media"]
+        assert len(cited_media) == 1
+        cited_src = cited_media[0]["source"]
+        assert cited_src.startswith("/api/v1/media?id=") and cited_media[0]["mime"] == "image/png"
+        hdrs, body = fetch_media_raw(cited_src, 200)
+        assert body == png
+        assert hdrs.get("Content-Type") == "image/png"
+        assert hdrs.get("X-Content-Type-Options") == "nosniff"
+        assert hdrs.get("Cache-Control") == "no-store"
+
+        upload_media = items["item-upload"]["media"]
+        by_name = {m["name"]: m for m in upload_media}
+        assert "image.png" in by_name and "recording.mp4" in by_name, upload_media
+        up_src = by_name["image.png"]["source"]
+        assert up_src.startswith("/api/v1/media?id=") and by_name["image.png"]["mime"] == "image/png"
+        up_hdrs, up_body = fetch_media_raw(up_src, 200)
+        assert up_body == png
+        assert up_hdrs.get("Content-Type") == "image/png"
+        assert up_hdrs.get("X-Content-Type-Options") == "nosniff"
+
+        fetch_media_raw("/api/v1/media?id=missing_handle_12345", 404)
+        fetch_media_raw("/api/v1/media?id=../etc/passwd", 400)
+    print("Passed server media proxy and persistent upload archive" + (" after restart" if restarted else ""))
 
 
 def test_senders(s, *, restarted=False):
@@ -1877,6 +1938,7 @@ def test_board():
     wait_for(lambda data: data["connection"] == "connected" and data["slots"] == 6)
     print("Passed retaining the last board through an MCP error and automatic recovery")
     test_conversations(api())
+    test_media_store(api())
     test_senders(api())
     test_private_card(api())
     test_queue()
@@ -2357,6 +2419,7 @@ with tempfile.TemporaryDirectory() as temp:
                     assert any(t["inbox"] == "Snoozed" for t in s["cards"])
                     assert removed_ids and not ({c["id"] for c in s["cards"]} & removed_ids)
                     test_senders(s, restarted=True)
+                    test_media_store(s, restarted=True)
                     prior = next(c["linked"] for c in s["cards"] if c["title"] == "Prepare tests")
                     assert any(c["id"] == prior and c["orchestrator"] and c["title"] == "Atlas coordinator"
                                for c in s["cards"])

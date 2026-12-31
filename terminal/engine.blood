@@ -30,7 +30,8 @@ priv struct Engine {
     interval: u64 = 5000, sent: Vec<str> = [], board_url: str = "", operator: str = "",
     external: Vec<Card> = [], board_next: u64 = 0, generation: u64 = 0,
     conversations: Vec<ConversationJob> = [], executable: str = "", boardTools: str = "",
-    outgoing: Set<str> = Set.new(), fleet: FleetShare = FleetShare {}, remote: RemoteAccess = RemoteAccess {}
+    outgoing: Set<str> = Set.new(), fleet: FleetShare = FleetShare {}, remote: RemoteAccess = RemoteAccess {},
+    mediaStore: MediaStore = MediaStore {}
 }
 
 priv layer Backend(store: view std.sync.Mutex<Engine>): http.App
@@ -43,6 +44,7 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
         b.add(.Post, "/api/v1/command", 5)?
         b.add(.Get, "/oauth/callback", 6)?
         b.add(.Post, "/api/v1/attachment", 7)?
+        b.add(.Get, "/api/v1/media", 8)?
     }
     fn handle(mut req: http.Request) -> http.Response {
         route(store, req)
@@ -66,6 +68,9 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
 priv fn dispatch_api(store: std.sync.Mutex<Engine>, req: http.Request, id: u32, remote: bool) -> http.Response
 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let origin = req.header("origin") ?? ""
+    if id == 8 {
+        return store.with { mut e => serve_media(e, std.text.from_utf8_slice(req.query()) ?? "") }
+    }
     if id == 7 {
         if (!remote && origin.is_empty()) || (req.header("content-type") ?? "") != "application/octet-stream" ||
             (req.header("x-tuneiform") ?? "") != "1" { return json_reply(403, "{}") }
@@ -169,12 +174,14 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
         let config_file = std.sys.Env.var("TUNEIFORM_CONFIG") ?? std.path.join(e.home, "config.json")
         let share = std.json.Value.Null
         let remote_cfg = std.json.Value.Null
+        let media_cfg = std.json.Value.Null
         if std.sys.Fs.exists(config_file) ?? false {
             let raw = std.sys.Fs.read_text(config_file) ?? ""
             let .Ok(config) = try std.json.Value.parse(raw) else { std.sys.Stdio.eprintln("Invalid configuration"); return 1 }
             let opts = field(config, "t3")
             share = field(config, "fleet")
             remote_cfg = field(config, "remote")
+            media_cfg = field(config, "media")
             let board_config = field(config, "taskboard")
             e.board_url = str_field(board_config, "url")
             if e.board_url.ends_with("/") { e.board_url = e.board_url[0..e.board_url.len() - 1].clone() }
@@ -185,6 +192,7 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std
             e.settled = bool_field(opts, "includeSettled")
             e.interval = std.num.min(600, std.num.max(5, uint_field(opts, "refreshSeconds"))) * 1000
         }
+        e.mediaStore = load_media_store(e.home, media_cfg)
         load_fleet(mut e, share)
         load_remote_access(mut e, remote_cfg, remote_opts)
         reconcile(mut e, clock_ms())

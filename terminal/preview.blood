@@ -17,6 +17,22 @@ priv fn clear_picture(mut v: View) {
     v.pictureRev += 1
 }
 
+priv fn media_mime_for_source(r: Reader, source: str) -> str {
+    for item in available_media(r) {
+        if item.source == source { return item.mime.clone() }
+    }
+    media_type(source)
+}
+
+priv fn open_local_video(path: str) -> str needs { std.sys.Process } {
+    let command = if std.os.target() is .MacOs { "open" } else if std.os.target() is .Windows { "explorer.exe" } else { "xdg-open" }
+    let cmd = std.sys.command(command)
+    cmd.args.push(path.clone())
+    cmd.timeout_ns = 3_000_000_000
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if result is .Some(out) && out.status is .Code { code: 0 } { "Opened video in system player" } else { "Cannot open video on this machine." }
+}
+
 priv fn choose_media(mut v: View, code: u32) needs { std.sys.Process } {
     let list = available_media(v.reader)
     if list.is_empty() { v.message = "No media links on this page. Check the source in T3."; return }
@@ -35,17 +51,23 @@ priv fn choose_media(mut v: View, code: u32) needs { std.sys.Process } {
         v.message = "Loading image…"
     } else if m.source.starts_with("http://") || m.source.starts_with("https://") {
         v.message = open_link(m.source)
-    } else if media_path(m.source) && media_type(m.source).starts_with("video/") {
-        let command = if std.os.target() is .MacOs { "open" } else if std.os.target() is .Windows { "explorer.exe" } else { "xdg-open" }
-        let cmd = std.sys.command(command)
-        cmd.args.push(m.source.clone())
-        cmd.timeout_ns = 3_000_000_000
-        let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-        v.message = if result.is_some() { "Opened video in system player" } else { "Cannot open video on this machine." }
+    } else if is_proxy_media(m.source) && m.mime.starts_with("video/") {
+        clear_picture(mut v)
+        v.picture = m.source.clone()
+        v.message = "Downloading video…"
+    } else if media_path(m.source) && media_type(m.source).starts_with("video/") &&
+        (m.source.starts_with("/") || (std.os.target() is .Windows && is_windows_drive_path(m.source))) {
+        v.message = open_local_video(m.source)
     } else { v.message = "Open the source to play this video." }
 }
 
-priv fn picture_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs, http.Client } {
+priv fn picture_bytes(path: str, target: Target = Target {}) -> Option<Vec<u8>> needs { std.sys.Fs, http.Client } {
+    if is_proxy_media(path) {
+        if target.base.is_empty() { return .None }
+        let .Ok(res) = try http.Client.get("${target.base}$path", target_options(target, 10000, .Some(MAX_IMAGE))) else { return .None }
+        if res.is_ok() { return .Some(res.body.clone()) }
+        return .None
+    }
     if path.starts_with("http://") || path.starts_with("https://") {
         if !permitted(path) { return .None }
         let .Ok(res) = try http.Client.get(path, http.RequestOptions {
@@ -59,8 +81,24 @@ priv fn picture_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs, http.Cli
     .Some(b.into_vec())
 }
 
-priv fn picture(path: str) -> Option<image.Image> needs { std.sys.Fs, http.Client } {
-    let .Some(bytes) = picture_bytes(path) else { return .None }
+priv fn download_proxy_media(path: str, name: str, mime: str, target: Target, temp_dir: str = "/tmp") -> Option<str>
+needs { std.sys.Fs, http.Client } {
+    let id = proxy_media_id(path)
+    if id.is_empty() || target.base.is_empty() { return .None }
+    let kind = if mime.starts_with("image/") || mime.starts_with("video/") { mime.clone() } else { media_type(name) }
+    let ext = media_ext_for_mime(kind)
+    if ext.is_empty() { return .None }
+    let limit = media_limit_for_mime(kind)
+    let .Ok(res) = try http.Client.get("${target.base}$path", target_options(target, 30000, .Some(limit))) else { return .None }
+    if !res.is_ok() { return .None }
+    let root = if temp_dir.is_empty() { "/tmp" } else { temp_dir.clone() }
+    let dest = std.path.join(root, "tuneiform-media-$id.$ext")
+    if (try std.sys.Fs.write_atomic(dest, res.body)).is_err() { return .None }
+    .Some(dest)
+}
+
+priv fn picture(path: str, target: Target = Target {}) -> Option<image.Image> needs { std.sys.Fs, http.Client } {
+    let .Some(bytes) = picture_bytes(path, target) else { return .None }
     let .Ok(img) = try image.decode(bytes.view_of(), image.Caps { max_pixels: 24_000_000 }) else { return .None }
     let size = std.num.max(img.w, img.h)
     if size <= 1200 { return .Some(move img) }

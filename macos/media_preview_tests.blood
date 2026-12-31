@@ -230,7 +230,7 @@ test "the loader decodes files in a worker and drops results from a closed threa
         let bad = std.path.join(folder.path(), "bad.png")
         std.sys.Fs.write_atomic(good, image.png_encode(media_pixels(2400, 60))?)?
         std.sys.write_text(bad, "not an image")?
-        let requests = std.sync.Channel.new<str>(1)
+        let requests = std.sync.Channel.new<MediaRequest>(1)
         defer std.sync.Channel.release(move requests)
         let replies = std.sync.Channel.new<DecodedMedia>(1)
         defer std.sync.Channel.release(move replies)
@@ -271,5 +271,62 @@ test "the loader decodes files in a worker and drops results from a closed threa
         assert replies.try_send(DecodedMedia { source: "/tmp/late.png", image: .Some(media_pixels(4, 4)), w: 4, h: 4 }).is_ok()
         let late = poll_media(mut s, mut seen, link)
         assert late.uploads.is_empty() && !late.changed && s.mediaCache.pending.len() == 0
+    }
+}
+
+test "proxy media URLs queue via wanted_media, decode with authenticated target and reset cache on target switch" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), std.tasks.PoolTasks } {
+        let proxy = "/api/v1/media?id=remoteShot_01234567"
+        let vid_proxy = "/api/v1/media?id=remoteClip_01234567"
+        let target = Target { base: "https://studio.example.ts.net:17402", token: "tok_mac_media", remote: true }
+        let png = image.png_encode(media_pixels(16, 12))?
+        let hdrs = http.ClientHeaders.new()
+        assert (try hdrs.append("Content-Type", "image/png")).is_ok()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Url { url: "${target.base}$proxy" }, 200, move hdrs, png))
+
+        let s = media_desktop([])
+        s.view.target = target.clone()
+        s.view.reader.page.items[0].media = [
+            Media { name: "remote.png", source: proxy.clone(), mime: "image/png" },
+            Media { name: "clip.mp4", source: vid_proxy.clone(), mime: "video/mp4" }
+        ]
+        assert wanted_media(s.view) == [proxy.clone()]
+
+        // Clicking a remote proxy video uses the background picture worker instead of blocking pendingTarget.
+        open_media(mut s, vid_proxy, "video/mp4")
+        assert s.pendingTarget.is_empty() && s.view.picture == vid_proxy && s.view.message == "Downloading video…"
+        clear_picture(mut s.view)
+
+        let requests = std.sync.Channel.new<MediaRequest>(2)
+        defer std.sync.Channel.release(move requests)
+        let replies = std.sync.Channel.new<DecodedMedia>(2)
+        defer std.sync.Channel.release(move replies)
+        let link = MediaLink { requests, replies }
+        let seen = MediaSeen { thread: s.view.reader.id.clone(), targetBase: target.base.clone() }
+        assert poll_media(mut s, mut seen, link).changed
+        let decoded: Vec<DecodedMedia> = []
+        scope {
+            let worker = fork { media_worker(requests, replies) }
+            let .Ok(reply) = try replies.recv() else { assert false; return }
+            assert replies.try_send(move reply).is_ok()
+            let work = poll_media(mut s, mut seen, link)
+            for item in move work.uploads { decoded.push(move item) }
+            std.tasks.Task.cancel(move worker)
+        }
+        assert decoded.len() == 1 && decoded[0].source == proxy && decoded[0].w == 16 && decoded[0].h == 12
+        assert decoded[0].image.is_some()
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer tok_mac_media")
+        assert reqs[0].headers.get("Origin") == .Some("https://studio.example.ts.net:17402")
+
+        // Switching server target clears loaded textures and failed set.
+        load_test_media(mut s, proxy, 16, 12)
+        let _ = s.mediaCache.failed.insert("/api/v1/media?id=failed_01234567")
+        s.view.target = local_target(7400)
+        let switched = poll_media(mut s, mut seen, link)
+        assert switched.released == [ui.ImageId { raw: 7 }]
+        assert s.mediaCache.loaded.len() == 0 && s.mediaCache.failed.len() == 0
+        assert seen.targetBase == "http://127.0.0.1:7400"
     }
 }

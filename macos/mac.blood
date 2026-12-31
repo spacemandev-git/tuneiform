@@ -1193,7 +1193,7 @@ needs { ui.WindowHost, AppKit, std.sys.Env, std.sys.Process, std.sys.Stdio, http
     defer std.sync.Channel.release(move panelReplies)
     let sounds = std.sync.Channel.new<str>(1)
     defer std.sync.Channel.release(move sounds)
-    let mediaRequests = std.sync.Channel.new<str>(1)
+    let mediaRequests = std.sync.Channel.new<MediaRequest>(1)
     defer std.sync.Channel.release(move mediaRequests)
     let mediaReplies = std.sync.Channel.new<DecodedMedia>(1)
     defer std.sync.Channel.release(move mediaReplies)
