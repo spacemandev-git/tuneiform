@@ -256,7 +256,8 @@ priv fn native_models(mut v: ui.View<Event>, s: Desktop) {
     let models = s.view.models
     let count = models.options.len()
     let reasoning = highlighted_reasoning(s.view)
-    let has_reasoning_hint = reasoning.is_none() && picker_has_reasoning_models(s.view)
+    let on_default = models.cursor < count && models.options[models.cursor].instanceId.is_empty()
+    let has_reasoning_hint = reasoning.is_none() && on_default && picker_has_reasoning_models(s.view)
     let width = std.num.min(660.0, content_width(v.width()))
     let reasoning_reserve: f32 = if reasoning is .Some(r) {
         let pill_rows = reasoning_row_count(r, width)

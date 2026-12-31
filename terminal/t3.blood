@@ -324,7 +324,7 @@ needs { http.Client, std.sys.Fs, std.sys.Clock } {
     e.next = 0
     if bool_field(cmd, "decision") && !text.is_empty() {
         let b = e.ledger.clone()
-        b.decisions.push(Note { id: "${clock_ms()}-${b.decisions.len()}", project: t.project.clone(), label: t.group.clone(), text: text.clone() })
+        b.decisions.push(Note { id: next_decision_id(b.decisions, clock_ms()), project: t.project.clone(), label: t.group.clone(), text: text.clone() })
         return commit_board(mut e, move b)
     }
     json_reply(200, "{\"ok\":true}")

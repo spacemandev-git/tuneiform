@@ -412,6 +412,16 @@ test "probe_extract_script_name and probe_sanitize_service_label enforce privacy
     assert probe_extract_script_name(["python3", "app.py"]) == ""
     assert probe_extract_script_name(["node", "-e", "require('http').createServer().listen(8000)"]) == ""
 
+    // OS username leak guard: never emit segments immediately under /home or /Users or matching home_dir basename.
+    assert probe_extract_path_target("/home/alice/server.js") == ""
+    assert probe_extract_path_target("/Users/alice/app.py") == ""
+    assert probe_extract_path_target("C:\\Users\\alice\\dist\\index.js") == ""
+    assert probe_extract_path_target("/custom/alice/server.js", "/custom/alice") == ""
+    assert probe_extract_script_name(["node", "/home/alice/server.js"], "/home/alice") == ""
+    assert probe_extract_script_name(["python3", "/Users/alice/app.py"], "/Users/alice") == ""
+    assert probe_extract_script_name(["node", "/home/alice/boneyard/dist/index.js"], "/home/alice") == "boneyard"
+    assert probe_extract_script_name(["java", "-jar", "/home/alice/app.jar"], "/home/alice") == ""
+
     // Privacy rejections: flags, URLs, key-value, query strings, long hex/base64 secrets.
     assert probe_extract_script_name(["node", "--token=supersecret"]) == ""
     assert probe_extract_script_name(["node", "https://user:pass@internal.host/api"]) == ""
@@ -482,21 +492,32 @@ test "probe_assemble_tailscale_services applies resolved names only to generic r
     assert services[3].name == "t3" && services[3].url == "https://heart.tail.ts.net/"
     assert services[4].name == "Xvnc" && services[4].url == "tcp://heart.tail.ts.net:5999"
 
-    // Windows PowerShell script safety and JSON parsing of serviceName + scriptHint.
+    // Windows PowerShell script safety, multi-part version regex parity, and JSON parsing of serviceName/moduleHint/scriptHint.
     assert !PROBE_WINDOWS_LISTENERS_SCRIPT.contains(r"$pid=")
     assert !PROBE_WINDOWS_LISTENERS_SCRIPT.contains(r"$pid ")
     assert PROBE_WINDOWS_LISTENERS_SCRIPT.contains("Win32_Service")
     assert PROBE_WINDOWS_LISTENERS_SCRIPT.contains("serviceName")
     assert PROBE_WINDOWS_LISTENERS_SCRIPT.contains("scriptHint")
+    assert PROBE_WINDOWS_LISTENERS_SCRIPT.contains("moduleHint")
+    assert PROBE_WINDOWS_LISTENERS_SCRIPT.contains(r"(node|nodejs|python|pypy|ruby|php|perl)(\d[\d.]*)?")
+    assert probe_is_generic_runtime("python3.12.1")
+    assert probe_is_generic_runtime("perl5.38")
+    assert probe_is_generic_runtime("pypy3.10")
 
     let win_json = r#"[
         {"port":7460,"pid":501,"name":"node","uptimeSeconds":120,"localAddress":"127.0.0.1","serviceName":"BoneyardSvc","scriptHint":"C:\\Apps\\other\\index.js"},
         {"port":7461,"pid":502,"name":"node","uptimeSeconds":240,"localAddress":"127.0.0.1","serviceName":"","scriptHint":"C:\\Apps\\boneyard\\dist\\index.js"},
-        {"port":7462,"pid":503,"name":"python","uptimeSeconds":360,"localAddress":"127.0.0.1","serviceName":"","scriptHint":"--token=secret12345678901234567890"}
+        {"port":7462,"pid":503,"name":"python","uptimeSeconds":360,"localAddress":"127.0.0.1","serviceName":"","scriptHint":"--token=secret12345678901234567890"},
+        {"port":7463,"pid":504,"name":"python3.12.1","uptimeSeconds":480,"localAddress":"127.0.0.1","serviceName":"","scriptHint":"","moduleHint":"myapp.main"},
+        {"port":7464,"pid":505,"name":"python","uptimeSeconds":500,"localAddress":"127.0.0.1","serviceName":"","scriptHint":"","moduleHint":"http.server"},
+        {"port":7465,"pid":506,"name":"node","uptimeSeconds":520,"localAddress":"127.0.0.1","serviceName":"","scriptHint":"C:\\Users\\alice\\server.js","moduleHint":""}
     ]"#
-    let (wl, wu, wr) = probe_parse_windows_listeners_with_names(win_json)
-    assert wl.len() == 3 && wu.get_cloned(501) == .Some((120, "node"))
+    let (wl, wu, wr) = probe_parse_windows_listeners_with_names(win_json, "C:\\Users\\alice")
+    assert wl.len() == 6 && wu.get_cloned(501) == .Some((120, "node"))
     assert wr.get_cloned(501) == .Some("BoneyardSvc")
     assert wr.get_cloned(502) == .Some("boneyard")
     assert wr.get_cloned(503).is_none()
+    assert wr.get_cloned(504) == .Some("myapp")
+    assert wr.get_cloned(505) == .Some("http.server")
+    assert wr.get_cloned(506).is_none()
 }

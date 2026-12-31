@@ -868,7 +868,7 @@ priv fn probe_is_flag_with_value(tok: str) -> bool {
         tok == "--app-dir" || tok == "-cp" || tok == "-classpath" || tok == "--class-path"
 }
 
-priv fn probe_extract_path_target(raw_path: str) -> str {
+priv fn probe_extract_path_target(raw_path: str, home_dir: str = "") -> str {
     let s = raw_path.trim()
     if s.is_empty() || s.starts_with("-") || s.contains("://") || s.contains("=") || s.contains("?") || s.contains("&") {
         return ""
@@ -900,18 +900,24 @@ priv fn probe_extract_path_target(raw_path: str) -> str {
         return probe_sanitize_service_label(stem)
     }
     if segs.len() < 2 { return "" }
+    let home_base = std.text.lower(probe_path_basename(home_dir))
     let idx = segs.len() - 1
     while idx > 0 {
         idx -= 1
         let parent = segs[idx]
         if probe_is_generic_parent_folder(parent) || parent.starts_with("@") { continue }
+        if idx > 0 {
+            let grand = std.text.lower(segs[idx - 1].trim())
+            if grand == "home" || grand == "users" { return "" }
+        }
+        if !home_base.is_empty() && std.text.lower(parent.trim()) == home_base { return "" }
         let clean = probe_sanitize_service_label(parent)
         if !clean.is_empty() { return clean }
     }
     ""
 }
 
-priv fn probe_extract_script_name(argv: [str]) -> str {
+priv fn probe_extract_script_name(argv: [str], home_dir: str = "") -> str {
     if argv.len() < 2 { return "" }
     let i: u64 = 1
     while i < argv.len() {
@@ -930,7 +936,7 @@ priv fn probe_extract_script_name(argv: [str]) -> str {
             return probe_extract_module_name(mod_arg)
         }
         if tok == "-jar" && i + 1 < argv.len() {
-            return probe_extract_path_target(argv[i + 1])
+            return probe_extract_path_target(argv[i + 1], home_dir)
         }
         if probe_is_flag_with_value(tok) {
             i += 2
@@ -946,7 +952,7 @@ priv fn probe_extract_script_name(argv: [str]) -> str {
             i += 1
             continue
         }
-        return probe_extract_path_target(tok)
+        return probe_extract_path_target(tok, home_dir)
     }
     ""
 }
@@ -955,7 +961,8 @@ priv fn probe_parse_windows_listener_item(
     item: std.json.Value,
     mut listeners: Vec<ProbeListener>,
     mut uptimes: Map<i64, (i64, str)>,
-    mut resolved_names: Map<i64, str>
+    mut resolved_names: Map<i64, str>,
+    home_dir: str = ""
 ) {
     if !item.is_object() { return }
     let local_addr = str_field(item, "localAddress").trim()
@@ -973,9 +980,15 @@ priv fn probe_parse_windows_listener_item(
         if !svc_name.is_empty() {
             resolved_names.insert(pid, svc_name)
         } else if resolved_names.get_cloned(pid).is_none() {
+            let mod_hint = str_field(item, "moduleHint").trim()
             let script_hint = str_field(item, "scriptHint").trim()
-            if !script_hint.is_empty() {
-                let extracted = probe_extract_script_name(["runtime", script_hint])
+            if !mod_hint.is_empty() {
+                let extracted = probe_extract_script_name(["runtime", "-m", mod_hint], home_dir)
+                if !extracted.is_empty() {
+                    resolved_names.insert(pid, extracted)
+                }
+            } else if !script_hint.is_empty() {
+                let extracted = probe_extract_script_name(["runtime", script_hint], home_dir)
                 if !extracted.is_empty() {
                     resolved_names.insert(pid, extracted)
                 }
@@ -984,7 +997,7 @@ priv fn probe_parse_windows_listener_item(
     }
 }
 
-priv fn probe_parse_windows_listeners_with_names(stdout: str) -> (Vec<ProbeListener>, Map<i64, (i64, str)>, Map<i64, str>) {
+priv fn probe_parse_windows_listeners_with_names(stdout: str, home_dir: str = "") -> (Vec<ProbeListener>, Map<i64, (i64, str)>, Map<i64, str>) {
     let listeners: Vec<ProbeListener> = []
     let uptimes: Map<i64, (i64, str)> = Map.new()
     let resolved_names: Map<i64, str> = Map.new()
@@ -993,10 +1006,10 @@ priv fn probe_parse_windows_listeners_with_names(stdout: str) -> (Vec<ProbeListe
     let .Ok(doc) = try std.json.Value.parse(trimmed) else { return (move listeners, move uptimes, move resolved_names) }
     if doc.is_array() {
         for i in 0..doc.len() {
-            probe_parse_windows_listener_item(doc.at(i) ?? .Null, mut listeners, mut uptimes, mut resolved_names)
+            probe_parse_windows_listener_item(doc.at(i) ?? .Null, mut listeners, mut uptimes, mut resolved_names, home_dir)
         }
     } else if doc.is_object() {
-        probe_parse_windows_listener_item(doc, mut listeners, mut uptimes, mut resolved_names)
+        probe_parse_windows_listener_item(doc, mut listeners, mut uptimes, mut resolved_names, home_dir)
     }
     (move listeners, move uptimes, move resolved_names)
 }
@@ -1180,7 +1193,7 @@ needs { std.sys.Fs } {
         let cmd_opt: Option<Vec<u8>> = try std.sys.Fs.read("/proc/$pid/cmdline")
         if cmd_opt is .Some(bytes) {
             let argv = probe_parse_proc_cmdline(bytes.view_of())
-            let script_name = probe_extract_script_name(argv.view_of())
+            let script_name = probe_extract_script_name(argv.view_of(), home_dir)
             if !script_name.is_empty() {
                 resolved.insert(pid, script_name)
             }
@@ -1234,7 +1247,7 @@ needs { std.sys.Process, std.sys.Fs } {
             let args_map = probe_parse_ps_args(stdout)
             for pid in unresolved_args {
                 if args_map.get_cloned(pid) is .Some(argv) {
-                    let script_name = probe_extract_script_name(argv.view_of())
+                    let script_name = probe_extract_script_name(argv.view_of(), home_dir)
                     if !script_name.is_empty() {
                         resolved.insert(pid, script_name)
                     }
@@ -1245,7 +1258,7 @@ needs { std.sys.Process, std.sys.Fs } {
     resolved
 }
 
-priv const PROBE_WINDOWS_LISTENERS_SCRIPT: str = r#"$ErrorActionPreference='SilentlyContinue'; $now=[DateTime]::UtcNow; $conns=Get-NetTCPConnection -State Listen | Where-Object { $_.LocalAddress -in @('127.0.0.1','::1','0.0.0.0','::') }; $procs=@{}; foreach($p in Get-Process){ $procs[$p.Id]=$p }; $svcs=@{}; foreach($s in (Get-CimInstance Win32_Service -Filter 'ProcessId > 0')){ $svcProcId=[int]$s.ProcessId; if($svcProcId -gt 0 -and -not $svcs.ContainsKey($svcProcId)){ $svcs[$svcProcId]=[string]$s.Name } }; $genRe='^(node|nodejs|python|python2|python3|pypy|pypy3|bun|deno|ruby|java|javaw|dotnet|php|perl|sh|bash|zsh|dash|fish|pwsh|powershell|cmd|npm|npx|pnpm|yarn|tsx|ts-node|vite|uvicorn|gunicorn|hypercorn|flask|electron|wscript|cscript|python[23]\.\d+|ruby[23]\.\d+|php[78]\.\d+|node\d+)$'; $skipVal=@('-e','-c','-r','--require','--import','--loader','--env-file','--config','--cwd','-C','-p','--port','-H','--host','-b','--bind'); $needCmd=@{}; foreach($c in $conns){ $procId=[int]$c.OwningProcess; if($procId -gt 0 -and -not $svcs.ContainsKey($procId)){ $nm=''; if($procs.ContainsKey($procId)){ $nm=[string]$procs[$procId].ProcessName }; if([string]::IsNullOrEmpty($nm) -or ($nm.ToLowerInvariant() -match $genRe)){ $needCmd[$procId]=$true } } }; $hints=@{}; if($needCmd.Count -gt 0){ foreach($wp in (Get-CimInstance Win32_Process)){ $winProcId=[int]$wp.ProcessId; if(-not $needCmd.ContainsKey($winProcId)){ continue }; $cl=[string]$wp.CommandLine; if([string]::IsNullOrWhiteSpace($cl)){ continue }; $toks=@(); foreach($m in [regex]::Matches($cl,'"([^"]*)"|''([^'']*)''|(\S+)')){ $v=if($m.Groups[1].Success){$m.Groups[1].Value}elseif($m.Groups[2].Success){$m.Groups[2].Value}else{$m.Groups[3].Value}; if(-not [string]::IsNullOrEmpty($v)){ $toks += $v } }; $idx=1; while($idx -lt $toks.Count){ $t=$toks[$idx]; if($t -eq '--'){ $idx++; continue }; if($t -eq '-m' -and ($idx+1) -lt $toks.Count){ $mn=$toks[$idx+1]; $idx+=2; if($mn.ToLowerInvariant() -in @('uvicorn','gunicorn','hypercorn','flask')){ continue }; if(-not $mn.StartsWith('-') -and $mn -notmatch '://|[=?&]'){ $hints[$winProcId]=$mn }; break }; if($t -eq '-jar' -and ($idx+1) -lt $toks.Count){ $jn=$toks[$idx+1]; if(-not $jn.StartsWith('-') -and $jn -notmatch '://|[=?&]'){ $hints[$winProcId]=$jn }; break }; if($skipVal -contains $t){ $idx+=2; continue }; if($t.StartsWith('-') -or $t.Contains('=')){ $idx++; continue }; if($t.ToLowerInvariant() -in @('run','exec','start','serve') -and ($idx+1) -lt $toks.Count){ $idx++; continue }; if($t -notmatch '://|[=?&]'){ $hints[$winProcId]=$t }; break } } }; $out=@(); foreach($c in $conns){ $procId=[int]$c.OwningProcess; $name=''; $up=-1; $svcName=''; $hint=''; if($procs.ContainsKey($procId)){ $p=$procs[$procId]; $name=$p.ProcessName; try { $up=[int64][Math]::Floor(($now - $p.StartTime.ToUniversalTime()).TotalSeconds); if($up -lt 0){ $up=-1 } } catch {} }; if($svcs.ContainsKey($procId)){ $svcName=$svcs[$procId] }; if($hints.ContainsKey($procId)){ $hint=$hints[$procId] }; $out += [PSCustomObject]@{ port=[int]$c.LocalPort; pid=$procId; name=$name; uptimeSeconds=$up; localAddress=$c.LocalAddress; serviceName=$svcName; scriptHint=$hint } }; if($out.Count -eq 0){ '[]' } else { ConvertTo-Json -InputObject @($out) -Compress }"#
+priv const PROBE_WINDOWS_LISTENERS_SCRIPT: str = r#"$ErrorActionPreference='SilentlyContinue'; $now=[DateTime]::UtcNow; $conns=Get-NetTCPConnection -State Listen | Where-Object { $_.LocalAddress -in @('127.0.0.1','::1','0.0.0.0','::') }; $procs=@{}; foreach($p in Get-Process){ $procs[$p.Id]=$p }; $svcs=@{}; foreach($s in (Get-CimInstance Win32_Service -Filter 'ProcessId > 0')){ $svcProcId=[int]$s.ProcessId; if($svcProcId -gt 0 -and -not $svcs.ContainsKey($svcProcId)){ $svcs[$svcProcId]=[string]$s.Name } }; $genRe='^(bun|deno|java|javaw|dotnet|sh|bash|zsh|dash|fish|pwsh|powershell|cmd|npm|npx|pnpm|yarn|tsx|ts-node|vite|uvicorn|gunicorn|hypercorn|flask|electron|wscript|cscript|(node|nodejs|python|pypy|ruby|php|perl)(\d[\d.]*)?)$'; $skipVal=@('-e','-c','-r','--require','--import','--loader','--env-file','--config','--cwd','-C','-p','--port','-H','--host','-b','--bind','-w','--workers','--app-dir','-cp','-classpath','--class-path'); $needCmd=@{}; foreach($c in $conns){ $procId=[int]$c.OwningProcess; if($procId -gt 0 -and -not $svcs.ContainsKey($procId)){ $nm=''; if($procs.ContainsKey($procId)){ $nm=[string]$procs[$procId].ProcessName }; if([string]::IsNullOrEmpty($nm) -or ($nm.ToLowerInvariant() -match $genRe)){ $needCmd[$procId]=$true } } }; $hints=@{}; $modHints=@{}; if($needCmd.Count -gt 0){ foreach($wp in (Get-CimInstance Win32_Process)){ $winProcId=[int]$wp.ProcessId; if(-not $needCmd.ContainsKey($winProcId)){ continue }; $cl=[string]$wp.CommandLine; if([string]::IsNullOrWhiteSpace($cl)){ continue }; $toks=@(); foreach($m in [regex]::Matches($cl,'"([^"]*)"|''([^'']*)''|(\S+)')){ $v=if($m.Groups[1].Success){$m.Groups[1].Value}elseif($m.Groups[2].Success){$m.Groups[2].Value}else{$m.Groups[3].Value}; if(-not [string]::IsNullOrEmpty($v)){ $toks += $v } }; $idx=1; while($idx -lt $toks.Count){ $t=$toks[$idx]; if($t -eq '--'){ $idx++; continue }; if($t -eq '-m' -and ($idx+1) -lt $toks.Count){ $mn=$toks[$idx+1]; $idx+=2; if($mn.ToLowerInvariant() -in @('uvicorn','gunicorn','hypercorn','flask')){ continue }; if(-not $mn.StartsWith('-') -and $mn -notmatch '://|[=?&]'){ $modHints[$winProcId]=$mn }; break }; if($t -eq '-jar' -and ($idx+1) -lt $toks.Count){ $jn=$toks[$idx+1]; if(-not $jn.StartsWith('-') -and $jn -notmatch '://|[=?&]'){ $hints[$winProcId]=$jn }; break }; if($skipVal -contains $t){ $idx+=2; continue }; if($t.StartsWith('-') -or $t.Contains('=')){ $idx++; continue }; if($t.ToLowerInvariant() -in @('run','exec','start','serve') -and ($idx+1) -lt $toks.Count){ $idx++; continue }; if($t -notmatch '://|[=?&]'){ $hints[$winProcId]=$t }; break } } }; $out=@(); foreach($c in $conns){ $procId=[int]$c.OwningProcess; $name=''; $up=-1; $svcName=''; $hint=''; $modHint=''; if($procs.ContainsKey($procId)){ $p=$procs[$procId]; $name=$p.ProcessName; try { $up=[int64][Math]::Floor(($now - $p.StartTime.ToUniversalTime()).TotalSeconds); if($up -lt 0){ $up=-1 } } catch {} }; if($svcs.ContainsKey($procId)){ $svcName=$svcs[$procId] }; if($hints.ContainsKey($procId)){ $hint=$hints[$procId] }; if($modHints.ContainsKey($procId)){ $modHint=$modHints[$procId] }; $out += [PSCustomObject]@{ port=[int]$c.LocalPort; pid=$procId; name=$name; uptimeSeconds=$up; localAddress=$c.LocalAddress; serviceName=$svcName; scriptHint=$hint; moduleHint=$modHint } }; if($out.Count -eq 0){ '[]' } else { ConvertTo-Json -InputObject @($out) -Compress }"#
 
 priv fn probe_run_tailscale_cli(cli: str, move args: Vec<str>, cli_env: [str]) -> ProbeCmdResult
 needs { std.sys.Process } {
@@ -1325,7 +1338,7 @@ needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
             .Windows => {
                 let args: Vec<str> = ["-NoProfile", "-NonInteractive", "-Command", PROBE_WINDOWS_LISTENERS_SCRIPT]
                 if probe_run_cmd("powershell", move args) is .Ok { stdout } {
-                    let (wl, wu, wr) = probe_parse_windows_listeners_with_names(stdout)
+                    let (wl, wu, wr) = probe_parse_windows_listeners_with_names(stdout, home_dir)
                     listeners = move wl
                     uptimes = move wu
                     resolved_names = move wr

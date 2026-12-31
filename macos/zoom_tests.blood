@@ -78,10 +78,11 @@ priv fn fleet_frame(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, wheel: boo
         assert lanes.y >= port.y + port.h && lanes.h > 70.0
     }
     if wheel {
+        assert range.most < 12000.0
         let x = ((port.x + port.w * 0.5) * 16.0).to_i64()
         let pointer_y = ((port.y + port.h * 0.5) * 16.0).to_i64()
         assert ui.WindowHost.post_event(host, ui.engine.EV_MOVE.to_u64(), 0, x, pointer_y) == 1
-        assert ui.WindowHost.post_event(host, ui.engine.EV_SCROLL.to_u64(), 0, 0, -5000 * 16) == 1
+        assert ui.WindowHost.post_event(host, ui.engine.EV_SCROLL.to_u64(), 0, 0, -12000 * 16) == 1
     }
     range.most - y
 }

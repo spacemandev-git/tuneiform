@@ -50,9 +50,11 @@ priv fn scaled_line_height(pt: f32, base_lh: f32, spacing: str) -> f32 {
     if base_lh > 0.0 { std.num.max(base_lh, target) } else { target }
 }
 
-priv fn prose_row_gap(pt: f32, spacing: str) -> f32 {
-    let mult = line_spacing_scale(spacing)
-    std.num.max(3.0, pt * (0.20 + (mult - 1.0) * 0.70))
+priv fn prose_row_gap(pt: f32, spacing: str, base_lh: f32 = 0.0) -> f32 {
+    if pt <= 0.0 { return 0.0 }
+    let pitch = scaled_line_height(pt, base_lh, spacing)
+    let natural = pt * (16.0 / 13.0)
+    std.num.max(1.0, pitch - natural)
 }
 
 priv fn prose_block_gap(spacing: str) -> f32 {
@@ -76,8 +78,9 @@ priv fn remapped_font(font: ui.Font, prefs: FontPrefs, custom_ready: bool) -> ui
     let next_scale = if font.size_pt > 0.0 { font.scale }
         else if eff_pt > 0.0 { eff_pt / 13.0 }
         else { font.scale }
-    let scaled_base_lh = if font.line_height > 0.0 { font.line_height * size_scale } else { 0.0 }
-    let next_lh = scaled_line_height(eff_pt, scaled_base_lh, prefs.spacing)
+    let next_lh = if font.line_height > 0.0 {
+        scaled_line_height(eff_pt, font.line_height * size_scale, prefs.spacing)
+    } else { 0.0 }
     ui.Font { face, explicit_face, size_pt: next_pt, scale: next_scale, line_height: next_lh, ..font }
 }
 

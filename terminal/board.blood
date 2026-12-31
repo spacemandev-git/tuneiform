@@ -214,6 +214,7 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
     // for the reader and use the original task's stable ID on the board.
     let threads: Map<str, u64> = Map.new()
     let handoffs: Set<str> = Set.new()
+    let direct_covered: Set<str> = Set.new()
     for i in 0..s.cards.len() {
         if s.cards[i].kind == "thread" {
             threads.insert(s.cards[i].id.clone(), i)
@@ -248,7 +249,12 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
             }
             if s.cards[i].linked.is_empty() { continue }
         }
-        let .Some(source) = threads.get_cloned(s.cards[i].linked) else { continue }
+        let .Some(source) = threads.get_cloned(s.cards[i].linked) else {
+            if !s.cards[i].orchestrated && s.cards[i].parent.is_empty() {
+                let _ = direct_covered.insert(s.cards[i].id.clone())
+            }
+            continue
+        }
         if s.cards[i].link.is_empty() && !s.cards[source].link.is_empty() {
             s.cards[i].link = s.cards[source].link.clone()
         }
@@ -276,7 +282,10 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
         s.cards[i].children = kids
         s.cards[i].activeChildren = active
         s.cards[i].pendingChildren = s.cards[i].pendingChildren || pending
-        if !is_sub && !title.is_empty() { s.cards[i].title = title }
+        if !is_sub {
+            let _ = direct_covered.insert(s.cards[i].id.clone())
+            if !title.is_empty() { s.cards[i].title = title }
+        }
         if !agent.is_empty() { s.cards[i].agent = agent }
         if !provider.is_empty() { s.cards[i].provider = provider }
         if !host.is_empty() { s.cards[i].host = host }
@@ -298,9 +307,9 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
     let active: Set<str> = Set.new()
     for t in mut s.cards {
         if t.kind == "local" {
-            t.canRename = !t.reserved && (t.linked.is_empty() || t.orchestrated)
+            t.canRename = !t.reserved && !direct_covered.contains(t.id)
         }
-        if !e.demo && s.connection != "connected" { t.canRename = false }
+        if !e.demo && s.connection != "connected" && t.kind == "thread" { t.canRename = false }
         if active_thread(t) { let _ = active.insert(t.project.clone()) }
         if now >= t.touched { t.age = (now - t.touched) / 60000 }
         t.dispatch = dispatchable(t) && launch_target(e.data, t).is_some()
@@ -348,6 +357,16 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
 
 priv fn error_reply(message: str, code: u16 = 409) -> http.Response {
     json_reply(code, "{\"error\":${quote(message)}}")
+}
+
+priv fn next_decision_id(decisions: Vec<Note>, now: u64) -> str {
+    let seq = decisions.len()
+    let note_id = "$now-$seq"
+    while decisions.any({ d => d.id == note_id }) {
+        seq += 1
+        note_id = "$now-$seq"
+    }
+    note_id
 }
 
 priv fn commit_board(mut e: Engine, move board: Ledger, reply: str = "{\"ok\":true}") -> http.Response needs { std.sys.Fs } {
@@ -445,13 +464,7 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
         else {
             let label = if project.is_empty() { "Workspace" } else { project.clone() }
             for p in e.data.projects { if p.name == project { label = p.title.clone() } }
-            let seq = b.decisions.len()
-            let note_id = "$now-$seq"
-            while b.decisions.any({ d => d.id == note_id }) {
-                seq += 1
-                note_id = "$now-$seq"
-            }
-            b.decisions.push(Note { id: note_id, project: project.clone(), label, text: text.clone() })
+            b.decisions.push(Note { id: next_decision_id(b.decisions, now), project: project.clone(), label, text: text.clone() })
         }
         return commit_board(mut e, move b)
     }
@@ -603,7 +616,7 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
                     let matches = find_claim_threads(data.cards, raw_tid, env_id)
                     if matches.len() == 1 {
                         let found = data.cards[matches[0]]
-                        if !found.orchestrator && !thread_claimed_by_active_local(b.tasks, found.id, b.tasks[i].id) {
+                        if !found.orchestrator && !found.covered && !thread_claimed_by_active_local(b.tasks, found.id, b.tasks[i].id) {
                             link_claimed_task(mut b.tasks[i], found)
                         }
                     } else if matches.is_empty() {
@@ -637,7 +650,7 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
                 let status = if t.reason == "Question" { "doing" } else { t.status.clone() }
                 record(mut b.tasks[i], status, text, "operator", now)
                 if bool_field(cmd, "decision") {
-                    b.decisions.push(Note { id: "$now-${b.decisions.len()}", project: t.project.clone(), label: t.group.clone(), text: text.clone() })
+                    b.decisions.push(Note { id: next_decision_id(b.decisions, now), project: t.project.clone(), label: t.group.clone(), text: text.clone() })
                 }
             } else { return error_reply("Action unavailable.") }
             let response = commit_board(mut e, move b)

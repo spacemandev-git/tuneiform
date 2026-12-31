@@ -304,7 +304,7 @@ priv fn composer(mut v: ui.View<Event>, s: Desktop, p: AppPalette) {
             else if target.kind == "thread" && !target.attachments { "Message T3 · may start paid work · use Open in T3 for attachments" }
             else if target.kind == "thread" { "Message T3 · sending may start paid work" }
             else if target.kind == "external" { "Post to the external board" }
-            else if target.reason == "Question" { "Record decision on the board" }
+            else if target.reason == "Question" && !target.linked.is_empty() { "Reply and notify the linked agent" }
             else { "Post to the task log" }
         v.row("reply-hint", ui.Box { gap: 10.0, pad: compose_pad }) { mut v =>
             v.text_box("destination", hint, .Fill, .Hug, style)

@@ -1,18 +1,28 @@
 namespace tuneiform
 
+priv fn local_task_direct_thread(cards: Vec<Card>, t: Card) -> bool {
+    if t.kind != "local" || t.orchestrated || t.linked.is_empty() || !t.parent.is_empty() { return false }
+    for c in cards {
+        if c.id == t.linked && c.kind == "thread" {
+            return !c.orchestrator && !subagent(c) && !(t.lane == "Done" && active_thread(c))
+        }
+    }
+    true
+}
+
 // Run versions deliberately survive a rename for completed threads. Match
 // the original title as well so a stale editor can't undo another rename.
 priv fn rename_target(e: Engine, request: Rename) -> Option<Card> {
     if request.version.is_empty() { return .None }
-    if !e.demo && e.data.connection != "connected" { return .None }
     for t in e.ledger.tasks {
         if t.id != request.id { continue }
-        if t.kind != "local" || t.reserved || (!t.linked.is_empty() && !t.orchestrated) ||
+        if t.kind != "local" || t.reserved || local_task_direct_thread(e.data.cards, t) ||
             t.version != request.version || t.title != request.previousTitle { return .None }
         let card = t.clone()
         card.canRename = true
         return .Some(move card)
     }
+    if !e.demo && e.data.connection != "connected" { return .None }
     if !e.demo && !e.t3.tools.contains("t3_thread_update") { return .None }
     let .Some(t) = card_by_id(e.data, request.id) else { return .None }
     if t.kind != "thread" || !t.canRename || t.threadId.is_empty() || t.machine.is_empty() ||
