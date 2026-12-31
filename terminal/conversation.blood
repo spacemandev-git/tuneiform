@@ -6,6 +6,7 @@ namespace tuneiform
 priv struct Message {
     author: str, text: str, time: str = "", itemId: str = "", nextTextOffset: Option<u64> = .None,
     media: Vec<Media> = [], literal: bool = false,
+    @std.Json(omit_empty) documents: Map<str, str> = Map.new(),
     @std.Json(omit_empty) localTime: str = "",
     @std.Json(omit_empty) senderThreadId: str = "", @std.Json(omit_empty) senderTitle: str = "",
     @std.Json(omit_empty) messageId: str = "", @std.Json(omit_empty) sourceThreadId: str = ""

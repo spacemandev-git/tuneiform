@@ -960,3 +960,345 @@ test "download_proxy_media_to streams multi-chunk 206, hits cache on replay, cle
         assert std.sys.Fs.exists(keep_other) ?? false
     }
 }
+
+test "document MIME mapping, extension allowlist and 25 MiB serve cap" {
+    assert MAX_DOCUMENT == 26_214_400u64
+    let cases = [
+        ("/docs/concept.md", "text/markdown", "md"),
+        ("/docs/README.MARKDOWN", "text/markdown", "md"),
+        ("/docs/page.mdx", "text/markdown", "md"),
+        ("/docs/notes.txt", "text/plain", "txt"),
+        ("/docs/guide.rst", "text/plain", "txt"),
+        ("/docs/server.log", "text/plain", "txt"),
+        ("/docs/metrics.csv", "text/csv", "csv"),
+        ("/docs/package.json", "application/json", "json"),
+        ("/docs/Cargo.toml", "application/toml", "toml"),
+        ("/docs/config.yaml", "application/yaml", "yaml"),
+        ("/docs/ci.yml", "application/yaml", "yaml"),
+        ("/docs/paper.pdf", "application/pdf", "pdf")
+    ]
+    let cfg = MediaConfig {}
+    for c in cases {
+        let mime = document_mime(c.0)
+        assert mime == c.1
+        assert is_document_mime(mime)
+        assert media_ext_for_mime(mime) == c.2
+        assert media_serve_limit_for_mime(mime, cfg) == MAX_DOCUMENT
+        assert media_hard_serve_limit_for_mime(mime) == MAX_DOCUMENT
+    }
+    for bad in ["/tmp/run.sh", "/tmp/app.py", "/tmp/tool.exe", "/tmp/launch.command", "/tmp/page.html", "/tmp/pic.svg", "/tmp/photo.png"] {
+        assert document_mime(bad).is_empty()
+    }
+    assert !is_document_mime("image/png") && !is_document_mime("video/mp4") && !is_document_mime("")
+}
+
+test "attach_thread_media extracts document links with fragments, percent-encoding and pathAliases" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-doc-attach-") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let docs_dir = std.path.join(tmp.path(), "Project A")
+        let share_dir = std.path.join(tmp.path(), "share")
+        std.sys.Fs.make_dir_all(docs_dir)?
+        std.sys.Fs.make_dir_all(share_dir)?
+
+        let concept = std.path.join(docs_dir, "concept.md")
+        let spec = std.path.join(share_dir, "spec.pdf")
+        std.sys.Fs.write_atomic(concept, bytes_of("# Concept Paper\n\nHello remote.\n"))?
+        std.sys.Fs.write_atomic(spec, bytes_of("%PDF-1.7\nfake-pdf\n"))?
+
+        let store = MediaStore {
+            config: MediaConfig {
+                dir: std.path.join(tmp.path(), "media"),
+                pathAliases: [
+                    MediaAlias { from: "/Users/alice/NAS/share", to: share_dir.clone() },
+                    MediaAlias { from: "Z:\\share", to: share_dir.clone() }
+                ]
+            }
+        }
+        let encoded_concept = concept.replace(" ", "%20")
+        let raw_frag = "$encoded_concept#section-2"
+        let raw_alias = "/Users/alice/NAS/share/spec.pdf#page=3"
+        let raw_win = "Z:\\share\\spec.pdf"
+        let msg_text = "See [concept]($raw_frag), [spec]($raw_alias), and [win]($raw_win)."
+
+        let page = Transcript {
+            items: [
+                Message { author: "Agent", text: msg_text.clone() },
+                Message { author: "You", text: "Plain text without links." }
+            ]
+        }
+        attach_thread_media(mut store, mut page, "heart", "t-doc")
+
+        // Raw link targets (including #fragments) are preserved as map keys.
+        let .Some(proxy_frag) = page.items[0].documents.get_view(raw_frag) else { assert false; return }
+        let .Some(proxy_alias) = page.items[0].documents.get_view(raw_alias) else { assert false; return }
+        let .Some(proxy_win) = page.items[0].documents.get_view(raw_win) else { assert false; return }
+        assert is_proxy_media(proxy_frag) && is_proxy_media(proxy_alias) && is_proxy_media(proxy_win)
+        // Both aliases resolve to the same underlying spec.pdf -> reuse the exact same handle ID.
+        assert proxy_alias == proxy_win
+        assert proxy_frag != proxy_alias
+        assert store.handles.len() == 2
+
+        // JSON encoding omits empty documents map and round-trips populated map cleanly.
+        let encoded_json = std.json.encode(page)
+        assert encoded_json.contains("\"documents\":{")
+        let .Ok(decoded_page) = try std.json.decode<Transcript>(encoded_json) else { assert false; return }
+        assert decoded_page.items[0].documents.get_view(raw_frag) == .Some(proxy_frag)
+        assert decoded_page.items[1].documents.is_empty()
+        let empty_msg_json = std.json.encode(page.items[1])
+        assert !empty_msg_json.contains("\"documents\"")
+    }
+}
+
+test "secret and credential document paths and symlinks are strictly rejected" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-doc-block-") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let media_dir = std.path.join(tmp.path(), "media")
+        let ssh_dir = std.path.join(tmp.path(), ".ssh")
+        let gnupg_dir = std.path.join(tmp.path(), ".gnupg")
+        let aws_dir = std.path.join(tmp.path(), ".aws")
+        let gh_dir = std.path.join(tmp.path(), ".config/gh")
+        let tf_dir = std.path.join(tmp.path(), ".tuneiform")
+        let t3_sec = std.path.join(tmp.path(), ".t3/userdata/secrets")
+        let safe_dir = std.path.join(tmp.path(), "docs")
+        for d in [media_dir.clone(), ssh_dir.clone(), gnupg_dir.clone(), aws_dir.clone(), gh_dir.clone(), tf_dir.clone(), t3_sec.clone(), safe_dir.clone()] {
+            std.sys.Fs.make_dir_all(d)?
+        }
+
+        let blocked_files = [
+            std.path.join(ssh_dir, "id_rsa.txt"),
+            std.path.join(gnupg_dir, "pubring.txt"),
+            std.path.join(aws_dir, "config.txt"),
+            std.path.join(gh_dir, "hosts.yml"),
+            std.path.join(tf_dir, "connection.json"),
+            std.path.join(tf_dir, "notes.md"),
+            std.path.join(t3_sec, "sudo.txt"),
+            std.path.join(media_dir, "index.json"),
+            std.path.join(safe_dir, "connection.json"),
+            std.path.join(safe_dir, "remote_access.json"),
+            std.path.join(safe_dir, "client.json"),
+            std.path.join(safe_dir, "fleet.json"),
+            std.path.join(safe_dir, "credentials.json"),
+            std.path.join(safe_dir, "secrets.json"),
+            std.path.join(safe_dir, ".env.json"),
+            std.path.join(safe_dir, ".env.local.txt")
+        ]
+        for f in blocked_files {
+            std.sys.Fs.write_atomic(f, bytes_of("secret"))?
+        }
+        let ok_doc = std.path.join(safe_dir, "concept.md")
+        std.sys.Fs.write_atomic(ok_doc, bytes_of("# Public doc"))?
+
+        let store = MediaStore {
+            config: MediaConfig {
+                dir: media_dir.clone(),
+                pathAliases: [MediaAlias { from: "/alias/docs", to: safe_dir.clone() }]
+            }
+        }
+        assert is_blocked_document_path("C:\\Users\\alice\\.ssh\\id_rsa.txt", media_dir)
+        assert is_blocked_document_path("/home/alice/.env", media_dir)
+        assert !is_blocked_document_path(ok_doc, media_dir)
+        // Sibling directory with media_dir as string prefix is NOT falsely blocked.
+        assert !is_blocked_document_path(std.path.join(tmp.path(), "media2/notes.md"), media_dir)
+
+        for f in blocked_files {
+            assert is_blocked_document_path(f, media_dir)
+            assert resolve_document_entry(store, f).path.is_empty()
+            let res = read_and_serve_media(MediaServeTarget {
+                path: f.clone(), name: file_name(f), mime: document_mime(f), maxBytes: MAX_DOCUMENT, mediaDir: media_dir.clone()
+            })
+            assert res.status == 404
+        }
+        assert !resolve_document_entry(store, ok_doc).path.is_empty()
+
+        // Symlinks (direct and under alias) are rejected by both resolve_document_entry and read_and_serve_media.
+        if !(std.os.target() is .Windows) {
+            let sym_doc = std.path.join(safe_dir, "link.md")
+            std.sys.Fs.symlink(ok_doc, sym_doc)?
+            assert resolve_document_entry(store, sym_doc).path.is_empty()
+            assert resolve_document_entry(store, "/alias/docs/link.md").path.is_empty()
+            assert read_and_serve_media(MediaServeTarget {
+                path: sym_doc, name: "link.md", mime: "text/markdown", maxBytes: MAX_DOCUMENT, mediaDir: media_dir.clone()
+            }).status == 404
+        }
+
+        // Document MIMEs are still rejected by media upload staging.
+        assert stage_media_upload(media_dir, "docTicket_01234567", "text/markdown", bytes_of("# hi")).is_empty()
+        assert stage_media_upload(media_dir, "pdfTicket_01234567", "application/pdf", bytes_of("%PDF")).is_empty()
+    }
+}
+
+test "read_and_serve_media serves .md and .pdf handles with security headers, 413 cap and RemoteBoard auth" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-doc-serve-") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let md_file = std.path.join(tmp.path(), "concept.md")
+        let pdf_file = std.path.join(tmp.path(), "spec.pdf")
+        let empty_md = std.path.join(tmp.path(), "empty.md")
+        let md_bytes = bytes_of("# Concept Paper\n\nSection 1.\n")
+        let pdf_bytes = bytes_of("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n")
+        std.sys.Fs.write_atomic(md_file, md_bytes.view_of())?
+        std.sys.Fs.write_atomic(pdf_file, pdf_bytes.view_of())?
+        let zero: Vec<u8> = []
+        std.sys.Fs.write_atomic(empty_md, zero.view_of())?
+
+        let e = Engine { demo: false, port: 7400, home: tmp.path().clone() }
+        let .Some(board) = load_ledger(tmp.path()) else { assert false; return }
+        e.ledger = board
+        e.mediaStore = MediaStore { config: MediaConfig { dir: std.path.join(tmp.path(), "media") } }
+
+        let page = Transcript {
+            items: [Message { author: "Agent", text: "Docs: [concept]($md_file) [spec]($pdf_file) [empty]($empty_md)" }]
+        }
+        attach_thread_media(mut e.mediaStore, mut page, "heart", "t1")
+        let .Some(md_url) = page.items[0].documents.get_view(md_file) else { assert false; return }
+        let .Some(pdf_url) = page.items[0].documents.get_view(pdf_file) else { assert false; return }
+        let .Some(empty_url) = page.items[0].documents.get_view(empty_md) else { assert false; return }
+        let md_id = proxy_media_id(md_url.to_owned())
+        let pdf_id = proxy_media_id(pdf_url.to_owned())
+        let empty_id = proxy_media_id(empty_url.to_owned())
+
+        let .Ok(md_target) = resolve_media_serve_target(e, "id=$md_id") else { assert false; return }
+        assert md_target.mime == "text/markdown" && md_target.maxBytes == MAX_DOCUMENT
+        let md_res = read_and_serve_media(md_target)
+        assert md_res.status == 200
+        assert md_res.body.as_bytes() == md_bytes.view_of()
+        assert md_res.header("content-type") == .Some("text/markdown")
+        assert md_res.header("x-content-type-options") == .Some("nosniff")
+        assert md_res.header("cache-control") == .Some("no-store")
+        assert md_res.header("accept-ranges") == .Some("bytes")
+
+        let .Ok(pdf_target) = resolve_media_serve_target(e, "id=$pdf_id") else { assert false; return }
+        assert pdf_target.mime == "application/pdf" && pdf_target.maxBytes == MAX_DOCUMENT
+        let pdf_res = read_and_serve_media(pdf_target)
+        assert pdf_res.status == 200
+        assert pdf_res.body.as_bytes() == pdf_bytes.view_of()
+        assert pdf_res.header("content-type") == .Some("application/pdf")
+        assert pdf_res.header("x-content-type-options") == .Some("nosniff")
+        assert pdf_res.header("cache-control") == .Some("no-store")
+
+        // Empty document serves 200 with 0 bytes.
+        let .Ok(empty_target) = resolve_media_serve_target(e, "id=$empty_id") else { assert false; return }
+        let empty_res = read_and_serve_media(empty_target)
+        assert empty_res.status == 200 && empty_res.body.as_bytes().is_empty()
+        assert empty_res.header("x-media-size") == .Some("0")
+
+        // Exceeding size limit returns 413 with security headers.
+        let over = read_and_serve_media(MediaServeTarget {
+            path: md_file.clone(), name: "concept.md", mime: "text/markdown", maxBytes: 8
+        })
+        assert over.status == 413
+        assert over.header("cache-control") == .Some("no-store")
+        assert over.header("x-content-type-options") == .Some("nosniff")
+
+        // RemoteBoard protects document handles with bearer token and origin checks.
+        let tok = "doc_remote_token_0123456789abcdef"
+        e.remote.file = RemoteAccessFile { enabled: true, token: tok.clone(), digest: fleet_digest("Bearer $tok") }
+        e.remote.ready = true
+        e.remote.url = "https://heart.example.ts.net:17402"
+        let store = std.sync.Mutex.new(move e)
+        defer { let _ = store.into_inner() }
+        provide { http.Client.Stub(http.ClientStubConfig {}), RemoteBoard(store) } {
+            let origin = "Origin: https://heart.example.ts.net:17402\r\n"
+            let auth = "Authorization: Bearer $tok\r\n"
+            assert http.call(.Get, media_proxy_url(md_id), origin).status == 401
+            let ok = http.call(.Get, media_proxy_url(md_id), "${auth}${origin}")
+            assert ok.status == 200
+            assert ok.body.as_bytes() == md_bytes.view_of()
+            assert ok.header("content-type") == .Some("text/markdown")
+            assert ok.header("x-content-type-options") == .Some("nosniff")
+            assert ok.header("cache-control") == .Some("no-store")
+        }
+    }
+}
+
+test "client download_proxy_media_to caches remote .md and .pdf documents with preserved extensions and cache reuse" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-doc-client-") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let cache_dir = std.path.join(tmp.path(), "media-cache")
+        let md_src = std.path.join(tmp.path(), "concept.md")
+        let pdf_src = std.path.join(tmp.path(), "spec.pdf")
+        let md_payload = bytes_of("# Concept Paper\n\nDetailed remote markdown document body for multi-chunk test.\n")
+        let pdf_payload = bytes_of("%PDF-1.7\nremote pdf bytes\n")
+        std.sys.Fs.write_atomic(md_src, md_payload.view_of())?
+        std.sys.Fs.write_atomic(pdf_src, pdf_payload.view_of())?
+
+        let target = Target { base: "https://heart.example.ts.net:17402", token: "tok_doc_dl", remote: true }
+        let md_proxy = "/api/v1/media?id=docMdHand_012345"
+        let pdf_proxy = "/api/v1/media?id=docPdfHnd_012345"
+
+        // Multi-chunk remote .md download preserves filename & .md extension and hits local cache on replay.
+        let md_serve = MediaServeTarget { path: md_src.clone(), name: "concept.md", mime: "text/markdown", maxBytes: MAX_DOCUMENT }
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            provide { MediaRangeStub(MediaStubState { target: .Some(move md_serve), maxChunk: 24 }) } {
+                let .Ok(dest) = download_proxy_media_to(md_proxy, "concept.md", "text/markdown", target, cache_dir, 24) else {
+                    assert false; return
+                }
+                assert dest == std.path.join(cache_dir, "tuneiform-media-docMdHand_012345-concept.md")
+                assert dest.ends_with(".md")
+                let .Ok(saved) = try std.sys.Fs.read_regular_bounded(dest, 4096) else { assert false; return }
+                assert saved.view_of() == md_payload.view_of()
+                assert http.ClientStubCtrl.request_count() > 1
+                http.ClientStubCtrl.clear_requests()
+
+                // Second click hits local cache after a single Range check.
+                let .Ok(cached) = download_proxy_media_to(md_proxy, "concept.md", "text/markdown", target, cache_dir, 24) else {
+                    assert false; return
+                }
+                assert cached == dest
+                assert http.ClientStubCtrl.request_count() == 1
+            }
+        }
+
+        // Remote .pdf download preserves .pdf extension and rejects unsafe names cleanly.
+        let pdf_serve = MediaServeTarget { path: pdf_src.clone(), name: "spec.pdf", mime: "application/pdf", maxBytes: MAX_DOCUMENT }
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            provide { MediaRangeStub(MediaStubState { target: .Some(move pdf_serve), maxChunk: 1024 }) } {
+                let .Ok(dest) = download_proxy_media_to(pdf_proxy, "spec.pdf", "application/pdf", target, cache_dir, 1024) else {
+                    assert false; return
+                }
+                assert dest == std.path.join(cache_dir, "tuneiform-media-docPdfHnd_012345-spec.pdf")
+                let .Ok(saved) = try std.sys.Fs.read_regular_bounded(dest, 4096) else { assert false; return }
+                assert saved.view_of() == pdf_payload.view_of()
+            }
+        }
+        assert cached_document_filename("abc12345", "../../evil.sh", "text/markdown") == "tuneiform-media-abc12345-document.md"
+
+        // Document HTTP errors surface clear messages.
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            let p413 = "/api/v1/media?id=bigDocErr_012345"
+            let p404 = "/api/v1/media?id=missDocEr_012345"
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Url { url: "${target.base}$p413" }, 413, http.ClientHeaders.new(), []))
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Url { url: "${target.base}$p404" }, 404, http.ClientHeaders.new(), []))
+            assert download_proxy_media_to(p413, "huge.md", "text/markdown", target, cache_dir) == .Err("Document exceeds server size limit.")
+            assert download_proxy_media_to(p404, "gone.md", "text/markdown", target, cache_dir) == .Err("Document unavailable. Check the source.")
+        }
+
+        // proxy_document_target, should_proxy_document and open_view_target dispatch asynchronously.
+        let docs: Map<str, str> = Map.new()
+        let raw_link = "$md_src#intro"
+        let missing_link = "/nonexistent/remote/paper.md"
+        docs.insert(raw_link.clone(), md_proxy.clone())
+        docs.insert(missing_link.clone(), md_proxy.clone())
+        let v = View {
+            target: target.clone(),
+            reader: Reader {
+                id: "t1",
+                page: Transcript { items: [Message { author: "Agent", text: "See doc", documents: move docs }] }
+            }
+        }
+        let .Some(found) = proxy_document_target(v.reader, raw_link) else { assert false; return }
+        assert found.name == "concept.md" && found.source == md_proxy && found.mime == "text/markdown"
+        // Remote target always proxies, even if path also exists locally.
+        assert should_proxy_document(v, raw_link).is_some()
+        open_view_target(mut v, raw_link)
+        assert v.picture == md_proxy && v.pictureMime == "text/markdown" && v.pictureName == "concept.md"
+        assert v.message == "Downloading concept.md…" && v.pictureRev == 1
+        // Local target keeps local fast path when file exists, but proxies when file is absent locally.
+        v.target = local_target(7400)
+        assert should_proxy_document(v, raw_link).is_none()
+        assert should_proxy_document(v, missing_link).is_some()
+    }
+}

@@ -228,6 +228,18 @@ priv fn open_media_target(target: str) -> str needs { std.sys.Process } {
     open_local_video(target)
 }
 
+// Dispatch remote (or server-aliased) document links asynchronously through
+// the exchange worker so downloads never block the window thread.
+priv fn consume_pending_target(mut s: Desktop) needs { std.sys.Fs, std.sys.Process } {
+    if s.pendingTarget.is_empty() { return }
+    let target = std.mem.take(mut s.pendingTarget)
+    if should_proxy_document(s.view, target) is .Some(doc) {
+        open_proxy_document(mut s.view, doc)
+        return
+    }
+    s.view.message = open_media_target(target)
+}
+
 priv fn media_chip(mut v: ui.View<Event>, s: Desktop, p: AppPalette, key: str, label: str, width: f32, move open: Option<Event>) {
     let font = ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM }
     let caption = fit_caption(mut v, label, std.num.max(40.0, width - 24.0), active_font(s, font))

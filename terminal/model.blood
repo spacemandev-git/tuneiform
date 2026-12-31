@@ -160,6 +160,8 @@ priv struct View {
     attachment: str = "",
     preview: Option<image.Image> = .None,
     picture: str = "",
+    pictureMime: str = "",
+    pictureName: str = "",
     pictureRev: u64 = 0,
     title: str = "",
     selected: str = "",
