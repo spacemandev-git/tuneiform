@@ -83,24 +83,33 @@ priv fn picture_bytes(path: str, target: Target = Target {}) -> Option<Vec<u8>> 
 }
 
 priv const MAX_MEDIA_CACHE_FILES: u64 = 16
+priv const MAX_MEDIA_CACHE_BYTES: u64 = 1073741824
 
 priv struct CachedMediaFile {
     path: str = "",
     name: str = "",
-    modifiedNs: i64 = 0
+    modifiedNs: i64 = 0,
+    sizeBytes: u64 = 0
 }
 
-priv fn prune_media_cache(dir: str, keep_path: str = "", max_items: u64 = MAX_MEDIA_CACHE_FILES) needs { std.sys.Fs } {
+priv fn prune_media_cache(dir: str, keep_path: str = "", max_items: u64 = MAX_MEDIA_CACHE_FILES, max_bytes: u64 = MAX_MEDIA_CACHE_BYTES) needs { std.sys.Fs } {
     if dir.is_empty() { return }
     let .Ok(entries) = try std.sys.Fs.list(dir) else { return }
     let files: Vec<CachedMediaFile> = []
+    let total_bytes: u64 = 0
     for entry in entries {
         if entry.kind != .File || !entry.name.starts_with("tuneiform-media-") { continue }
         let full = std.path.join(dir, entry.name)
-        let mtime: i64 = if (try std.sys.Fs.lstat(full)) is .Ok(st) { st.modified.ns } else { 0 }
-        files.push(CachedMediaFile { path: full, name: entry.name.clone(), modifiedNs: mtime })
+        let mtime: i64 = 0
+        let size_bytes: u64 = 0
+        if (try std.sys.Fs.lstat(full)) is .Ok(st) {
+            mtime = st.modified.ns
+            size_bytes = st.len
+        }
+        total_bytes += size_bytes
+        files.push(CachedMediaFile { path: full, name: entry.name.clone(), modifiedNs: mtime, sizeBytes: size_bytes })
     }
-    while files.len() > max_items {
+    while files.len() > max_items || total_bytes > max_bytes {
         let best: Option<u64> = .None
         for i in 0..files.len() {
             if !keep_path.is_empty() && files[i].path == keep_path { continue }
@@ -113,30 +122,43 @@ priv fn prune_media_cache(dir: str, keep_path: str = "", max_items: u64 = MAX_ME
         }
         let .Some(idx) = best else { break }
         let target = files[idx].path.clone()
+        let evicted_size = files[idx].sizeBytes
         let next: Vec<CachedMediaFile> = []
         for i in 0..files.len() {
             if i != idx { next.push(files[i].clone()) }
         }
         files = move next
+        total_bytes -= std.num.min(total_bytes, evicted_size)
         if (try std.sys.Fs.remove(target)).is_err() { continue }
     }
 }
 
-priv fn download_proxy_media_to(path: str, name: str, mime: str, target: Target, root: str) -> Option<str>
+priv fn download_proxy_media_to(path: str, name: str, mime: str, target: Target, root: str) -> Result<str, str>
 needs { std.sys.Fs, http.Client } {
-    let id = proxy_media_id(path)
-    if id.is_empty() || target.base.is_empty() || root.is_empty() { return .None }
     let kind = if mime.starts_with("image/") || mime.starts_with("video/") { mime.clone() } else { media_type(name) }
+    let is_video = kind.starts_with("video/")
+    let unavailable = if is_video { "Video unavailable. Check the source." } else { "Media unavailable. Check the source." }
+    let id = proxy_media_id(path)
+    if id.is_empty() || target.base.is_empty() || root.is_empty() { return .Err(unavailable) }
     let ext = media_ext_for_mime(kind)
-    if ext.is_empty() { return .None }
-    let limit = media_limit_for_mime(kind)
-    let .Ok(res) = try http.Client.get("${target.base}$path", target_options(target, 30000, .Some(limit))) else { return .None }
-    if !res.is_ok() { return .None }
-    if !ensure_private_dir(root) { return .None }
+    if ext.is_empty() { return .Err(unavailable) }
+    let limit = if is_video { HARD_MAX_SERVE_VIDEO } else { MAX_IMAGE }
+    let timeout_ms: u64 = if is_video { 120000 } else { 30000 }
+    let .Ok(res) = try http.Client.get("${target.base}$path", target_options(target, timeout_ms, .Some(limit))) else {
+        return .Err(if is_video { "Video download failed. Check the connection and try again." } else { "Media download failed. Check the connection and try again." })
+    }
+    if res.status == 413 {
+        return .Err(if is_video { "Video exceeds server playback limit." } else { "Media exceeds server playback limit." })
+    }
+    if res.status == 401 {
+        return .Err("Remote access token rejected. Update it in Settings.")
+    }
+    if !res.is_ok() { return .Err(unavailable) }
+    if !ensure_private_dir(root) { return .Err("Could not save downloaded media locally.") }
     let dest = std.path.join(root, "tuneiform-media-$id.$ext")
-    if (try std.sys.Fs.write_atomic(dest, res.body)).is_err() { return .None }
-    prune_media_cache(root, dest, MAX_MEDIA_CACHE_FILES)
-    .Some(dest)
+    if (try std.sys.Fs.write_atomic(dest, res.body)).is_err() { return .Err("Could not save downloaded media locally.") }
+    prune_media_cache(root, dest, MAX_MEDIA_CACHE_FILES, MAX_MEDIA_CACHE_BYTES)
+    .Ok(dest)
 }
 
 priv fn download_proxy_media(path: str, name: str, mime: str, target: Target, temp_dir: str = "") -> Option<str>
@@ -146,7 +168,7 @@ needs { std.sys.Fs, std.sys.Env, http.Client } {
         if home.is_empty() { return .None }
         std.path.join(home, "media-cache")
     } else { temp_dir.clone() }
-    download_proxy_media_to(path, name, mime, target, root)
+    download_proxy_media_to(path, name, mime, target, root).ok()
 }
 
 priv fn picture(path: str, target: Target = Target {}) -> Option<image.Image> needs { std.sys.Fs, http.Client } {

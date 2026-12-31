@@ -519,3 +519,141 @@ test "download_proxy_media uses private media-cache dir, prunes oldest files, an
         }
     }
 }
+
+test "maxServeVideoBytes config parses defaults, clamps bounds and applies to video serve handles" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            let def = parse_media_config("/var/lib/tuneiform", .Null)
+            assert def.maxServeVideoBytes == DEFAULT_MAX_SERVE_VIDEO
+            assert media_serve_limit_for_mime("image/png", def) == MAX_IMAGE
+            assert media_serve_limit_for_mime("video/mp4", def) == DEFAULT_MAX_SERVE_VIDEO
+            assert media_serve_limit_for_mime("video/mp4", def) > MAX_VIDEO
+
+            // Valid mid-range config value (256 MiB).
+            let .Ok(mid_cfg) = try std.json.Value.parse(r#"{ "maxServeVideoBytes": 268435456 }"#) else { assert false; return }
+            let mid = parse_media_config("/var/lib/tuneiform", mid_cfg)
+            assert mid.maxServeVideoBytes == 268435456
+            assert media_serve_limit_for_mime("video/mp4", mid) == 268435456
+            assert media_serve_limit_for_mime("image/jpeg", mid) == MAX_IMAGE
+
+            // Too-small value clamps up to MAX_VIDEO (50 MiB).
+            let .Ok(low_cfg) = try std.json.Value.parse(r#"{ "maxServeVideoBytes": 1024 }"#) else { assert false; return }
+            assert parse_media_config("/var/lib/tuneiform", low_cfg).maxServeVideoBytes == MAX_VIDEO
+
+            // Too-large value clamps down to HARD_MAX_SERVE_VIDEO (1 GiB).
+            let .Ok(high_cfg) = try std.json.Value.parse(r#"{ "maxServeVideoBytes": 2147483648 }"#) else { assert false; return }
+            assert parse_media_config("/var/lib/tuneiform", high_cfg).maxServeVideoBytes == HARD_MAX_SERVE_VIDEO
+
+            // Env override TUNEIFORM_MAX_SERVE_VIDEO_MB overrides config and clamps cleanly.
+            std.sys.Env.TestControl.set("TUNEIFORM_MAX_SERVE_VIDEO_MB", "768")
+            assert parse_media_config("/var/lib/tuneiform", mid_cfg).maxServeVideoBytes == 768 * 1048576
+            std.sys.Env.TestControl.set("TUNEIFORM_MAX_SERVE_VIDEO_MB", "10")
+            assert parse_media_config("/var/lib/tuneiform", mid_cfg).maxServeVideoBytes == MAX_VIDEO
+            std.sys.Env.TestControl.set("TUNEIFORM_MAX_SERVE_VIDEO_MB", "999999")
+            assert parse_media_config("/var/lib/tuneiform", mid_cfg).maxServeVideoBytes == HARD_MAX_SERVE_VIDEO
+            std.sys.Env.TestControl.set("TUNEIFORM_MAX_SERVE_VIDEO_MB", "0")
+            assert parse_media_config("/var/lib/tuneiform", mid_cfg).maxServeVideoBytes == 268435456
+            std.sys.Env.TestControl.set("TUNEIFORM_MAX_SERVE_VIDEO_MB", "not-a-number")
+            assert parse_media_config("/var/lib/tuneiform", mid_cfg).maxServeVideoBytes == 268435456
+        }
+
+        // Video handle registered via attach_thread_media gets config.maxServeVideoBytes (512 MiB default), not MAX_VIDEO.
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-media-vidcap-") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let clip = std.path.join(tmp.path(), "attention_blocks.mp4")
+        std.sys.Fs.write_atomic(clip, bytes_of("fake-mp4-data"))?
+
+        let e = Engine { demo: false, port: 7400, home: tmp.path().clone() }
+        e.mediaStore = MediaStore { config: MediaConfig { dir: std.path.join(tmp.path(), "media") } }
+        let page = Transcript {
+            items: [Message { author: "Agent", text: "Render: $clip", media: item_media(.Null, "Render: $clip") }]
+        }
+        attach_thread_media(mut e.mediaStore, mut page, "heart", "t1")
+        assert page.items[0].media.len() == 1
+        let id = proxy_media_id(page.items[0].media[0].source)
+        assert !id.is_empty()
+        let .Ok(target) = resolve_media_serve_target(e, "id=$id") else { assert false; return }
+        assert target.mime == "video/mp4"
+        assert target.maxBytes == DEFAULT_MAX_SERVE_VIDEO
+    }
+}
+
+test "read_and_serve_media returns 413 when media exceeds maxBytes and 200 within limit" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-media-413-") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let clip = std.path.join(tmp.path(), "render.mp4")
+        let payload = Vec.filled<u8>(24, 97)
+        std.sys.Fs.write_atomic(clip, payload.view_of())?
+
+        let too_big = read_and_serve_media(MediaServeTarget {
+            path: clip.clone(), name: "render.mp4", mime: "video/mp4", maxBytes: 10
+        })
+        assert too_big.status == 413
+        assert std.text.from_utf8_lossy(too_big.body.as_bytes()) == "Media exceeds size limit."
+        assert too_big.header("cache-control") == .Some("no-store")
+        assert too_big.header("x-content-type-options") == .Some("nosniff")
+
+        // Exact boundary succeeds with 200.
+        let exact = read_and_serve_media(MediaServeTarget {
+            path: clip.clone(), name: "render.mp4", mime: "video/mp4", maxBytes: 24
+        })
+        assert exact.status == 200
+        assert exact.body.as_bytes() == payload.view_of()
+        assert exact.header("content-type") == .Some("video/mp4")
+    }
+}
+
+test "download_proxy_media_to surfaces clear errors on 413/401/404 and prunes cache by total bytes" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-media-err-") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let cache_dir = std.path.join(tmp.path(), "media-cache")
+        let target = Target { base: "https://heart.example.ts.net:17402", token: "tok_video", remote: true }
+
+        let p413 = "/api/v1/media?id=tooBigVid_01234567"
+        let p401 = "/api/v1/media?id=badTokVid_01234567"
+        let p404 = "/api/v1/media?id=goneVideo_01234567"
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Url { url: "${target.base}$p413" }, 413, http.ClientHeaders.new(), bytes_of("Media exceeds size limit.")))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Url { url: "${target.base}$p401" }, 401, http.ClientHeaders.new(), []))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Url { url: "${target.base}$p404" }, 404, http.ClientHeaders.new(), []))
+
+        assert download_proxy_media_to(p413, "big.mp4", "video/mp4", target, cache_dir) == .Err("Video exceeds server playback limit.")
+        assert download_proxy_media_to(p401, "big.mp4", "video/mp4", target, cache_dir) == .Err("Remote access token rejected. Update it in Settings.")
+        assert download_proxy_media_to(p404, "big.mp4", "video/mp4", target, cache_dir) == .Err("Video unavailable. Check the source.")
+
+        // Byte-cap cache pruning: seed 4 files of 40 bytes each (160 bytes total, count <= 16) + 1 unrelated file.
+        assert ensure_private_dir(cache_dir)
+        let paths: Vec<str> = []
+        let chunk = Vec.filled<u8>(40, 65)
+        for i in 0..4 {
+            let file = std.path.join(cache_dir, "tuneiform-media-byte_$i.mp4")
+            std.sys.Fs.write_atomic(file, chunk.view_of())?
+            let ts = std.time.Timestamp { ns: 1_700_000_000_000_000_000 + i.to_i64() * 1_000_000_000 }
+            let _ = try std.sys.Fs.set_times(file, .At { value: ts }, .At { value: ts })
+            paths.push(file)
+        }
+        let unrelated = std.path.join(cache_dir, "other.txt")
+        std.sys.Fs.write_atomic(unrelated, bytes_of("keep"))?
+
+        // Cap at 100 bytes: oldest two (byte_0, byte_1) evicted so byte_2 + byte_3 = 80 <= 100.
+        prune_media_cache(cache_dir, paths[3], 16, 100)
+        assert !(std.sys.Fs.exists(paths[0]) ?? true)
+        assert !(std.sys.Fs.exists(paths[1]) ?? true)
+        assert std.sys.Fs.exists(paths[2]) ?? false
+        assert std.sys.Fs.exists(paths[3]) ?? false
+        assert std.sys.Fs.exists(unrelated) ?? false
+
+        // Even if keep_path itself exceeds max_bytes, all other cached files are evicted and keep_path stays.
+        let huge_keep = std.path.join(cache_dir, "tuneiform-media-huge_keep.mp4")
+        let huge_chunk = Vec.filled<u8>(120, 66)
+        std.sys.Fs.write_atomic(huge_keep, huge_chunk.view_of())?
+        let ts_huge = std.time.Timestamp { ns: 1_700_000_010_000_000_000 }
+        let _ = try std.sys.Fs.set_times(huge_keep, .At { value: ts_huge }, .At { value: ts_huge })
+        prune_media_cache(cache_dir, huge_keep, 16, 100)
+        assert !(std.sys.Fs.exists(paths[2]) ?? true)
+        assert !(std.sys.Fs.exists(paths[3]) ?? true)
+        assert std.sys.Fs.exists(huge_keep) ?? false
+        assert std.sys.Fs.exists(unrelated) ?? false
+    }
+}

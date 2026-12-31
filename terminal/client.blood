@@ -76,10 +76,9 @@ priv fn exchange(requests: std.sync.Channel<Fetch>, replies: std.sync.Channel<Re
             reply.pictureRev = req.pictureRev
             if is_proxy_media(req.file) && req.body.starts_with("video/") {
                 if media_cache.is_empty() { media_cache = worker_media_cache_dir() }
-                let msg = if download_proxy_media_to(req.file, "", req.body, req.target, media_cache) is .Some(local_path) {
-                    open_local_video(local_path)
-                } else {
-                    "Video unavailable. Check the source."
+                let msg = match download_proxy_media_to(req.file, "", req.body, req.target, media_cache) {
+                    .Ok(local_path) => open_local_video(local_path),
+                    .Err(err) => err,
                 }
                 reply.message = .Some(msg)
             } else {

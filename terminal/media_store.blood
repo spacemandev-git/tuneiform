@@ -2,6 +2,8 @@ namespace tuneiform
 
 priv const DEFAULT_MEDIA_MAX_BYTES: u64 = 536870912
 priv const DEFAULT_MEDIA_MAX_ITEMS: u64 = 500
+priv const DEFAULT_MAX_SERVE_VIDEO: u64 = 536870912
+priv const HARD_MAX_SERVE_VIDEO: u64 = 1073741824
 priv const MAX_MEDIA_HANDLES: u64 = 512
 priv const MAX_MEDIA_INDEX_BYTES: u64 = 4194304
 
@@ -15,6 +17,7 @@ priv struct MediaConfig {
     dir: str = "",
     maxBytes: u64 = DEFAULT_MEDIA_MAX_BYTES,
     maxItems: u64 = DEFAULT_MEDIA_MAX_ITEMS,
+    maxServeVideoBytes: u64 = DEFAULT_MAX_SERVE_VIDEO,
     pathAliases: Vec<MediaAlias> = []
 }
 
@@ -77,8 +80,16 @@ priv fn media_ext_for_mime(mime: str) -> str {
     else { "" }
 }
 
-priv fn media_limit_for_mime(mime: str) -> u64 {
-    if mime.starts_with("video/") { MAX_VIDEO } else { MAX_IMAGE }
+priv fn clamp_serve_video_bytes(bytes: u64) -> u64 {
+    std.num.min(HARD_MAX_SERVE_VIDEO, std.num.max(MAX_VIDEO, bytes))
+}
+
+priv fn media_serve_limit_for_mime(mime: str, config: MediaConfig) -> u64 {
+    if mime.starts_with("video/") { clamp_serve_video_bytes(config.maxServeVideoBytes) } else { MAX_IMAGE }
+}
+
+priv fn media_hard_serve_limit_for_mime(mime: str) -> u64 {
+    if mime.starts_with("video/") { HARD_MAX_SERVE_VIDEO } else { MAX_IMAGE }
 }
 
 priv fn valid_media_id(id: str) -> bool {
@@ -204,6 +215,7 @@ priv fn parse_media_config(home: str, cfg: std.json.Value) -> MediaConfig needs 
         dir: if home.is_empty() { "" } else { std.path.join(home, "media") },
         maxBytes: DEFAULT_MEDIA_MAX_BYTES,
         maxItems: DEFAULT_MEDIA_MAX_ITEMS,
+        maxServeVideoBytes: DEFAULT_MAX_SERVE_VIDEO,
         pathAliases: []
     }
     if cfg.is_object() {
@@ -216,6 +228,9 @@ priv fn parse_media_config(home: str, cfg: std.json.Value) -> MediaConfig needs 
         }
         if field(cfg, "maxItems").as_u64() is .Some(v) && v > 0 {
             out.maxItems = v
+        }
+        if field(cfg, "maxServeVideoBytes").as_u64() is .Some(v) && v > 0 {
+            out.maxServeVideoBytes = clamp_serve_video_bytes(v)
         }
         for entry in list_field(cfg, "pathAliases") {
             if parse_media_alias(str_field(entry, "from"), str_field(entry, "to")) is .Some(alias) {
@@ -230,6 +245,15 @@ priv fn parse_media_config(home: str, cfg: std.json.Value) -> MediaConfig needs 
     let env_aliases = (std.sys.Env.var("TUNEIFORM_MEDIA_ALIASES") ?? "").trim()
     if !env_aliases.is_empty() {
         out.pathAliases = parse_media_aliases_env(env_aliases)
+    }
+    let env_serve_mb = (std.sys.Env.var("TUNEIFORM_MAX_SERVE_VIDEO_MB") ?? "").trim()
+    if !env_serve_mb.is_empty() {
+        let parsed: Option<u64> = try std.num.parse_u64(env_serve_mb)
+        if parsed is .Some(mb) && mb > 0 {
+            let max_mb = HARD_MAX_SERVE_VIDEO / 1048576
+            let bytes = if mb >= max_mb { HARD_MAX_SERVE_VIDEO } else { mb * 1048576 }
+            out.maxServeVideoBytes = clamp_serve_video_bytes(bytes)
+        }
     }
     out
 }
@@ -479,6 +503,7 @@ needs { std.sys.Random } {
     for i in 0..store.handles.len() {
         if store.handles[i].path == resolved.path {
             let hit = store.handles[i].clone()
+            hit.maxBytes = media_serve_limit_for_mime(mime, store.config)
             if hit.rootDir.is_empty() && !resolved.rootDir.is_empty() {
                 hit.rootDir = resolved.rootDir.clone()
             }
@@ -503,7 +528,7 @@ needs { std.sys.Random } {
     let label = if name.is_empty() { file_name(resolved.path) } else { name.clone() }
     store.handles.push(MediaHandle {
         id: id.clone(), path: resolved.path.clone(), name: label, mime: mime.clone(),
-        maxBytes: media_limit_for_mime(mime), rootDir: resolved.rootDir.clone()
+        maxBytes: media_serve_limit_for_mime(mime, store.config), rootDir: resolved.rootDir.clone()
     })
     id
 }
@@ -610,7 +635,7 @@ priv fn resolve_media_serve_target(e: Engine, query: str) -> Result<MediaServeTa
                 let uploads_dir = media_uploads_dir(e.mediaStore)
                 path = std.path.join(uploads_dir, u.file)
                 name = u.name.clone()
-                max_bytes = media_limit_for_mime(u.mime)
+                max_bytes = media_serve_limit_for_mime(u.mime, e.mediaStore.config)
                 root_dir = uploads_dir
             }
             break
@@ -636,7 +661,7 @@ priv fn resolve_media_serve_target(e: Engine, query: str) -> Result<MediaServeTa
         path,
         name,
         mime: mime.clone(),
-        maxBytes: std.num.min(max_bytes, media_limit_for_mime(mime)),
+        maxBytes: std.num.min(max_bytes, media_serve_limit_for_mime(mime, e.mediaStore.config)),
         rootDir: root_dir
     })
 }
@@ -658,7 +683,12 @@ priv fn read_and_serve_media(target: MediaServeTarget) -> http.Response needs { 
     if info.kind != .File {
         return http.Response.status(404)
     }
-    let limit = std.num.min(target.maxBytes, media_limit_for_mime(mime))
+    let limit = std.num.min(target.maxBytes, media_hard_serve_limit_for_mime(mime))
+    if info.len > limit {
+        return http.Response.text(413, "Media exceeds size limit.")
+            .with_header("Cache-Control", "no-store")
+            .with_header("X-Content-Type-Options", "nosniff")
+    }
     let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(target.path, limit) else {
         return http.Response.status(404)
     }
