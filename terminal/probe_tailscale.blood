@@ -2,6 +2,8 @@ namespace tuneiform
 
 priv const PROBE_MAX_TAILSCALE_SERVICES: u64 = 32
 priv const PROBE_TAILSCALE_INTERVAL_S: u64 = 30
+priv const PROBE_MAX_MANIFEST_BYTES: u64 = 32768
+priv const PROBE_MAX_LABEL_LEN: u64 = 40
 
 @derive(std.Eq, std.Show)
 priv struct ProbeTailscaleSnapshot {
@@ -362,10 +364,598 @@ priv fn probe_parse_ps_etime(stdout: str) -> Map<i64, (i64, str)> {
     out
 }
 
+priv fn probe_has_version_suffix(low: str, prefix: str) -> bool {
+    if !low.starts_with(prefix) || low.len() <= prefix.len() { return false }
+    let first = low.byte(prefix.len())
+    if first < 48u8 || first > 57u8 { return false }
+    for i in prefix.len()..low.len() {
+        let b = low.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || b == 46u8) { return false }
+    }
+    true
+}
+
+priv fn probe_is_generic_runtime(clean_name: str) -> bool {
+    let low = std.text.lower(clean_name.trim())
+    if low.is_empty() { return false }
+    if low == "node" || low == "nodejs" ||
+        low == "python" || low == "python2" || low == "python3" ||
+        low == "pypy" || low == "pypy3" ||
+        low == "bun" || low == "deno" || low == "ruby" ||
+        low == "java" || low == "javaw" || low == "dotnet" ||
+        low == "php" || low == "perl" ||
+        low == "sh" || low == "bash" || low == "zsh" || low == "dash" || low == "fish" ||
+        low == "pwsh" || low == "powershell" || low == "cmd" ||
+        low == "npm" || low == "npx" || low == "pnpm" || low == "yarn" ||
+        low == "tsx" || low == "ts-node" || low == "vite" ||
+        low == "uvicorn" || low == "gunicorn" || low == "hypercorn" || low == "flask" ||
+        low == "electron" || low == "wscript" || low == "cscript" {
+        return true
+    }
+    probe_has_version_suffix(low, "python") ||
+        probe_has_version_suffix(low, "pypy") ||
+        probe_has_version_suffix(low, "ruby") ||
+        probe_has_version_suffix(low, "php") ||
+        probe_has_version_suffix(low, "perl") ||
+        probe_has_version_suffix(low, "node") ||
+        probe_has_version_suffix(low, "nodejs")
+}
+
+priv fn probe_is_label_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) ||
+        (b >= 97u8 && b <= 122u8) ||
+        (b >= 48u8 && b <= 57u8) ||
+        b == 46u8 || b == 95u8 || b == 64u8 || b == 32u8 || b == 45u8
+}
+
+priv fn probe_is_secret_run_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) ||
+        (b >= 97u8 && b <= 122u8) ||
+        (b >= 48u8 && b <= 57u8) ||
+        b == 43u8 || b == 47u8
+}
+
+// Strict privacy sanitizer for resolved service labels: rejects CLI flags,
+// URLs, query/key-value strings, and secret-looking hex/base64 runs.
+priv fn probe_sanitize_service_label(raw: str) -> str {
+    let vis = terminal.sanitize_visible(raw).trim()
+    if vis.is_empty() { return "" }
+    if vis.starts_with("-") { return "" }
+    if vis.contains("://") || vis.contains("=") || vis.contains("?") || vis.contains("&") {
+        return ""
+    }
+    let run: u64 = 0
+    for i in 0..vis.len() {
+        if probe_is_secret_run_char(vis.byte(i)) {
+            run += 1
+            if run >= 24 { return "" }
+        } else {
+            run = 0
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(std.num.min(vis.len(), PROBE_MAX_LABEL_LEN))
+    for i in 0..vis.len() {
+        let b = vis.byte(i)
+        if probe_is_label_char(b) {
+            out.push_byte(b)
+        }
+    }
+    let clean = (out.to_str() ?? "").trim()
+    if clean.is_empty() || clean == "." || clean == ".." || clean.starts_with("-") {
+        return ""
+    }
+    if clean.len() > PROBE_MAX_LABEL_LEN {
+        clean = clean[0..PROBE_MAX_LABEL_LEN].trim()
+    }
+    if clean.is_empty() || clean == "." || clean == ".." || clean.starts_with("-") {
+        return ""
+    }
+    clean
+}
+
+priv fn probe_is_generic_cgroup_unit(unit: str) -> bool {
+    let low = std.text.lower(unit.trim())
+    if low.is_empty() { return true }
+    if low == "user" || low == "init" || low == "systemd" || low == "default" || low == "ssh" {
+        return true
+    }
+    low.starts_with("systemd-") ||
+        low.starts_with("session") ||
+        low.starts_with("dbus") ||
+        low.starts_with("tmux") ||
+        low.starts_with("sshd") ||
+        low.starts_with("getty") ||
+        low.starts_with("containerd") ||
+        low.starts_with("docker") ||
+        low.starts_with("podman") ||
+        low.starts_with("graphical") ||
+        low.starts_with("multi-user")
+}
+
+priv fn probe_parse_linux_cgroup_service(content: str) -> str {
+    for raw_line in content.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let .Ok(c1) = try line.find(":") else { continue }
+        let .Ok(c2) = try line.find_from(":", c1 + 1) else { continue }
+        let path = line[c2 + 1..line.len()].trim()
+        if path.is_empty() { continue }
+        let last_service = ""
+        for seg in path.split("/") {
+            let s = seg.trim()
+            if s.ends_with(".service") && s.len() > 8 {
+                last_service = s[0..s.len() - 8].clone()
+            }
+        }
+        if last_service.is_empty() { continue }
+        let unit = last_service.clone()
+        if (try unit.find("@")) is .Ok(at_pos) {
+            if at_pos == 0 { continue }
+            unit = unit[0..at_pos].clone()
+        }
+        if probe_is_generic_cgroup_unit(unit) { continue }
+        let clean = probe_sanitize_service_label(unit)
+        if !clean.is_empty() { return clean }
+    }
+    ""
+}
+
+priv fn probe_is_ignored_macos_launchd_label(label: str) -> bool {
+    let low = std.text.lower(label.trim())
+    if low.is_empty() || low == "-" { return true }
+    if low.starts_with("application.") {
+        low = low[12..low.len()].clone()
+    }
+    low.starts_with("com.apple.") ||
+        low.starts_with("com.googlecode.iterm2") ||
+        low.starts_with("dev.warp.") ||
+        low.starts_with("com.mitchellh.ghostty") ||
+        low.starts_with("com.microsoft.vscode") ||
+        low.starts_with("com.todesktop.") ||
+        low.starts_with("net.kovidgoyal.kitty")
+}
+
+priv fn probe_parse_macos_launchctl_label(stdout: str, pid: i64) -> str {
+    if pid <= 0 { return "" }
+    let target = "$pid"
+    for raw_line in stdout.lines() {
+        let tokens = probe_split_ws(raw_line)
+        if tokens.len() < 3 || tokens[0] != target { continue }
+        let label = tokens[2].trim()
+        if probe_is_ignored_macos_launchd_label(label) { return "" }
+        let cur = label.clone()
+        if std.text.lower(cur).starts_with("application.") && cur.len() > 12 {
+            cur = cur[12..cur.len()].clone()
+        }
+        let segs = cur.split(".")
+        let end = segs.len()
+        while end >= 3 && probe_is_uint_token(segs[end - 1]) && probe_is_uint_token(segs[end - 2]) {
+            end -= 2
+        }
+        let kept: Vec<str> = []
+        for i in 0..end { kept.push(segs[i].clone()) }
+        cur = std.text.join(kept, ".")
+        let cur_low = std.text.lower(cur)
+        if cur_low.starts_with("homebrew.mxcl.") && cur.len() > 14 {
+            cur = cur[14..cur.len()].clone()
+            return probe_sanitize_service_label(cur)
+        }
+        let stripped_rdns = for prefix in ["com.", "org.", "net.", "dev.", "io.", "local."] {
+            if cur_low.starts_with(prefix) && cur.len() > prefix.len() {
+                cur = cur[prefix.len()..cur.len()].clone()
+                break true
+            }
+        } else { false }
+        if stripped_rdns || cur.contains(".") {
+            let parts = cur.split(".")
+            let last = ""
+            for p in parts {
+                let t = p.trim()
+                if !t.is_empty() { last = t }
+            }
+            if !last.is_empty() { cur = last }
+        }
+        return probe_sanitize_service_label(cur)
+    }
+    ""
+}
+
+priv fn probe_parse_macos_lsof_cwd(stdout: str) -> Map<i64, str> {
+    let out: Map<i64, str> = Map.new()
+    let cur_pid: i64 = -1
+    for raw_line in stdout.lines() {
+        let line = if raw_line.ends_with("\r") { raw_line[0..raw_line.len() - 1].clone() } else { raw_line.clone() }
+        if line.is_empty() { continue }
+        let tag = line.byte(0)
+        let val = line[1..line.len()].trim()
+        if tag == 112u8 {
+            let parsed: Option<i64> = try std.num.parse_i64(val)
+            cur_pid = match parsed {
+                .Some(v) => if v > 0 { v } else { -1 },
+                .None => -1
+            }
+        } else if tag == 110u8 && cur_pid > 0 && !val.is_empty() {
+            out.insert(cur_pid, val)
+        }
+    }
+    out
+}
+
+priv fn probe_trim_trailing_seps(raw: str) -> str {
+    let s = raw.trim()
+    while s.len() > 1 && (s.ends_with("/") || s.ends_with("\\")) {
+        s = s[0..s.len() - 1].clone()
+    }
+    s
+}
+
+priv fn probe_path_basename(raw: str) -> str {
+    let s = probe_trim_trailing_seps(raw)
+    if s.is_empty() || s == "/" || s == "\\" { return "" }
+    let last_sep: i64 = -1
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 47u8 || b == 92u8 { last_sep = i.to_i64() }
+    }
+    if last_sep >= 0 {
+        let start = (last_sep + 1).to_u64()
+        if start >= s.len() { return "" }
+        return s[start..s.len()].trim()
+    }
+    s
+}
+
+priv fn probe_is_generic_dir_name(name: str) -> bool {
+    let low = std.text.lower(name.trim())
+    low.is_empty() || low == "." || low == ".." ||
+        low == "home" || low == "users" || low == "tmp" || low == "temp" ||
+        low == "var" || low == "opt" || low == "usr" || low == "root" ||
+        low == "bin" || low == "sbin" || low == "src" ||
+        low == "app" || low == "apps" || low == "dist" || low == "build" ||
+        low == "out" || low == "public" || low == "server" || low == "client" ||
+        low == "web" || low == "api" || low == "backend" || low == "frontend" ||
+        low == "packages" || low == "projects" || low == "workspace" || low == "worktrees"
+}
+
+priv fn probe_meaningful_dir_name(cwd: str, home_dir: str = "") -> str {
+    let norm_cwd = probe_trim_trailing_seps(cwd)
+    if norm_cwd.is_empty() || norm_cwd == "/" || norm_cwd == "\\" { return "" }
+    let norm_home = probe_trim_trailing_seps(home_dir)
+    if !norm_home.is_empty() && std.text.lower(norm_cwd) == std.text.lower(norm_home) {
+        return ""
+    }
+    let base = probe_path_basename(norm_cwd)
+    if probe_is_generic_dir_name(base) { return "" }
+    if !norm_home.is_empty() {
+        let home_base = probe_path_basename(norm_home)
+        if !home_base.is_empty() && std.text.lower(base) == std.text.lower(home_base) {
+            return ""
+        }
+    }
+    probe_sanitize_service_label(base)
+}
+
+priv fn probe_parse_quoted_value(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() < 2 { return "" }
+    let q = s.byte(0)
+    if q != 34u8 && q != 39u8 { return "" }
+    let quote_str = if q == 34u8 { "\"" } else { "'" }
+    let .Ok(end) = try s.find_from(quote_str, 1) else { return "" }
+    s[1..end].trim()
+}
+
+priv fn probe_parse_toml_section_name(content: str, target_a: str, target_b: str = "") -> str {
+    let section = ""
+    for raw_line in content.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") {
+            if (try line.find("]")) is .Ok(close) {
+                section = std.text.lower(line[1..close].trim())
+            }
+            continue
+        }
+        let in_target = section == target_a || (!target_b.is_empty() && section == target_b)
+        if !in_target { continue }
+        if (try line.find("=")) is .Ok(eq) {
+            let key = line[0..eq].trim()
+            if key == "name" {
+                let val = probe_parse_quoted_value(line[eq + 1..line.len()].trim())
+                if !val.is_empty() { return probe_sanitize_service_label(val) }
+            }
+        }
+    }
+    ""
+}
+
+priv fn probe_parse_manifest_name(kind: str, content: str) -> str {
+    if kind == "package.json" {
+        let .Ok(doc) = try std.json.Value.parse(content) else { return "" }
+        if !doc.is_object() { return "" }
+        let raw_name = str_field(doc, "name").trim()
+        if raw_name.is_empty() { return "" }
+        if raw_name.starts_with("@") {
+            if (try raw_name.find("/")) is .Ok(slash) && slash + 1 < raw_name.len() {
+                raw_name = raw_name[slash + 1..raw_name.len()].trim()
+            }
+        }
+        return probe_sanitize_service_label(raw_name)
+    }
+    if kind == "package.blood" {
+        for raw_line in content.lines() {
+            let line = raw_line.trim()
+            if line.is_empty() || line.starts_with("//") { continue }
+            let cand = line.clone()
+            if cand.starts_with("Package") {
+                let rest = cand[7..cand.len()].trim()
+                if rest.starts_with("{") {
+                    cand = rest[1..rest.len()].trim()
+                }
+            }
+            if cand.starts_with("name") {
+                let after = cand[4..cand.len()].trim()
+                if after.starts_with(":") {
+                    let val = probe_parse_quoted_value(after[1..after.len()].trim())
+                    if !val.is_empty() { return probe_sanitize_service_label(val) }
+                }
+            }
+        }
+        return ""
+    }
+    if kind == "pyproject.toml" {
+        return probe_parse_toml_section_name(content, "project", "tool.poetry")
+    }
+    if kind == "Cargo.toml" {
+        return probe_parse_toml_section_name(content, "package")
+    }
+    ""
+}
+
+priv fn probe_read_cwd_manifest_name(cwd: str) -> str needs { std.sys.Fs } {
+    if cwd.is_empty() { return "" }
+    for manifest in ["package.json", "package.blood", "pyproject.toml", "Cargo.toml"] {
+        let path = std.path.join(cwd, manifest)
+        let bytes_opt: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, PROBE_MAX_MANIFEST_BYTES)
+        if bytes_opt is .Some(bytes) {
+            let text = std.text.from_utf8_lossy(bytes.view_of())
+            let name = probe_parse_manifest_name(manifest, text)
+            if !name.is_empty() { return name }
+        }
+    }
+    ""
+}
+
+priv fn probe_resolve_name_from_cwd(cwd: str, home_dir: str = "") -> str needs { std.sys.Fs } {
+    let manifest_name = probe_read_cwd_manifest_name(cwd)
+    if !manifest_name.is_empty() { return manifest_name }
+    probe_meaningful_dir_name(cwd, home_dir)
+}
+
+priv fn probe_clean_proc_cwd(raw: str) -> str {
+    let s = raw.trim()
+    if s.ends_with(" (deleted)") && s.len() > 10 {
+        s = s[0..s.len() - 10].trim()
+    }
+    s
+}
+
+priv fn probe_parse_proc_cmdline(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        if raw[i] == 0u8 {
+            if i > start {
+                out.push(std.text.from_utf8_lossy(raw[start..i]))
+            }
+            start = i + 1
+        }
+    }
+    if start < raw.len() {
+        out.push(std.text.from_utf8_lossy(raw[start..raw.len()]))
+    }
+    out
+}
+
+priv fn probe_split_args(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8 || line.byte(i) == 13u8) { i += 1 }
+        if i >= n { break }
+        let b = line.byte(i)
+        if b == 34u8 || b == 39u8 {
+            let quote = b
+            i += 1
+            let start = i
+            while i < n && line.byte(i) != quote { i += 1 }
+            out.push(line[start..i].clone())
+            if i < n { i += 1 }
+        } else {
+            let start = i
+            while i < n && line.byte(i) != 32u8 && line.byte(i) != 9u8 && line.byte(i) != 13u8 { i += 1 }
+            out.push(line[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn probe_parse_ps_args(stdout: str) -> Map<i64, Vec<str>> {
+    let out: Map<i64, Vec<str>> = Map.new()
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let n = line.len()
+        let i: u64 = 0
+        while i < n && line.byte(i) != 32u8 && line.byte(i) != 9u8 { i += 1 }
+        let pid_str = line[0..i].clone()
+        while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1 }
+        if i >= n || !probe_is_uint_token(pid_str) { continue }
+        let pid_opt: Option<i64> = try std.num.parse_i64(pid_str)
+        let .Some(pid) = pid_opt else { continue }
+        if pid <= 0 { continue }
+        let argv = probe_split_args(line[i..n].trim())
+        if !argv.is_empty() {
+            out.insert(pid, move argv)
+        }
+    }
+    out
+}
+
+priv fn probe_is_generic_script_stem(stem: str) -> bool {
+    let low = std.text.lower(stem.trim())
+    low.is_empty() ||
+        low == "main" || low == "index" || low == "server" || low == "app" ||
+        low == "cli" || low == "run" || low == "start" || low == "entry" ||
+        low == "worker" || low == "daemon" || low == "web" || low == "api" ||
+        low == "bot" || low == "manage" || low == "wsgi" || low == "asgi" ||
+        low == "__main__"
+}
+
+priv fn probe_is_generic_parent_folder(seg: str) -> bool {
+    let low = std.text.lower(seg.trim())
+    if low.len() == 2 && low.byte(1) == 58u8 { return true }
+    low.is_empty() || low == "." || low == ".." ||
+        low == "dist" || low == "build" || low == "out" || low == "src" ||
+        low == "lib" || low == "bin" || low == "sbin" || low == "node_modules" ||
+        low == "target" || low == "release" || low == "debug" ||
+        low == "home" || low == "users" || low == "opt" || low == "srv" ||
+        low == "var" || low == "usr" || low == "tmp" || low == "root" ||
+        low == "local" || low == "share" || low == "etc"
+}
+
+priv fn probe_strip_script_ext(file: str) -> str {
+    let low = std.text.lower(file)
+    for ext in [".mjs", ".cjs", ".mts", ".cts", ".jsx", ".tsx", ".js", ".ts", ".py", ".rb", ".jar", ".dll", ".php", ".pl", ".sh", ".ps1", ".exe"] {
+        if low.ends_with(ext) && file.len() > ext.len() {
+            return file[0..file.len() - ext.len()].trim()
+        }
+    }
+    file.trim()
+}
+
+priv fn probe_extract_module_name(raw_mod: str) -> str {
+    let s = raw_mod.trim()
+    if s.is_empty() || s.starts_with("-") || s.contains("://") || s.contains("=") || s.contains("?") || s.contains("&") {
+        return ""
+    }
+    if (try s.find(":")) is .Ok(colon) {
+        s = s[0..colon].trim()
+    }
+    if s.is_empty() { return "" }
+    let parts = s.split(".")
+    if parts.len() == 1 {
+        return probe_sanitize_service_label(parts[0])
+    }
+    let last = parts[parts.len() - 1].trim()
+    let first = parts[0].trim()
+    if probe_is_generic_script_stem(last) {
+        if std.text.lower(first) == "http" {
+            return probe_sanitize_service_label(s)
+        }
+        return probe_sanitize_service_label(first)
+    }
+    probe_sanitize_service_label(s)
+}
+
+priv fn probe_is_flag_with_value(tok: str) -> bool {
+    tok == "-e" || tok == "-c" || tok == "-r" ||
+        tok == "--require" || tok == "--import" || tok == "--loader" ||
+        tok == "--env-file" || tok == "--config" || tok == "--cwd" || tok == "-C" ||
+        tok == "-p" || tok == "--port" || tok == "-H" || tok == "--host" ||
+        tok == "-b" || tok == "--bind" || tok == "-w" || tok == "--workers" ||
+        tok == "--app-dir" || tok == "-cp" || tok == "-classpath" || tok == "--class-path"
+}
+
+priv fn probe_extract_path_target(raw_path: str) -> str {
+    let s = raw_path.trim()
+    if s.is_empty() || s.starts_with("-") || s.contains("://") || s.contains("=") || s.contains("?") || s.contains("&") {
+        return ""
+    }
+    // Python ASGI/WSGI app specifier like `billing.api:app` (no path separators).
+    if s.contains(":") && !s.contains("/") && !s.contains("\\") {
+        return probe_extract_module_name(s)
+    }
+    let segs: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 47u8 || b == 92u8 {
+            if i > start {
+                let seg = s[start..i].trim()
+                if !seg.is_empty() { segs.push(seg) }
+            }
+            start = i + 1
+        }
+    }
+    if start < s.len() {
+        let seg = s[start..s.len()].trim()
+        if !seg.is_empty() { segs.push(seg) }
+    }
+    if segs.is_empty() { return "" }
+    let file = segs[segs.len() - 1]
+    let stem = probe_strip_script_ext(file)
+    if !probe_is_generic_script_stem(stem) {
+        return probe_sanitize_service_label(stem)
+    }
+    if segs.len() < 2 { return "" }
+    let idx = segs.len() - 1
+    while idx > 0 {
+        idx -= 1
+        let parent = segs[idx]
+        if probe_is_generic_parent_folder(parent) || parent.starts_with("@") { continue }
+        let clean = probe_sanitize_service_label(parent)
+        if !clean.is_empty() { return clean }
+    }
+    ""
+}
+
+priv fn probe_extract_script_name(argv: [str]) -> str {
+    if argv.len() < 2 { return "" }
+    let i: u64 = 1
+    while i < argv.len() {
+        let tok = argv[i].trim()
+        if tok.is_empty() || tok == "--" {
+            i += 1
+            continue
+        }
+        if tok == "-m" && i + 1 < argv.len() {
+            let mod_arg = argv[i + 1].trim()
+            let mod_low = std.text.lower(mod_arg)
+            i += 2
+            if mod_low == "uvicorn" || mod_low == "gunicorn" || mod_low == "hypercorn" || mod_low == "flask" {
+                continue
+            }
+            return probe_extract_module_name(mod_arg)
+        }
+        if tok == "-jar" && i + 1 < argv.len() {
+            return probe_extract_path_target(argv[i + 1])
+        }
+        if probe_is_flag_with_value(tok) {
+            i += 2
+            continue
+        }
+        if tok.starts_with("-") || tok.contains("=") {
+            i += 1
+            continue
+        }
+        let low = std.text.lower(tok)
+        let base_tok = probe_clean_service_name(tok, "")
+        if (low == "run" || low == "exec" || low == "start" || low == "serve" || probe_is_generic_runtime(base_tok)) && i + 1 < argv.len() {
+            i += 1
+            continue
+        }
+        return probe_extract_path_target(tok)
+    }
+    ""
+}
+
 priv fn probe_parse_windows_listener_item(
     item: std.json.Value,
     mut listeners: Vec<ProbeListener>,
-    mut uptimes: Map<i64, (i64, str)>
+    mut uptimes: Map<i64, (i64, str)>,
+    mut resolved_names: Map<i64, str>
 ) {
     if !item.is_object() { return }
     let local_addr = str_field(item, "localAddress").trim()
@@ -379,22 +969,40 @@ priv fn probe_parse_windows_listener_item(
     probe_merge_listener(mut listeners, ProbeListener { port: port_u64.to_u16(), pid, name: name.clone() })
     if pid > 0 {
         uptimes.insert(pid, (uptime, name))
+        let svc_name = probe_sanitize_service_label(str_field(item, "serviceName"))
+        if !svc_name.is_empty() {
+            resolved_names.insert(pid, svc_name)
+        } else if resolved_names.get_cloned(pid).is_none() {
+            let script_hint = str_field(item, "scriptHint").trim()
+            if !script_hint.is_empty() {
+                let extracted = probe_extract_script_name(["runtime", script_hint])
+                if !extracted.is_empty() {
+                    resolved_names.insert(pid, extracted)
+                }
+            }
+        }
     }
 }
 
-priv fn probe_parse_windows_listeners(stdout: str) -> (Vec<ProbeListener>, Map<i64, (i64, str)>) {
+priv fn probe_parse_windows_listeners_with_names(stdout: str) -> (Vec<ProbeListener>, Map<i64, (i64, str)>, Map<i64, str>) {
     let listeners: Vec<ProbeListener> = []
     let uptimes: Map<i64, (i64, str)> = Map.new()
+    let resolved_names: Map<i64, str> = Map.new()
     let trimmed = stdout.trim()
-    if trimmed.is_empty() { return (move listeners, move uptimes) }
-    let .Ok(doc) = try std.json.Value.parse(trimmed) else { return (move listeners, move uptimes) }
+    if trimmed.is_empty() { return (move listeners, move uptimes, move resolved_names) }
+    let .Ok(doc) = try std.json.Value.parse(trimmed) else { return (move listeners, move uptimes, move resolved_names) }
     if doc.is_array() {
         for i in 0..doc.len() {
-            probe_parse_windows_listener_item(doc.at(i) ?? .Null, mut listeners, mut uptimes)
+            probe_parse_windows_listener_item(doc.at(i) ?? .Null, mut listeners, mut uptimes, mut resolved_names)
         }
     } else if doc.is_object() {
-        probe_parse_windows_listener_item(doc, mut listeners, mut uptimes)
+        probe_parse_windows_listener_item(doc, mut listeners, mut uptimes, mut resolved_names)
     }
+    (move listeners, move uptimes, move resolved_names)
+}
+
+priv fn probe_parse_windows_listeners(stdout: str) -> (Vec<ProbeListener>, Map<i64, (i64, str)>) {
+    let (listeners, uptimes, _) = probe_parse_windows_listeners_with_names(stdout)
     (move listeners, move uptimes)
 }
 
@@ -423,7 +1031,8 @@ priv fn probe_assemble_tailscale_services(
     routes: Vec<ProbeServeRoute>,
     listeners: Vec<ProbeListener>,
     uptimes: Map<i64, (i64, str)>,
-    listeners_known: bool
+    listeners_known: bool,
+    resolved_names: Map<i64, str> = Map.new()
 ) -> Vec<ProbeTailscaleService> {
     let services: Vec<ProbeTailscaleService> = []
     for route in routes {
@@ -442,7 +1051,24 @@ priv fn probe_assemble_tailscale_services(
                         raw_name = info.1.clone()
                     }
                 }
-                let name = probe_clean_service_name(raw_name, route.fallbackName)
+                let base_name = probe_clean_service_name(raw_name, "")
+                let name = if l.pid > 0 && (base_name.is_empty() || probe_is_generic_runtime(base_name)) {
+                    let resolved = match resolved_names.get_cloned(l.pid) {
+                        .Some(v) => probe_sanitize_service_label(v),
+                        .None => ""
+                    }
+                    if !resolved.is_empty() {
+                        resolved
+                    } else if !base_name.is_empty() {
+                        base_name
+                    } else {
+                        route.fallbackName.clone()
+                    }
+                } else if !base_name.is_empty() {
+                    base_name
+                } else {
+                    route.fallbackName.clone()
+                }
                 services.push(ProbeTailscaleService {
                     name,
                     url: route.url.clone(),
@@ -487,6 +1113,12 @@ priv fn probe_assemble_tailscale_services(
     services
 }
 
+priv fn probe_pids_csv(pids: [i64]) -> str {
+    let parts: Vec<str> = []
+    for i in 0..pids.len() { parts.push("${pids[i]}") }
+    std.text.join(parts, ",")
+}
+
 priv fn probe_target_pids_csv(routes: [ProbeServeRoute], listeners: [ProbeListener]) -> str {
     let pids: Vec<i64> = []
     for i in 0..routes.len() {
@@ -496,12 +1128,124 @@ priv fn probe_target_pids_csv(routes: [ProbeServeRoute], listeners: [ProbeListen
             pids.push(l.pid)
         }
     }
-    let parts: Vec<str> = []
-    for pid in pids { parts.push("$pid") }
-    std.text.join(parts, ",")
+    probe_pids_csv(pids.view_of())
 }
 
-priv const PROBE_WINDOWS_LISTENERS_SCRIPT: str = r"$ErrorActionPreference='SilentlyContinue'; $now=[DateTime]::UtcNow; $conns=Get-NetTCPConnection -State Listen | Where-Object { $_.LocalAddress -in @('127.0.0.1','::1','0.0.0.0','::') }; $procs=@{}; foreach($p in Get-Process){ $procs[$p.Id]=$p }; $out=@(); foreach($c in $conns){ $procId=[int]$c.OwningProcess; $name=''; $up=-1; if($procs.ContainsKey($procId)){ $p=$procs[$procId]; $name=$p.ProcessName; try { $up=[int64][Math]::Floor(($now - $p.StartTime.ToUniversalTime()).TotalSeconds); if($up -lt 0){ $up=-1 } } catch {} }; $out += [PSCustomObject]@{ port=[int]$c.LocalPort; pid=$procId; name=$name; uptimeSeconds=$up; localAddress=$c.LocalAddress } }; if($out.Count -eq 0){ '[]' } else { ConvertTo-Json -InputObject @($out) -Compress }"
+priv fn probe_generic_target_pids(
+    routes: [ProbeServeRoute],
+    listeners: [ProbeListener],
+    uptimes: Map<i64, (i64, str)>
+) -> Vec<i64> {
+    let pids: Vec<i64> = []
+    for i in 0..routes.len() {
+        let lp = routes[i].localPort
+        if lp == 0 { continue }
+        if probe_find_listener(listeners, lp) is .Some(l) && l.pid > 0 && !pids.contains(l.pid) {
+            let raw_name = l.name.clone()
+            if raw_name.is_empty() && uptimes.get_cloned(l.pid) is .Some(info) {
+                raw_name = info.1.clone()
+            }
+            let base = probe_clean_service_name(raw_name, "")
+            if base.is_empty() || probe_is_generic_runtime(base) {
+                pids.push(l.pid)
+            }
+        }
+    }
+    pids
+}
+
+priv fn probe_resolve_linux_generic_names(pids: [i64], home_dir: str) -> Map<i64, str>
+needs { std.sys.Fs } {
+    let resolved: Map<i64, str> = Map.new()
+    for i in 0..pids.len() {
+        let pid = pids[i]
+        if pid <= 0 { continue }
+        let cgroup_opt: Option<str> = try std.sys.Fs.read_text("/proc/$pid/cgroup")
+        if cgroup_opt is .Some(cg) {
+            let svc = probe_parse_linux_cgroup_service(cg)
+            if !svc.is_empty() {
+                resolved.insert(pid, svc)
+                continue
+            }
+        }
+        let cwd_opt: Option<str> = try std.sys.Fs.read_link("/proc/$pid/cwd")
+        if cwd_opt is .Some(raw_cwd) {
+            let cwd = probe_clean_proc_cwd(raw_cwd)
+            let cwd_name = probe_resolve_name_from_cwd(cwd, home_dir)
+            if !cwd_name.is_empty() {
+                resolved.insert(pid, cwd_name)
+                continue
+            }
+        }
+        let cmd_opt: Option<Vec<u8>> = try std.sys.Fs.read("/proc/$pid/cmdline")
+        if cmd_opt is .Some(bytes) {
+            let argv = probe_parse_proc_cmdline(bytes.view_of())
+            let script_name = probe_extract_script_name(argv.view_of())
+            if !script_name.is_empty() {
+                resolved.insert(pid, script_name)
+            }
+        }
+    }
+    resolved
+}
+
+priv fn probe_resolve_macos_generic_names(pids: [i64], home_dir: str) -> Map<i64, str>
+needs { std.sys.Process, std.sys.Fs } {
+    let resolved: Map<i64, str> = Map.new()
+    if pids.len() == 0 { return resolved }
+    if probe_run_cmd("launchctl", ["list"]) is .Ok { stdout } {
+        for i in 0..pids.len() {
+            let pid = pids[i]
+            let label = probe_parse_macos_launchctl_label(stdout, pid)
+            if !label.is_empty() {
+                resolved.insert(pid, label)
+            }
+        }
+    }
+    let unresolved_cwd: Vec<i64> = []
+    for i in 0..pids.len() {
+        if resolved.get_cloned(pids[i]).is_none() {
+            unresolved_cwd.push(pids[i])
+        }
+    }
+    if !unresolved_cwd.is_empty() {
+        let csv = probe_pids_csv(unresolved_cwd.view_of())
+        if probe_run_cmd("lsof", ["-a", "-p", csv, "-d", "cwd", "-Fn"]) is .Ok { stdout } {
+            let cwds = probe_parse_macos_lsof_cwd(stdout)
+            for pid in unresolved_cwd {
+                if cwds.get_cloned(pid) is .Some(cwd) {
+                    let cwd_name = probe_resolve_name_from_cwd(cwd, home_dir)
+                    if !cwd_name.is_empty() {
+                        resolved.insert(pid, cwd_name)
+                    }
+                }
+            }
+        }
+    }
+    let unresolved_args: Vec<i64> = []
+    for i in 0..pids.len() {
+        if resolved.get_cloned(pids[i]).is_none() {
+            unresolved_args.push(pids[i])
+        }
+    }
+    if !unresolved_args.is_empty() {
+        let csv = probe_pids_csv(unresolved_args.view_of())
+        if probe_run_cmd("ps", ["-o", "pid=,args=", "-p", csv]) is .Ok { stdout } {
+            let args_map = probe_parse_ps_args(stdout)
+            for pid in unresolved_args {
+                if args_map.get_cloned(pid) is .Some(argv) {
+                    let script_name = probe_extract_script_name(argv.view_of())
+                    if !script_name.is_empty() {
+                        resolved.insert(pid, script_name)
+                    }
+                }
+            }
+        }
+    }
+    resolved
+}
+
+priv const PROBE_WINDOWS_LISTENERS_SCRIPT: str = r#"$ErrorActionPreference='SilentlyContinue'; $now=[DateTime]::UtcNow; $conns=Get-NetTCPConnection -State Listen | Where-Object { $_.LocalAddress -in @('127.0.0.1','::1','0.0.0.0','::') }; $procs=@{}; foreach($p in Get-Process){ $procs[$p.Id]=$p }; $svcs=@{}; foreach($s in (Get-CimInstance Win32_Service -Filter 'ProcessId > 0')){ $svcProcId=[int]$s.ProcessId; if($svcProcId -gt 0 -and -not $svcs.ContainsKey($svcProcId)){ $svcs[$svcProcId]=[string]$s.Name } }; $genRe='^(node|nodejs|python|python2|python3|pypy|pypy3|bun|deno|ruby|java|javaw|dotnet|php|perl|sh|bash|zsh|dash|fish|pwsh|powershell|cmd|npm|npx|pnpm|yarn|tsx|ts-node|vite|uvicorn|gunicorn|hypercorn|flask|electron|wscript|cscript|python[23]\.\d+|ruby[23]\.\d+|php[78]\.\d+|node\d+)$'; $skipVal=@('-e','-c','-r','--require','--import','--loader','--env-file','--config','--cwd','-C','-p','--port','-H','--host','-b','--bind'); $needCmd=@{}; foreach($c in $conns){ $procId=[int]$c.OwningProcess; if($procId -gt 0 -and -not $svcs.ContainsKey($procId)){ $nm=''; if($procs.ContainsKey($procId)){ $nm=[string]$procs[$procId].ProcessName }; if([string]::IsNullOrEmpty($nm) -or ($nm.ToLowerInvariant() -match $genRe)){ $needCmd[$procId]=$true } } }; $hints=@{}; if($needCmd.Count -gt 0){ foreach($wp in (Get-CimInstance Win32_Process)){ $winProcId=[int]$wp.ProcessId; if(-not $needCmd.ContainsKey($winProcId)){ continue }; $cl=[string]$wp.CommandLine; if([string]::IsNullOrWhiteSpace($cl)){ continue }; $toks=@(); foreach($m in [regex]::Matches($cl,'"([^"]*)"|''([^'']*)''|(\S+)')){ $v=if($m.Groups[1].Success){$m.Groups[1].Value}elseif($m.Groups[2].Success){$m.Groups[2].Value}else{$m.Groups[3].Value}; if(-not [string]::IsNullOrEmpty($v)){ $toks += $v } }; $idx=1; while($idx -lt $toks.Count){ $t=$toks[$idx]; if($t -eq '--'){ $idx++; continue }; if($t -eq '-m' -and ($idx+1) -lt $toks.Count){ $mn=$toks[$idx+1]; $idx+=2; if($mn.ToLowerInvariant() -in @('uvicorn','gunicorn','hypercorn','flask')){ continue }; if(-not $mn.StartsWith('-') -and $mn -notmatch '://|[=?&]'){ $hints[$winProcId]=$mn }; break }; if($t -eq '-jar' -and ($idx+1) -lt $toks.Count){ $jn=$toks[$idx+1]; if(-not $jn.StartsWith('-') -and $jn -notmatch '://|[=?&]'){ $hints[$winProcId]=$jn }; break }; if($skipVal -contains $t){ $idx+=2; continue }; if($t.StartsWith('-') -or $t.Contains('=')){ $idx++; continue }; if($t.ToLowerInvariant() -in @('run','exec','start','serve') -and ($idx+1) -lt $toks.Count){ $idx++; continue }; if($t -notmatch '://|[=?&]'){ $hints[$winProcId]=$t }; break } } }; $out=@(); foreach($c in $conns){ $procId=[int]$c.OwningProcess; $name=''; $up=-1; $svcName=''; $hint=''; if($procs.ContainsKey($procId)){ $p=$procs[$procId]; $name=$p.ProcessName; try { $up=[int64][Math]::Floor(($now - $p.StartTime.ToUniversalTime()).TotalSeconds); if($up -lt 0){ $up=-1 } } catch {} }; if($svcs.ContainsKey($procId)){ $svcName=$svcs[$procId] }; if($hints.ContainsKey($procId)){ $hint=$hints[$procId] }; $out += [PSCustomObject]@{ port=[int]$c.LocalPort; pid=$procId; name=$name; uptimeSeconds=$up; localAddress=$c.LocalAddress; serviceName=$svcName; scriptHint=$hint } }; if($out.Count -eq 0){ '[]' } else { ConvertTo-Json -InputObject @($out) -Compress }"#
 
 priv fn probe_run_tailscale_cli(cli: str, move args: Vec<str>, cli_env: [str]) -> ProbeCmdResult
 needs { std.sys.Process } {
@@ -512,8 +1256,8 @@ needs { std.sys.Process } {
     }
 }
 
-priv fn probe_sample_tailscale_services(cli: str = "", cli_env: [str] = []) -> ProbeTailscaleSnapshot
-needs { std.sys.Process, std.sys.Clock } {
+priv fn probe_sample_tailscale_services(cli: str = "", cli_env: [str] = [], home_dir: str = "") -> ProbeTailscaleSnapshot
+needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let sampled_at = probe_now_rfc3339()
     let program = if cli.is_empty() { "tailscale" } else { cli.clone() }
     let status_out = match probe_run_tailscale_cli(program, ["status", "--json", "--peers=false"], cli_env) {
@@ -541,6 +1285,7 @@ needs { std.sys.Process, std.sys.Clock } {
 
     let listeners: Vec<ProbeListener> = []
     let uptimes: Map<i64, (i64, str)> = Map.new()
+    let resolved_names: Map<i64, str> = Map.new()
     let listeners_known = false
 
     if has_local {
@@ -555,6 +1300,10 @@ needs { std.sys.Process, std.sys.Clock } {
                     if !csv.is_empty() && probe_run_cmd("ps", ["-o", "pid=,etime=,comm=", "-p", csv]) is .Ok { stdout } {
                         uptimes = probe_parse_ps_etime(stdout)
                     }
+                    let generic_pids = probe_generic_target_pids(routes.view_of(), listeners.view_of(), uptimes)
+                    if !generic_pids.is_empty() {
+                        resolved_names = probe_resolve_linux_generic_names(generic_pids.view_of(), home_dir)
+                    }
                 }
             },
             .MacOs => {
@@ -567,14 +1316,19 @@ needs { std.sys.Process, std.sys.Clock } {
                     if !csv.is_empty() && probe_run_cmd("ps", ["-o", "pid=,etime=,comm=", "-p", csv]) is .Ok { stdout } {
                         uptimes = probe_parse_ps_etime(stdout)
                     }
+                    let generic_pids = probe_generic_target_pids(routes.view_of(), listeners.view_of(), uptimes)
+                    if !generic_pids.is_empty() {
+                        resolved_names = probe_resolve_macos_generic_names(generic_pids.view_of(), home_dir)
+                    }
                 }
             },
             .Windows => {
                 let args: Vec<str> = ["-NoProfile", "-NonInteractive", "-Command", PROBE_WINDOWS_LISTENERS_SCRIPT]
                 if probe_run_cmd("powershell", move args) is .Ok { stdout } {
-                    let (wl, wu) = probe_parse_windows_listeners(stdout)
+                    let (wl, wu, wr) = probe_parse_windows_listeners_with_names(stdout)
                     listeners = move wl
                     uptimes = move wu
+                    resolved_names = move wr
                     listeners_known = true
                 }
             },
@@ -582,7 +1336,7 @@ needs { std.sys.Process, std.sys.Clock } {
         }
     }
 
-    let services = probe_assemble_tailscale_services(routes, listeners, uptimes, listeners_known)
+    let services = probe_assemble_tailscale_services(routes, listeners, uptimes, listeners_known, resolved_names)
     ProbeTailscaleSnapshot {
         source: "tailscale-serve",
         sampledAt: probe_now_rfc3339(),
