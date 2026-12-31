@@ -135,7 +135,7 @@ priv fn model_row(mut v: ui.View<Event>, s: Desktop, p: AppPalette, i: u64, widt
     let mark = strong(mut v, p.positive, 13.0)
     let dim = type_style(mut v, p.subtle, 12.0)
     let room = std.num.max(80.0, width - 84.0)
-    let info = if fallback { default_detail(s.view.models.direct) }
+    let info = if fallback { default_detail_for(s.data, s.view) }
         else if item.label == item.model { account_heading(item.provider, item.instanceId) }
         else { item.model.clone() }
     let desc = if fallback { "${item.label} · $info" }

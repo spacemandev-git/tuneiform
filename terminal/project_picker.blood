@@ -111,7 +111,11 @@ priv fn task_provider_field(mut g: terminal.Grid, s: Snapshot, v: View,
         x: u64, y: u64, w: u64, mut hits: Vec<Hit>) {
     if model_available(s, v) {
         let key = if w >= 38 { "Ctrl+B provider" } else { "^B" }
-        let choice = if using_existing_agent(s, v) { "Current agent" } else { model_label(v) }
+        let choice = provider_button_label(s, v)
+        // Preserve the full mode name if only the separator would fit.
+        let room = std.u64.saturating_sub(w, key.len() + 5)
+        if choice.starts_with("Current agent · ") && room <= "Current agent".len() + 3 { choice = "Current agent" }
+        if choice.starts_with("T3 default · ") && room <= "T3 default".len() + 3 { choice = "T3 default" }
         task_field(mut g, mut hits, x, y, w, 2, key, choice, "▾")
     } else {
         let hint = provider_hint(s, v)

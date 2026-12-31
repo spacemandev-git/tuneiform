@@ -62,6 +62,7 @@ priv fn draw_models(mut g: terminal.Grid, mut v: View, mut hits: Vec<Hit>) {
     // Group selectable models under non-selectable provider/account headers.
     let slots = h - 6
     let rows = visible_model_rows(m.options, m.cursor, slots)
+    let detail = if m.defaultInfo.is_empty() { default_detail(m.direct) } else { m.defaultInfo.clone() }
     let shown: Vec<ModelSelection> = []
     for r in 0..rows.len() {
         let y = 4 + r
@@ -87,7 +88,7 @@ priv fn draw_models(mut g: terminal.Grid, mut v: View, mut hits: Vec<Hit>) {
                     let used = std.text.str_width(caption)
                     label(mut g, 4, y, std.num.min(avail, used), caption, if active { mint() } else { ink() }, active)
                     if avail > used + 3 {
-                        label(mut g, 4 + used, y, avail - used, " · ${default_detail(m.direct)}", muted())
+                        label(mut g, 4 + used, y, avail - used, " · $detail", muted())
                     }
                 } else if item.label == item.model || item.label.is_empty() {
                     label(mut g, 4, y, avail, item.model, if active { mint() } else { ink() }, active)

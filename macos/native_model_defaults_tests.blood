@@ -1,0 +1,40 @@
+namespace tuneiform
+
+priv fn model_description(d: ui.engine.Decl, id: ui.Id) -> str {
+    let .Some(node) = d.find(id) else { assert false; return "" }
+    for mark in d.marks {
+        if mark.node != node || mark.value_len == 0 { continue }
+        let start = mark.value_at.to_u64()
+        return std.text.from_utf8_slice(d.bytes.view_of()[start..start + mark.value_len.to_u64()]) ?? ""
+    }
+    ""
+}
+
+test "native provider selector and default row describe the resolved account and model" {
+    for existing in [false, true] {
+        let scene = media_scene()
+        let s = model_desktop()
+        s.data = launch_options_fixture()
+        s.view.project = "t3:studio:p"
+        let lead = test_card("lead", "Running", s.view.project)
+        lead.orchestrator = existing
+        lead.provider = "lab"
+        lead.agent = "x"
+        s.data.cards = [lead]
+        let item = LaunchModel { instanceId: "lab", provider: "Lab", model: "x", label: "X" }
+        s.view.machineCatalogs.insert("studio", ModelCatalog { models: [item.clone()], defaultModel: .Some(item) })
+        let root = ui.key("root")
+        let input = root.child("body").child("content").child("editor").child("input")
+        let button = input.child("options").child("provider").child("model").child("toggle")
+        let mode = if existing { "Current agent" } else { "T3 default" }
+        media_frame(mut scene, s)
+        assert fleet_text(scene.slab.v.decl, button) == "$mode · Lab · X"
+        assert model_description(scene.slab.v.decl, button) == "$mode · Lab · X"
+        media_click(mut scene, mut s, button)
+        media_frame(mut scene, s)
+        let row = root.child("models").child("catalog").child("results").child("model-0")
+        let info = if existing { "Project orchestrator · Lab · X" } else { "Uses Lab · X" }
+        assert fleet_text(scene.slab.v.decl, row.child("details").child("id")) == info
+        assert model_description(scene.slab.v.decl, row) == "$mode · $info"
+    }
+}

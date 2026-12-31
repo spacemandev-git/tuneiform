@@ -4,6 +4,7 @@ namespace tuneiform
 // provider configuration, credentials or the full list in board snapshots.
 @derive(std.Json)
 priv struct ModelCatalog {
+    @std.Json(omit_empty) defaultModel: Option<LaunchModel> = .None,
     models: Vec<LaunchModel> = [], omitted: u64 = 0, omittedByProvider: Map<str, u64> = Map.new()
 }
 
@@ -19,9 +20,34 @@ priv fn offered_model(e: Engine, machine: str, pick: ModelSelection) -> bool {
     false
 }
 
+priv fn default_marker(item: std.json.Value) -> bool {
+    bool_field(item, "default") || bool_field(item, "isDefault")
+}
+
+priv fn model_pair(id: str, model: str) -> Option<ModelSelection> {
+    if !valid_thread_title(id) || !valid_thread_title(model) { return .None }
+    .Some(ModelSelection { instanceId: id.clone(), model: model.clone() })
+}
+
+priv fn reported_default(raw: std.json.Value) -> Option<ModelSelection> {
+    let pick = field(raw, "defaultModelSelection")
+    let id = str_field(pick, "instanceId")
+    if !valid_thread_title(id) { id = str_field(pick, "providerInstanceId") }
+    let pair = model_pair(id, str_field(pick, "model"))
+    if pair.is_some() { return pair }
+    pair = model_pair(str_field(raw, "defaultProviderInstanceId"), str_field(raw, "defaultModel"))
+    if pair.is_some() { return pair }
+    model_pair(str_field(raw, "inheritedProviderInstanceId"), str_field(raw, "inheritedModel"))
+}
+
 priv fn parse_models(raw: std.json.Value) -> Option<ModelCatalog> {
     if !field(raw, "providers").is_array() { return .None }
     let catalog = ModelCatalog {}
+    let names: Map<str, str> = Map.new()
+    let marked_provider: Option<ModelSelection> = .None
+    let marked_model: Option<ModelSelection> = .None
+    let single: Option<ModelSelection> = .None
+    let accounts: u64 = 0
     let seen: Set<str> = Set.new()
     for p in list_field(raw, "providers") {
         let id = str_field(p, "providerInstanceId")
@@ -29,16 +55,52 @@ priv fn parse_models(raw: std.json.Value) -> Option<ModelCatalog> {
         let provider = str_field(p, "displayName")
         if !valid_thread_title(provider) { provider = str_field(p, "driverKind") }
         if !valid_thread_title(provider) { provider = id.clone() }
+        names.insert(id.clone(), provider.clone())
+        let start = catalog.models.len()
+        let marked = ""
+        let favorite = ""
+        let favorites: u64 = 0
         let omitted = std.num.min(uint_field(p, "omittedModels"), 1_000_000)
         catalog.omitted += omitted
         catalog.omittedByProvider.insert(id.clone(), omitted)
         for m in list_field(p, "models") {
             let model = str_field(m, "id")
             if !valid_thread_title(model) || !seen.insert("${id.len()}:$id$model") { continue }
+            if marked.is_empty() && default_marker(m) { marked = model.clone() }
+            if bool_field(m, "favorite") { favorites += 1; favorite = model.clone() }
             let label = str_field(m, "label")
             if !valid_thread_title(label) { label = model.clone() }
             catalog.models.push(LaunchModel { instanceId: id.clone(), provider: provider.clone(), model, label })
         }
+        let count = catalog.models.len() - start
+        let preferred = str_field(p, "defaultModel")
+        if default_marker(p) && marked_provider.is_none() {
+            let candidate = if valid_thread_title(preferred) { preferred.clone() }
+                else if !marked.is_empty() { marked.clone() }
+                else if count > 0 { catalog.models[start].model.clone() } else { "" }
+            marked_provider = model_pair(id, candidate)
+        }
+        if marked_model.is_none() { marked_model = model_pair(id, marked) }
+        if count > 0 {
+            accounts += 1
+            let candidate = if valid_thread_title(preferred) { preferred.clone() }
+                else if favorites == 1 { favorite.clone() }
+                else if count == 1 { catalog.models[start].model.clone() } else { "" }
+            single = model_pair(id, candidate)
+        }
+    }
+    let choice = reported_default(raw)
+    if choice.is_none() { choice = marked_provider }
+    if choice.is_none() { choice = marked_model }
+    if choice.is_none() && accounts == 1 { choice = single }
+    // A reported default may be absent from the short list. Display it
+    // without adding it to the models offered for an explicit launch.
+    if choice is .Some(sel) {
+        let provider = names.get_cloned(sel.instanceId) ?? sel.instanceId.clone()
+        let label = for row in catalog.models {
+            if row.instanceId == sel.instanceId && row.model == sel.model { break row.label.clone() }
+        } else { sel.model.clone() }
+        catalog.defaultModel = .Some(LaunchModel { instanceId: sel.instanceId.clone(), provider, model: sel.model.clone(), label })
     }
     .Some(move catalog)
 }

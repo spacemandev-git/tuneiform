@@ -1,0 +1,135 @@
+namespace tuneiform
+
+priv fn parsed_default(json: str) -> str {
+    let .Some(cat) = parse_models(std.json.Value.parse(json) ?? .Null) else { assert false; return "" }
+    if cat.defaultModel is .Some(row) { return format_model_entry(.Some(cat.clone()), row.instanceId, row.model) }
+    ""
+}
+
+test "T3 default pairs take priority and omitted models retain provider names" {
+    assert parse_models(std.json.Value.parse(r#"{"providers":{}}"#) ?? .Null).is_none()
+    assert parsed_default(r#"{"providers":[],"defaultModelSelection":{"instanceId":"a","model":"x"},"defaultProviderInstanceId":"b","defaultModel":"y"}"#) == "a · x"
+    assert parsed_default(r#"{"providers":[],"defaultModelSelection":{"providerInstanceId":"a","model":"x"}}"#) == "a · x"
+    assert parsed_default(r#"{"providers":[],"defaultProviderInstanceId":"b","defaultModel":"y","inheritedProviderInstanceId":"c","inheritedModel":"z"}"#) == "b · y"
+    assert parsed_default(r#"{"providers":[{"canRunChildTask":true,"providerInstanceId":"c","displayName":"Lab","models":[{"id":"x","default":true}]}],"inheritedProviderInstanceId":"c","inheritedModel":"z"}"#) == "Lab · z"
+}
+
+test "provider and model markers outrank favorites and ambiguous catalogs have no default" {
+    assert parsed_default(r#"{"providers":[{"providerInstanceId":"p","canRunChildTask":true,"isDefault":true,"defaultModel":"z","models":[{"id":"x","default":true}]}]}"#) == "p · z"
+    assert parsed_default(r#"{"providers":[{"providerInstanceId":"p","canRunChildTask":true,"default":true,"models":[{"id":"x"},{"id":"y","isDefault":true}]}]}"#) == "p · y"
+    assert parsed_default(r#"{"providers":[{"providerInstanceId":"p","canRunChildTask":true,"default":true,"models":[{"id":"x"},{"id":"y"}]}]}"#) == "p · x"
+    assert parsed_default(r#"{"providers":[{"providerInstanceId":"p","canRunChildTask":true,"models":[{"id":"x","favorite":true},{"id":"y","default":true}]}]}"#) == "p · y"
+    assert parsed_default(r#"{"providers":[{"providerInstanceId":"p","canRunChildTask":true,"defaultModel":"z","models":[{"id":"x"}]}]}"#) == "p · z"
+    assert parsed_default(r#"{"providers":[{"providerInstanceId":"p","canRunChildTask":true,"models":[{"id":"x"},{"id":"y","favorite":true}]}]}"#) == "p · y"
+    assert parsed_default(r#"{"providers":[{"providerInstanceId":"p","canRunChildTask":true,"models":[{"id":"x"}]},{"providerInstanceId":"off","default":true,"models":[{"id":"y"}]}]}"#) == "p · x"
+    assert parsed_default(r#"{"providers":[{"providerInstanceId":"p","canRunChildTask":true,"models":[{"id":"x","favorite":true},{"id":"y","favorite":true}]}]}"#).is_empty()
+    assert parsed_default(r#"{"providers":[{"providerInstanceId":"p","canRunChildTask":true,"models":[{"id":"x"}]},{"providerInstanceId":"q","canRunChildTask":true,"models":[{"id":"y"}]}]}"#).is_empty()
+}
+
+priv fn neon_catalog() -> ModelCatalog {
+    let row = LaunchModel { instanceId: "antigravity", provider: "Antigravity", model: "gemini-4-neon", label: "Gemini Neon" }
+    ModelCatalog { models: [row.clone()], defaultModel: .Some(row) }
+}
+
+test "thread discovery retains the provider and model with a provider-only fallback" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let s = launch_options_fixture()
+        let session = Session {}
+        let raw = std.json.Value.parse(r#"{"providerInstanceId":"antigravity","model":"gemini-4-neon"}"#) ?? .Null
+        let card = from_thread(mut session, s, s.hosts[0], raw, 1)
+        assert card.provider == "antigravity" && card.agent == "gemini-4-neon"
+        let bare = std.json.Value.parse(r#"{"providerInstanceId":"antigravity"}"#) ?? .Null
+        let other = from_thread(mut session, s, s.hosts[0], bare, 1)
+        assert other.agent == other.provider && format_model_entry(.None, other.provider, other.agent) == "antigravity"
+    }
+}
+
+test "new task and terminal picker show the current agent or T3 default across picker opens" {
+    for existing in [false, true] {
+        let s = launch_options_fixture()
+        let v = View { project: "t3:studio:p", editing: .Brief }
+        let lead = test_card("lead", "Running", v.project)
+        lead.orchestrator = existing
+        lead.provider = "antigravity"
+        lead.agent = "gemini-4-neon"
+        s.cards = [lead]
+        let before = if existing { "Current agent · antigravity · gemini-4-neon" } else { "T3 default" }
+        assert provider_button_label(s, v) == before
+        open_models(mut v, s)
+        v.panelBusy = false
+        models_response(mut v, s, std.json.Value.parse(std.json.encode(neon_catalog())) ?? .Null)
+        let detail = if existing { "Project orchestrator · Antigravity · Gemini Neon" } else { "Uses Antigravity · Gemini Neon" }
+        assert default_detail_for(s, v) == detail
+        let hits: Vec<Hit> = []
+        let g = terminal.new_grid(112, 16)
+        draw_models(mut g, mut v, mut hits)
+        assert role_row(g, 4).contains(detail)
+        close_models(mut v)
+        let button = if existing { "Current agent · Antigravity · Gemini Neon" } else { "T3 default · Antigravity · Gemini Neon" }
+        assert provider_button_label(s, v) == button
+        task_provider_field(mut g, s, v, 0, 1, 110, mut hits)
+        assert role_row(g, 1).contains(button)
+        open_models(mut v, s)
+        assert v.models.defaultInfo == detail && v.models.options.len() == 1
+        reset_model_catalogs(mut v)
+        assert !v.models.open && v.machineCatalogs.get_cloned("studio").is_none()
+        assert provider_button_label(s, v) == before
+    }
+}
+
+test "queued and reserved orchestrators inherit defaults and linked cards identify the correct account" {
+    let s = launch_options_fixture()
+    let v = View { project: "t3:studio:p", editing: .Brief }
+    let cat = neon_catalog()
+    let other = cat.models[0].clone()
+    other.instanceId = "work"
+    cat.models.push(other)
+    assert format_model_entry(.Some(cat.clone()), "", "gemini-4-neon") == "gemini-4-neon"
+    v.machineCatalogs.insert("studio", cat)
+    let task = test_card("first", "Queued", v.project)
+    task.kind = "local"
+    task.status = "open"
+    task.target = v.project.clone()
+    task.orchestrated = true
+    task.agent = "Project orchestrator"
+    s.cards = [task]
+    assert provider_button_label(s, v) == "Current agent · Antigravity · Gemini Neon · antigravity"
+    s.cards[0].reserved = true
+    s.cards[0].modelSelection = .Some(ModelSelection { instanceId: "work", model: "gemini-4-neon" })
+    assert provider_button_label(s, v) == "Current agent · Antigravity · Gemini Neon · work"
+    s.cards[0].orchestrator = true
+    s.cards[0].linked = "live"
+    let thread = test_card("live", "Running", v.project)
+    thread.provider = "x"
+    thread.agent = "y"
+    s.cards.push(thread)
+    assert provider_button_label(s, v) == "Current agent · x · y"
+}
+
+test "board switches and disconnected snapshots clear machine catalogs" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let v = View {}
+        let poll = Poll { next: 1 }
+        let data = launch_options_fixture()
+        let owned: Option<std.sys.IoChild> = .None
+        defer close_owned(move owned)
+        v.machineCatalogs.insert("studio", neon_catalog())
+        request_target_switch(mut v, Target { remote: true, base: "https://board.example" }, false)
+        assert apply_target_switch(mut v, mut poll, mut data, mut owned, false, 1)
+        assert v.machineCatalogs.get_cloned("studio").is_none()
+        v.machineCatalogs.insert("studio", neon_catalog())
+        let requests = std.sync.Channel.new<Fetch>(1)
+        defer std.sync.Channel.release(move requests)
+        let replies = std.sync.Channel.new<Received>(1)
+        defer std.sync.Channel.release(move replies)
+        let panelRequests = std.sync.Channel.new<PanelRequest>(1)
+        defer std.sync.Channel.release(move panelRequests)
+        let panelReplies = std.sync.Channel.new<PanelReply>(1)
+        defer std.sync.Channel.release(move panelReplies)
+        let link = Link { requests, replies, panelRequests, panelReplies }
+        poll.pending = true
+        assert replies.try_send(Received { targetRev: v.targetRev, board: .Some(Snapshot { connection: "disconnected" }) }).is_ok()
+        assert poll_board(link, mut poll, mut data, mut v, 2)
+        assert v.machineCatalogs.get_cloned("studio").is_none()
+    }
+}

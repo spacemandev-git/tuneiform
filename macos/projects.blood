@@ -95,7 +95,7 @@ priv fn task_options(mut v: ui.View<Event>, s: Desktop, p: AppPalette, width: f3
             v.col("provider", ui.Box { gap: 5.0 }) { mut v =>
                 v.text("label", "Provider & model", label)
                 if model_available(s.data, s.view) {
-                    let value = if using_existing_agent(s.data, s.view) { "Current agent" } else { model_label(s.view) }
+                    let value = provider_button_label(s.data, s.view)
                     task_selector(mut v, p, "model", value, half, .Models { action: .Open }, brief)
                     if brief && !s.projectMenu { v.key(.Char { ch: 'b' }, ui.Mods { cmd: true }, .Models { action: .Open }) }
                 } else {

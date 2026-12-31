@@ -109,7 +109,7 @@ needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     v.queue = QueueState {}
     v.review = ReviewState {}
     v.nav = Navigator {}
-    v.models = ModelPicker {}
+    reset_model_catalogs(mut v)
     v.folders = FolderPicker {}
     v.prerequisites = DependencyPicker {}
     v.batch.clear()
@@ -233,6 +233,8 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
                 let old = visible(data, v)
                 let id = if v.cursor < old.len() { row_id(data, v.page, old[v.cursor]) } else { "" }
                 data = snapshot
+                if data.connection != "connected" { reset_model_catalogs(mut v) }
+                else if v.models.open { v.models.defaultInfo = default_detail_for(data, v) }
                 retain_project(mut v, data)
                 if !v.created.is_empty() {
                     if v.page == .Board && v.reader.id.is_empty() && v.editing == .None && !v.message.is_empty() {
@@ -272,6 +274,7 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
                     poll.misses = std.num.max(poll.misses, 2)
                 }
             }
+            if poll.misses >= 2 { reset_model_catalogs(mut v) }
             poll.overview = now + if poll.misses > 0 { 1_000_000_000 } else { overview_interval(data) }
         }
         changed = true

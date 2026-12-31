@@ -136,8 +136,9 @@ priv fn from_thread(mut s: Session, data: Snapshot, h: Node, raw: std.json.Value
     t.threadId = id.clone()
     t.host = h.name.clone()
     t.machine = h.id.clone()
+    t.provider = str_field(raw, "providerInstanceId")
     t.agent = str_field(raw, "model")
-    if t.agent.is_empty() { t.agent = str_field(raw, "providerInstanceId") }
+    if t.agent.is_empty() { t.agent = t.provider.clone() }
     t.status = str_field(raw, "status")
     t.settled = bool_field(raw, "settled")
     t.snoozed = bool_field(raw, "snoozed") || time_of(str_field(raw, "snoozedUntil")) > now

@@ -225,7 +225,8 @@ class T3(BaseHTTPRequestHandler):
             else:
                 providers.extend(dict(providerInstanceId="remote-" + str(i), displayName="Account", canRunChildTask=True,
                                       models=[dict(id="base", label="Base")], omittedModels=i - 1) for i in (1, 2))
-            return value(dict(providers=providers))
+            return value(dict(providers=providers, inheritedProviderInstanceId="remote-2" if east else "home",
+                              inheritedModel="base"))
         if self.path == "/folders" and name == "t3_project_create":
             machine = args.get("environmentId", "west")
             project = dict(id="added", title=args["title"], workspaceRoot=args["workspaceRoot"])
@@ -1224,6 +1225,7 @@ def test_thread_options():
             while_blocked(lambda: api())
             command(type="models", id=west, ticket=ticket, status=409)
             catalog = panel_result("models", east, ticket)
+            assert catalog["defaultModel"] == dict(instanceId="remote-2", provider="Account", model="base", label="Base")
             assert [m["instanceId"] for m in catalog["models"]] == ["remote-1", "remote-2"]
             assert catalog["omitted"] == 1 and "unavailable" not in json.dumps(catalog)
             assert catalog["omittedByProvider"] == {"remote-1": 0, "remote-2": 1}

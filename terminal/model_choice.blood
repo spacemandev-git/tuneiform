@@ -1,6 +1,7 @@
 namespace tuneiform
 
 priv struct ModelPicker {
+    defaultInfo: str = "",
     shown: Vec<ModelSelection> = [], direct: bool = false,
     open: bool = false, destination: str = "", machine: str = "",
     query: str = "", cursor: u64 = 0, options: Vec<LaunchModel> = [],
@@ -64,6 +65,100 @@ priv fn default_choice(direct: bool) -> LaunchModel {
 
 priv fn default_detail(direct: bool) -> str {
     if direct { "Keep the project orchestrator" } else { "Let T3 choose for this thread" }
+}
+
+priv fn reset_model_catalogs(mut v: View) {
+    if v.models.open { close_models(mut v) }
+    v.machineCatalogs = Map.new()
+}
+
+priv fn model_machine(s: Snapshot, v: View) -> str {
+    if v.models.open && !v.models.machine.is_empty() { return v.models.machine.clone() }
+    if target_of(s, v.project) is .Some(p) { return p.machine.clone() }
+    ""
+}
+
+priv fn model_caption(provider: str, label: str) -> str {
+    if provider.is_empty() || provider == label { return label.clone() }
+    if label.is_empty() { return provider.clone() }
+    "$provider · $label"
+}
+
+priv fn format_model_entry(catalog: Option<ModelCatalog>, instanceId: str, model: str) -> str {
+    let fallback = model_caption(instanceId, model)
+    let .Some(cat) = catalog else { return fallback }
+    let found: Option<LaunchModel> = .None
+    for row in cat.models {
+        if row.model != model || (!instanceId.is_empty() && row.instanceId != instanceId) { continue }
+        if found.is_some() { return fallback }
+        found = .Some(row.clone())
+    }
+    if cat.defaultModel is .Some(def) && def.model == model && (instanceId.is_empty() || instanceId == def.instanceId) {
+        if found is .Some(other) && other.instanceId != def.instanceId { return fallback }
+        if found.is_none() { found = .Some(def.clone()) }
+    }
+    let .Some(row) = found else { return fallback }
+    let text = model_caption(row.provider, row.label)
+    for other in cat.models {
+        if other.provider == row.provider && other.instanceId != row.instanceId { return "$text · ${row.instanceId}" }
+    }
+    text
+}
+
+priv fn t3_default_display(s: Snapshot, v: View) -> str {
+    let machine = model_machine(s, v)
+    let catalog: Option<ModelCatalog> = if v.models.open && v.models.machine == machine && v.models.base.defaultModel.is_some() {
+        .Some(v.models.base.clone())
+    } else { v.machineCatalogs.get_cloned(machine) }
+    if catalog is .Some(cat) && cat.defaultModel is .Some(def) {
+        return format_model_entry(catalog, def.instanceId, def.model)
+    }
+    ""
+}
+
+priv fn current_agent_display(s: Snapshot, v: View) -> str {
+    if !using_existing_agent(s, v) { return "" }
+    let machine = model_machine(s, v)
+    let catalog: Option<ModelCatalog> = if v.models.open && v.models.machine == machine && !v.models.base.models.is_empty() {
+        .Some(v.models.base.clone())
+    } else { v.machineCatalogs.get_cloned(machine) }
+    for c in s.cards {
+        if c.project == v.project && c.orchestrator && c.kind == "thread" {
+            return format_model_entry(catalog, c.provider, c.agent)
+        }
+    }
+    for queued in [false, true] {
+        for c in s.cards {
+            if c.project != v.project { continue }
+            if queued {
+                if c.kind != "local" || !c.orchestrated || (!dispatchable(c) && !c.reserved) { continue }
+            } else {
+                if !c.orchestrator { continue }
+                if !c.linked.is_empty() && card_by_id(s, c.linked) is .Some(linked) {
+                    return format_model_entry(catalog, linked.provider, linked.agent)
+                }
+            }
+            if c.modelSelection is .Some(sel) { return format_model_entry(catalog, sel.instanceId, sel.model) }
+            if !c.agent.is_empty() && c.agent != "Project orchestrator" && c.agent != "T3" {
+                return format_model_entry(catalog, c.provider, c.agent)
+            }
+            if queued { return t3_default_display(s, v) }
+        }
+    }
+    ""
+}
+
+priv fn provider_button_label(s: Snapshot, v: View) -> str {
+    if using_existing_agent(s, v) { return model_caption("Current agent", current_agent_display(s, v)) }
+    if v.modelSelection.is_some() { return model_label(v) }
+    model_caption("T3 default", t3_default_display(s, v))
+}
+
+priv fn default_detail_for(s: Snapshot, v: View) -> str {
+    let direct = v.models.direct
+    let info = if direct { current_agent_display(s, v) } else { t3_default_display(s, v) }
+    if info.is_empty() { return default_detail(direct) }
+    if direct { "Project orchestrator · $info" } else { "Uses $info" }
 }
 
 priv fn account_heading(provider: str, instanceId: str) -> str {
@@ -192,6 +287,7 @@ priv fn open_models(mut v: View, s: Snapshot) {
     v.message = ""
     v.models = ModelPicker { open: true, destination: p.name.clone(), machine: p.machine.clone(),
         direct: using_existing_agent(s, v) }
+    v.models.defaultInfo = default_detail_for(s, v)
     filter_models(mut v)
     request_models(mut v, "")
 }
@@ -266,6 +362,8 @@ priv fn models_response(mut v: View, s: Snapshot, raw: std.json.Value) {
     }
     if search.is_empty() {
         v.models.base = move page
+        v.machineCatalogs.insert(v.models.machine.clone(), v.models.base.clone())
+        v.models.defaultInfo = default_detail_for(s, v)
         filter_models(mut v)
         if v.models.omitted > 0 && !v.models.query.trim().is_empty() {
             v.models.due = std.perf.now_ns() + 240_000_000
