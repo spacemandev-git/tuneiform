@@ -1,6 +1,6 @@
 namespace tuneiform
 
-priv fn run(launch_state: LaunchState, updates: std.sync.Channel<str>, sounds: std.sync.Channel<bool>, link: Link, move owned: Option<std.sys.IoChild>)
+priv fn run(launch_state: LaunchState, updates: std.sync.Channel<str>, sounds: std.sync.Channel<str>, link: Link, move owned: Option<std.sys.IoChild>)
 needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Fs, http.Client } {
     defer close_owned(move owned)
     let host = terminal.Host.open_options(terminal.HostOptions { mouse: true, probes: false, kitty: false })
@@ -21,6 +21,7 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
         authError: launch_state.initialAuthError
     }
     load_theme(mut v, launch_state.initial.demo)
+    load_sound_prefs(mut v, launch_state.initial.demo)
     let data = launch_state.initial.clone()
     let poll = Poll {
         next: host.now() + if launch_state.initialOffline { 1_000_000_000 } else { overview_interval(data) },
@@ -37,17 +38,21 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
             reset_inbox_alert(mut inbox_alert)
         }
         let self_update = if v.editing == .Update && !v.request.is_empty() { v.selected.clone() } else { "" }
+        let arrived = false
         if poll_board(link, mut poll, mut data, mut v, host.now()) {
             if !self_update.is_empty() && v.request.is_empty() { absorb_card(mut inbox_alert, data, self_update) }
-            if track_inbox(mut inbox_alert, data, poll.misses >= 2) {
-                if (std.os.target() is .MacOs || std.os.target() is .Windows) && (std.sys.Env.var("SSH_TTY") ?? "").is_empty() {
-                    let _ = sounds.try_send(true)
-                } else {
-                    // The bell reaches the operator's own terminal, also over SSH.
-                    let _ = host.write(b"\x07")
-                }
+            arrived = track_inbox(mut inbox_alert, data, poll.misses >= 2)
+        }
+        let sound = pending_sound(mut v, arrived)
+        if !sound.is_empty() {
+            if (std.os.target() is .MacOs || std.os.target() is .Windows) && (std.sys.Env.var("SSH_TTY") ?? "").is_empty() {
+                let _ = sounds.try_send(move sound)
+            } else {
+                // The bell reaches the operator's own terminal, also over SSH.
+                let _ = host.write(b"\x07")
             }
         }
+        flush_sound_prefs(mut v, launch_state.initial.demo)
         if !v.mcp.copy.is_empty() {
             let text = std.mem.take(mut v.mcp.copy)
             let output = std.bytes.Bytes.with_capacity(text.len())
@@ -197,7 +202,7 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
     defer std.sync.Channel.release(move panelRequests)
     let panelReplies = std.sync.Channel.new<PanelReply>(1)
     defer std.sync.Channel.release(move panelReplies)
-    let sounds = std.sync.Channel.new<bool>(1)
+    let sounds = std.sync.Channel.new<str>(1)
     defer std.sync.Channel.release(move sounds)
     scope {
         let update = fork { update_monitor(updatePath, updates) }

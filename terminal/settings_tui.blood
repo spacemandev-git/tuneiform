@@ -167,7 +167,16 @@ priv fn draw_settings(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: 
     }
     x = 1
     action(mut g, mut hits, mut x, 2 + gap, 'Y', "Y Theme · ${theme_name(v.theme)}")
-    let top = 3 + 2 * gap
+    let sound_row = 3 + 2 * gap
+    label(mut g, 2, sound_row, w - 4, "Inbox sound", ink(), true)
+    if w >= 52 { label(mut g, 16, sound_row, w - 18, "4–9 select a preset", muted()) }
+    x = 1
+    let name = file_name(v.sound.sound)
+    let caption = if ui.tokens.str_width_with(name, g.width_method) <= w - 30 { name.clone() } else { "Custom" }
+    action(mut g, mut hits, mut x, sound_row + 1, 'n', if v.sound.enabled { "n On" } else { "n Off" }, v.sound.enabled)
+    action(mut g, mut hits, mut x, sound_row + 1, 'b', "b Sound: $caption")
+    action(mut g, mut hits, mut x, sound_row + 1, 't', "t Test")
+    let top = sound_row + 2 + gap
     let days = s.doneDays
     let title = if days == 0 { "Show all Done inbox items" } else { "Hide Done inbox items after $days days" }
     label(mut g, 2, top, w - 4, title, ink(), true)
@@ -184,7 +193,7 @@ priv fn draw_settings(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: 
         return
     }
     let controls = next
-    if gap > 0 && w >= 51 {
+    if h >= 17 && w >= 51 {
         let hint = if w >= 96 { BACKLOG_HINT } else { "Empty T3 thread “Tuneiform: <task>” → Backlog" }
         label(mut g, 2, next, w - 4, hint, muted())
         controls = next + 1

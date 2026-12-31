@@ -71,6 +71,32 @@ priv fn close_settings(mut v: View) {
     v.message = ""
 }
 
+priv fn preview_sound(mut v: View) {
+    v.soundTest = v.sound.sound.clone()
+}
+
+priv fn toggle_sound(mut v: View, demo: bool) {
+    v.sound.enabled = !v.sound.enabled
+    v.soundSave = !demo
+    if v.sound.enabled { preview_sound(mut v) }
+    else { v.soundTest = "" }
+}
+
+priv fn choose_sound(mut v: View, demo: bool, name: str) {
+    if !sound_names().contains(name) { return }
+    v.sound = SoundPrefs { sound: name.clone() }
+    v.soundSave = !demo
+    preview_sound(mut v)
+}
+
+priv fn cycle_sound(mut v: View, demo: bool) {
+    let names = sound_names()
+    let next = for i in 0..names.len() {
+        if names[i] == v.sound.sound { break (i + 1) % names.len() }
+    } else { 0 }
+    choose_sound(mut v, demo, names[next])
+}
+
 priv fn settings_key(mut v: View, s: Snapshot, code: u32) {
     if !v.settings.open { return }
     if code == terminal.KEY_ESCAPE || code == ',' { close_settings(mut v); return }
@@ -165,6 +191,13 @@ priv fn settings_key(mut v: View, s: Snapshot, code: u32) {
             close_settings(mut v)
             v.editing = .BoardTools
         }
+        return
+    }
+    if code == 'n' { toggle_sound(mut v, s.demo); return }
+    if code == 'b' { cycle_sound(mut v, s.demo); return }
+    if code == 't' { preview_sound(mut v); return }
+    if code >= '4' && code <= '9' {
+        choose_sound(mut v, s.demo, sound_names()[(code - '4').to_u64()])
         return
     }
     if code >= '0' && code <= '3' {
