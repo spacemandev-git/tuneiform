@@ -153,7 +153,7 @@ Click a card on the board or in the inbox. In the terminal you can also select i
 - **Next in this thread** (**Q**) loads messages already queued in T3. In the terminal use **e** to edit, **u** or **d** to reorder, **x** to cancel and **s** to steer the active turn. Use **r** to refresh. Queued messages are separate from the board’s Queued tasks. This control requires T3’s queue tool. Try it on the Atlas orchestrator in the demo.
 - **PR review** (**V**) loads failing checks and unresolved comments on a linked pull request. Select items with **Space**, preview with **Enter**, then press **e** to put the feedback in the reply editor. Sending it is a separate action that can start paid work. If T3 requires a thread context or lacks review access, open the linked PR at its source. Try **Verify the new session refresh flow** in the demo.
 
-Both readers format Markdown in messages, task logs and **Catch up**. Click a link by its label. Unnamed web links show the host, and local documents show the filename. Text documents open in an editor on Mac. PDFs on Mac and supported documents on Windows open in the file manager. Linux opens the containing folder. Local files must be on the machine running the reader. Rendering a message never opens a URL or downloads an image. Command and tool output stays in a monospaced block with its original indentation.
+Both readers format Markdown in messages, task logs and **Catch up**. Click a link by its label. Unnamed web links show the host, and local documents show the filename. Text documents open in an editor on Mac. PDFs on Mac and supported documents on Windows open in the file manager. Linux opens the containing folder. Local files must be on the machine running the reader. Rendering a message never opens a link. The Mac app loads attached and linked images to show them inline, from local paths, HTTPS or this machine’s own servers. The terminal only loads an image when you choose to view it. Command and tool output stays in a monospaced block with its original indentation.
 
 Drag to highlight text. On Mac, select within one message or summary section and press **⌘C**. In the terminal, drag across visible rows, then press **y** or **Ctrl+C** to copy using OSC 52. Your terminal must allow clipboard writes. Press **Esc** to clear the selection.
 
@@ -174,6 +174,8 @@ Replies, workspace instructions and decisions grow as you type or paste. The inp
 ### Images and video
 
 In a writable thread on the directly connected T3 server, choose **+ Attach** or press **p**. Paste the file path, confirm it, add an optional caption and send. Images can be PNG, JPEG, GIF or WebP up to 10 MiB. Videos can be MP4, M4V, MOV, WebM or MKV up to 50 MiB. T3 accepts videos as files. Provider support for interpreting them varies.
+
+On Mac, the attached image appears above the reply box. **Remove** detaches it and keeps your caption. Images in messages appear below the text. Click one to open it larger, and again to close it.
 
 Use **View image** or **Play video** to inspect media on the current page. Image previews are inline in both interfaces. Local videos open in your system player and web links open in your browser. Local paths must exist on this machine. If MCP history only supplies a `t3-context://` reference or omits the attachment, Tuneiform has no file to preview. Choose **Open in T3** to view the original or attach files on a linked machine.
 
