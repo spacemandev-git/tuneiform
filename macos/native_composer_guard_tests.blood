@@ -1,0 +1,245 @@
+namespace tuneiform
+
+priv fn cg_scene(width: f32 = 1200.0, height: f32 = 820.0) -> ui.Scene<Event> {
+    let scene = ui.Scene.open<Event>(2048, width, height)
+    scene.prefer(.Instant)
+    scene
+}
+
+priv fn cg_frame(mut scene: ui.Scene<Event>, mut s: Desktop) {
+    reconcile_composer(mut s)
+    let shell = ui.FakeShell {}
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, { s, mut v => paint(1, s, mut v) })
+}
+
+priv fn cg_click(mut scene: ui.Scene<Event>, mut s: Desktop, id: ui.Id) needs { std.sys.Process } {
+    let .Some(rect) = scene.rect_of(id) else { assert false; return }
+    let x = rect.x + rect.w * 0.5
+    let y = rect.y + rect.h * 0.5
+    for input in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] {
+        scene.input_with(mut s, input, { s, mut v => paint(1, s, mut v) }, { mut s, move event, move cmds =>
+            apply_event(mut s, move event, mut cmds)
+            cmds
+        })
+    }
+    for code in s.actions {
+        desktop_input(mut s.view, s.data, code)
+    }
+    s.actions.clear()
+}
+
+priv fn cg_fixture() -> Snapshot {
+    let orch = rc_thread("t3:west:orch", "Running", "t3:west:atlas", "Atlas", "Atlas Lead")
+    orch.orchestrator = true
+
+    let parent = rc_thread("t3:west:parent", "Running", "t3:west:atlas", "Atlas", "Feature Parent")
+    let sub_ro = rc_thread("t3:west:sub-ro", "Running", "t3:west:atlas", "Atlas", "Worker Subagent")
+    sub_ro.parent = parent.id.clone()
+    sub_ro.parentTitle = parent.title.clone()
+    sub_ro.reply = false
+
+    let settled = rc_thread("t3:west:settled", "Done", "t3:west:atlas", "Atlas", "Archived Run")
+    settled.settled = true
+    settled.reply = true
+
+    let done_local = rc_local("local-done", "Done", "t3:west:atlas", "Atlas", "Completed Task")
+    let run_local = rc_local("local-run", "Running", "t3:west:atlas", "Atlas", "Open Running Task")
+    let review_local = rc_local("local-review", "Review", "t3:west:atlas", "Atlas", "Open Review Task")
+    let linked_local = rc_local("local-linked", "Running", "t3:west:atlas", "Atlas", "Linked Task")
+    linked_local.linked = orch.id.clone()
+    linked_local.orchestrated = true
+
+    let q_unlinked = rc_local("local-q-unlinked", "Waiting", "t3:west:atlas", "Atlas", "Unlinked Board Question")
+    q_unlinked.reason = "Question"
+    let q_linked = rc_local("local-q-linked", "Waiting", "t3:west:atlas", "Atlas", "Linked Board Question")
+    q_linked.reason = "Question"
+    q_linked.linked = orch.id.clone()
+
+    let s = Snapshot {
+        demo: true,
+        connection: "connected",
+        projects: [Project { name: "t3:west:atlas", title: "Atlas", group: "Atlas", active: true }],
+        cards: [orch, parent, sub_ro, settled, done_local, run_local, review_local, linked_local, q_unlinked, q_linked]
+    }
+    link_children(mut s)
+    s
+}
+
+test "Done local task hides composer and Add board note, and Go to thread opens the live project thread" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let s = Desktop { data: cg_fixture() }
+        let scene = cg_scene()
+        let .Some(done) = card_by_id(s.data, "local-done") else { assert false; return }
+        open_card(mut s.view, done)
+        cg_frame(mut scene, mut s)
+
+        let guard = thread_root().child("composer-guard-wrap").child("composer-guard")
+        assert scene.rect_of(thread_root().child("composer").child("message")).is_none()
+        assert scene.rect_of(thread_root().child("composer").child("send")).is_none()
+        assert scene.rect_of(guard).is_some()
+        assert fleet_text(scene.slab.v.decl, guard.child("reason")) == "This task is finished."
+        assert scene.rect_of(guard.child("actions").child("add-note")).is_none()
+        assert fleet_text(scene.slab.v.decl, guard.child("actions").child("go-thread")) == "Go to Atlas Lead →"
+
+        // Typing or Cmd+V paste cannot open .Reply on a Done task.
+        let cmds = ui.Cmds.new<Event>()
+        apply_event(mut s, .Text { value: "should not enter" }, mut cmds)
+        assert s.view.editing == .None && s.view.draft.is_empty()
+        let paste = draft_key_test(.Char { ch: 'v' }, ui.Mods { cmd: true })
+        composer_event(mut s, move paste, 8.0, 6)
+        assert !composer_clipboard(mut s, 0) && s.view.editing == .None && s.compose.kind == .None
+
+        // Clicking Go to Atlas Lead → opens the active project thread with a live composer.
+        cg_click(mut scene, mut s, guard.child("actions").child("go-thread"))
+        assert s.view.reader.id == "t3:west:orch" && s.view.reader.view == "messages"
+        cg_frame(mut scene, mut s)
+        assert scene.rect_of(thread_root().child("composer").child("message")).is_some()
+        assert scene.rect_of(thread_root().child("composer").child("send")).is_some()
+    }
+}
+
+test "unlinked Running and Review local tasks hide composer by default and reveal board note only on Add board note" {
+    provide { std.sys.Host } {
+        for task_id in ["local-run", "local-review"] {
+            let s = Desktop { data: cg_fixture() }
+            let scene = cg_scene()
+            let .Some(task) = card_by_id(s.data, task_id) else { assert false; return }
+            open_card(mut s.view, task)
+            cg_frame(mut scene, mut s)
+
+            let guard = thread_root().child("composer-guard-wrap").child("composer-guard")
+            let actions = guard.child("actions")
+            assert scene.rect_of(thread_root().child("composer").child("message")).is_none()
+            assert scene.rect_of(thread_root().child("composer").child("send")).is_none()
+            assert fleet_text(scene.slab.v.decl, guard.child("reason")) == "No T3 thread linked — notes here won't wake an agent."
+            assert fleet_text(scene.slab.v.decl, actions.child("go-thread")) == "Go to Atlas Lead →"
+            assert fleet_text(scene.slab.v.decl, actions.child("add-note")) == "Add board note"
+
+            // Clicking Add board note reveals the board-note composer with explicit warning hint + Cancel/Save.
+            cg_click(mut scene, mut s, actions.child("add-note"))
+            assert s.view.editing == .Reply && s.view.selected == task_id
+            cg_frame(mut scene, mut s)
+            assert scene.rect_of(guard).is_none()
+            assert scene.rect_of(thread_root().child("composer").child("message")).is_some()
+            assert fleet_text(scene.slab.v.decl, thread_root().child("reply-hint").child("destination")) ==
+                "Board note · saved to task log only (does not message an agent)"
+            assert fleet_text(scene.slab.v.decl, thread_root().child("composer").child("cancel")) == "Cancel"
+            assert fleet_text(scene.slab.v.decl, thread_root().child("composer").child("send")) == "Save"
+
+            // Clearing typed text keeps board-note mode open; clicking Cancel hides the composer again.
+            s.view.draft = "Note"
+            composer_changed(mut s)
+            s.view.draft = ""
+            composer_changed(mut s)
+            assert s.view.editing == .Reply
+            cg_click(mut scene, mut s, thread_root().child("composer").child("cancel"))
+            assert s.view.editing == .None
+            cg_frame(mut scene, mut s)
+            assert scene.rect_of(thread_root().child("composer").child("message")).is_none()
+            assert scene.rect_of(guard).is_some()
+
+            // Clicking Go to Atlas Lead → jumps to the live project thread.
+            cg_click(mut scene, mut s, actions.child("go-thread"))
+            assert s.view.reader.id == "t3:west:orch" && s.view.reader.view == "messages"
+        }
+    }
+}
+
+test "linked local task viewing board log offers Go to thread to switch back to messages" {
+    provide { std.sys.Host } {
+        let s = Desktop { data: cg_fixture() }
+        let scene = cg_scene()
+        let .Some(linked) = card_by_id(s.data, "local-linked") else { assert false; return }
+        open_card(mut s.view, linked)
+        s.view.reader.view = "board"
+        cg_frame(mut scene, mut s)
+
+        let guard = thread_root().child("composer-guard-wrap").child("composer-guard")
+        let actions = guard.child("actions")
+        assert scene.rect_of(thread_root().child("composer").child("message")).is_none()
+        assert fleet_text(scene.slab.v.decl, guard.child("reason")) ==
+            "Viewing the local task log. Switch to Thread to message the agent."
+        assert fleet_text(scene.slab.v.decl, actions.child("go-thread")) == "Go to thread →"
+        assert fleet_text(scene.slab.v.decl, actions.child("add-note")) == "Add board note"
+
+        cg_click(mut scene, mut s, actions.child("go-thread"))
+        assert s.view.reader.id == "local-linked" && s.view.reader.view == "messages"
+        cg_frame(mut scene, mut s)
+        assert scene.rect_of(thread_root().child("composer").child("message")).is_some()
+    }
+}
+
+test "read-only subagent hides composer and Go to parent thread opens the parent" {
+    provide { std.sys.Host } {
+        let s = Desktop { data: cg_fixture() }
+        let scene = cg_scene()
+        let .Some(sub) = card_by_id(s.data, "t3:west:sub-ro") else { assert false; return }
+        open_card(mut s.view, sub)
+        cg_frame(mut scene, mut s)
+
+        let guard = thread_root().child("composer-guard-wrap").child("composer-guard")
+        let actions = guard.child("actions")
+        assert scene.rect_of(thread_root().child("composer").child("message")).is_none()
+        assert fleet_text(scene.slab.v.decl, guard.child("reason")) == "This thread is read-only here."
+        assert fleet_text(scene.slab.v.decl, actions.child("go-parent")) == "Go to parent thread →"
+        assert scene.rect_of(actions.child("add-note")).is_none()
+
+        cg_click(mut scene, mut s, actions.child("go-parent"))
+        assert s.view.reader.id == "t3:west:parent" && s.view.editing == .Message
+        cg_frame(mut scene, mut s)
+        assert scene.rect_of(thread_root().child("composer").child("message")).is_some()
+    }
+}
+
+test "settled thread hides composer, shows settled message and Open in T3" {
+    provide { std.sys.Host } {
+        let s = Desktop { data: cg_fixture() }
+        let scene = cg_scene()
+        let .Some(settled) = card_by_id(s.data, "t3:west:settled") else { assert false; return }
+        open_card(mut s.view, settled)
+        cg_frame(mut scene, mut s)
+
+        let guard = thread_root().child("composer-guard-wrap").child("composer-guard")
+        let actions = guard.child("actions")
+        assert scene.rect_of(thread_root().child("composer").child("message")).is_none()
+        assert fleet_text(scene.slab.v.decl, guard.child("reason")) == "This thread is settled and read-only."
+        assert fleet_text(scene.slab.v.decl, actions.child("open-t3")) == "Open in T3 ↗"
+        assert scene.rect_of(actions.child("add-note")).is_none()
+
+        cg_click(mut scene, mut s, actions.child("open-t3"))
+        assert s.pendingTarget == "t3-thread://west/t3:west:settled"
+    }
+}
+
+test "live writable T3 thread and active local Question card still render the composer normally" {
+    provide { std.sys.Host } {
+        let s = Desktop { data: cg_fixture() }
+        let scene = cg_scene()
+
+        // 1. Live writable T3 thread
+        let .Some(orch) = card_by_id(s.data, "t3:west:orch") else { assert false; return }
+        open_card(mut s.view, orch)
+        cg_frame(mut scene, mut s)
+        assert scene.rect_of(thread_root().child("composer").child("message")).is_some()
+        assert scene.rect_of(thread_root().child("composer").child("send")).is_some()
+        assert scene.rect_of(thread_root().child("composer-guard-wrap")).is_none()
+
+        // 2. Unlinked active local Question card
+        let .Some(q_unlinked) = card_by_id(s.data, "local-q-unlinked") else { assert false; return }
+        open_card(mut s.view, q_unlinked)
+        cg_frame(mut scene, mut s)
+        assert scene.rect_of(thread_root().child("composer").child("message")).is_some()
+        assert fleet_text(scene.slab.v.decl, thread_root().child("reply-hint").child("destination")) ==
+            "Answer this board question"
+
+        // 3. Linked active local Question card viewed on board log
+        let .Some(q_linked) = card_by_id(s.data, "local-q-linked") else { assert false; return }
+        open_card(mut s.view, q_linked)
+        s.view.reader.view = "board"
+        cg_frame(mut scene, mut s)
+        assert scene.rect_of(thread_root().child("composer").child("message")).is_some()
+        assert fleet_text(scene.slab.v.decl, thread_root().child("reply-hint").child("destination")) ==
+            "Reply and notify the linked agent"
+    }
+}

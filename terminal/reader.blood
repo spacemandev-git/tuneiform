@@ -118,6 +118,84 @@ priv fn recipient(s: Snapshot, r: Reader) -> Option<Card> {
     .Some(t.clone())
 }
 
+// Find a live writable T3 thread in the same project for a local task.
+priv fn writable_project_thread(s: Snapshot, t: Card) -> Option<Card> {
+    if !t.linked.is_empty() {
+        if card_by_id(s, t.linked) is .Some(c) && c.id != t.id && c.kind == "thread" && c.reply && !c.settled {
+            return .Some(c)
+        }
+    }
+    let orch: Option<Card> = .None
+    let orch_count: u64 = 0
+    for c in s.cards {
+        if c.id == t.id { continue }
+        if c.kind == "thread" && c.orchestrator && c.reply && !c.settled && c.lane != "Done" && same_task_project(c, t) {
+            orch = .Some(c.clone())
+            orch_count += 1
+        }
+    }
+    if orch_count == 1 { return orch }
+    if orch_count > 1 { return .None }
+    let main: Option<Card> = .None
+    let main_count: u64 = 0
+    for c in s.cards {
+        if c.id == t.id { continue }
+        if c.kind == "thread" && main_agent(c) && c.reply && !c.settled && c.lane == "Running" && same_task_project(c, t) {
+            main = .Some(c.clone())
+            main_count += 1
+        }
+    }
+    if main_count == 1 { return main }
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum ComposerAccess { LiveThread, BoardQuestion, ExternalBoard, BoardNoteActive, BlockedNoInput }
+
+priv fn composer_access(target: Card, editing: Editing) -> ComposerAccess {
+    if target.kind == "thread" {
+        return if target.reply && !target.settled { .LiveThread } else { .BlockedNoInput }
+    }
+    if target.kind == "external" {
+        return if target.reply && target.lane != "Done" { .ExternalBoard } else { .BlockedNoInput }
+    }
+    if target.kind == "local" {
+        if target.lane == "Done" || !target.reply { return .BlockedNoInput }
+        if target.reason == "Question" { return .BoardQuestion }
+        if editing == .Reply { return .BoardNoteActive }
+        return .BlockedNoInput
+    }
+    .BlockedNoInput
+}
+
+priv fn can_add_board_note(target: Card) -> bool {
+    target.kind == "local" && target.lane != "Done" && target.reply && target.reason != "Question"
+}
+
+priv fn composer_visible(s: Snapshot, v: View) -> bool {
+    let .Some(target) = recipient(s, v.reader) else { return false }
+    if requires_t3(target) || secret_pending(v.reader) || !target.questions.is_empty() { return false }
+    composer_access(target, v.editing) != .BlockedNoInput
+}
+
+priv fn has_live_linked_thread(s: Snapshot, r: Reader, t: Card) -> bool {
+    t.kind == "local" && r.view == "board" && !t.linked.is_empty() &&
+        card_by_id(s, t.linked) is .Some(linked) && linked.kind == "thread" && linked.reply && !linked.settled
+}
+
+priv fn composer_blocked_reason(s: Snapshot, r: Reader, t: Card, target: Card) -> str {
+    if target.kind == "thread" && target.settled { return "This thread is settled and read-only." }
+    if target.kind == "thread" && !target.reply { return "This thread is read-only here." }
+    if (target.kind == "local" || target.kind == "external") && target.lane == "Done" { return "This task is finished." }
+    if has_live_linked_thread(s, r, t) {
+        return "Viewing the local task log. Switch to Thread to message the agent."
+    }
+    if target.kind == "local" {
+        return "No T3 thread linked — notes here won't wake an agent."
+    }
+    "Read-only here. Open the source to continue."
+}
+
 priv fn begin_read(mut v: View, move query: ThreadQuery) {
     v.serial += 1
     v.reader.query = .Some(move query)
@@ -290,14 +368,29 @@ priv fn start_rename(mut v: View, s: Snapshot) {
 priv fn start_reply(mut v: View, s: Snapshot) {
     let .Some(t) = recipient(s, v.reader) else { v.message = "Open the source to continue this thread."; return }
     if requires_t3(t) || secret_pending(v.reader) { v.message = "Use Open in T3 to respond privately."; return }
-    v.selected = t.id.clone()
-    v.revision = t.version.clone()
+    if t.kind == "thread" && t.settled {
+        v.message = "This thread is settled and read-only."
+        return
+    }
+    if (t.kind == "local" || t.kind == "external") && t.lane == "Done" {
+        v.message = "This task is finished."
+        return
+    }
     if !t.questions.is_empty() {
+        v.selected = t.id.clone()
+        v.revision = t.version.clone()
         v.editing = .Answer
         begin_question(mut v, t.questions[0])
+        return
     }
-    else if !t.reply { v.message = "Read-only here. Open the source to continue." }
-    else if t.kind == "thread" || (s.demo && t.kind != "local") {
+    if !t.reply {
+        v.message = if t.kind == "thread" { "This thread is read-only here." }
+            else { "Read-only here. Open the source to continue." }
+        return
+    }
+    v.selected = t.id.clone()
+    v.revision = t.version.clone()
+    if t.kind == "thread" || (s.demo && t.kind != "local") {
         v.editing = .Message
         v.revision = t.threadId.clone()
     } else { v.editing = .Reply }
@@ -322,7 +415,7 @@ priv fn reader_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process 
         }
     }
     if code == 'p' && v.request.is_empty() {
-        if recipient(s, v.reader) is .Some(dest) && dest.kind == "thread" && dest.reply && dest.attachments {
+        if recipient(s, v.reader) is .Some(dest) && dest.kind == "thread" && dest.reply && !dest.settled && dest.attachments {
             start_reply(mut v, s)
             if v.editing == .Message { v.editing = .Attach }
         } else { v.message = "Use Open in T3 or connect directly to this machine to attach files." }
@@ -367,11 +460,27 @@ priv fn reader_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process 
         reset_page(mut v)
     } else if !v.request.is_empty() { return }
     else if code == 'N' { start_rename(mut v, s) }
-    else if code == 'e' || code == terminal.KEY_ENTER { start_reply(mut v, s) }
+    else if code == 'e' { start_reply(mut v, s) }
+    else if code == terminal.KEY_ENTER {
+        if recipient(s, v.reader) is .Some(dest) && (!dest.questions.is_empty() || composer_access(dest, v.editing) != .BlockedNoInput) {
+            start_reply(mut v, s)
+        }
+    }
     else if card_by_id(s, v.reader.id) is .Some(t) {
         let has_thread = !t.linked.is_empty() || (has_decision_thread_target(t) &&
             card_by_id(s, t.waitTarget) is .Some(asking) && asking.kind == "thread")
         if code == 'X' || code == terminal.KEY_DELETE { start_remove(mut v, s, t) }
+        else if code == 'g' && t.kind == "local" {
+            if has_live_linked_thread(s, v.reader, t) {
+                v.reader.view = "messages"
+                v.reader.positions.clear()
+                v.reader.summary = false
+                reset_page(mut v)
+            } else if writable_project_thread(s, t) is .Some(live) {
+                clear_picture(mut v)
+                open_card(mut v, live)
+            }
+        }
         else if code == 'u' && !t.parent.is_empty() {
             if card_by_id(s, t.parent) is .Some(parent) {
                 clear_picture(mut v)

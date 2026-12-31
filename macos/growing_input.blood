@@ -77,8 +77,11 @@ priv fn composer_id(v: View) -> ui.Id {
 
 priv fn reconcile_composer(mut s: Desktop) {
     let reader = s.view.reader.id
-    let kind: Editing = if !reader.is_empty() && (s.view.editing == .None || s.view.editing == .Reply) { .Message }
-        else { s.view.editing }
+    let reader_composer = !reader.is_empty() &&
+        (s.view.editing == .None || s.view.editing == .Message || s.view.editing == .Reply)
+    let kind: Editing = if reader_composer {
+        if composer_visible(s.data, s.view) { .Message } else { .None }
+    } else { s.view.editing }
     if !multiline_input(kind) {
         if s.compose.kind != .None { s.compose = ComposerState {} }
         return
@@ -225,8 +228,20 @@ priv fn composer_event(mut s: Desktop, move ev: ui.InputEvent, step: f32, limit:
 priv fn composer_changed(mut s: Desktop) {
     if s.compose.last == s.view.draft { return }
     if task_input(s.compose.kind) { s.view.message = "" }
-    if s.view.editing == .None && !s.view.draft.is_empty() { start_reply(mut s.view, s.data) }
-    else if s.view.editing == .Reply && s.view.draft.is_empty() && s.view.attachment.is_empty() { finish_edit(mut s.view) }
+    if s.view.editing == .None && !s.view.draft.is_empty() {
+        if composer_visible(s.data, s.view) {
+            start_reply(mut s.view, s.data)
+        }
+        if s.view.editing == .None {
+            s.view.draft = ""
+            s.compose.edit = DraftEdit {}
+        }
+    } else if s.view.editing == .Reply && s.view.draft.is_empty() && s.view.attachment.is_empty() {
+        let keep_note = !s.view.reader.id.is_empty() &&
+            recipient(s.data, s.view.reader) is .Some(t) &&
+            t.kind == "local" && t.reason != "Question"
+        if !keep_note { finish_edit(mut s.view) }
+    }
     s.compose.last = s.view.draft.clone()
 }
 
@@ -234,6 +249,12 @@ priv fn composer_clipboard(mut s: Desktop, host: u64) -> bool
 needs { ui.WindowHost, std.sys.Process, std.sys.Fs, std.sys.Env } {
     if s.compose.edit.copy.is_empty() && !s.compose.edit.paste { return false }
     reconcile_composer(mut s)
+    if s.compose.kind == .None {
+        s.compose.edit.copy = ""
+        s.compose.edit.cut = false
+        s.compose.edit.paste = false
+        return false
+    }
     let _ = caret_solid(mut s)
     if !s.compose.edit.copy.is_empty() {
         if !ui.engine.host_clipboard_write(host, s.compose.edit.copy) { s.view.message = "Clipboard unavailable" }

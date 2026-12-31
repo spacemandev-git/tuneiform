@@ -152,9 +152,9 @@ priv fn prompt(s: Snapshot, v: View) -> str {
                 if c.kind == "external" { return "Post to external board · ${c.title}" }
                 if c.kind == "local" && c.reason == "Question" {
                     return if !c.linked.is_empty() { "Reply + notify linked agent · ${c.title}" }
-                        else { "Post to task board · ${c.title}" }
+                        else { "Answer this board question · ${c.title}" }
                 }
-                return "Post to task board · ${c.title}"
+                return "Board note · saved to task log only (does not message an agent) · ${c.title}"
             }
             if !requires_t3(c) && !secret_pending(v.reader) && v.answers.len() < c.questions.len() {
                 return "Decision ${v.answers.len() + 1}/${c.questions.len()} · ${c.questions[v.answers.len()].title}"
@@ -364,8 +364,9 @@ priv fn submit(mut v: View, s: Snapshot) {
     }
     if v.editing == .Message {
         let .Some(target) = recipient(s, v.reader) else { v.message = "Thread unavailable."; return }
-        if !target.reply || target.id != v.selected || target.threadId != v.revision {
-            v.message = "Destination changed. Check the thread before sending."
+        if !target.reply || target.settled || target.id != v.selected || target.threadId != v.revision {
+            v.message = if target.settled { "This thread is settled and read-only." }
+                else { "Destination changed. Check the thread before sending." }
             return
         }
         let file = if v.attachment.is_empty() { "" } else { file_name(v.attachment) }
@@ -416,6 +417,14 @@ priv fn submit(mut v: View, s: Snapshot) {
             if v.editing == .Dispatch && value == "launch" {
                 data = std.json.encode(Dispatch { id: c.id.clone(), version: c.version.clone() })
             } else if v.editing == .Reply {
+                if (c.kind == "local" || c.kind == "external") && c.lane == "Done" {
+                    v.message = "This task is finished."
+                    return
+                }
+                if !c.reply || (c.kind == "thread" && c.settled) {
+                    v.message = "Read-only here. Open the source to continue."
+                    return
+                }
                 data = std.json.encode(Reply { id: c.id.clone(), version: c.version.clone(), text: value.clone(), decision: false, notify: !c.linked.is_empty() && c.reason == "Question" })
             }
             break

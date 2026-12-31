@@ -134,14 +134,15 @@ priv fn open_family(mut v: View, s: Snapshot, id: str) {
 }
 
 priv fn can_message_parent(s: Snapshot, t: Card) -> bool {
-    if !subagent(t) || t.reply || !t.questions.is_empty() || requires_t3(t) || t.parent == t.id { return false }
+    if !subagent(t) || (t.reply && !t.settled) || !t.questions.is_empty() || requires_t3(t) || t.parent == t.id { return false }
     let .Some(parent) = card_by_id(s, t.parent) else { return false }
-    parent.kind == "thread" && parent.reply && parent.questions.is_empty() && !requires_t3(parent)
+    parent.kind == "thread" && parent.reply && !parent.settled && parent.questions.is_empty() && !requires_t3(parent)
 }
 
 priv fn message_parent(mut v: View, s: Snapshot, id: str) {
-    if !nav_ready(v) || v.reader.id != id { return }
-    let .Some(child) = card_by_id(s, id) else { return }
+    if !nav_ready(v) || v.reader.id.is_empty() { return }
+    let .Some(child) = (if v.reader.id == id { card_by_id(s, id) } else { recipient(s, v.reader) }) else { return }
+    if child.id != id { return }
     if !can_message_parent(s, child) { v.message = "Parent is unavailable for replies."; return }
     let .Some(parent) = card_by_id(s, child.parent) else { return }
     clear_picture(mut v)

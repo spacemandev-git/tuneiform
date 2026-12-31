@@ -168,6 +168,7 @@ test "erasing a reply draft returns to idle so the stage button still opens" {
         r.set_idle_wait_ms(0)
         let s = Desktop { data: stage_board() }
         s.data.cards[0].reply = true
+        s.data.cards[0].reason = "Question"
         open_card(mut s.view, s.data.cards[0])
         assert desktop_frame(mut r, mut s)
         assert s.compose.focused && s.view.editing == .None

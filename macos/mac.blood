@@ -215,7 +215,11 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
             if state.view.editing == .Rename || state.view.editing == .Update { return }
             state.selection = NativeSelection {}
             if state.view.request.is_empty() && !sending(state.view.reader) {
-                if state.view.editing == .None && !state.view.reader.id.is_empty() { start_reply(mut state.view, state.data) }
+                if state.view.editing == .None && !state.view.reader.id.is_empty() {
+                    if composer_visible(state.data, state.view) {
+                        start_reply(mut state.view, state.data)
+                    }
+                }
                 if state.view.editing != .None { state.view.draft = move value }
             }
         },

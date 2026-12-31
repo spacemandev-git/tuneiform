@@ -297,15 +297,19 @@ priv fn composer(mut v: ui.View<Event>, s: Desktop, p: AppPalette) {
     let compose_w = composer_width(v.width())
     let compose_side = std.num.max(0.0, (content_width(v.width()) - compose_w) * 0.5)
     let compose_pad = ui.Insets.xy(compose_side, 0.0)
-    if target.reply {
+    let access = composer_access(target, edit)
+    if access != .BlockedNoInput {
         let attached = !s.view.attachment.is_empty()
         let hint = if attached { prompt(s.data, s.view) }
+            else if access == .BoardNoteActive { "Board note · saved to task log only (does not message an agent)" }
+            else if access == .BoardQuestion {
+                if !target.linked.is_empty() { "Reply and notify the linked agent" }
+                else { "Answer this board question" }
+            }
             else if s.data.demo { "Demo · replies stay in memory" }
+            else if access == .ExternalBoard { "Post to the external board" }
             else if target.kind == "thread" && !target.attachments { "Message T3 · may start paid work · use Open in T3 for attachments" }
-            else if target.kind == "thread" { "Message T3 · sending may start paid work" }
-            else if target.kind == "external" { "Post to the external board" }
-            else if target.reason == "Question" && !target.linked.is_empty() { "Reply and notify the linked agent" }
-            else { "Post to the task log" }
+            else { "Message T3 · sending may start paid work" }
         v.row("reply-hint", ui.Box { gap: 10.0, pad: compose_pad }) { mut v =>
             v.text_box("destination", hint, .Fill, .Hug, style)
             if v.width() >= 800.0 && s.compose.focused {
@@ -318,14 +322,74 @@ priv fn composer(mut v: ui.View<Event>, s: Desktop, p: AppPalette) {
                 composer_attachment_preview(mut v, p, s, compose_w)
             }
         }
+        let placeholder = if attached { "Optional caption" }
+            else if access == .BoardNoteActive { "Write a board note…" }
+            else { "Write a reply…" }
+        let send_label = if sending(s.view.reader) { "Sending…" }
+            else if access == .BoardNoteActive { "Save" }
+            else { "Send  ↑" }
         v.row("composer", ui.Box { align: .Center, gap: 9.0, pad: compose_pad }) { mut v =>
-            if (edit == .None || stage_open) && target.attachments { control(mut v, p, "attach", "+ Attach", 'p', false) }
-            growing_input(mut v, s, "message", if attached { "Optional caption" } else { "Write a reply…" })
+            if (edit == .None || stage_open) && access == .LiveThread && target.attachments { control(mut v, p, "attach", "+ Attach", 'p', false) }
+            growing_input(mut v, s, "message", placeholder)
             if edit != .None && !stage_open { control(mut v, p, "cancel", "Cancel", terminal.KEY_ESCAPE, false) }
-            control(mut v, p, "send", if sending(s.view.reader) { "Sending…" } else { "Send  ↑" }, terminal.KEY_ENTER, true)
+            control(mut v, p, "send", send_label, terminal.KEY_ENTER, true)
         }
         if !stage_open { v.key(.Enter, ui.Mods {}, .Key { code: terminal.KEY_ENTER }) }
-    } else { v.text("readonly", "Read-only here. Use the source to continue.", style) }
+    } else {
+        let task = card_by_id(s.data, s.view.reader.id) ?? target.clone()
+        let r = s.view.reader
+        let live_linked = has_live_linked_thread(s.data, r, task)
+        let reason = composer_blocked_reason(s.data, r, task, target)
+        let parent_msg = target.kind == "thread" && can_message_parent(s.data, target)
+        let redirect: Option<Card> = if !parent_msg && !live_linked && target.kind == "local" {
+            writable_project_thread(s.data, task)
+        } else { .None }
+        let link = if !parent_msg && !live_linked && redirect.is_none() { card_link(s.data, target) } else { "" }
+        let add_note = target.kind == "local" && target.lane != "Done" && target.reply
+        let has_actions = parent_msg || live_linked || redirect.is_some() || !link.is_empty() || add_note
+        let bar = v.style(ui.Style {
+            bg: rgb(p.tile), border: .Some(border_subtle(p)), border_w: 1.0,
+            radius: CARD_RADIUS, pad: ui.Insets.xy(14.0, 10.0)
+        })
+        let primary_style = v.style(ui.Style {
+            color: rgb(0xffffff), bg: rgb(p.primary), hover_bg: .Some(primary_hover(p)),
+            radius: CONTROL_RADIUS, pad: ui.Insets.xy(12.0, 7.0),
+            font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD }, animate: true
+        })
+        let secondary_style = v.style(ui.Style {
+            color: rgb(p.text), bg: rgb(p.raised), hover_bg: .Some(control_hover(p)),
+            radius: CONTROL_RADIUS, pad: ui.Insets.xy(10.0, 7.0),
+            font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }, animate: true
+        })
+        v.row("composer-guard-wrap", ui.Box { pad: compose_pad }) { mut v =>
+            v.col("composer-guard", ui.Box { w: .Fill, gap: 8.0, style: bar }) { mut v =>
+                v.text_box("reason", reason, .Fill, .Hug, style)
+                if has_actions {
+                    v.row("actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        if parent_msg {
+                            v.button_styled("go-parent", "Go to parent thread →", primary_style,
+                                .Navigate { action: .Parent { id: target.id.clone() } })
+                            v.describe(0u8, "Go to parent thread")
+                        } else if live_linked {
+                            v.button_styled("go-thread", "Go to thread →", primary_style, .Key { code: 'l' })
+                            v.describe(0u8, "Switch to linked thread")
+                        } else if redirect is .Some(live) {
+                            let label = "Go to ${shortened(board_title(live), 28)} →"
+                            v.button_styled("go-thread", label, primary_style, .OpenCard { id: live.id.clone() })
+                            v.describe(0u8, label)
+                        } else if !link.is_empty() {
+                            v.button_styled("open-t3", "Open in T3 ↗", secondary_style, .OpenTarget { target: link })
+                            v.describe(0u8, "Open in T3")
+                        }
+                        if add_note {
+                            v.button_styled("add-note", "Add board note", secondary_style, .Key { code: 'e' })
+                            v.describe(0u8, "Add a local board note")
+                        }
+                    }
+                }
+            }
+        }
+    }
     if !stage_open { v.key(.Escape, ui.Mods {}, .Key { code: terminal.KEY_ESCAPE }) }
 }
 
