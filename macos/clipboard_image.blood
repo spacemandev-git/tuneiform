@@ -1,0 +1,83 @@
+namespace tuneiform
+
+// Print the path of the image on the pasteboard, or an empty line. Check for
+// a copied file first: Finder also offers the file's icon as image data.
+// Text copied next to a file URL wins, unless it only names that file.
+priv const CLIPBOARD_IMAGE_SCRIPT: str = r#"
+ObjC.import("AppKit");
+ObjC.import("Foundation");
+function run(argv) {
+    const board = $.NSPasteboard.generalPasteboard;
+    const first = type => (ObjC.unwrap(board.stringForType(type)) || "").split("\n")[0];
+    const link = first("public.file-url");
+    if (link) {
+        const file = ObjC.unwrap($.NSURL.URLWithString(link).filePathURL.path) || "";
+        const name = file.split("/").pop();
+        const text = first("public.utf8-plain-text").normalize();
+        const names = [file, name, name.replace(/\.[^.]*$/, "")].map(value => value.normalize());
+        if (text.length <= 1 || names.includes(text)) {
+            return /\.(png|jpe?g|webp|gif)$/i.test(file) ? file : "";
+        }
+    }
+    let png = board.dataForType("public.png");
+    if (png.isNil()) {
+        const tiff = board.dataForType("public.tiff");
+        if (tiff.isNil()) { return ""; }
+        // 4 is NSBitmapImageFileTypePNG.
+        png = $.NSBitmapImageRep.imageRepWithData(tiff).representationUsingTypeProperties(4, $());
+    }
+    if (png.isNil()) { return ""; }
+    $.NSFileManager.defaultManager.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(argv[0], true, $(), null);
+    const path = argv[0] + "/paste-" + Date.now() + ".png";
+    return png.writeToFileAtomically(path, true) ? path : "";
+}
+"#
+
+priv fn clipboard_image_folder() -> str needs { std.sys.Env } {
+    let root = std.sys.Env.var("TMPDIR") ?? ""
+    std.path.join(if root.is_empty() { "/tmp" } else { root }, "tuneiform-clipboard")
+}
+
+priv fn clipboard_image_path(output: str) -> Option<str> needs { std.sys.Fs } {
+    let path = output.trim()
+    if !path.starts_with("/") || !(std.sys.Fs.exists(path) ?? false) { return .None }
+    .Some(path)
+}
+
+priv fn paste_clipboard_image() -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let cmd = std.sys.command("/usr/bin/osascript")
+    cmd.args = ["-l", "JavaScript", "-e", CLIPBOARD_IMAGE_SCRIPT, clipboard_image_folder()]
+    cmd.timeout_ns = 2_000_000_000
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(output) = result else { return .None }
+    clipboard_image_path(output.stdout)
+}
+
+// Return true if the paste was handled, even if only with an explanation.
+// Keep a typed draft as the caption and never retarget an open message.
+priv fn attach_pasted_image(mut v: View, s: Snapshot, path: str) -> bool {
+    if v.reader.id.is_empty() || !v.request.is_empty() || sending(v.reader) { return false }
+    if v.editing != .None && v.editing != .Reply && v.editing != .Message { return false }
+    let .Some(target) = recipient(s, v.reader) else { return false }
+    if !target.reply || requires_t3(target) || secret_pending(v.reader) || !target.questions.is_empty() { return false }
+    if target.kind != "thread" || !target.attachments {
+        v.message = "Attachments unavailable for this thread (use Open in T3)."
+        return true
+    }
+    if !media_type(path).starts_with("image/") {
+        v.message = "Paste a PNG, JPEG, WebP or GIF image."
+        return true
+    }
+    if v.editing == .Message && !v.selected.is_empty() && (v.selected != target.id || v.revision != target.threadId) {
+        v.message = "Destination changed. Check the thread before sending."
+        return true
+    }
+    v.selected = target.id.clone()
+    // Messages pin the thread. The card version can advance during an edit.
+    v.revision = target.threadId.clone()
+    v.editing = .Message
+    v.attachment = path.clone()
+    v.message = ""
+    true
+}
