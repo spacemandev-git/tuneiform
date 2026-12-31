@@ -236,11 +236,37 @@ test "standalone and orchestrated local tasks can be renamed directly, persisted
         assert card_by_id(s0, "local-orch") is .Some(o0) && o0.canRename
         assert card_by_id(s0, "local-res") is .Some(r0) && !r0.canRename
 
-        // Disconnected guard still disables canRename on all cards.
-        e.data.connection = "error"
+        // Disconnected guard disables canRename on threads, while local tasks remain renameable offline.
+        let offline_thread = test_card("t3:west:off", "Running", "t3:west:atlas")
+        offline_thread.machine = "west"
+        offline_thread.threadId = "off"
+        offline_thread.canRename = true
+        e.data.cards.push(offline_thread.clone())
+        e.data.connection = "disconnected"
         let stale_snap = snapshot(e, now)
-        assert card_by_id(stale_snap, "local-solo") is .Some(cs) && !cs.canRename
-        assert card_by_id(stale_snap, "local-orch") is .Some(os) && !os.canRename
+        assert card_by_id(stale_snap, "local-solo") is .Some(cs) && cs.canRename
+        assert card_by_id(stale_snap, "local-orch") is .Some(os) && os.canRename
+        assert card_by_id(stale_snap, "t3:west:off") is .Some(ts) && !ts.canRename
+        let thread_off_cmd = std.json.Value.parse(std.json.encode(Rename {
+            id: offline_thread.id.clone(), version: offline_thread.version.clone(),
+            previousTitle: offline_thread.title.clone(), title: "Should fail offline"
+        })) ?? .Null
+        assert panel_command(mut e, "rename", thread_off_cmd, now).status == 409
+        // Local tasks can be renamed and persisted while T3 is disconnected.
+        let offline_local_cmd = std.json.Value.parse(std.json.encode(Rename {
+            id: standalone.id.clone(), version: standalone.version.clone(),
+            previousTitle: standalone.title.clone(), title: "Offline checklist"
+        })) ?? .Null
+        assert panel_command(mut e, "rename", offline_local_cmd, now + 1).status == 200
+        assert e.ledger.tasks[0].title == "Offline checklist"
+        // Rename it back to Draft checklist so subsequent assertions below run cleanly.
+        let restore_solo = std.json.Value.parse(std.json.encode(Rename {
+            id: standalone.id.clone(), version: e.ledger.tasks[0].version.clone(),
+            previousTitle: "Offline checklist", title: standalone.title.clone()
+        })) ?? .Null
+        assert panel_command(mut e, "rename", restore_solo, now + 2).status == 200
+        standalone.version = e.ledger.tasks[0].version.clone()
+        e.data.cards.clear()
         e.data.connection = "connected"
 
         // Reject overly long, invalid, stale version, and stale previousTitle requests.
@@ -309,5 +335,72 @@ test "standalone and orchestrated local tasks can be renamed directly, persisted
         })) ?? .Null
         assert panel_command(mut demo_engine, "rename", rename_demo, now + 1).status == 200
         assert card_by_id(snapshot(demo_engine, now + 2), "local-demo") is .Some(dc1) && dc1.title == "Demo renamed"
+    }
+}
+
+test "subagent-linked claimed local task can be renamed cleanly both online and offline while keeping subagent covered" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-rename-subagent-local") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let now: u64 = 5_000_000_000
+
+        let orch = test_card("t3:studio:orch", "Running", "t3:studio:atlas")
+        orch.group = "Atlas"
+        orch.machine = "studio"
+        orch.threadId = "orch"
+        orch.orchestrator = true
+        orch.title = "Project orchestrator · Atlas"
+
+        let sub = test_card("t3:studio:sub-1", "Running", "t3:studio:atlas")
+        sub.group = "Atlas"
+        sub.machine = "studio"
+        sub.threadId = "sub-1"
+        sub.parent = orch.id.clone()
+        sub.parentTitle = orch.title.clone()
+        sub.title = "Raw delegated subagent title"
+        sub.canRename = true
+
+        let claimed = work_item("local-sub", "Atlas", now, "t3:studio:atlas", "Implement retry backoff")
+        claimed.lane = "Running"
+        claimed.status = "doing"
+        link_claimed_task(mut claimed, sub)
+
+        let e = Engine {
+            demo: false, port: 1, home: tmp.path().clone(),
+            data: Snapshot { connection: "connected", cards: [orch, sub] }
+        }
+        assert load_ledger(e.home).is_some()
+        e.ledger.tasks = [claimed.clone()]
+        assert persist(e, e.ledger)
+
+        // Subagent is covered, local task keeps its own title and has canRename = true.
+        let s0 = snapshot(e, now)
+        assert card_by_id(s0, "t3:studio:sub-1") is .Some(sub0) && sub0.covered
+        let .Some(loc0) = card_by_id(s0, "local-sub") else { assert false; return }
+        assert loc0.canRename && loc0.title == "Implement retry backoff"
+
+        // Rename local-sub directly while connected.
+        let rename_online = std.json.Value.parse(std.json.encode(Rename {
+            id: loc0.id.clone(), version: loc0.version.clone(),
+            previousTitle: loc0.title.clone(), title: "Implement exponential backoff"
+        })) ?? .Null
+        assert panel_command(mut e, "rename", rename_online, now + 5).status == 200
+        let s1 = snapshot(e, now + 6)
+        assert card_by_id(s1, "local-sub") is .Some(loc1) && loc1.title == "Implement exponential backoff" && loc1.canRename
+        assert card_by_id(s1, "t3:studio:sub-1") is .Some(sub1) && sub1.covered && sub1.title == "Raw delegated subagent title"
+
+        // Rename local-sub again while T3 is disconnected (cards cleared) -> succeeds and persists!
+        e.data.connection = "disconnected"
+        e.data.cards.clear()
+        let s2 = snapshot(e, now + 10)
+        let .Some(loc2) = card_by_id(s2, "local-sub") else { assert false; return }
+        assert loc2.canRename
+        let rename_offline = std.json.Value.parse(std.json.encode(Rename {
+            id: loc2.id.clone(), version: loc2.version.clone(),
+            previousTitle: loc2.title.clone(), title: "Exponential backoff v2"
+        })) ?? .Null
+        assert panel_command(mut e, "rename", rename_offline, now + 11).status == 200
+        let .Some(saved) = load_ledger(e.home) else { assert false; return }
+        assert saved.tasks[0].title == "Exponential backoff v2"
     }
 }

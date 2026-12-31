@@ -112,16 +112,20 @@ priv fn composer_page(c: ComposerState, text: str, caret: u64, width: f32, step:
     ComposerPage { rows: move rows, top, count, visible, maxTop, caret: at }
 }
 
-priv fn composer_thumb(page: ComposerPage) -> f32 {
-    let length = page.visible.to_f32() * 20.0
+priv fn composer_row_height(s: Desktop) -> f32 {
+    std.num.max(18.0, std.f32.ceil(20.0 * font_size_scale(s.view.font.size)))
+}
+
+priv fn composer_thumb(page: ComposerPage, row_h: f32) -> f32 {
+    let length = page.visible.to_f32() * row_h
     std.num.max(14.0, length * page.visible.to_f32() / page.rows.len().to_f32())
 }
 
-priv fn composer_point(mut c: ComposerState, text: str, page: ComposerPage, ev: ui.InputEvent, step: f32) {
+priv fn composer_point(mut c: ComposerState, text: str, page: ComposerPage, ev: ui.InputEvent, step: f32, row_h: f32) {
     let y = ev.y - 7.0
-    let height = page.visible.to_f32() * 20.0
+    let height = page.visible.to_f32() * row_h
     if c.bar {
-        let thumb = composer_thumb(page)
+        let thumb = composer_thumb(page, row_h)
         let fraction = std.num.clamp((y - thumb * 0.5) / (height - thumb), 0.0, 1.0)
         c.top = std.f32.round(fraction * page.maxTop.to_f32()).to_u64()
         c.manual = true
@@ -129,7 +133,7 @@ priv fn composer_point(mut c: ComposerState, text: str, page: ComposerPage, ev: 
     }
     // A click in the blank rows below a short draft lands on its last line.
     let row = if y < 0.0 { std.u64.saturating_sub(page.top, 1) }
-        else { std.num.min(page.rows.len() - 1, page.top + (std.num.min(y, height) / 20.0).to_u64()) }
+        else { std.num.min(page.rows.len() - 1, page.top + (std.num.min(y, height) / row_h).to_u64()) }
     let x = std.f32.round(std.num.max(0.0, ev.x - 10.0) / step).to_u64()
     let pos = draft_offset(text, page.rows[row], x)
     c.edit.caret = pos
@@ -177,15 +181,16 @@ priv fn composer_event(mut s: Desktop, move ev: ui.InputEvent, step: f32, limit:
         s.compose.focused = true
         if ev.kind is .Focus { return }
     }
+    let row_h = composer_row_height(s)
     let page = composer_page(s.compose, s.view.draft, s.compose.edit.caret, ev.rect.w, step, limit)
     s.compose.top = page.top
     if ev.kind is .Wheel { dy, precise, .. } {
-        s.compose.wheel += if precise { dy } else { dy * 20.0 }
-        let n = (std.f32.abs(s.compose.wheel) / 20.0).to_u64()
+        s.compose.wheel += if precise { dy } else { dy * row_h }
+        let n = (std.f32.abs(s.compose.wheel) / row_h).to_u64()
         if n > 0 {
             s.compose.top = if s.compose.wheel < 0.0 { std.u64.saturating_sub(page.top, n) }
                 else { std.num.min(page.maxTop, page.top + n) }
-            s.compose.wheel %= 20.0
+            s.compose.wheel %= row_h
             s.compose.manual = true
         }
         return
@@ -195,7 +200,7 @@ priv fn composer_event(mut s: Desktop, move ev: ui.InputEvent, step: f32, limit:
             s.compose.dragging = true
             s.compose.bar = page.maxTop > 0 && ev.x >= ev.rect.w - 14.0
         }
-        if s.compose.dragging { composer_point(mut s.compose, s.view.draft, page, ev, step) }
+        if s.compose.dragging { composer_point(mut s.compose, s.view.draft, page, ev, step, row_h) }
         return
     }
     if !s.view.request.is_empty() || sending(s.view.reader) { return }
@@ -279,7 +284,8 @@ priv fn composer_mark(mut v: ui.View<Event>, x: f32, y: f32, w: f32, h: f32, fil
 priv fn composer_ime(d: ui.engine.Decl, id: ui.Id, area: ui.Rect, s: Desktop) -> Option<ui.ImeCursor> {
     let .Some(node) = d.find(id) else { return .Some(ui.ImeCursor.inactive()) }
     let painted = false
-    let cursor = ui.Rect.new(area.x + 10.0, area.y + 7.0, 1.5, 18.0)
+    let row_h = composer_row_height(s)
+    let cursor = ui.Rect.new(area.x + 10.0, area.y + 7.0, 1.5, row_h - 2.0)
     for paint in d.paints {
         if paint.node == node && paint.mark.at.w == cursor.w {
             cursor = paint.mark.at.offset(area.x, area.y)
@@ -297,8 +303,10 @@ priv fn composer_ime(d: ui.engine.Decl, id: ui.Id, area: ui.Rect, s: Desktop) ->
 priv fn growing_input(mut v: ui.View<Event>, s: Desktop, key: str, placeholder: str) {
     let p = active_palette(s)
     let c = s.compose
-    let font = ui.Font { face: ui.FACE_MONO, size_pt: 14.0, line_height: 20.0 }
-    let step = std.num.max(7.0, v.measure_text("MMMMMMMMMM", font) / 10.0)
+    let row_h = composer_row_height(s)
+    let font = ui.Font { face: ui.FACE_MONO, size_pt: 14.0 }
+    let measured = active_font(s, font)
+    let step = std.num.max(7.0, v.measure_text("MMMMMMMMMM", measured) / 10.0)
     let limit = INPUT_MAX_LINES
     let width = if task_input(s.view.editing) { task_input_width(v.width()) }
         else if c.width > 0.0 { c.width } else { std.num.max(60.0, v.width() - 240.0) }
@@ -317,33 +325,33 @@ priv fn growing_input(mut v: ui.View<Event>, s: Desktop, key: str, placeholder: 
         border: if c.focused { rgb(p.accent) } else { .Some(border_subtle(p)) },
         pad: ui.Insets { left: 10.0, top: 7.0, right: 16.0, bottom: 7.0 }
     })
-    let height = 20.0 * page.visible.to_f32()
+    let height = row_h * page.visible.to_f32()
     v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: height + 14.0 }, style }) { mut v =>
         if page.maxTop > 0 {
-            let thumb = composer_thumb(page)
+            let thumb = composer_thumb(page, row_h)
             let y = (height - thumb) * page.top.to_f32() / page.maxTop.to_f32()
             composer_mark(mut v, width - 10.0, 7.0, 4.0, height, ui.Color.from_rgb(p.edge, 1.0))
             composer_mark(mut v, width - 10.0, 7.0 + y, 4.0, thumb, ui.Color.from_rgb(p.accent, 1.0))
         }
         for i in page.top..page.top + page.count {
             let line = page.rows[i]
-            let y = 7.0 + (i - page.top).to_f32() * 20.0
+            let y = 7.0 + (i - page.top).to_f32() * row_h
             let end = if c.preedit.is_empty() { hi } else { lo + c.preedit.len() }
             if c.focused && lo < end && lo <= line.end && end > line.start {
                 let left = draft_column(text, line, lo).to_f32() * step
                 let right = draft_column(text, line, end).to_f32() * step
-                composer_mark(mut v, 10.0 + left, y, std.num.max(2.0, right - left), 20.0, selection_bg(p))
+                composer_mark(mut v, 10.0 + left, y, std.num.max(2.0, right - left), row_h, selection_bg(p))
             }
             if c.focused && ((lo == hi && c.blinkOn) || !c.preedit.is_empty()) && i == page.caret {
                 let x = 10.0 + step * draft_column(text, line, caret).to_f32()
-                composer_mark(mut v, x, y + 1.0, 1.5, 18.0, ui.Color.from_rgb(p.accent, 1.0))
+                composer_mark(mut v, x, y + 1.0, 1.5, row_h - 2.0, ui.Color.from_rgb(p.accent, 1.0))
             }
         }
         // Blood only accepts marks on a container before its first child.
         for i in page.top..page.top + page.count {
             let line = page.rows[i]
             let value = if text.is_empty() { placeholder } else { text[line.start..line.end] }
-            v.text_box("line-$i", value, .Fill, .Fixed { pt: 20.0 }, body)
+            v.text_box("line-$i", value, .Fill, .Fixed { pt: row_h }, body)
         }
     }
     v.on_input { move ev => composer_reply(move ev, step, limit, c.dragging, page.maxTop > 0) }

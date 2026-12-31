@@ -501,3 +501,40 @@ test "orchestrated and active unlinked local tasks group under orchestrator or u
     assert group_cards_label([loc_card.clone()]) == "↳ 1 task"
     assert group_cards_label([sub_card, loc_card]) == "↳ 2 tasks & subagents"
 }
+
+test "task_claim refuses to hijack a thread already covered by an earlier completed local task" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let done_thread = test_card("t3:studio:sub-done", "Done", "t3:studio:atlas")
+        done_thread.group = "Atlas"
+        done_thread.threadId = "sub-done"
+        done_thread.machine = "studio"
+        done_thread.status = "completed"
+
+        let earlier = work_item("local-earlier", "Atlas", 1000, "t3:studio:atlas", "Completed work")
+        earlier.lane = "Done"
+        earlier.status = "done"
+        earlier.linked = done_thread.id.clone()
+        earlier.threadId = "sub-done"
+        earlier.machine = "studio"
+
+        let newcomer = work_item("local-newcomer", "Atlas", 1000, "t3:studio:atlas", "New backlog work")
+
+        let e = Engine {
+            demo: true,
+            port: 1,
+            data: Snapshot { demo: true, cards: [done_thread] },
+            ledger: Ledger { tasks: [earlier, newcomer] }
+        }
+
+        // Earlier Done task covers t3:studio:sub-done in snapshot().
+        let snap0 = snapshot(e, 1500)
+        assert card_by_id(snap0, "t3:studio:sub-done") is .Some(covered_before) && covered_before.covered
+
+        // Claiming newcomer with the covered threadId must succeed as an unlinked claim without hijacking sub-done.
+        let claim = std.json.Value.parse(r#"{"type":"claim","id":"local-newcomer","version":"1000","agent":"Worker","threadId":"sub-done","environmentId":"studio"}"#) ?? .Null
+        assert change(mut e, claim).status == 200
+        assert e.ledger.tasks[1].linked.is_empty()
+        let snap1 = snapshot(e, 2000)
+        assert card_by_id(snap1, "local-newcomer") is .Some(nc) && nc.linked.is_empty() && nc.lane == "Running"
+    }
+}

@@ -432,33 +432,68 @@ priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
                         panel_button(mut v, p, "theme", "$name   ▾", .Key { code: 'Y' })
                     }
                     let compact_fonts = width < 520.0
+                    let stack_typography = s.view.font.size == "XL" || (s.view.font.size == "Large" && s.view.font.font == "SF Mono")
                     if tight && !compact_fonts {
                         let compact_pad = ui.Insets.xy(6.0, 3.0)
                         v.col("font", ui.Box { style: tile, gap: 3.0 }) { mut v =>
-                            v.row("font-row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                                v.text("title", "Font", label)
-                                v.spacer("gap", .Fill, .Hug)
-                                v.row("presets", ui.Box { gap: 4.0, align: .Center }) { mut v =>
-                                    for name in font_names() {
-                                        let active = s.view.font.font == name
-                                        typography_pill(mut v, p, name, name, active, .ChooseFont { name: name.clone() }, 11.5, compact_pad)
+                            if stack_typography {
+                                v.col("font-row", ui.Box { gap: 3.0 }) { mut v =>
+                                    v.text("title", "Font", label)
+                                    v.row("presets", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                                        for name in font_names() {
+                                            let active = s.view.font.font == name
+                                            typography_pill(mut v, p, name, name, active, .ChooseFont { name: name.clone() }, 11.5, compact_pad)
+                                        }
                                     }
                                 }
-                            }
-                            v.row("typography", ui.Box { gap: 5.0, align: .Center }) { mut v =>
-                                v.text("size-label", "Size", dim)
-                                v.row("sizes", ui.Box { gap: 3.0, align: .Center }) { mut v =>
-                                    for sz in font_size_names() {
-                                        let active = s.view.font.size == sz
-                                        typography_pill(mut v, p, sz, sz, active, .ChooseFontSize { size: sz.clone() }, 11.5, compact_pad)
+                                v.col("typography", ui.Box { gap: 3.0 }) { mut v =>
+                                    v.row("size-row", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                                        v.text("size-label", "Size", dim)
+                                        v.spacer("gap", .Fill, .Hug)
+                                        v.row("sizes", ui.Box { gap: 3.0, align: .Center }) { mut v =>
+                                            for sz in font_size_names() {
+                                                let active = s.view.font.size == sz
+                                                typography_pill(mut v, p, sz, sz, active, .ChooseFontSize { size: sz.clone() }, 11.5, compact_pad)
+                                            }
+                                        }
+                                    }
+                                    v.row("spacing-row", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                                        v.text("spacing-label", "Spacing", dim)
+                                        v.spacer("gap", .Fill, .Hug)
+                                        v.row("spacings", ui.Box { gap: 3.0, align: .Center }) { mut v =>
+                                            for sp in line_spacing_names() {
+                                                let active = s.view.font.spacing == sp
+                                                typography_pill(mut v, p, sp, sp, active, .ChooseLineSpacing { spacing: sp.clone() }, 11.5, compact_pad)
+                                            }
+                                        }
                                     }
                                 }
-                                v.spacer("gap", .Fill, .Hug)
-                                v.text("spacing-label", "Spacing", dim)
-                                v.row("spacings", ui.Box { gap: 3.0, align: .Center }) { mut v =>
-                                    for sp in line_spacing_names() {
-                                        let active = s.view.font.spacing == sp
-                                        typography_pill(mut v, p, sp, sp, active, .ChooseLineSpacing { spacing: sp.clone() }, 11.5, compact_pad)
+                            } else {
+                                v.row("font-row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                                    v.text("title", "Font", label)
+                                    v.spacer("gap", .Fill, .Hug)
+                                    v.row("presets", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                                        for name in font_names() {
+                                            let active = s.view.font.font == name
+                                            typography_pill(mut v, p, name, name, active, .ChooseFont { name: name.clone() }, 11.5, compact_pad)
+                                        }
+                                    }
+                                }
+                                v.row("typography", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                                    v.text("size-label", "Size", dim)
+                                    v.row("sizes", ui.Box { gap: 3.0, align: .Center }) { mut v =>
+                                        for sz in font_size_names() {
+                                            let active = s.view.font.size == sz
+                                            typography_pill(mut v, p, sz, sz, active, .ChooseFontSize { size: sz.clone() }, 11.5, compact_pad)
+                                        }
+                                    }
+                                    v.spacer("gap", .Fill, .Hug)
+                                    v.text("spacing-label", "Spacing", dim)
+                                    v.row("spacings", ui.Box { gap: 3.0, align: .Center }) { mut v =>
+                                        for sp in line_spacing_names() {
+                                            let active = s.view.font.spacing == sp
+                                            typography_pill(mut v, p, sp, sp, active, .ChooseLineSpacing { spacing: sp.clone() }, 11.5, compact_pad)
+                                        }
                                     }
                                 }
                             }

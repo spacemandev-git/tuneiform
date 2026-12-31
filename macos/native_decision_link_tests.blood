@@ -148,9 +148,10 @@ test "native Kanban decision button names asking thread and clicking navigates s
     dl_frame(mut scene, s)
 
     let board = ui.key("root").child("body").child("content").child("board")
-    // Both local-linked and local-derived are in Waiting; find their tile button rects.
-    let linked_btn = board.child("Waiting-0").child("local-linked").child("waiting")
-    let derived_btn = board.child("Waiting-0").child("local-derived").child("waiting")
+    // Both local-linked and local-derived group inside their project orchestrator container.
+    let orch_subs = board.child("Running-0").child("t3:west:orch").child("subagents")
+    let linked_btn = orch_subs.child("local-linked").child("waiting")
+    let derived_btn = orch_subs.child("local-derived").child("waiting")
     assert scene.rect_of(linked_btn).is_some()
     assert scene.rect_of(derived_btn).is_some()
     assert fleet_text(scene.slab.v.decl, linked_btn) == "› Decision · Atlas Lead Thread →"
@@ -197,7 +198,7 @@ test "native context menu exposes Open asking thread and Open in T3 via card_lin
     // Render the context menu in ui.Scene and click Open asking thread.
     let scene = dl_scene()
     let board = ui.key("root").child("body").child("content").child("board")
-    let anchor = board.child("Waiting-0").child("local-derived")
+    let anchor = board.child("Running-0").child("t3:west:orch").child("subagents").child("local-derived")
     dl_frame(mut scene, s)
     open_card_menu(mut s, "local-derived", anchor)
     s.cardMenu.rect = card_menu_rect(scene, s)

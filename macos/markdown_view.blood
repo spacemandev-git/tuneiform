@@ -262,7 +262,11 @@ priv fn render_table_box(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine
     if !table_fits(col_count, table_w) { return false }
     let cell_size = std.num.max(11.0, size - 1.0)
     let cell_pad_x: f32 = if table_w < 360.0 || col_count >= 5 { 6.0 } else { 10.0 }
-    let cell_gap = prose_row_gap(scaled_font_pt(cell_size, prefs.size), prefs.spacing)
+    let cell_gap = prose_row_gap(
+        scaled_font_pt(cell_size, prefs.size),
+        prefs.spacing,
+        (cell_size + 6.0) * font_size_scale(prefs.size)
+    )
     let col_widths = table_column_widths(mut v, lines, row_indices, col_count, table_w, cell_pad_x, cell_size, prefs, custom_ready)
     if col_widths.is_empty() { return false }
     let outer_style = v.style(ui.Style {
@@ -386,7 +390,12 @@ priv fn rich_body(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>, widt
                         else if line.kind == .Heading && line.level == 2 { size + 4.0 }
                         else if line.kind == .Heading { size + 2.0 }
                         else { size }
-                    v.col("prose", ui.Box { gap: prose_row_gap(scaled_font_pt(row_pt, prefs.size), prefs.spacing) }) { mut v =>
+                    let row_gap = prose_row_gap(
+                        scaled_font_pt(row_pt, prefs.size),
+                        prefs.spacing,
+                        (row_pt + 6.0) * font_size_scale(prefs.size)
+                    )
+                    v.col("prose", ui.Box { gap: row_gap }) { mut v =>
                         paint_selection(mut v, p, selection)
                         inline_text(mut v, p, line, std.num.max(48.0, width - inset), size, body, selection, 0, prefs, custom_ready)
                     }
