@@ -538,3 +538,32 @@ test "task_claim refuses to hijack a thread already covered by an earlier comple
         assert card_by_id(snap1, "local-newcomer") is .Some(nc) && nc.linked.is_empty() && nc.lane == "Running"
     }
 }
+
+test "active unlinked local tasks prefer unique Running main agent over idle Review containers" {
+    let run_raw = test_card("t3:studio:bones-run", "Running", "t3:studio:bones")
+    run_raw.group = "bones-workspace"
+    run_raw.covered = true
+    let run_cover = local_card("local-bones-run", "Running")
+    run_cover.project = "t3:studio:bones"
+    run_cover.group = "bones-workspace"
+    run_cover.linked = run_raw.id.clone()
+
+    let rev_raw = test_card("t3:studio:bones-rev", "Review", "t3:studio:bones")
+    rev_raw.group = "bones-workspace"
+    rev_raw.covered = true
+    let rev_cover = local_card("local-bones-rev", "Review")
+    rev_cover.project = "t3:studio:bones"
+    rev_cover.group = "bones-workspace"
+    rev_cover.linked = rev_raw.id.clone()
+
+    let unlinked = local_card("local-mcp-child", "Running")
+    unlinked.project = "t3:studio:bones"
+    unlinked.group = "bones-workspace"
+
+    let s = Snapshot { cards: [run_raw, run_cover, rev_raw, rev_cover, unlinked] }
+    let rows = visible(s, View { collapsed: [] })
+    let groups = build_card_groups(s, rows)
+    let run_group = for g in groups { if s.cards[rows[g.row]].id == "local-bones-run" { break g } } else { CardGroup { row: 99 } }
+    assert run_group.row != 99 && run_group.children.len() == 1
+    assert s.cards[rows[run_group.children[0]]].id == "local-mcp-child"
+}

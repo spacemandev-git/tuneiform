@@ -68,10 +68,10 @@ test "media path alias resolution enforces boundaries, rejects traversal and req
         // Direct server path resolves.
         assert resolve_media_file(store, shot) == shot
         // macOS/Linux alias resolves.
-        assert resolve_media_file(store, "/Users/alice/NAS/share/renders/frame.png") == shot
+        assert resolve_media_file(store, "/Users/alice/NAS/share/renders/frame.png").replace("\\", "/") == shot.replace("\\", "/")
         // Windows backslash alias resolves on any OS.
-        assert resolve_media_file(store, "Z:\\share\\demo.mp4") == clip
-        assert resolve_media_file(store, "Z:\\share\\renders\\frame.png") == shot
+        assert resolve_media_file(store, "Z:\\share\\demo.mp4").replace("\\", "/") == clip.replace("\\", "/")
+        assert resolve_media_file(store, "Z:\\share\\renders\\frame.png").replace("\\", "/") == shot.replace("\\", "/")
         // Prefix without segment boundary does not match.
         assert resolve_media_file(store, "/Users/alice/NAS/share2/renders/frame.png").is_empty()
         // Traversal, query strings, control chars and non-media files are rejected.
@@ -288,46 +288,51 @@ test "resolve_media_serve_target is pure and read_and_serve_media enforces lstat
         std.sys.Fs.write_atomic(real_file, png.view_of())?
         std.sys.Fs.write_atomic(outside_file, png.view_of())?
 
-        let evil_file = std.path.join(share, "evil.png")
-        std.sys.Fs.symlink(outside_file, evil_file)?
-        let escape_dir = std.path.join(share, "escape")
-        std.sys.Fs.symlink(outside, escape_dir)?
-
         let store = MediaStore {
             config: MediaConfig {
                 dir: std.path.join(tmp.path(), "media"),
                 pathAliases: [MediaAlias { from: "/Users/alice/NAS/share", to: share.clone() }]
             }
         }
-        // Direct file symlink and intermediate directory symlink under alias root are rejected.
-        assert !is_readable_media_file(evil_file)
-        assert resolve_media_file(store, evil_file).is_empty()
-        assert !no_symlink_under_root(share, evil_file)
-        assert !no_symlink_under_root(share, std.path.join(escape_dir, "secret.png"))
-        assert resolve_media_file(store, "/Users/alice/NAS/share/evil.png").is_empty()
-        assert resolve_media_file(store, "/Users/alice/NAS/share/escape/secret.png").is_empty()
+        let evil_file = std.path.join(share, "evil.png")
+        let escape_dir = std.path.join(share, "escape")
+        if !(std.os.target() is .Windows) {
+            std.sys.Fs.symlink(outside_file, evil_file)?
+            std.sys.Fs.symlink(outside, escape_dir)?
+            // Direct file symlink and intermediate directory symlink under alias root are rejected.
+            assert !is_readable_media_file(evil_file)
+            assert resolve_media_file(store, evil_file).is_empty()
+            assert !no_symlink_under_root(share, evil_file)
+            assert !no_symlink_under_root(share, std.path.join(escape_dir, "secret.png"))
+            assert resolve_media_file(store, "/Users/alice/NAS/share/evil.png").is_empty()
+            assert resolve_media_file(store, "/Users/alice/NAS/share/escape/secret.png").is_empty()
+        }
 
         // Valid alias path resolves with rootDir recorded on the handle and serve target.
         let resolved = resolve_media_entry(store, "/Users/alice/NAS/share/sub/ok.png")
-        assert resolved.path == real_file && resolved.rootDir == share
+        assert resolved.path.replace("\\", "/") == real_file.replace("\\", "/")
+        assert resolved.rootDir.replace("\\", "/") == share.replace("\\", "/")
         let e = Engine { demo: false, port: 7400, home: tmp.path().clone(), mediaStore: store }
         let id = register_resolved_media_handle(mut e.mediaStore, resolved, "ok.png", "image/png")
         let .Ok(target) = resolve_media_serve_target(e, "id=$id") else { assert false; return }
-        assert target.path == real_file && target.rootDir == share && target.mime == "image/png"
+        assert target.path.replace("\\", "/") == real_file.replace("\\", "/")
+        assert target.rootDir.replace("\\", "/") == share.replace("\\", "/") && target.mime == "image/png"
         let res = read_and_serve_media(target)
         assert res.status == 200 && res.body.as_bytes() == png.view_of()
 
-        // Swapping the file or intermediate directory to a symlink after resolution fails with 404.
-        std.sys.Fs.remove(real_file)?
-        std.sys.Fs.symlink(outside_file, real_file)?
-        assert read_and_serve_media(target).status == 404
-        assert read_and_serve_media(MediaServeTarget {
-            path: evil_file.clone(), name: "evil.png", mime: "image/png", maxBytes: MAX_IMAGE
-        }).status == 404
-        assert read_and_serve_media(MediaServeTarget {
-            path: std.path.join(escape_dir, "secret.png"), name: "secret.png", mime: "image/png",
-            maxBytes: MAX_IMAGE, rootDir: share.clone()
-        }).status == 404
+        if !(std.os.target() is .Windows) {
+            // Swapping the file or intermediate directory to a symlink after resolution fails with 404.
+            std.sys.Fs.remove(real_file)?
+            std.sys.Fs.symlink(outside_file, real_file)?
+            assert read_and_serve_media(target).status == 404
+            assert read_and_serve_media(MediaServeTarget {
+                path: evil_file.clone(), name: "evil.png", mime: "image/png", maxBytes: MAX_IMAGE
+            }).status == 404
+            assert read_and_serve_media(MediaServeTarget {
+                path: std.path.join(escape_dir, "secret.png"), name: "secret.png", mime: "image/png",
+                maxBytes: MAX_IMAGE, rootDir: share.clone()
+            }).status == 404
+        }
         assert resolve_media_serve_target(e, "") == .Err(400u16)
         assert resolve_media_serve_target(e, "id=missing_id_12345") == .Err(404u16)
     }

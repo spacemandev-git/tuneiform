@@ -153,15 +153,22 @@ priv fn grouped_parent_with_map(s: Snapshot, rows: Vec<u64>, owners: Map<str, u6
         if orch_count > 1 { return .None }
         let main_pos: Option<u64> = .None
         let main_count: u64 = 0
+        let running_pos: Option<u64> = .None
+        let running_count: u64 = 0
         for j in 0..rows.len() {
             if j == pos { continue }
             let owner = s.cards[rows[j]]
             if is_project_main_container(s, owner) && same_task_project(owner, c) {
                 main_pos = .Some(j)
                 main_count += 1
+                if owner.lane == "Running" {
+                    running_pos = .Some(j)
+                    running_count += 1
+                }
             }
         }
         if main_count == 1 { return main_pos }
+        if running_count == 1 { return running_pos }
     }
     .None
 }

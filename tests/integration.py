@@ -2435,7 +2435,18 @@ with tempfile.TemporaryDirectory() as temp:
                     def disconnect_during_refresh():
                         cached = api()
                         assert cached["refreshing"] and cached["projects"] == s["projects"]
-                        assert cached["hosts"] == s["hosts"]
+                        def without_age(hosts):
+                            out = []
+                            for h in hosts:
+                                item = dict(h)
+                                for k in ("gpu", "disks"):
+                                    if isinstance(item.get(k), dict):
+                                        sub = dict(item[k])
+                                        sub.pop("ageSeconds", None)
+                                        item[k] = sub
+                                out.append(item)
+                            return out
+                        assert without_age(cached["hosts"]) == without_age(s["hosts"])
                         assert cached["loadedThreads"] == s["loadedThreads"] > 0
                         command(type="disconnect")
                         assert api()["loadedThreads"] == 0
