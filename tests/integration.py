@@ -1814,11 +1814,14 @@ def test_remove():
     dependent = command(type="create", title="Dependent task", project="Board", brief="Wait on prereqs",
                         dependsOn=[done_prereq, open_prereq])["id"]
     command(type="update", **ref(card_by_id(done_prereq)), state="done", text="Completed")
+    dep_before_done_remove = card_by_id(dependent)
     command(type="remove", **ref(card_by_id(done_prereq)))
     assert card_by_id(done_prereq) is None
     dep_after_done = card_by_id(dependent)
     assert dep_after_done["dependsOn"] == [open_prereq] and done_prereq not in dep_after_done["dependsOn"]
+    assert dep_after_done["version"] != dep_before_done_remove["version"]
     assert dep_after_done["lane"] == "Waiting"
+    command(type="update", **ref(dep_before_done_remove), state="doing", text="Stale version", status=409)
 
     command(type="remove", **ref(card_by_id(open_prereq)))
     assert card_by_id(open_prereq) is None
@@ -1832,8 +1835,36 @@ def test_remove():
     command(type="remove", **ref(dep_cleared))
     assert card_by_id(dependent) is None
 
+    # Removing an MCP requestId task prevents reusing that requestId to resurrect it.
+    mcp_task = command(type="intake", title="MCP removable", brief="Initial", requestId="remove-req-1")["id"]
+    mcp_card = card_by_id(mcp_task)
+    assert mcp_card and mcp_task.startswith("local-mcp-")
+    command(type="remove", **ref(mcp_card))
+    assert card_by_id(mcp_task) is None
+    command(type="intake", title="MCP retry", brief="Other", requestId="remove-req-1", status=409)
+    assert card_by_id(mcp_task) is None
+
     assert not any(n in ("t3_thread_organize", "t3_thread_update", "t3_thread_send", "t3_thread_launch")
                    for n, _ in calls[start:])
+
+    # Removing the launching orchestrator task keeps the project orchestrator thread for subsequent tasks.
+    orch_before = len([n for n, _ in calls if n == "t3_thread_launch"])
+    orch_first = command(type="create", title="Orch keep 1", brief="Start", project="West",
+                         target="t3:west:empty", orchestrate=True)["id"]
+    command(type="dispatch", **ref(card_by_id(orch_first)))
+    orch_card = card_by_id(orch_first)
+    assert orch_card["orchestrator"] and orch_card["threadId"]
+    orch_thread = orch_card["threadId"]
+    orch_second = command(type="create", title="Orch keep 2", brief="Reuse", project="West",
+                          target="t3:west:empty", orchestrate=True)["id"]
+    command(type="remove", **ref(orch_card))
+    assert card_by_id(orch_first) is None
+    command(type="dispatch", **ref(card_by_id(orch_second)))
+    orch_second_card = card_by_id(orch_second)
+    assert orch_second_card["threadId"] == orch_thread
+    assert len([n for n, _ in calls if n == "t3_thread_launch"]) == orch_before + 1
+    command(type="remove", **ref(orch_second_card))
+    assert card_by_id(orch_second) is None
 
     # Board MCP must expose only the 7 existing tools and no remove/delete tool.
     child = subprocess.Popen([BINARY, "--mcp"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

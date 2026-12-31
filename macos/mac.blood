@@ -94,7 +94,7 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
         .Queue { action } => queue_event(mut state, move action),
         .Review { action } => review_event(mut state, move action),
         .Blocker { id } => open_blocker(mut state.view, state.data, id),
-        .Dependency { id } => toggle_dependency(mut state.view, id),
+        .Dependency { id } => toggle_dependency(mut state.view, state.data, id),
         .Triage { filter } => choose_triage(mut state.view, filter),
         .OpenCard { id } => {
             if !state.projectMenu && card_by_id(state.data, id) is .Some(t) { open_card(mut state.view, t) }

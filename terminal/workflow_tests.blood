@@ -66,10 +66,10 @@ test "prerequisites reject duplicate, missing and cyclic task references and pre
     let s = Snapshot { cards: board.tasks.clone() }
     let v = View { editing: .Brief, title: "Next", draft: "Start here" }
     pick_dependencies(mut v, s, "")
-    toggle_dependency(mut v, "A")
+    toggle_dependency(mut v, s, "A")
     dependency_key(mut v, s, terminal.KEY_ENTER)
     pick_dependencies(mut v, s, "")
-    toggle_dependency(mut v, "B")
+    toggle_dependency(mut v, s, "B")
     dependency_key(mut v, s, terminal.KEY_ESCAPE)
     assert v.prerequisites.selected == ["A"] && v.draft == "Start here"
     assert !v.prerequisites.open && v.prerequisites.options.is_empty()

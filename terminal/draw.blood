@@ -647,8 +647,8 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
 // Board and Reader share this three-row confirmation. It takes no text.
 priv fn draw_remove(mut g: terminal.Grid, s: Snapshot, v: View, footer: u64) {
     let w = g.cols - 2
-    let detail = if card_by_id(s, v.selected) is .Some(c) { remove_detail(s, c) }
-        else { "Removes this local task from Tuneiform." }
+    let detail = if card_by_id(s, v.selected) is .Some(c) { remove_detail_fit(s, c, w, g.width_method) }
+        else { "Removes local task from Tuneiform." }
     label(mut g, 1, footer, w, prompt(s, v), amber(), true)
     label(mut g, 1, footer + 1, w, detail, muted())
     if v.request.is_empty() { label(mut g, 1, footer + 2, w, "y / Enter remove    Esc cancel", ink()) }

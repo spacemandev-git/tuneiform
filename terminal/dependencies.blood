@@ -156,10 +156,10 @@ priv fn pick_dependencies(mut v: View, s: Snapshot, id: str) {
     v.prerequisites = move picker
 }
 
-priv fn toggle_dependency(mut v: View, id: str) {
+priv fn toggle_dependency(mut v: View, s: Snapshot, id: str) {
     if !v.prerequisites.open { return }
     if v.prerequisites.selected.contains(id) { v.prerequisites.selected = v.prerequisites.selected.filter { x => x != id } }
-    else { v.prerequisites.selected.push(id.clone()) }
+    else if card_by_id(s, id).is_some() { v.prerequisites.selected.push(id.clone()) }
 }
 
 priv fn dependency_key(mut v: View, s: Snapshot, code: u32) {
@@ -182,7 +182,7 @@ priv fn dependency_key(mut v: View, s: Snapshot, code: u32) {
     else if code == terminal.KEY_DOWN || code == 'j' { v.prerequisites.cursor = std.num.min(n - 1, v.prerequisites.cursor + 1) }
     else if code == ' ' {
         let id = v.prerequisites.options[v.prerequisites.cursor].id.clone()
-        if v.prerequisites.selected.contains(id) || card_by_id(s, id).is_some() { toggle_dependency(mut v, id) }
+        toggle_dependency(mut v, s, id)
     }
 }
 

@@ -197,7 +197,7 @@ test "the removal confirmation fits narrow and wide screens without a text field
                 input(mut v, s, rows, 'X')
                 render(mut g, s, mut v, rows, "", false, mut hits)
                 assert role_row(g, h - 3).contains("Remove task from board? · Atlas")
-                assert role_row(g, h - 2).contains("Removes this local task from")
+                assert role_row(g, h - 2).contains("Removes") && role_row(g, h - 2).contains("local task from")
                 assert role_row(g, h - 1).contains("y / Enter remove    Esc cancel")
                 if w == 120 {
                     assert role_row(g, h - 3).contains("Atlas / Work local")
@@ -219,9 +219,26 @@ test "the removal confirmation fits narrow and wide screens without a text field
                 v.selected = "gone"
                 render(mut g, s, mut v, rows, "", false, mut hits)
                 assert role_row(g, h - 3).contains("Remove task from board?")
-                assert role_row(g, h - 2).contains("Removes this local task from")
+                assert role_row(g, h - 2).contains("Removes local task from")
             }
         }
+        // Narrow confirmations must prioritize linked-thread and dependency warnings.
+        let s = removal_board()
+        s.cards[0].linked = "thread"
+        s.cards[0].threadId = "run-0"
+        let dep1 = work_item("dep-1", "Atlas", 10, "one", "Dep 1")
+        dep1.dependsOn = ["local"]
+        let dep2 = work_item("dep-2", "Atlas", 11, "one", "Dep 2")
+        dep2.dependsOn = ["local"]
+        s.cards.push(move dep1)
+        s.cards.push(move dep2)
+        let narrow = terminal.new_grid(40, 12)
+        let v = View {}
+        let rows = point_at(mut v, s, "local")
+        let hits: Vec<Hit> = []
+        input(mut v, s, rows, 'X')
+        render(mut narrow, s, mut v, rows, "", false, mut hits)
+        assert role_row(narrow, 10).contains("T3 thread stays open") && role_row(narrow, 10).contains("2 deps blocked")
     }
 }
 

@@ -31,6 +31,22 @@ priv fn remove_detail(s: Snapshot, t: Card) -> str {
     text
 }
 
+// Keep linked-thread and dependency warnings visible on narrow terminals.
+priv fn remove_detail_fit(s: Snapshot, t: Card, width: u64, method: ui.tokens.WidthMethod) -> str {
+    let full = remove_detail(s, t)
+    if ui.tokens.str_width_with(full, method) <= width { return full }
+    let linked = !t.linked.is_empty() || !t.threadId.is_empty()
+    let deps = if t.status != "done" { dependent_count(s, t.id) } else { 0 }
+    if linked && deps > 0 {
+        let noun = if deps == 1 { "dep" } else { "deps" }
+        return "T3 thread stays open · $deps $noun blocked"
+    }
+    if linked { return "Linked T3 thread stays open in T3." }
+    if deps == 1 { return "1 dependent task stays blocked." }
+    if deps > 1 { return "$deps dependent tasks stay blocked." }
+    "Removes local task from Tuneiform."
+}
+
 priv fn start_remove(mut v: View, _s: Snapshot, t: Card) {
     if !v.request.is_empty() || v.editing != .None || sending(v.reader) { return }
     if t.kind != "local" { v.message = "Only local tasks can be removed from the board."; return }
@@ -55,21 +71,35 @@ priv fn remove_key(mut v: View, s: Snapshot, code: u32) {
     v.message = "This item has changed. Reopen it to see the latest update."
 }
 
+priv fn bump_revision(mut t: Card, now: u64) {
+    t.touched = std.num.max(now, t.touched + 1)
+    t.version = "${t.touched}-${t.log.len()}"
+}
+
 // The caller has checked the version and the launch reservation. Only the
 // board record goes away. T3 threads are never stopped or archived here.
-priv fn remove_task(mut e: Engine, t: Card) -> http.Response needs { std.sys.Fs } {
+priv fn remove_task(mut e: Engine, t: Card, now: u64) -> http.Response needs { std.sys.Fs } {
     let b = e.ledger.clone()
     b.tasks = b.tasks.filter { item => item.id != t.id }
     b.marks = b.marks.filter { m => m.id != t.id }
-    // The marked source thread is still in T3. Remember it so the next scan
-    // does not submit the same task again.
+    // Remember removed T3 intake and MCP requestId submissions so later scans
+    // or retries cannot resurrect them or silently satisfy old prerequisites.
     let from_thread = if t.source is .Some(origin) { !origin.threadId.is_empty() } else { false }
-    if (from_thread || t.id.starts_with("local-t3-")) && !b.dismissed.contains(t.id) { b.dismissed.push(t.id.clone()) }
-    // Keep the project's persistent thread reachable for later work.
+    if (from_thread || t.id.starts_with("local-t3-") || t.id.starts_with("local-mcp-")) && !b.dismissed.contains(t.id) {
+        b.dismissed.push(t.id.clone())
+    }
+    // Keep the project's persistent orchestrator reachable even when no
+    // sibling task has received its thread ID yet.
     if t.orchestrator && !t.target.is_empty() && !t.threadId.is_empty() {
+        let linked = if t.linked.is_empty() && !t.machine.is_empty() { "t3:${t.machine}:${t.threadId}" } else { t.linked.clone() }
+        b.orchestrators = b.orchestrators.filter { saved => saved.target != t.target }
+        b.orchestrators.push(ProjectOrchestrator {
+            target: t.target.clone(), machine: t.machine.clone(), threadId: t.threadId.clone(), linked
+        })
         for other in mut b.tasks {
             if other.orchestrated && other.target == t.target && other.machine == t.machine && other.threadId == t.threadId {
                 other.orchestrator = true
+                bump_revision(mut other, now)
                 break
             }
         }
@@ -77,7 +107,12 @@ priv fn remove_task(mut e: Engine, t: Card) -> http.Response needs { std.sys.Fs 
     // Completed work still satisfies its dependents. An unfinished
     // prerequisite stays as a missing edge, so its dependents never start.
     if t.status == "done" {
-        for i in 0..b.tasks.len() { b.tasks[i].dependsOn = b.tasks[i].dependsOn.filter { dep => dep != t.id } }
+        for i in 0..b.tasks.len() {
+            if b.tasks[i].dependsOn.contains(t.id) {
+                b.tasks[i].dependsOn = b.tasks[i].dependsOn.filter { dep => dep != t.id }
+                bump_revision(mut b.tasks[i], now)
+            }
+        }
     }
     commit_board(mut e, move b)
 }

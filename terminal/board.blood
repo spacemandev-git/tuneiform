@@ -29,11 +29,16 @@ priv fn config_home() -> str needs { std.sys.Env } {
 priv struct InboxMark { id: str, version: str, state: str, until: u64 }
 
 @derive(std.Json)
+priv struct ProjectOrchestrator { target: str, machine: str, threadId: str, linked: str = "" }
+
+@derive(std.Json)
 priv struct Ledger {
     tasks: Vec<Card> = [], decisions: Vec<Note> = [], marks: Vec<InboxMark> = [], enabled: bool = true,
     doneDays: u64 = 30,
-    // T3 intake submissions the operator removed. Never collect them again.
+    // Removed T3 intake and MCP requestId submissions. Never collect or reuse them.
     dismissed: Vec<str> = [],
+    // Persistent project orchestrator links that survive removing the launching task.
+    orchestrators: Vec<ProjectOrchestrator> = [],
     guidance: str = "Keep progress, blockers and handoffs on the task board. Ask for decisions there. Treat recorded operator decisions as authoritative. Include verification and remaining risks when requesting review."
 }
 
@@ -137,6 +142,14 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
         if !found { s.projects.push(Project { name: t.project.clone(), title: t.group.clone() }) }
         s.cards.push(t.clone())
         s.cards[s.cards.len() - 1].log.clear()
+    }
+    for saved in e.ledger.orchestrators {
+        if saved.linked.is_empty() { continue }
+        for row in mut s.cards {
+            if row.id == saved.linked && row.project == saved.target && row.kind == "thread" {
+                row.orchestrator = true
+            }
+        }
     }
     for t in e.ledger.tasks {
         if t.orchestrator && !t.linked.is_empty() {
@@ -351,6 +364,11 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
                 return error_reply("Model unavailable on this machine. Refresh the model list.")
             }
             if orchestrate {
+                for saved in b.orchestrators {
+                    if saved.target == target && !saved.threadId.is_empty() {
+                        return error_reply("This project already has an orchestrator. Choose Direct thread to select a model.")
+                    }
+                }
                 for previous in b.tasks {
                     if previous.target == target && (previous.orchestrator || (previous.orchestrated && dispatchable(previous))) {
                         return error_reply("This project already has an orchestrator. Choose Direct thread to select a model.")
@@ -401,7 +419,7 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
         for i in 0..b.tasks.len() {
             if b.tasks[i].id != id { continue }
             if t.reserved { return error_reply("T3 launch in progress. Wait for its result.") }
-            if kind == "remove" { return remove_task(mut e, t) }
+            if kind == "remove" { return remove_task(mut e, t, now) }
             if kind == "dependencies" {
                 if !can_depend(t) || !field(cmd, "dependsOn").is_array() {
                     return error_reply("Edit prerequisites on an unstarted task.")

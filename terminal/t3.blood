@@ -14,6 +14,16 @@ priv fn project_thread(board: Ledger, t: Card) -> Option<Card> {
                 return .Some(item.clone())
             }
         }
+        for saved in board.orchestrators {
+            if saved.target != t.target || saved.threadId.is_empty() { continue }
+            let root = work_item(saved.linked, "", 0, saved.target, "")
+            root.target = saved.target.clone()
+            root.machine = saved.machine.clone()
+            root.threadId = saved.threadId.clone()
+            root.linked = saved.linked.clone()
+            root.orchestrator = true
+            return .Some(move root)
+        }
     }
     .None
 }
@@ -98,6 +108,13 @@ priv fn finish_launch(mut e: Engine, job: Launch, result: std.json.Value) -> htt
     b.tasks[i].runId = str_field(result, "runId")
     b.tasks[i].linked = "t3:${b.tasks[i].machine}:$id"
     b.tasks[i].link = thread_link(str_field(result, "link"))
+    if b.tasks[i].orchestrator && !b.tasks[i].target.is_empty() {
+        let target = b.tasks[i].target.clone()
+        b.orchestrators = b.orchestrators.filter { saved => saved.target != target }
+        b.orchestrators.push(ProjectOrchestrator {
+            target, machine: b.tasks[i].machine.clone(), threadId: id.clone(), linked: b.tasks[i].linked.clone()
+        })
+    }
     let queued = str_field(result, "delivery") == "queued" || str_field(result, "status") == "queued"
     let status = if queued { "Queued in T3, awaiting pickup." }
         else if b.tasks[i].orchestrated { "Submitted to the project orchestrator." } else { "T3 thread started." }

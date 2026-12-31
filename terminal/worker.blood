@@ -23,12 +23,28 @@ priv fn start_scan(mut e: Engine, now: u64) -> Option<Scan> {
     for peer in e.fleet.file.peers {
         if peer.grant == session.login.fleetGrant && !peer.pending { session.verifyPeers.push(peer.clone()) }
     }
+    let running = e.ledger.tasks.filter { t => (t.orchestrator || ((t.lane == "Running" || t.status == "queued") &&
+        !t.orchestrated)) && !t.threadId.is_empty() }
+    for saved in e.ledger.orchestrators {
+        if saved.threadId.is_empty() || saved.machine.is_empty() { continue }
+        let present = for item in running {
+            if item.machine == saved.machine && item.threadId == saved.threadId { break true }
+        } else { false }
+        if !present {
+            let root = work_item(saved.linked, "", 0, saved.target, "")
+            root.target = saved.target.clone()
+            root.machine = saved.machine.clone()
+            root.threadId = saved.threadId.clone()
+            root.linked = saved.linked.clone()
+            root.orchestrator = true
+            running.push(move root)
+        }
+    }
     .Some(Scan {
         generation: e.generation, session, connected: e.data.connection == "connected", settled: e.settled,
         catalog: DiscoveryCatalog { local: LocalServices { machine: e.localT3.clone(), port: e.port } },
         initial: e.data.hosts.is_empty(),
-        running: e.ledger.tasks.filter { t => (t.orchestrator || ((t.lane == "Running" || t.status == "queued") &&
-            !t.orchestrated)) && !t.threadId.is_empty() }
+        running
     })
 }
 

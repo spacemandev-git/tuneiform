@@ -111,3 +111,41 @@ test "native removal on the board accepts cancel and confirm keys without a draf
         }
     }
 }
+
+test "native removal rejects swarm threads and works over a linked secret request" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: sample_board(), compact: true }
+        s.view.mode = .Swarm
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        desktop_input(mut s.view, s.data, 'X')
+        assert s.view.editing == .None && s.view.message == "Only local tasks can be removed from the board."
+        s.view.mode = .Kanban
+        s.data.cards[0].kind = "local"
+        s.data.cards[0].linked = "B"
+        open_card(mut s.view, s.data.cards[0])
+        s.view.reader.privateRequest = true
+        start_remove(mut s.view, s.data, s.data.cards[0])
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        let editor = ui.key("root").child("editor")
+        assert has_node(mut r, editor.child("remove-actions").child("confirm-remove"))
+    }
+}
+
+test "native dependency clicks cannot reselect a missing prerequisite" {
+    let s = sample_board()
+    s.cards[0].kind = "local"
+    s.cards[0].dependsOn = ["removed-prereq"]
+    let state = Desktop { data: s }
+    pick_dependencies(mut state.view, state.data, "C")
+    assert state.view.prerequisites.selected == ["removed-prereq"]
+    let cmds = ui.Cmds.new<Event>()
+    apply_event(mut state, .Dependency { id: "removed-prereq" }, mut cmds)
+    assert state.view.prerequisites.selected.is_empty()
+    apply_event(mut state, .Dependency { id: "removed-prereq" }, mut cmds)
+    assert state.view.prerequisites.selected.is_empty()
+}

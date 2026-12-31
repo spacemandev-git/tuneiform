@@ -258,3 +258,108 @@ test "agents have no tool to remove board tasks" {
         assert !name.is_empty() && !name.contains("remove") && !name.contains("delete")
     }
 }
+
+test "removing the orchestrator task preserves the project thread for queued siblings" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let e = Engine { demo: false, port: 1 }
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-orch-keep") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        e.home = tmp.path().clone()
+        assert load_ledger(e.home).is_some()
+        e.data.connection = "connected"
+        e.data.projects.push(Project { name: "t3:west:p", title: "P", group: "P", machine: "west", projectId: "p", target: true })
+        e.data.hosts.push(Node { id: "west", name: "West", status: "live", model: "", error: "",
+            cpu: 5, cores: 4, memory: 10, ram: 16, free: 40, history: [], slots: 4, at: 1000 })
+        let thread = test_card("t3:west:run-0", "Running", "t3:west:p")
+        thread.machine = "west"
+        thread.threadId = "run-0"
+        e.data.cards.push(move thread)
+        e.t3 = Session { primary: "west", tools: ["t3_thread_launch", "t3_thread_send"] }
+        let first = work_item("first", "P", 1, "t3:west:p", "First")
+        first.target = "t3:west:p"
+        first.orchestrated = true
+        first.orchestrator = true
+        first.machine = "west"
+        first.threadId = "run-0"
+        first.linked = "t3:west:run-0"
+        let queued = work_item("second", "P", 2, "t3:west:p", "Second")
+        queued.target = "t3:west:p"
+        queued.orchestrated = true
+        e.ledger.tasks = [first.clone(), move queued]
+        assert change(mut e, remove_command(first)).status == 200
+        assert e.ledger.tasks.len() == 1 && e.ledger.orchestrators.len() == 1
+        assert e.ledger.orchestrators[0].threadId == "run-0"
+        let snap = snapshot(e, 3)
+        assert card_by_id(snap, "t3:west:run-0") is .Some(orch) && orch.orchestrator
+        let .Ok(job) = reserve_launch(mut e, 0) else { assert false; return }
+        assert job.tool == "t3_thread_send" && job.destination == "run-0"
+        assert !e.ledger.tasks[0].orchestrator
+        let .Some(saved) = load_ledger(e.home) else { assert false; return }
+        assert saved.orchestrators.len() == 1 && saved.orchestrators[0].threadId == "run-0"
+    }
+}
+
+test "removed MCP requestId tasks cannot be resurrected or satisfy old prerequisites" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-mcp-dismiss") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let e = Engine { demo: false, port: 1, home: tmp.path().clone() }
+        assert load_ledger(e.home).is_some()
+        e.data.connection = "connected"
+        let submit = std.json.Value.parse(r#"{"type":"intake","title":"Prereq","brief":"Original","requestId":"req-1"}"#) ?? .Null
+        let reply = accept_submission(mut e, submit, 10)
+        assert reply.status == 200 && e.ledger.tasks.len() == 1
+        let prereq = e.ledger.tasks[0].clone()
+        let child = work_item("child", "Workspace", 11, "Workspace", "Dependent")
+        child.dependsOn = [prereq.id.clone()]
+        e.ledger.tasks.push(move child)
+        assert change(mut e, remove_command(prereq)).status == 200
+        assert e.ledger.dismissed.contains(prereq.id)
+        let retry = std.json.Value.parse(r#"{"type":"intake","title":"Replacement","brief":"Other","requestId":"req-1"}"#) ?? .Null
+        let blocked = accept_submission(mut e, retry, 12)
+        assert blocked.status == 409 && e.ledger.tasks.len() == 1
+        assert prerequisite(e.ledger, e.ledger.tasks[0]) is .Some(gap) && gap.title == "Missing prerequisite"
+    }
+}
+
+test "indirect updates from removal advance versions and toggle_dependency blocks missing reselection" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let e = Engine { demo: true, port: 1 }
+        let done_task = work_item("done-a", "P", 1, "p", "Done A")
+        record(mut done_task, "done", "Verified", "agent", 2)
+        let dep = work_item("dep-b", "P", 3, "p", "Dep B")
+        dep.dependsOn = ["done-a", "open-c"]
+        let old_dep_version = dep.version.clone()
+        let open_c = work_item("open-c", "P", 4, "p", "Open C")
+        let root = work_item("root", "P", 5, "p", "Root")
+        root.target = "p"
+        root.machine = "west"
+        root.threadId = "T1"
+        root.orchestrated = true
+        root.orchestrator = true
+        let sibling = work_item("sib", "P", 6, "p", "Sibling")
+        sibling.target = "p"
+        sibling.machine = "west"
+        sibling.threadId = "T1"
+        sibling.orchestrated = true
+        let old_sib_version = sibling.version.clone()
+        e.ledger.tasks = [done_task.clone(), move dep, move open_c, root.clone(), move sibling]
+        assert change(mut e, remove_command(done_task)).status == 200
+        assert e.ledger.tasks[0].dependsOn == ["open-c"] && e.ledger.tasks[0].version != old_dep_version
+        let stale_dep = std.json.Value.parse("{\"type\":\"update\",\"id\":\"dep-b\",\"version\":${quote(old_dep_version)},\"state\":\"doing\",\"text\":\"Old\"}") ?? .Null
+        assert change(mut e, stale_dep).status == 409
+        assert change(mut e, remove_command(root)).status == 200
+        assert e.ledger.tasks[2].orchestrator && e.ledger.tasks[2].version != old_sib_version
+        // Unchecking a missing prerequisite works, and toggling again cannot reselect it.
+        let missing = e.ledger.tasks[1].clone()
+        assert change(mut e, remove_command(missing)).status == 200
+        let snap = snapshot(e, 10)
+        let v = View {}
+        pick_dependencies(mut v, snap, "dep-b")
+        assert v.prerequisites.selected == ["open-c"]
+        toggle_dependency(mut v, snap, "open-c")
+        assert v.prerequisites.selected.is_empty()
+        toggle_dependency(mut v, snap, "open-c")
+        assert v.prerequisites.selected.is_empty()
+    }
+}

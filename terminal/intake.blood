@@ -94,6 +94,9 @@ priv fn accept_submission(mut e: Engine, cmd: std.json.Value, now: u64) -> http.
         if unique.len() < 16 { return error_reply("Cannot create a task ID.") }
         "local-${unique[0..16]}"
     } else { submission_id("mcp", input.requestId) }
+    if !input.requestId.is_empty() && e.ledger.dismissed.contains(id) {
+        return error_reply("Request ID belongs to a removed task. Use a new request ID.")
+    }
     for task in e.ledger.tasks {
         if task.id != id { continue }
         if task.title != input.title || task.project != input.project || task.brief != input.brief {
