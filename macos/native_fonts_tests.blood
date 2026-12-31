@@ -1,0 +1,134 @@
+namespace tuneiform
+
+priv fn font_scene_draw(state: Desktop, mut v: ui.View<Event>) {
+    paint(1, state, mut v)
+}
+
+priv fn font_scene_on(mut state: Desktop, move ev: Event, move cmds: ui.Cmds<Event>) -> ui.Cmds<Event> {
+    apply_event(mut state, move ev, mut cmds)
+    cmds
+}
+
+test "native settings General renders font tile with all five presets and updates font on click" {
+    let s = Desktop { data: demo_snapshot(2_000_000_000) }
+    s.data.demo = false
+    open_settings(mut s.view, s.data)
+    s.view.panelBusy = false
+    assert s.view.font.font == "System Sans" && !s.view.fontSave
+
+    let w = ui.Scene.open<Event>(1024, 960.0, 680.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, font_scene_draw)
+
+    let font_tile = ui.key("root").child("settings").child("panel").child("details").child("font")
+    let heading = font_tile.child("heading")
+    let presets = font_tile.child("presets")
+    assert fleet_text(w.slab.v.decl, heading.child("title")) == "Font"
+    assert fleet_text(w.slab.v.decl, heading.child("current")) == "System Sans"
+    for name in font_names() {
+        assert w.rect_of(presets.child(name)).is_some()
+        assert fleet_text(w.slab.v.decl, presets.child(name)) == name
+    }
+
+    for target in ["Avenir Next", "Georgia", "SF Mono", "System Sans"] {
+        w.input_with(mut s, .Activate { id: presets.child(target) }, font_scene_draw, font_scene_on)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, font_scene_draw)
+        assert s.view.font.font == target && s.view.fontSave
+        assert fleet_text(w.slab.v.decl, heading.child("current")) == target
+        s.view.fontSave = false
+    }
+
+    // Compact 720x500 layout and 1.5x-zoomed 480x333 layout keep all five font presets inside the panel bounds.
+    let sizes: Vec<(f32, f32)> = [(720.0, 500.0), (480.0, 333.0)]
+    for size in sizes {
+        let compact = ui.Scene.open<Event>(1024, size.0, size.1)
+        let sh2 = ui.FakeShell {}
+        let _ = compact.step_with(s, mut sh2, ui.OutlineText {}, font_scene_draw)
+        let .Some(panel_rect) = compact.rect_of(ui.key("root").child("settings").child("panel")) else { assert false; return }
+        for name in font_names() {
+            let .Some(btn_rect) = compact.rect_of(presets.child(name)) else { assert false; return }
+            assert btn_rect.x >= panel_rect.x && btn_rect.right() <= panel_rect.right()
+        }
+    }
+
+    // Shift+F on Settings General queues 'F' and cycles the font.
+    w.input_with(mut s, .Key { key: .Char { ch: 'f' }, mods: ui.Mods { shift: true } }, font_scene_draw, font_scene_on)
+    assert s.actions.len() == 1 && s.actions[0] == 'F'
+    settings_key(mut s.view, s.data, s.actions[0])
+    s.actions.clear()
+    assert s.view.font.font == "Avenir Next" && s.view.fontSave
+}
+
+test "style_fonts remaps custom and SF Mono faces while preserving mono blocks and System Sans default" {
+    let p = app_palette("Graphite")
+    let cases: Vec<(str, bool, u8, u8, u8, u8, u8)> = [
+        ("System Sans", false, ui.FACE_REGULAR, ui.FACE_MEDIUM, ui.FACE_SEMIBOLD, ui.FACE_BOLD, ui.FACE_LIGHT),
+        ("Avenir Next", true, FONT_USER_REGULAR, FONT_USER_MEDIUM, FONT_USER_SEMIBOLD, FONT_USER_BOLD, FONT_USER_REGULAR),
+        ("Helvetica Neue", true, FONT_USER_REGULAR, FONT_USER_MEDIUM, FONT_USER_SEMIBOLD, FONT_USER_BOLD, FONT_USER_REGULAR),
+        ("Georgia", true, FONT_USER_REGULAR, FONT_USER_MEDIUM, FONT_USER_SEMIBOLD, FONT_USER_BOLD, FONT_USER_REGULAR),
+        ("Georgia", false, ui.FACE_REGULAR, ui.FACE_MEDIUM, ui.FACE_SEMIBOLD, ui.FACE_BOLD, ui.FACE_LIGHT),
+        ("SF Mono", false, ui.FACE_MONO, ui.FACE_MONO, ui.FACE_MONO, ui.FACE_MONO, ui.FACE_MONO),
+    ]
+    let v = ui.View.new<Event>(64, 720.0, 500.0)
+    for item in cases {
+        let font_name = item.0
+        let custom_ready = item.1
+        v.begin()
+        let reg = v.style(ui.Style { color: rgb(p.text), font: ui.Font { size_pt: 14.0, face: ui.FACE_REGULAR } })
+        let med = v.style(ui.Style { color: rgb(p.text), font: ui.Font { size_pt: 14.0, face: ui.FACE_MEDIUM } })
+        let semi = v.style(ui.Style { color: rgb(p.text), font: ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD } })
+        let bold = v.style(ui.Style { color: rgb(p.text), font: ui.Font { size_pt: 14.0, face: ui.FACE_BOLD } })
+        let light = v.style(ui.Style { color: rgb(p.text), font: ui.Font { size_pt: 14.0, face: ui.FACE_LIGHT } })
+        let mono = v.style(ui.Style { color: rgb(p.accent), font: ui.Font { size_pt: 13.0, face: ui.FACE_MONO } })
+        let tab_mono = v.style(ui.Style { color: rgb(p.accent), font: ui.Font { size_pt: 13.0, face: ui.FACE_TABULAR_MONO } })
+        v.col("root", ui.Box {}) { mut v =>
+            v.text("reg", "Regular", reg)
+            v.text("med", "Medium", med)
+            v.text("semi", "Semibold", semi)
+            v.text("bold", "Bold", bold)
+            v.text("light", "Light", light)
+            v.text("mono", "code()", mono)
+            v.text("tab", "1234", tab_mono)
+            v.field("input", "Hint", "typed", ui.FieldSpec {}, { move value => Event.Text { value: move value } })
+        }
+        style_fields(mut v, p)
+        style_fonts(mut v, font_name, custom_ready)
+
+        let root = ui.key("root")
+        let checks: Vec<(str, u8)> = [
+            ("reg", item.2),
+            ("med", item.3),
+            ("semi", item.4),
+            ("bold", item.5),
+            ("light", item.6),
+            ("mono", ui.FACE_MONO),
+            ("tab", ui.FACE_TABULAR_MONO),
+            ("input", item.2),
+        ]
+        for pair in checks {
+            let .Some(node) = v.decl.find(root.child(pair.0)) else { assert false; return }
+            let idx = node.to_u64()
+            assert v.decl.font[idx].face == pair.1
+            assert v.decl.style_of(idx).font.face == pair.1
+        }
+    }
+}
+
+test "live_type uses sans-serif FACE_REGULAR by default instead of monospace" {
+    let p = app_palette("Graphite")
+    let v = ui.View.new<Event>(32, 720.0, 500.0)
+    v.begin()
+    let live_style = live_type(mut v, p.subtle, 12.0)
+    let code_style = mono_type(mut v, p.accent, 13.0)
+    v.col("root", ui.Box {}) { mut v =>
+        v.text("meta", "2m ago", live_style)
+        v.text("url", "https://example.test/mcp", code_style)
+    }
+    let root = ui.key("root")
+    let .Some(meta) = v.decl.find(root.child("meta")) else { assert false; return }
+    let .Some(url) = v.decl.find(root.child("url")) else { assert false; return }
+    assert v.decl.font[meta.to_u64()].face == ui.FACE_REGULAR
+    assert v.decl.style_of(meta.to_u64()).font.face == ui.FACE_REGULAR
+    assert v.decl.font[url.to_u64()].face == ui.FACE_MONO
+    assert v.decl.style_of(url.to_u64()).font.face == ui.FACE_MONO
+}

@@ -166,7 +166,14 @@ priv fn draw_settings(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: 
         return
     }
     x = 1
-    action(mut g, mut hits, mut x, 2 + gap, 'Y', "Y Theme · ${theme_name(v.theme)}")
+    let theme_label = if wide { "Y Theme · ${theme_name(v.theme)}" } else { "Y ${theme_name(v.theme)}" }
+    action(mut g, mut hits, mut x, 2 + gap, 'Y', theme_label)
+    action(mut g, mut hits, mut x, 2 + gap, 'F', "F Font: ${v.font.font}")
+    if w >= 84 && x + 33 < w {
+        label(mut g, x + 1, 2 + gap, w - x - 2, "F cycle · applies to desktop app", muted())
+    } else if w >= 60 && x + 12 < w {
+        label(mut g, x + 1, 2 + gap, w - x - 2, "desktop app", muted())
+    }
     let sound_row = 3 + 2 * gap
     label(mut g, 2, sound_row, w - 4, "Inbox sound", ink(), true)
     if w >= 52 { label(mut g, 16, sound_row, w - 18, "4–9 select a preset", muted()) }

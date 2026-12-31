@@ -36,7 +36,7 @@ test "Settings fits beside startup progress, opens from status pill, and exposes
                 assert hit.x + hit.w <= w && hit.y < h
                 keys.push(hit.code)
             }
-            for code in [terminal.KEY_ESCAPE, 'g', 's', 'Y', 'n', 'b', 't', '1', '2', '3', '0', 'c', 'u', 'y'] {
+            for code in [terminal.KEY_ESCAPE, 'g', 's', 'Y', 'F', 'n', 'b', 't', '1', '2', '3', '0', 'c', 'u', 'y'] {
                 assert keys.contains(code)
             }
             let top: u64 = if h < 16 { 5 } else { 8 }
@@ -118,7 +118,7 @@ test "Settings hides unavailable and live-only actions" {
         s.demo = true
         input(mut demo, s, [], ',')
         render(mut g, s, mut demo, [], "", false, mut hits)
-        assert !demo.panelBusy && hits.len() == 11 && role_row(g, 8).contains("temporary")
+        assert !demo.panelBusy && hits.len() == 12 && role_row(g, 8).contains("temporary")
         for hit in hits { assert hit.code != 'M' && hit.code != 'c' && hit.code != 'u' && hit.code != 'y' }
         panel_key(mut demo, s, 's')
         render(mut g, s, mut demo, [], "", false, mut hits)

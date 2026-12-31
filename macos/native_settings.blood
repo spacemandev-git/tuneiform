@@ -86,6 +86,7 @@ priv fn settings_shortcuts(mut v: ui.View<Event>, s: Desktop) {
     let services = s.view.settings.tab == "services"
     let remote_tab = s.view.settings.tab == "remote" && !s.data.demo
     if !services && !remote_tab {
+        v.key(.Char { ch: 'f' }, ui.Mods { shift: true }, .Key { code: 'F' })
         for ch in "nbt".chars() { v.key(.Char { ch }, ui.Mods {}, .Key { code: ch }) }
         for i in 0..10 {
             let ch = '0' + i.to_u32()
@@ -162,7 +163,7 @@ priv fn settings_remote(mut v: ui.View<Event>, s: Desktop, p: AppPalette, tile: 
     let dim = type_style(mut v, p.subtle, 13.0)
     let alert = type_style(mut v, p.caution, 13.0)
     let positive = strong(mut v, p.positive, 13.0)
-    let mono = live_type(mut v, p.accent, 13.0)
+    let mono = mono_type(mut v, p.accent, 13.0)
     v.col("remote-client", ui.Box { style: tile, gap: 8.0 }) { mut v =>
         v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             v.text("title", "Connect to Tuneiform", label)
@@ -273,7 +274,7 @@ priv fn settings_connection(mut v: ui.View<Event>, s: Desktop, p: AppPalette, ti
         } else if url.is_empty() {
             v.text_box("empty", "Find the MCP URL in T3 under Settings → Sharing & access.", .Fill, .Hug, dim)
         } else {
-            let mono = live_type(mut v, p.accent, 13.0)
+            let mono = mono_type(mut v, p.accent, 13.0)
             v.text_box("url", url, .Fill, .Hug, mono)
         }
         v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
@@ -353,7 +354,7 @@ priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
     let title = strong(mut v, p.text, 18.0)
     let label = strong(mut v, p.text, 14.0)
     let dim = type_style(mut v, p.subtle, 13.0)
-    let max_h: f32 = if services || remote_tab { 540.0 } else if s.data.demo { 460.0 } else { 580.0 }
+    let max_h: f32 = if services || remote_tab { 540.0 } else if s.data.demo { 540.0 } else { 640.0 }
     let layer = v.style(ui.Style { overlay: active_modal, blocks_input: false })
     v.row("settings", ui.Box { justify: .Center, align: .Center, h: .Fill, style: layer }) { mut v =>
         settings_shortcuts(mut v, s)
@@ -399,6 +400,34 @@ priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
                             v.rect("color-$i", ui.Box { style, w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 } })
                         }
                         panel_button(mut v, p, "theme", "$name   ▾", .Key { code: 'Y' })
+                    }
+                    v.col("font", ui.Box { style: tile, gap: 6.0 }) { mut v =>
+                        v.row("heading", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            v.text("title", "Font", label)
+                            v.spacer("gap", .Fill, .Hug)
+                            v.text("current", s.view.font.font, dim)
+                        }
+                        let compact_fonts = width < 520.0
+                        v.row("presets", ui.Box { gap: if compact_fonts { 4.0 } else { 6.0 }, align: .Center }) { mut v =>
+                            for name in font_names() {
+                                let active = s.view.font.font == name
+                                if compact_fonts {
+                                    let style = v.style(ui.Style {
+                                        bg: if active { .Some(badge_bg(p, p.accent)) } else { rgb(p.raised) },
+                                        color: rgb(if active { p.accent } else { p.text }),
+                                        hover_bg: if active { .Some(badge_hover(p, p.accent)) } else { .Some(control_hover(p)) },
+                                        radius: CONTROL_RADIUS, pad: ui.Insets.xy(4.0, 6.0),
+                                        font: ui.Font { size_pt: 11.5, face: ui.FACE_MEDIUM }, animate: true
+                                    })
+                                    v.button_styled(name, name, style, .ChooseFont { name: name.clone() })
+                                } else {
+                                    panel_button(mut v, p, name, name, .ChooseFont { name: name.clone() }, active)
+                                }
+                                v.describe(if active { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, name)
+                            }
+                        }
+                        let help = if s.data.demo { "Demo only" } else { "Default: System Sans · Saved on this device." }
+                        v.text_box("help", help, .Fill, .Hug, dim)
                     }
                     v.col("notifications", ui.Box { style: tile, gap: 6.0 }) { mut v =>
                         let enabled = s.view.sound.enabled

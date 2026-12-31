@@ -22,6 +22,7 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
     }
     load_theme(mut v, launch_state.initial.demo)
     load_sound_prefs(mut v, launch_state.initial.demo)
+    load_font(mut v, launch_state.initial.demo)
     let data = launch_state.initial.clone()
     let poll = Poll {
         next: host.now() + if launch_state.initialOffline { 1_000_000_000 } else { overview_interval(data) },
@@ -53,6 +54,7 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
             }
         }
         flush_sound_prefs(mut v, launch_state.initial.demo)
+        flush_font_save(mut v, data.demo)
         if !v.mcp.copy.is_empty() {
             let text = std.mem.take(mut v.mcp.copy)
             let output = std.bytes.Bytes.with_capacity(text.len())
