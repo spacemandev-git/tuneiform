@@ -14,6 +14,63 @@ priv fn copy_service_url(mut s: Desktop, id: str, url: str) {
     s.view.message = "Service address changed. Check the current URL."
 }
 
+priv fn copy_tailscale_url(mut s: Desktop, id: str, url: str) {
+    let settings_services = s.view.settings.open && s.view.settings.tab == "services" && !s.view.mcp.open
+    let fleet_page = s.view.page == .Fleet && !panel_open(s.view)
+    let page_services = s.view.page == .Services && !panel_open(s.view)
+    if (!settings_services && !fleet_page && !page_services) || s.view.editing != .None || s.view.theme.open || url.is_empty() { return }
+    for svc in s.data.tailscaleServices {
+        if svc.id == id && tailscale_service_url(svc.url) == url {
+            s.view.mcp.copy = url.clone()
+            return
+        }
+    }
+    for host in s.data.hosts {
+        for svc in host.tailscaleServices {
+            if svc.id == id && tailscale_service_url(svc.url) == url {
+                s.view.mcp.copy = url.clone()
+                return
+            }
+        }
+    }
+    s.view.message = "Tailscale service URL changed. Check the current URL."
+}
+
+priv fn native_tailscale_service_row(mut v: ui.View<Event>, p: AppPalette, svc: TailscaleService, index: u64, style: ui.StyleId, heading: ui.StyleId, dim: ui.StyleId, selection: NativeSelection) {
+    let url = tailscale_service_url(svc.url)
+    let up = uptime_label(svc.uptimeSeconds)
+    let is_web = url.starts_with("https://") || url.starts_with("http://")
+    let row_key = if !svc.id.is_empty() { svc.id.clone() } else { "ts-$index" }
+    let positive = strong(mut v, p.positive, 13.0)
+    let mono = mono_type(mut v, p.text, 13.0)
+    v.row(row_key, ui.Box { gap: 10.0, align: .Center, style }) { mut v =>
+        v.col("details", ui.Box { gap: 5.0 }) { mut v =>
+            paint_selection(mut v, p, selection)
+            v.row("meta", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                paint_selection(mut v, p, selection)
+                v.text("dot", "●", positive)
+                v.text("name", svc.name, heading)
+                if !svc.host.is_empty() { v.text("host", svc.host, dim) }
+                if !svc.protocol.is_empty() { v.text("protocol", svc.protocol, dim) }
+                if !up.is_empty() { v.text("uptime", up, positive) }
+            }
+            if !url.is_empty() {
+                v.text_box("url", url, .Fill, .Hug, mono)
+            }
+        }
+        if !url.is_empty() {
+            v.row("actions", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                if is_web {
+                    panel_button(mut v, p, "open", "Open ↗", .OpenTarget { target: url.clone() })
+                    v.describe(0u8, "Open ${svc.name} on ${svc.host}")
+                }
+                panel_button(mut v, p, "copy", "Copy URL", .CopyTailscaleUrl { id: svc.id.clone(), url: url.clone() })
+                v.describe(0u8, "Copy Tailscale URL for ${svc.name} on ${svc.host}")
+            }
+        }
+    }
+}
+
 priv fn native_service(mut v: ui.View<Event>, p: AppPalette, service: Endpoint, index: u64, style: ui.StyleId, heading: ui.StyleId, dim: ui.StyleId, selection: NativeSelection, clickable: bool = true) {
     let url = service_url(service)
     let status = strong(mut v, if service.enabled { p.positive } else { p.caution }, 13.0)

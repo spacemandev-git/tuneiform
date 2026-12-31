@@ -38,7 +38,10 @@ priv struct ProbeSample {
     diskSource: str = "none",
     diskError: str = "",
     diskSampledAt: str = "",
-    disks: Vec<ProbeDisk> = []
+    disks: Vec<ProbeDisk> = [],
+    @std.Json(omit_empty) tailscaleSource: str = "",
+    @std.Json(omit_empty) tailscaleSampledAt: str = "",
+    @std.Json(omit_empty) tailscaleServices: Vec<ProbeTailscaleService> = []
 }
 
 priv struct ProbeStaticInfo {

@@ -22,6 +22,7 @@ priv struct Engine {
     demoQueue: Vec<QueuedItem> = [], queueBusy: bool = false, reviewBusy: bool = false,
     localT3: str = "", localHome: str = "", folderPaths: Vec<ProjectPath> = [],
     localServices: LocalServices = LocalServices {}, serviceRoutes: Vec<ServiceRoute> = [],
+    localTailscaleServices: Vec<ProbeTailscaleService> = [], localTailscaleSampledAt: str = "", localTailscaleReceivedAt: u64 = 0,
     storage: StorageInfo = StorageInfo {}, gpu: GpuState = GpuState {},
     panelJobs: Vec<PanelJob> = [], modelOffers: Vec<ModelOffer> = [],
     demo: bool, port: u16, data: Snapshot = Snapshot {}, next: u64 = 0, home: str = "",

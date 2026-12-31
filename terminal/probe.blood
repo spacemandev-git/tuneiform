@@ -777,6 +777,12 @@ priv fn probe_apply_disk_snapshot(mut sample: ProbeSample, move disk: ProbeDiskS
     sample.disks = move disk.disks
 }
 
+priv fn probe_apply_tailscale_snapshot(mut sample: ProbeSample, move ts: ProbeTailscaleSnapshot) {
+    sample.tailscaleSource = move ts.source
+    sample.tailscaleSampledAt = move ts.sampledAt
+    sample.tailscaleServices = move ts.services
+}
+
 priv fn probe_apply_gpu_sample(mut dst: ProbeSample, move fresh: ProbeSample) {
     dst.sampledAt = move fresh.sampledAt
     dst.source = move fresh.source
@@ -983,6 +989,27 @@ priv fn probe_disk_sampler_loop(
         let disk = probe_sample_disks_once(include_disks, include_network, include_paths)
         let encoded = state.with { mut st =>
             probe_apply_disk_snapshot(mut st.sample, move disk)
+            st.encoded = std.json.encode(st.sample)
+            st.encoded.clone()
+        }
+        cache.with { mut s => s = move encoded }
+    }
+}
+
+priv fn probe_tailscale_sampler_loop(
+    state: std.sync.Mutex<ProbeCacheState>,
+    cache: std.sync.Mutex<str>,
+    stopping: std.sync.Atomic<bool>,
+    ts_cli: str,
+    ts_cli_env: Vec<str>
+) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let wait_dur = std.time.seconds(PROBE_TAILSCALE_INTERVAL_S.to_i64())
+    while !stopping.load(.Acquire) && !std.tasks.scope_cancelled() {
+        if (try std.tasks.sleep(wait_dur)).is_err() { break }
+        if stopping.load(.Acquire) || std.tasks.scope_cancelled() { break }
+        let ts = probe_sample_tailscale_services(ts_cli, ts_cli_env.view_of())
+        let encoded = state.with { mut st =>
+            probe_apply_tailscale_snapshot(mut st.sample, move ts)
             st.encoded = std.json.encode(st.sample)
             st.encoded.clone()
         }
@@ -1209,6 +1236,10 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs, 
     let initial_sample = probe_sample_once(info, cfg.intervalSeconds, cfg.includeProcesses)
     let initial_disk = probe_sample_disks_once(cfg.includeDisks, cfg.includeDiskNetwork, cfg.includeDiskPaths)
     probe_apply_disk_snapshot(mut initial_sample, move initial_disk)
+    let ts_service_cli = if ts_cli.is_empty() { tailscale_cli() } else { ts_cli.clone() }
+    let ts_service_env = if ts_cli_env.is_empty() { probe_env_with_term_dumb() } else { ts_cli_env.clone() }
+    let initial_ts = probe_sample_tailscale_services(ts_service_cli, ts_service_env.view_of())
+    probe_apply_tailscale_snapshot(mut initial_sample, move initial_ts)
     let initial_source = initial_sample.source.clone()
     let initial_disk_source = initial_sample.diskSource.clone()
     let initial_json = std.json.encode(initial_sample)
@@ -1236,6 +1267,9 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs, 
         let disk_sampler = fork {
             probe_disk_sampler_loop(state, cache, stopping, cfg.diskIntervalSeconds, cfg.includeDisks, cfg.includeDiskNetwork, cfg.includeDiskPaths)
         }
+        let ts_sampler = fork {
+            probe_tailscale_sampler_loop(state, cache, stopping, ts_service_cli, ts_service_env)
+        }
         exit_code = probe_serve_loop(
             mut listeners,
             cfg.allowIps.view_of(),
@@ -1248,6 +1282,7 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs, 
             move sig_watcher
         )
         stopping.store(true, .Release)
+        std.tasks.Task.cancel(move ts_sampler)
         std.tasks.Task.cancel(move disk_sampler)
         std.tasks.Task.cancel(move gpu_sampler)
     }

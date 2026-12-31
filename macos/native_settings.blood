@@ -315,6 +315,21 @@ priv fn settings_services(mut v: ui.View<Event>, s: Desktop, p: AppPalette, widt
             }
         }
     }
+    let service_tile = v.style(ui.Style {
+        bg: rgb(p.base), border: .Some(border_subtle(p)), border_w: 1.0,
+        radius: CARD_RADIUS, pad: ui.Insets.xy(12.0, 11.0), snap_children: true
+    })
+    if !s.data.tailscaleServices.is_empty() {
+        v.row("tailscale-header", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text("title", "Tailscale services", label)
+            v.text("count", "${s.data.tailscaleServices.len()}", dim)
+        }
+        v.col("tailscale-services", ui.Box { gap: 8.0 }) { mut v =>
+            for i in 0..s.data.tailscaleServices.len() {
+                native_tailscale_service_row(mut v, p, s.data.tailscaleServices[i], i, service_tile, heading, dim, s.selection)
+            }
+        }
+    }
     v.row("servers-header", ui.Box { gap: 8.0, align: .Center }) { mut v =>
         v.text("title", "T3 MCP servers", label)
         if !s.data.services.is_empty() { v.text("count", "${s.data.services.len()}", dim) }
@@ -325,15 +340,14 @@ priv fn settings_services(mut v: ui.View<Event>, s: Desktop, p: AppPalette, widt
         } else { "No services reported. Service telemetry is optional." }
         v.text_box("empty", empty, .Fill, .Hug, dim)
     } else {
-        let service_tile = v.style(ui.Style {
-            bg: rgb(p.base), border: .Some(border_subtle(p)), border_w: 1.0,
-            radius: CARD_RADIUS, pad: ui.Insets.xy(12.0, 11.0), snap_children: true
-        })
         v.col("services", ui.Box { gap: 8.0 }) { mut v =>
             for i in 0..s.data.services.len() {
                 native_service(mut v, p, s.data.services[i], i, service_tile, heading, dim, s.selection, false)
             }
         }
+    }
+    if s.data.tailscaleServices.is_empty() {
+        v.text_box("tailscale-empty", "No active Tailscale services detected across fleet machines.", .Fill, .Hug, dim)
     }
 }
 
@@ -366,7 +380,7 @@ priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
                 v.spacer("gap", .Fill, .Hug)
                 panel_button(mut v, p, "close", "Esc   Close", .Key { code: terminal.KEY_ESCAPE })
             }
-            settings_tabs(mut v, p, s.view.settings.tab, s.data.services.len(), s.data.demo)
+            settings_tabs(mut v, p, s.view.settings.tab, s.data.services.len() + s.data.tailscaleServices.len(), s.data.demo)
             v.scroll("details", ui.Box { h: .Fill, gap: if tight { 4.0 } else { 10.0 } }) { mut v =>
                 if remote_tab {
                     settings_remote(mut v, s, p, tile)
