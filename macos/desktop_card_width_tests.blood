@@ -44,9 +44,9 @@ test "native list and history still scroll when the pointer is beside a card" {
     }
 }
 
-priv fn check_card_width(scene: ui.Scene<Event>, id: ui.Id, width: f32, centered: bool) {
+priv fn check_card_width(scene: ui.Scene<Event>, id: ui.Id, width: f32, centered: bool, least: f32 = 180.0) {
     let .Some(card) = scene.rect_of(id) else { assert false; return }
-    assert card.w > 180.0 && card.h > 0.0 && card.w <= width * 0.70 + 1.0
+    assert card.w > least && card.h > 0.0 && card.w <= width * 0.70 + 1.0
     assert card.x >= horizontal_padding(width) - 1.0 && card.right() <= width - horizontal_padding(width) + 1.0
     if centered { assert std.f32.abs(card.x + card.right() - width) <= 1.0 }
 }
@@ -132,14 +132,16 @@ test "native Kanban, Live and Swarm keep every task within 70 percent across col
     }
 }
 
-test "native history centers the summary and posts and constrains wide previews and thinking" {
+test "native history puts your messages at the right edge and all other content at the left" {
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
         defer r.close()
         r.set_idle_wait_ms(0)
         let s = Desktop { data: Snapshot { cards: [thinking_card("t")] }, view: thinking_reader(true) }
         s.view.reader.summary = true
-        s.view.reader.page.items[1].author = "You"
+        for author in ["You", "Subagent", "operator"] {
+            s.view.reader.page.items.push(Message { author: author.clone(), text: std.text.repeat("A long message that wraps. ", 40) })
+        }
         cache_lines(mut s.view.reader)
         assert desktop_frame(mut r, mut s)
         let img = image.Image { w: 2500, h: 50, pixels: Vec.filled<u8>(2500 * 50 * 4, 255) }
@@ -155,15 +157,23 @@ test "native history centers the summary and posts and constrains wide previews 
             defer r.restore_slot(0, move slot)
             let scene = slot.session.scene
             check_card_scroll(scene, history, width)
-            check_card_width(scene, history.child("summary"), width, true)
-            check_card_width(scene, history.child("preview"), width, false)
-            for i in 0..s.view.reader.page.items.len() {
-                let post = history.child("post-$i")
-                check_card_width(scene, post, width, true)
-                check_card_width(scene, post.child("panel"), width, i == 0)
+            let .Some(port) = scene.rect_of(history) else { assert false; return }
+            assert content_width(width) > max_card_width(width) + 16.0
+            let left = [history.child("summary"), history.child("preview"), history.child("post-0").child("thinking-live")]
+            for id in left {
+                check_card_width(scene, id, width, false, 60.0)
+                let .Some(rect) = scene.rect_of(id) else { assert false; return }
+                assert std.f32.abs(rect.x - port.x) <= 1.0
             }
-            let .Some(thinking) = scene.rect_of(history.child("post-0").child("thinking-live")) else { assert false; return }
-            assert thinking.w > 0.0 && thinking.w <= width * 0.70 + 1.0
+            for i in 0..s.view.reader.page.items.len() {
+                let id = history.child("post-$i").child("panel")
+                check_card_width(scene, id, width, false)
+                let .Some(panel) = scene.rect_of(id) else { assert false; return }
+                assert std.f32.abs(panel.w - max_card_width(width)) <= 0.5
+                if is_mine(s.view.reader.page.items[i]) {
+                    assert std.f32.abs(panel.right() - port.right()) <= 1.0 && panel.x > port.x + 16.0
+                } else { assert std.f32.abs(panel.x - port.x) <= 1.0 && panel.right() < port.right() - 16.0 }
+            }
         }
     }
 }
@@ -191,6 +201,28 @@ test "native fleet machine notes fit on one line inside the 70% capped card" {
             defer r.restore_slot(0, move slot)
             let .Some(rect) = slot.session.scene.rect_of(note) else { assert false; return }
             assert rect.h > 0.0 && rect.h <= 22.0
+        }
+    }
+}
+
+test "native thread without messages keeps the thinking row at the left edge" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: Snapshot { cards: [thinking_card("t")] }, view: thinking_reader(true) }
+        s.view.reader.page.items.clear()
+        cache_lines(mut s.view.reader)
+        assert desktop_frame(mut r, mut s)
+        let history = history_id(s.view)
+        for w in card_test_widths() {
+            resize_cards(mut r, mut s, w)
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let scene = slot.session.scene
+            let .Some(port) = scene.rect_of(history) else { assert false; return }
+            let .Some(row) = scene.rect_of(history.child("thinking-live")) else { assert false; return }
+            assert std.f32.abs(row.x - port.x) <= 1.0 && row.w > 60.0 && row.w <= max_card_width(w.to_f32())
         }
     }
 }

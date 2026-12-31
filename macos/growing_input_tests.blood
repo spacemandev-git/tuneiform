@@ -442,3 +442,118 @@ test "opening a writable task thread automatically focuses its reply composer" {
         assert desktop_frame(mut r, mut s) && s.view.draft == "H"
     }
 }
+
+// The composer's caret is the only mark this wide.
+priv fn caret_marks(mut r: ui.app.Runner<u64, Event>, s: Desktop) -> u64 {
+    let .Some(slot) = r.take_slot(0) else { assert false; return 0 }
+    defer r.restore_slot(0, move slot)
+    let d = slot.session.scene.slab.v.decl
+    let .Some(node) = d.find(composer_id(s.view)) else { assert false; return 0 }
+    let count: u64 = 0
+    for paint in d.paints { if paint.node == node && paint.mark.at.w == 1.5 { count += 1 } }
+    count
+}
+
+test "native composer caret blinks at the standard rate and stays solid while typing" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = reader_for_selection("Recent reply")
+        let _ = input_area(mut r, mut s)
+        assert s.compose.focused && s.compose.blinkOn && caret_blinking(s, s.fieldFocused)
+        assert caret_marks(mut r, s) == 1
+        let start = s.caretBlinkAt
+        assert start > 0 && s.compose.blinkAt == start
+        assert !blink_caret(mut s, start + CARET_BLINK_NS - 1) && s.compose.blinkOn
+        assert caret_wait_ms(s, start + CARET_BLINK_NS - 1, 200) == 1
+        assert caret_wait_ms(s, start, 200) == 200 && caret_wait_ms(s, start, 1000) == 530
+        assert blink_caret(mut s, start + CARET_BLINK_NS) && !s.compose.blinkOn
+        let _ = input_area(mut r, mut s)
+        assert !s.compose.blinkOn && caret_marks(mut r, s) == 0
+        assert blink_caret(mut s, start + 2 * CARET_BLINK_NS) && s.compose.blinkOn
+        let _ = input_area(mut r, mut s)
+        assert caret_marks(mut r, s) == 1
+        // Typing, a movement key and a click each show a hidden caret at once.
+        for action in ["text", "key", "click"] {
+            assert blink_caret(mut s, s.caretBlinkAt + CARET_BLINK_NS) && !s.compose.blinkOn
+            if action == "text" {
+                assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_TEXT.to_u64(), 0, 0, '!') == 1
+                assert desktop_frame(mut r, mut s) && s.view.draft.ends_with("!")
+            } else if action == "key" { input_press(mut r, mut s, 63234) }
+            else { let id = composer_id(s.view); click_control(mut r, mut s, id) }
+            assert s.compose.blinkOn && s.caretBlinkOn
+            let _ = input_area(mut r, mut s)
+            assert caret_marks(mut r, s) == 1
+        }
+        // A live composition keeps its caret in either phase.
+        s.compose.preedit = "é"
+        s.compose.marked = 2
+        s.compose.blinkOn = false
+        assert !caret_blinking(s, s.fieldFocused)
+        let _ = input_area(mut r, mut s)
+        assert caret_marks(mut r, s) == 1
+        // An inactive window shows a solid caret and does not redraw.
+        s.compose.preedit = ""
+        assert blink_caret(mut s, start, false) && s.compose.blinkOn
+        assert !blink_caret(mut s, start + 9 * CARET_BLINK_NS, false) && s.compose.blinkOn
+    }
+}
+
+test "native composer selection and an unfocused composer do not blink" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = reader_for_selection("Recent reply")
+        let _ = input_area(mut r, mut s)
+        assert caret_blinking(s, s.fieldFocused)
+        input_press(mut r, mut s, 'a', 1)
+        assert s.compose.edit.anchor != s.compose.edit.caret && !caret_blinking(s, s.fieldFocused)
+        assert !blink_caret(mut s, s.caretBlinkAt + CARET_BLINK_NS) && s.compose.blinkOn
+        input_press(mut r, mut s, 63235)
+        assert s.compose.edit.anchor == s.compose.edit.caret && caret_blinking(s, s.fieldFocused)
+        s.compose.focused = false
+        assert !caret_blinking(s, s.fieldFocused) && caret_blinking(s, true)
+    }
+}
+
+test "native rename field blinks through its caret color and typing shows it again" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: sample_board() }
+        s.data.cards[1].kind = "thread"
+        s.data.cards[1].canRename = true
+        s.view.reader.id = "B"
+        assert desktop_frame(mut r, mut s) && !s.fieldFocused
+        click_control(mut r, mut s, thread_root().child("heading").child("rename"))
+        assert s.view.editing == .Rename
+        assert desktop_frame(mut r, mut s) && desktop_frame(mut r, mut s)
+        // The whole title is selected at first, so there is no caret to blink.
+        assert s.fieldCaret.id == thread_root().child("heading").child("thread-title") && !s.fieldFocused
+        for visible in [true, false, true] {
+            if visible {
+                assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_TEXT.to_u64(), 0, 0, 'x') == 1
+                assert desktop_frame(mut r, mut s) && desktop_frame(mut r, mut s)
+            } else {
+                assert blink_caret(mut s, s.caretBlinkAt + CARET_BLINK_NS)
+                r.invalidate_all()
+                assert desktop_frame(mut r, mut s)
+            }
+            assert s.fieldFocused && s.caretBlinkOn == visible
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let v = slot.session.scene.slab.v
+            assert v.fields.len() == 1
+            let .Some(ink) = v.decl.style_of(v.fields[0].node.to_u64()).caret_ink else { assert false; return }
+            assert ink.a == (if visible { 1.0 } else { 0.0 })
+        }
+        assert s.view.draft == "xx"
+        // Moving the caret without changing the text also restarts the phase.
+        assert blink_caret(mut s, s.caretBlinkAt + CARET_BLINK_NS) && !s.caretBlinkOn
+        input_press(mut r, mut s, 63234)
+        assert s.caretBlinkOn && s.fieldFocused && s.view.draft == "xx"
+    }
+}

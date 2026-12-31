@@ -1,12 +1,69 @@
 namespace tuneiform
 
+// The standard macOS caret stays on and off for about half a second each.
+priv const CARET_BLINK_NS: u64 = 530_000_000
+
 // The View owns the text sent to T3. Only keep selection, undo and scroll
 // state for the current editing session, including a prefilled review draft.
 priv struct ComposerState {
     edit: DraftEdit = DraftEdit {}, owner: str = "", kind: Editing = .None, last: str = "",
     width: f32 = 0.0, focused: bool = false, dragging: bool = false, bar: bool = false, editing: bool = false,
     top: u64 = 0, manual: bool = false, wheel: f32 = 0.0, column: Option<u64> = .None,
-    preedit: str = "", marked: u64 = 0
+    preedit: str = "", marked: u64 = 0,
+    blinkOn: bool = true, blinkAt: u64 = 0
+}
+
+// Identify the caret in a focused native field, so any move restarts the blink.
+@derive(Copy, Eq)
+priv struct FieldCaret { id: ui.Id = ui.Id.none(), anchor: u32 = 0, at: u32 = 0, composing: bool = false }
+
+priv fn field_caret(scene: ui.Scene<Event>) -> FieldCaret {
+    let id = scene.focused()
+    if id.is_none() { return FieldCaret {} }
+    for field in scene.slab.v.fields {
+        if field.id != id || field.read_only { continue }
+        let caret = FieldCaret { id }
+        if scene.eph.caret is .Some(c) && c.field == id { caret.anchor = c.at; caret.at = c.at }
+        if scene.eph.selection is .Some(range) && range.field == id { caret.anchor = range.anchor; caret.at = range.head }
+        caret.composing = scene.eph.preedit is .Some(text) && text.field == id && text.len > 0
+        return caret
+    }
+    FieldCaret {}
+}
+
+// A range has no blinking caret. In a native field the caret color also
+// underlines a live composition, which must stay visible.
+priv fn field_blinks(c: FieldCaret) -> bool { !c.id.is_none() && c.anchor == c.at && !c.composing }
+
+priv fn caret_blinking(s: Desktop, field_focused: bool) -> bool {
+    field_focused || (s.compose.focused && s.compose.kind != .None &&
+        s.compose.edit.anchor == s.compose.edit.caret && s.compose.preedit.is_empty())
+}
+
+// Show the caret and restart its phase. Return true if it was hidden.
+priv fn caret_solid(mut s: Desktop, now: u64 = std.perf.now_ns()) -> bool {
+    let hidden = !s.caretBlinkOn || !s.compose.blinkOn
+    s.caretBlinkOn = true
+    s.caretBlinkAt = now
+    s.compose.blinkOn = true
+    s.compose.blinkAt = now
+    hidden
+}
+
+// Advance the shared phase. Return true if the caret needs a redraw.
+priv fn blink_caret(mut s: Desktop, now: u64, active: bool = true) -> bool {
+    if !active || !caret_blinking(s, s.fieldFocused) { return caret_solid(mut s, now) }
+    if now < s.caretBlinkAt + CARET_BLINK_NS { return false }
+    s.caretBlinkOn = !s.caretBlinkOn
+    s.caretBlinkAt = now
+    s.compose.blinkOn = s.caretBlinkOn
+    s.compose.blinkAt = now
+    true
+}
+
+// Round up, so that the loop does not wake just before the next phase.
+priv fn caret_wait_ms(s: Desktop, now: u64, idle: u64) -> u64 {
+    std.num.min(idle, (std.u64.saturating_sub(s.caretBlinkAt + CARET_BLINK_NS, now) + 999_999) / 1_000_000)
 }
 
 priv fn composer_id(v: View) -> ui.Id {
@@ -36,6 +93,7 @@ priv fn reconcile_composer(mut s: Desktop) {
     s.compose = ComposerState { owner: reader.clone(), kind, last: s.view.draft.clone(), editing,
         focused: same && s.compose.focused, width: if same { s.compose.width } else { 0.0 },
         edit: DraftEdit { anchor: end, caret: end } }
+    let _ = caret_solid(mut s)
 }
 
 priv struct ComposerPage { rows: Vec<DraftLine>, top: u64, count: u64, maxTop: u64, caret: u64 }
@@ -108,6 +166,7 @@ priv fn composer_event(mut s: Desktop, move ev: ui.InputEvent, step: f32, limit:
         s.compose.preedit = ""
         return
     }
+    if !(ev.kind is .Wheel { .. }) { let _ = caret_solid(mut s) }
     if ev.kind is .Up { s.compose.dragging = false; return }
     if ev.kind is .Focus || ev.kind is .Down || ev.kind is .Text || ev.kind is .Key {
         s.selection = NativeSelection {}
@@ -165,6 +224,7 @@ priv fn composer_changed(mut s: Desktop) {
 priv fn composer_clipboard(mut s: Desktop, host: u64) -> bool needs { ui.WindowHost } {
     if s.compose.edit.copy.is_empty() && !s.compose.edit.paste { return false }
     reconcile_composer(mut s)
+    let _ = caret_solid(mut s)
     if !s.compose.edit.copy.is_empty() {
         if !ui.engine.host_clipboard_write(host, s.compose.edit.copy) { s.view.message = "Clipboard unavailable" }
         else if s.compose.edit.cut { draft_cut(mut s.compose.edit, mut s.view.draft) }
@@ -203,19 +263,23 @@ priv fn composer_mark(mut v: ui.View<Event>, x: f32, y: f32, w: f32, h: f32, fil
 
 // AppKit positions input-method candidates in window coordinates and uses
 // UTF-16 offsets into the committed text, excluding the live composition.
-priv fn composer_ime(d: ui.engine.Decl, id: ui.Id, area: ui.Rect, s: Desktop) -> ui.ImeCursor {
-    let .Some(node) = d.find(id) else { return ui.ImeCursor.inactive() }
+// Return none while the caret blinks off, to keep the last position.
+priv fn composer_ime(d: ui.engine.Decl, id: ui.Id, area: ui.Rect, s: Desktop) -> Option<ui.ImeCursor> {
+    let .Some(node) = d.find(id) else { return .Some(ui.ImeCursor.inactive()) }
+    let painted = false
     let cursor = ui.Rect.new(area.x + 10.0, area.y + 7.0, 1.5, 18.0)
     for paint in d.paints {
         if paint.node == node && paint.mark.at.w == cursor.w {
             cursor = paint.mark.at.offset(area.x, area.y)
+            painted = true
             break
         }
     }
+    if !painted && !s.compose.blinkOn { return .None }
     let bytes = std.bytes.of_str(s.view.draft)
     let a = ui.edit_utf16(bytes.view_of(), 0, bytes.len(), s.compose.edit.anchor)
     let b = ui.edit_utf16(bytes.view_of(), 0, bytes.len(), s.compose.edit.caret)
-    ui.ImeCursor.at(cursor, a, b)
+    .Some(ui.ImeCursor.at(cursor, a, b))
 }
 
 priv fn growing_input(mut v: ui.View<Event>, s: Desktop, key: str, placeholder: str) {
@@ -259,7 +323,7 @@ priv fn growing_input(mut v: ui.View<Event>, s: Desktop, key: str, placeholder: 
                 let right = draft_column(text, line, end).to_f32() * step
                 composer_mark(mut v, 10.0 + left, y, std.num.max(2.0, right - left), 20.0, selection_bg(p))
             }
-            if c.focused && (lo == hi || !c.preedit.is_empty()) && i == page.caret {
+            if c.focused && ((lo == hi && c.blinkOn) || !c.preedit.is_empty()) && i == page.caret {
                 let x = 10.0 + step * draft_column(text, line, caret).to_f32()
                 composer_mark(mut v, x, y + 1.0, 1.5, 18.0, ui.Color.from_rgb(p.accent, 1.0))
             }

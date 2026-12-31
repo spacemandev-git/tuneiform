@@ -90,7 +90,7 @@ priv fn lane_tone(p: AppPalette, lane: str) -> u32 {
     else { p.subtle }
 }
 
-priv fn style_fields(mut v: ui.View<Event>, p: AppPalette) {
+priv fn style_fields(mut v: ui.View<Event>, p: AppPalette, caret_visible: bool = true) {
     // FieldSpec defaults inherit the platform theme, which can be the
     // opposite brightness from the user's selected Tuneiform palette.
     for field in v.fields {
@@ -99,7 +99,7 @@ priv fn style_fields(mut v: ui.View<Event>, p: AppPalette) {
         let next = ui.Style {
             bg: if style.bg.is_none() { rgb(p.raised) } else { style.bg },
             color: if field.value_len == 0 { rgb(p.subtle) } else { rgb(p.text) },
-            caret_ink: rgb(p.accent), ..style
+            caret_ink: .Some(ui.Color.from_rgb(p.accent, if caret_visible { 1.0 } else { 0.0 })), ..style
         }
         let slot = v.decl.intern_style(ui.engine.NO_SLOT, next)
         v.decl.style[node] = slot
