@@ -1,7 +1,7 @@
 namespace tuneiform
 
 // Both transports advertise the same workflow and expose only these board tools.
-priv const BOARD_INSTRUCTIONS: str = "Use board_overview to find project keys, fleet_status to check machine and GPU availability, and tasks_list for local work. Submit new work with task_create and a stable requestId. It adds an unassigned Backlog card and never launches paid T3 work. Read task_show for guidance, decisions and history before starting. Claim unassigned work with task_claim only if you are already running. Keep progress, blockers and questions for the operator on the board via task_update. Check task_show for decisions before continuing. Include your assignment attempt when dispatched and report verification before marking done."
+priv const BOARD_INSTRUCTIONS: str = "Use board_overview to find project keys, fleet_status to check machine and GPU availability, and tasks_list for local work. Submit new work with task_create and a stable requestId. It adds an unassigned Backlog card and never launches paid T3 work. Read task_show for guidance, decisions and history before starting. Claim unassigned work with task_claim only if you are already running; when claiming from a running T3 thread or subagent, pass threadId (and environmentId when known) so Tuneiform links the task card to the executing thread instead of showing a duplicate card. Keep progress, blockers and questions for the operator on the board via task_update. Check task_show for decisions before continuing. Include your assignment attempt when dispatched and report verification before marking done."
 
 priv fn tool_result(text: str, error: bool = false) -> str {
     "{\"content\":[{\"type\":\"text\",\"text\":${quote(text)}}],\"isError\":$error}"
@@ -14,7 +14,7 @@ priv fn tool_catalog() -> str {
         r#"{"name":"tasks_list","description":"List local Tuneiform tasks, lanes, versions and assigned agents.","inputSchema":{"type":"object","properties":{"project":{"type":"string"}}}}"#,
         r#"{"name":"task_create","description":"Submit an unassigned task to this connected board's Backlog for pickup. Never launches T3 work. Use a stable requestId to retry the same submission.","inputSchema":{"type":"object","additionalProperties":false,"required":["title","brief"],"properties":{"title":{"type":"string","minLength":1,"description":"Single line, up to 160 bytes."},"brief":{"type":"string","minLength":1,"description":"Work to be done, up to 8000 bytes."},"project":{"type":"string","minLength":1,"description":"Exact board project key from board_overview. Defaults to Workspace."},"requestId":{"type":"string","minLength":1,"description":"Unique single-line submission ID, up to 256 bytes."}}}}"#,
         r#"{"name":"task_show","description":"Read a task, history, instructions and decisions before work or handoff.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}"#,
-        r#"{"name":"task_claim","description":"Claim an unassigned local Backlog card for an agent already running. No T3 work is launched. Read task_show before starting.","inputSchema":{"type":"object","properties":{"id":{"type":"string","minLength":1},"agent":{"type":"string","minLength":1}},"required":["id","agent"]}}"#,
+        r#"{"name":"task_claim","description":"Claim an unassigned local Backlog card for an agent already running. Pass threadId (and environmentId when known) when claiming from a T3 thread or subagent so Tuneiform links the task card instead of showing a duplicate. No T3 work is launched. Read task_show before starting.","inputSchema":{"type":"object","properties":{"id":{"type":"string","minLength":1},"agent":{"type":"string","minLength":1},"threadId":{"type":"string","minLength":1,"description":"Optional executing T3 thread ID or board thread card ID to link to this task."},"environmentId":{"type":"string","minLength":1,"description":"Optional T3 environment ID when disambiguating threadId across machines."}},"required":["id","agent"]}}"#,
         r#"{"name":"task_update","description":"Report progress, ask, flag a blocker, request review or report verified completion. For dispatched tasks pass the attempt from your assignment.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"attempt":{"type":"integer","minimum":0},"kind":{"enum":["progress","ask","blocked","review","done"],"type":"string"},"text":{"type":"string"}},"required":["id","kind","text"]}}"#
     ]
     "{\"tools\":[${std.text.join(catalog, ",")}]}"
@@ -175,7 +175,29 @@ priv fn board_tool(base: str, params: std.json.Value) -> str needs { http.Client
         if name == "task_claim" {
             let agent_name = str_field(args, "agent").trim()
             if agent_name.is_empty() { return tool_result("Enter an agent name.", true) }
-            return task_command(base, "{\"type\":\"claim\",\"id\":${quote(t.id)},\"version\":${quote(t.version)},\"agent\":${quote(agent_name)}}")
+            let body = "{\"type\":\"claim\",\"id\":${quote(t.id)},\"version\":${quote(t.version)},\"agent\":${quote(agent_name)}"
+            if args.get_view("threadId").is_some() {
+                let .Some(raw_tid) = field(args, "threadId").as_str() else {
+                    return tool_result("Use a string value for threadId.", true)
+                }
+                let tid = raw_tid.trim()
+                if tid.is_empty() || tid.len() > 512 || !valid_thread_title(tid) {
+                    return tool_result("Enter a valid threadId.", true)
+                }
+                body.push(",\"threadId\":${quote(tid)}")
+            }
+            if args.get_view("environmentId").is_some() {
+                let .Some(raw_env) = field(args, "environmentId").as_str() else {
+                    return tool_result("Use a string value for environmentId.", true)
+                }
+                let env_id = raw_env.trim()
+                if env_id.is_empty() || env_id.len() > 512 || !valid_thread_title(env_id) {
+                    return tool_result("Enter a valid environmentId.", true)
+                }
+                body.push(",\"environmentId\":${quote(env_id)}")
+            }
+            body.push("}")
+            return task_command(base, body)
         }
         if name == "task_update" {
             let kind = str_field(args, "kind")

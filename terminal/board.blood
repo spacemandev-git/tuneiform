@@ -125,6 +125,39 @@ priv fn launch_target(data: Snapshot, task: Card) -> Option<Project> {
     .Some(move p)
 }
 
+priv fn find_claim_threads(cards: Vec<Card>, raw_tid: str, env_id: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    if raw_tid.is_empty() { return found }
+    for idx in 0..cards.len() {
+        let c = cards[idx]
+        if c.kind != "thread" { continue }
+        if !env_id.is_empty() && c.machine != env_id { continue }
+        if c.id == raw_tid || (!c.threadId.is_empty() && c.threadId == raw_tid) {
+            found.push(idx)
+        }
+    }
+    found
+}
+
+priv fn thread_claimed_by_active_local(cards: Vec<Card>, thread_card_id: str, ignore_task_id: str = "") -> bool {
+    for other in cards {
+        if other.kind != "local" || other.orchestrated || other.id == ignore_task_id { continue }
+        if other.linked == thread_card_id && other.lane != "Done" { return true }
+    }
+    false
+}
+
+priv fn link_claimed_task(mut task: Card, found: Card) {
+    task.linked = found.id.clone()
+    if !found.threadId.is_empty() { task.threadId = found.threadId.clone() }
+    if !found.machine.is_empty() { task.machine = found.machine.clone() }
+    if !found.host.is_empty() { task.host = found.host.clone() }
+    if !found.link.is_empty() { task.link = found.link.clone() }
+    if !found.parent.is_empty() { task.parent = found.parent.clone() }
+    if !found.parentTitle.is_empty() { task.parentTitle = found.parentTitle.clone() }
+    if !found.provider.is_empty() { task.provider = found.provider.clone() }
+}
+
 priv fn active_thread(t: Card) -> bool {
     if t.kind != "thread" || t.settled { return false }
     if t.activeChildren > 0 || t.pendingChildren || t.lane == "Running" || t.lane == "Review" { return true }
@@ -197,7 +230,24 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
                 s.cards[row].covered = true
             }
         }
-        if s.cards[i].kind != "local" || s.cards[i].linked.is_empty() { continue }
+        if s.cards[i].kind != "local" { continue }
+        if s.cards[i].linked.is_empty() {
+            if !s.cards[i].orchestrated && !s.cards[i].threadId.is_empty() {
+                let matches = find_claim_threads(s.cards, s.cards[i].threadId, s.cards[i].machine)
+                if matches.len() == 1 {
+                    let cand = matches[0]
+                    if !s.cards[cand].orchestrator && !s.cards[cand].covered &&
+                        !(s.cards[i].lane == "Done" && active_thread(s.cards[cand])) &&
+                        !thread_claimed_by_active_local(s.cards, s.cards[cand].id, s.cards[i].id) {
+                        s.cards[i].linked = s.cards[cand].id.clone()
+                        if !s.cards[cand].threadId.is_empty() {
+                            s.cards[i].threadId = s.cards[cand].threadId.clone()
+                        }
+                    }
+                }
+            }
+            if s.cards[i].linked.is_empty() { continue }
+        }
         let .Some(source) = threads.get_cloned(s.cards[i].linked) else { continue }
         if s.cards[i].link.is_empty() && !s.cards[source].link.is_empty() {
             s.cards[i].link = s.cards[source].link.clone()
@@ -209,11 +259,16 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
             let _ = handoffs.insert(s.cards[source].id.clone())
         }
         if s.cards[i].orchestrated { continue }
-        if subagent(s.cards[source]) || s.cards[source].orchestrator { continue }
+        if s.cards[source].orchestrator || s.cards[source].covered { continue }
         if s.cards[i].lane == "Done" && active_thread(s.cards[source]) { continue }
+        let is_sub = subagent(s.cards[source])
         let title = s.cards[source].title.clone()
         let agent = s.cards[source].agent.clone()
         let provider = s.cards[source].provider.clone()
+        let host = s.cards[source].host.clone()
+        let machine = s.cards[source].machine.clone()
+        let parent = s.cards[source].parent.clone()
+        let parent_title = s.cards[source].parentTitle.clone()
         let kids = s.cards[source].children
         let active = s.cards[source].activeChildren
         let pending = s.cards[source].pendingChildren
@@ -221,9 +276,15 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
         s.cards[i].children = kids
         s.cards[i].activeChildren = active
         s.cards[i].pendingChildren = s.cards[i].pendingChildren || pending
-        if !title.is_empty() { s.cards[i].title = title }
+        if !is_sub && !title.is_empty() { s.cards[i].title = title }
         if !agent.is_empty() { s.cards[i].agent = agent }
         if !provider.is_empty() { s.cards[i].provider = provider }
+        if !host.is_empty() { s.cards[i].host = host }
+        if !machine.is_empty() { s.cards[i].machine = machine }
+        if is_sub {
+            if !parent.is_empty() { s.cards[i].parent = parent }
+            if !parent_title.is_empty() { s.cards[i].parentTitle = parent_title }
+        }
         if s.cards[i].lane == "Running" {
             if s.cards[source].lane == "Waiting" {
                 s.cards[i].lane = "Waiting"
@@ -487,11 +548,43 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
             if kind == "claim" {
                 let agent = str_field(cmd, "agent").trim()
                 if agent.is_empty() || agent.len() > 120 { return error_reply("Enter a short agent name.") }
+                let raw_tid = ""
+                if cmd.get_view("threadId").is_some() {
+                    let .Some(s) = field(cmd, "threadId").as_str() else {
+                        return error_reply("Enter a valid threadId.", 400)
+                    }
+                    raw_tid = s.trim()
+                    if raw_tid.is_empty() || raw_tid.len() > 512 || !valid_thread_title(raw_tid) {
+                        return error_reply("Enter a valid threadId.", 400)
+                    }
+                }
+                let env_id = ""
+                if cmd.get_view("environmentId").is_some() {
+                    let .Some(s) = field(cmd, "environmentId").as_str() else {
+                        return error_reply("Enter a valid environmentId.", 400)
+                    }
+                    env_id = s.trim()
+                    if env_id.is_empty() || env_id.len() > 512 || !valid_thread_title(env_id) {
+                        return error_reply("Enter a valid environmentId.", 400)
+                    }
+                }
                 if t.lane != "Backlog" || t.status != "open" || !t.agent.is_empty() ||
                     !t.linked.is_empty() || !t.target.is_empty() || !t.reason.is_empty() {
                     return error_reply("Only an open, unassigned local backlog task can be claimed.")
                 }
                 b.tasks[i].agent = agent.clone()
+                if !raw_tid.is_empty() {
+                    let matches = find_claim_threads(data.cards, raw_tid, env_id)
+                    if matches.len() == 1 {
+                        let found = data.cards[matches[0]]
+                        if !found.orchestrator && !thread_claimed_by_active_local(b.tasks, found.id, b.tasks[i].id) {
+                            link_claimed_task(mut b.tasks[i], found)
+                        }
+                    } else if matches.is_empty() {
+                        b.tasks[i].threadId = raw_tid.clone()
+                        if !env_id.is_empty() { b.tasks[i].machine = env_id.clone() }
+                    }
+                }
                 record(mut b.tasks[i], "doing", "Picked up by $agent.", "agent", now)
                 return commit_board(mut e, move b)
             }

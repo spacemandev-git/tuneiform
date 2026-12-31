@@ -29,7 +29,7 @@ priv fn project_thread(board: Ledger, t: Card) -> Option<Card> {
 }
 
 priv fn orchestrator_prompt(message: str) -> str {
-    "You are the persistent project orchestrator. Each Tuneiform task has its own board ID. Automatically delegate the following task to the T3 swarm using delegate_task. Always inherit your own provider and model when delegating (omit target provider and model) unless the user explicitly specifies another agent. Split independent work across available agents and use isolated worktrees for concurrent edits. Coordinate dependencies, verify the results, and record progress and decisions on the correct task. Never recursively create another orchestrator. If delegation is unavailable, report the blocker. Keep unrelated tasks moving while you wait.\n\n$message"
+    "You are the persistent project orchestrator. Each Tuneiform task has its own board ID. Automatically delegate the following task to the T3 swarm using delegate_task. Always inherit your own provider and model when delegating (omit target provider and model) unless the user explicitly specifies another agent. Split independent work across available agents and use isolated worktrees for concurrent edits. When claiming a local Backlog task via task_claim from a running T3 thread or subagent, pass threadId (and environmentId when known) so Tuneiform links the task card to the executing thread instead of showing a duplicate card. Coordinate dependencies, verify the results, and record progress and decisions on the correct task. Never recursively create another orchestrator. If delegation is unavailable, report the blocker. Keep unrelated tasks moving while you wait.\n\n$message"
 }
 
 priv fn reserve_launch(mut e: Engine, i: u64) -> Result<Launch, http.Response> needs { std.sys.Fs, std.sys.Clock } {
@@ -140,36 +140,57 @@ priv fn dispatch_one(mut e: Engine, i: u64) -> http.Response needs { http.Client
 priv fn reconcile(mut e: Engine, now: u64) needs { std.sys.Fs } {
     let b = e.ledger.clone()
     let changed = collect_submissions(mut b, e.data, now)
-    for t in mut b.tasks {
-        if t.reserved {
-            t.reserved = false
-            record(mut t, "waiting", "Launch interrupted. Check T3 before requeuing.", "T3", now)
+    let orch_ids: Set<str> = Set.new()
+    for saved in b.orchestrators {
+        if !saved.linked.is_empty() { let _ = orch_ids.insert(saved.linked.clone()) }
+    }
+    for item in b.tasks {
+        if item.orchestrator && !item.linked.is_empty() { let _ = orch_ids.insert(item.linked.clone()) }
+    }
+    for idx in 0..b.tasks.len() {
+        if b.tasks[idx].reserved {
+            b.tasks[idx].reserved = false
+            record(mut b.tasks[idx], "waiting", "Launch interrupted. Check T3 before requeuing.", "T3", now)
             changed = true
             continue
         }
-        if t.linked.is_empty() { continue }
+        if b.tasks[idx].linked.is_empty() {
+            if !b.tasks[idx].orchestrated && !b.tasks[idx].threadId.is_empty() {
+                let matches = find_claim_threads(e.data.cards, b.tasks[idx].threadId, b.tasks[idx].machine)
+                if matches.len() == 1 {
+                    let row = e.data.cards[matches[0]]
+                    if !row.orchestrator && !orch_ids.contains(row.id) &&
+                        !(b.tasks[idx].lane == "Done" && active_thread(row)) &&
+                        !thread_claimed_by_active_local(b.tasks, row.id, b.tasks[idx].id) {
+                        link_claimed_task(mut b.tasks[idx], row)
+                        changed = true
+                    }
+                }
+            }
+            if b.tasks[idx].linked.is_empty() { continue }
+        }
         for row in e.data.cards {
-            if row.id != t.linked { continue }
-            if !t.orchestrated && !t.orchestrator && !subagent(row) && !row.orchestrator &&
-                !row.title.is_empty() && t.title != row.title {
-                t.title = row.title.clone()
+            if row.id != b.tasks[idx].linked { continue }
+            if !b.tasks[idx].orchestrated && !b.tasks[idx].orchestrator && !subagent(row) && !row.orchestrator &&
+                !row.title.is_empty() && b.tasks[idx].title != row.title {
+                b.tasks[idx].title = row.title.clone()
                 changed = true
             }
-            if t.lane != "Running" && t.status != "queued" { break }
-            if t.link.is_empty() { t.link = row.link.clone(); changed = true }
+            if b.tasks[idx].lane != "Running" && b.tasks[idx].status != "queued" { break }
+            if b.tasks[idx].link.is_empty() && !row.link.is_empty() { b.tasks[idx].link = row.link.clone(); changed = true }
             // Only the matching run can advance an orchestrated task. Earlier
             // delegated tasks also report independently through task_update.
-            if t.orchestrated && (t.runId.is_empty() || t.runId != row.runId) { break }
-            if !t.runId.is_empty() && !row.runId.is_empty() && t.runId != row.runId { break }
-            if t.status == "queued" && row.lane == "Running" {
-                record(mut t, "doing", "T3 picked up the task.", "T3", now)
+            if b.tasks[idx].orchestrated && (b.tasks[idx].runId.is_empty() || b.tasks[idx].runId != row.runId) { break }
+            if !b.tasks[idx].runId.is_empty() && !row.runId.is_empty() && b.tasks[idx].runId != row.runId { break }
+            if b.tasks[idx].status == "queued" && row.lane == "Running" {
+                record(mut b.tasks[idx], "doing", "T3 picked up the task.", "T3", now)
                 changed = true
             } else if row.status == "completed" && row.lane != "Running" {
-                record(mut t, "review", "T3 finished. Review the linked thread.", "T3", now)
+                record(mut b.tasks[idx], "review", "T3 finished. Review the linked thread.", "T3", now)
                 changed = true
             } else if row.status == "failed" || row.status == "cancelled" || row.status == "interrupted" || row.status == "rolled_back" {
-                record(mut t, "waiting", "T3 reported ${row.status}. Check the linked thread.", "T3", now)
-                if row.status == "interrupted" { t.reason = "Interrupted" }
+                record(mut b.tasks[idx], "waiting", "T3 reported ${row.status}. Check the linked thread.", "T3", now)
+                if row.status == "interrupted" { b.tasks[idx].reason = "Interrupted" }
                 changed = true
             }
             break

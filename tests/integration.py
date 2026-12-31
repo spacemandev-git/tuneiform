@@ -1014,7 +1014,17 @@ def test_orchestrators():
     def labelled(s):
         return {c["id"] for c in s["cards"] if c["kind"] == "thread" and c["orchestrator"]}
     wait_for(lambda s: labelled(s) == {links[west], links[east]})
-    print("Passed project orchestrator reuse and separation by T3 environment")
+    # Claiming a Backlog card with an orchestrator's threadId refuses to cover the orchestrator thread.
+    orch_card = next(c for c in api()["cards"] if c["id"] == links[west])
+    orch_claim_id = command(type="create", title="Claim orchestrator thread", project="t3:west:p", brief="No hijack")["id"]
+    orch_claim_card = next(c for c in api()["cards"] if c["id"] == orch_claim_id)
+    command(type="claim", **ref(orch_claim_card), agent="Orch",
+            threadId=orch_card["threadId"], environmentId=orch_card["machine"])
+    orch_claimed = next(c for c in api()["cards"] if c["id"] == orch_claim_id)
+    assert orch_claimed["lane"] == "Running" and not orch_claimed["linked"]
+    assert not next(c for c in api()["cards"] if c["id"] == orch_card["id"])["covered"]
+    command(type="remove", **ref(orch_claimed))
+    print("Passed project orchestrator reuse, claim non-hijack guard, and separation by T3 environment")
 
 
 def test_renames():
@@ -2174,12 +2184,42 @@ def test_agent(task_id):
         return json.loads(result["content"][0]["text"])
 
     try:
-        rpc("initialize", protocolVersion="2025-06-18")
+        init = rpc("initialize", protocolVersion="2025-06-18")
+        assert "threadId" in init["instructions"]
         tools = {t["name"]: t for t in rpc("tools/list")["tools"]}
         assert set(tools) == {"tasks_list", "task_show", "task_update", "board_overview", "task_claim", "task_create", "fleet_status"}
+        claim_schema = tools["task_claim"]["inputSchema"]
+        assert claim_schema["required"] == ["id", "agent"]
+        assert claim_schema["properties"]["threadId"]["type"] == "string"
+        assert claim_schema["properties"]["environmentId"]["type"] == "string"
         assert not tools["task_create"]["inputSchema"]["additionalProperties"]
         assert tools["board_overview"]["annotations"]["readOnlyHint"]
         assert tools["fleet_status"]["annotations"]["readOnlyHint"]
+
+        # Optional thread-linking on task_claim: invalid params, ambiguous threadId, unique subagent link, orchestrator refusal.
+        link_sub_id = command(type="create", title="Claim linked subagent", project="t3:west:p", brief="Verify thread link")["id"]
+        for bad in ({"threadId": 123}, {"threadId": "   "}, {"threadId": "bad\nline"}, {"environmentId": 99}):
+            assert rpc("tools/call", name="task_claim", arguments=dict(id=link_sub_id, agent="Worker", **bad))["isError"]
+        # Ambiguous threadId "b" exists on both west and east; omitting environmentId leaves unlinked.
+        ambig_id = command(type="create", title="Claim ambiguous thread", project="t3:west:p", brief="Ambiguous")["id"]
+        tool("task_claim", id=ambig_id, agent="Worker", threadId="b")
+        ambig_task = tool("task_show", id=ambig_id)["task"]
+        assert ambig_task["lane"] == "Running" and not ambig_task["linked"]
+        # Unique subagent match with threadId + environmentId links, covers the raw subagent, and preserves task title.
+        tool("task_claim", id=link_sub_id, agent="Worker", threadId="b", environmentId="west")
+        linked_task = tool("task_show", id=link_sub_id)["task"]
+        assert linked_task["linked"] == "t3:west:b" and linked_task["threadId"] == "b"
+        assert linked_task["title"] == "Claim linked subagent"
+        assert linked_task["machine"] == "west" and linked_task["host"] == "Studio"
+        assert linked_task["parent"] == "t3:west:a"
+        overview_after_link = tool("board_overview")
+        assert all(c["id"] != "t3:west:b" for c in overview_after_link["cards"])
+        linked_overview = next(c for c in overview_after_link["cards"] if c["id"] == link_sub_id)
+        assert linked_overview["linkedThread"] == "b" and linked_overview["parent"] == "t3:west:a"
+        # Clean up synthetic claim-linking tasks before continuing existing assertions.
+        for cleanup_id in (link_sub_id, ambig_id):
+            command(type="remove", **ref(next(c for c in api()["cards"] if c["id"] == cleanup_id)))
+
         done_id = command(type="create", title="Agent handoff", project="Board", brief="Verify")["id"]
         expected = {c["id"] for c in api()["cards"] if not c["covered"]}
         overview = tool("board_overview")
