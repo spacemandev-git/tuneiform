@@ -133,7 +133,7 @@ test "native Kanban handles a card with only a machine, only a model, or neither
     }
 }
 
-test "native Live shows the machine in wide and narrow feeds and in both side rails" {
+test "native Machines places every card in its resolved machine column across widths" {
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
         defer r.close()
@@ -143,7 +143,7 @@ test "native Live shows the machine in wide and narrow feeds and in both side ra
         done.host = "spacespark"
         s.data.cards.push(move done)
         assert desktop_frame(mut r, mut s)
-        let rails = ui.key("root").child("body").child("content").child("live").child("rails")
+        let cols = ui.key("root").child("body").child("content").child("live").child("machines")
         for w in card_test_widths() {
             resize_cards(mut r, mut s, w)
             let .Some(slot) = r.take_slot(0) else { assert false; return }
@@ -152,26 +152,12 @@ test "native Live shows the machine in wide and narrow feeds and in both side ra
             let rows = visible(s.data, s.view)
             for pos in 0..rows.len() {
                 let c = s.data.cards[rows[pos]]
-                let parent_opt = grouped_parent(s.data, rows, pos)
-                let owner = if parent_opt is .Some(p) { s.data.cards[rows[p]] } else { c }
-                let rail = if w >= 815 && owner.lane == "Queued" { "agents" }
-                    else if w >= 1080 && owner.lane == "Done" { "summary" } else { "feed" }
-                let tile = if parent_opt is .Some(_) {
-                    rails.child(rail).child(owner.id).child("subagents").child(c.id)
-                } else { rails.child(rail).child(c.id) }
-                let short = rail != "feed" || owner.lane == "Done"
-                let open = tile.child("open")
-                let id = if short { open.child("item").child("machine") } else { open.child("info").child("meta").child("machine") }
+                let col_id = cols.child("host-${card_machine_key(s.data, c)}")
+                let tile = col_id.child("cards").child(c.id)
+                let .Some(col_rect) = scene.rect_of(col_id) else { assert false; return }
                 let .Some(card) = scene.rect_of(tile) else { assert false; return }
-                let .Some(machine) = scene.rect_of(id) else { assert false; return }
-                assert host_text(scene, id) == card_host(s.data, c)
-                assert machine.x >= card.x && machine.right() <= card.right() && machine.bottom() <= card.bottom()
-                if !short {
-                    let meta = open.child("info").child("meta")
-                    let time = scene.rect_of(meta.child("time"))
-                    let .Some(last) = (if time.is_some() { time } else { scene.rect_of(meta.child("thinking")) }) else { assert false; return }
-                    assert machine.right() < last.x && last.right() <= card.right()
-                }
+                assert host_text(scene, col_id.child("header").child("title").child("name")) == card_host(s.data, c)
+                assert card.x >= col_rect.x && card.right() <= col_rect.right() && card.bottom() <= col_rect.bottom()
             }
         }
     }

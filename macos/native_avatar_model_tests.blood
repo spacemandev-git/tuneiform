@@ -79,7 +79,7 @@ test "native Kanban, Live, and Swarm paint distinct AI pixel avatars even for th
             media_frame(mut scene, s)
             let avatar_key = match mode {
                 .Kanban => content.child("board").child("Running-0").child("t3:same:orch").child("open").child("info").child("avatar"),
-                .Live => content.child("live").child("rails").child("feed").child("t3:same:orch").child("open").child("avatar"),
+                .Live => content.child("live").child("machines").child("host-${card_machine_key(s.data, card)}").child("cards").child("t3:same:orch").child("open").child("meta").child("avatar"),
                 .Swarm => content.child("map").child("plot").child("tier-0").child("t3:same:orch").child("card").child("meta").child("avatar")
             }
             let marks = avatar_paint_summary(scene, avatar_key)

@@ -590,7 +590,7 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
         .Workspace => "Workspace   /   $project    /    ${swarm_label(s)}",
         .Inbox => "${v.box} inbox    /    $project",
         .Board => if graph { "Swarm map  /  $project" }
-            else if live { "Live  /  $project  /  ${scope_name(v.scope)}" }
+            else if live { "Machines  /  $project  /  ${scope_name(v.scope)}" }
             else { "$project    /    ${scope_name(v.scope)}    /    $projects    /    ${swarm_label(s)}" },
         .Fleet => "Fleet capacity",
         .Services => if w < 60 { "T3 MCP servers" } else { "Services    /    T3 MCP servers" },
@@ -656,8 +656,8 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
         draw_swarm(mut g, s, v, rows, top, bottom, mut hits)
         board = true
     } else if live {
-        draw_live(mut g, s, v, rows, top, bottom, mut hits, outer)
-        board = !rows.is_empty()
+        draw_live(mut g, s, v, rows, top, bottom, mut hits)
+        board = !rows.is_empty() || !s.hosts.is_empty()
     } else if v.page == .Board && !live && !v.list && w >= 64 && bottom >= top + 4 {
         v.across = std.num.max(2, g.cols / 33)
         board = bands(mut g, s, v, rows, top, bottom, mut hits)

@@ -147,15 +147,19 @@ test "TUI Fleet header, machine cards, detail view, board strip and Live rail re
         assert role_row(bg, 5).contains("idle") && role_row(bg, 5).contains("0/5 slots")
         assert role_row(bg, 6).contains("gamma") && role_row(bg, 6).contains("down") && !role_row(bg, 6).contains("slots")
 
-        // Live Fleet rail
-        let lg = terminal.new_grid(120, 28)
+        // Machines view headers and fleet summary
+        let lg = terminal.new_grid(120, 32)
         let hits: Vec<Hit> = []
-        live_usage(mut lg, s, 38, 2, 26, mut hits)
-        assert role_row(lg, 3).contains("5/20 slots")
-        assert role_row(lg, 8).contains("alpha") && role_row(lg, 8).contains("3/13 slots")
-        assert role_row(lg, 11).contains("beta") && role_row(lg, 11).contains("2/2 slots")
-        assert role_row(lg, 14).contains("idle") && role_row(lg, 14).contains("0/5 slots")
-        assert role_row(lg, 17).contains("gamma") && role_row(lg, 17).contains("down") && !role_row(lg, 17).contains("slots")
+        let lv = View { mode: .Live }
+        draw_live(mut lg, s, lv, visible(s, lv), 2, 31, mut hits)
+        assert role_row(lg, 2).contains("5/20 slots") && role_row(lg, 2).contains("4 machines")
+        let mbody = ""
+        for y in 3..31 { mbody.push(role_row(lg, y)); mbody.push("\n") }
+        assert mbody.contains("alpha") && mbody.contains("3/13 slots")
+        assert mbody.contains("beta") && mbody.contains("2/2 slots")
+        assert mbody.contains("idle") && mbody.contains("0/5 slots")
+        let gamma_y = row_of(lg, "gamma")
+        assert role_row(lg, gamma_y).contains("down") && !role_row(lg, gamma_y).contains("slots")
     }
 }
 

@@ -85,33 +85,29 @@ test "grouped_parent keeps orphan subagents standalone, protects active children
     assert agent_rows.len() == 4 && agent_groups.len() == 3
 }
 
-test "live_rows orders grouped subagents directly after their parent and terminal Live indents them" {
+test "Machines view places remote subagents on their own machine with parent breadcrumb and clickable hit" {
     provide { std.sys.Host } {
         let s = navigator_fixture()
         let v = View { mode: .Live }
         let rows = visible(s, v)
-        // Parent (t3:studio:run), then waiting child (t3:nova:run), then running child (t3:studio:trace).
+        // Nova (decision subagent t3:nova:run), then Demo (t3:studio:trace), then Studio (parent t3:studio:run).
         assert rows.len() == 3
-        assert s.cards[rows[0]].id == "t3:studio:run"
-        assert s.cards[rows[1]].id == "t3:nova:run"
-        assert s.cards[rows[2]].id == "t3:studio:trace"
+        assert s.cards[rows[0]].id == "t3:nova:run"
+        assert s.cards[rows[1]].id == "t3:studio:trace"
+        assert s.cards[rows[2]].id == "t3:studio:run"
 
         let g = terminal.new_grid(120, 30)
         let hits: Vec<Hit> = []
         render(mut g, s, mut v, rows, "", false, mut hits)
-        let parent_hit = for hit in hits { if hit.code == 0 && hit.h == 3 && hit.index == 0 { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
-        let child1_hit = for hit in hits { if hit.code == 0 && hit.h == 3 && hit.index == 1 { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
-        let child2_hit = for hit in hits { if hit.code == 0 && hit.h == 3 && hit.index == 2 { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
-        assert parent_hit.w > 0 && child1_hit.w > 0 && child2_hit.w > 0
-        // Grouped subagents are shifted right by 3 cells within the parent's container width and stacked beneath it.
-        assert child1_hit.x == parent_hit.x + 3 && child1_hit.x + child1_hit.w == parent_hit.x + parent_hit.w
-        assert child2_hit.x == parent_hit.x + 3 && child2_hit.x + child2_hit.w == parent_hit.x + parent_hit.w
-        assert parent_hit.y < child1_hit.y && child1_hit.y < child2_hit.y
-        assert terminal.cell_text(g, parent_hit.x + 1, child1_hit.y) == "├"
-        assert terminal.cell_text(g, parent_hit.x + 1, child2_hit.y) == "╰"
-        // Clicking the nested subagent opens its thread.
+        let sub1_hit = for hit in hits { if hit.code == 0 && hit.h == 1 && hit.index == 0 { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
+        let sub2_hit = for hit in hits { if hit.code == 0 && hit.h == 1 && hit.index == 1 { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
+        let parent_hit = for hit in hits { if hit.code == 0 && hit.h == 1 && hit.index == 2 { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
+        assert sub1_hit.w > 0 && sub2_hit.w > 0 && parent_hit.w > 0
+        assert sub1_hit.y < sub2_hit.y && sub2_hit.y < parent_hit.y
+        assert role_row(g, sub1_hit.y).contains("↳") && role_row(g, sub1_hit.y).contains("Check schema") && role_row(g, sub1_hit.y).contains("of Atlas lead")
+        // Clicking the remote subagent opens its thread directly.
         let probe = View { mode: .Live }
-        pointer(mut probe, s, hits, child1_hit.x + 2, child1_hit.y)
+        pointer(mut probe, s, hits, sub1_hit.x + 2, sub1_hit.y)
         assert probe.reader.id == "t3:nova:run"
     }
 }
@@ -186,21 +182,6 @@ test "orchestrated local tasks never hijack shared orchestrator subagents and cy
     assert groups2[0].children.len() == 1
     assert s2.cards[rows2[groups2[0].children[0]]].id == "t3:studio:cyc-b"
     assert s2.cards[rows2[groups2[1].row]].id == "t3:studio:later"
-
-    // 3. draw_live derives child indentation from build_card_groups so cyclic cards never indent both.
-    provide { std.sys.Host } {
-        let lv = View { mode: .Live }
-        let lrows = visible(s2, lv)
-        let g = terminal.new_grid(120, 24)
-        let hits: Vec<Hit> = []
-        render(mut g, s2, mut lv, lrows, "", false, mut hits)
-        let hit_a = for hit in hits { if hit.code == 0 && hit.h == 3 && s2.cards[lrows[hit.index]].id == "t3:studio:cyc-a" { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
-        let hit_b = for hit in hits { if hit.code == 0 && hit.h == 3 && s2.cards[lrows[hit.index]].id == "t3:studio:cyc-b" { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
-        let hit_c = for hit in hits { if hit.code == 0 && hit.h == 3 && s2.cards[lrows[hit.index]].id == "t3:studio:later" { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
-        assert hit_a.w > 0 && hit_b.w > 0 && hit_c.w > 0
-        // Root A aligns with standalone C; only child B is indented by 3 cells.
-        assert hit_a.x == hit_c.x && hit_b.x == hit_a.x + 3
-    }
 }
 
 test "Kanban keyboard navigation follows grouped container stacks across columns and bands" {

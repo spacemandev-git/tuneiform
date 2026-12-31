@@ -164,7 +164,7 @@ test "native board, list, inbox and Live drag to copy a title and click to open 
             let title = if surface == "kanban" {
                 content.child("board").child("Waiting-0").child("C").child("open").child("subject").child("line-0")
             } else if surface == "live" {
-                content.child("live").child("rails").child("feed").child("C").child("open").child("info").child("task")
+                content.child("live").child("machines").child("host-host:Demo").child("cards").child("C").child("open").child("subject").child("line-0")
             } else { content.child("items").child("C").child("open").child("title") }
             drag_label(mut r, mut s, title, "Work C")
             assert s.view.reader.id.is_empty() && s.view.request.is_empty()

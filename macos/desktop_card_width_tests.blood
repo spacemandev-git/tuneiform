@@ -115,11 +115,10 @@ test "native Kanban, Live and Swarm keep every task within 70 percent across col
                         }
                     }
                 } else if mode == .Live {
-                    let rails = content.child("live").child("rails")
+                    let cols = content.child("live").child("machines")
                     for c in s.data.cards {
-                        let column = if w >= 815 && c.lane == "Queued" { "agents" }
-                            else if w >= 1080 && c.lane == "Done" { "summary" } else { "feed" }
-                        check_card_width(scene, rails.child(column).child(c.id), width, w < 815)
+                        let key = card_machine_key(s.data, c)
+                        check_card_width(scene, cols.child("host-$key").child("cards").child(c.id), width, true)
                     }
                 } else {
                     for c in s.data.cards {

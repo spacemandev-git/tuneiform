@@ -227,18 +227,6 @@ priv fn build_card_groups(s: Snapshot, rows: Vec<u64>) -> Vec<CardGroup> {
     groups
 }
 
-priv fn order_live_rows(s: Snapshot, rows: Vec<u64>) -> Vec<u64> {
-    let groups = build_card_groups(s, rows)
-    let ordered: Vec<u64> = []
-    for g in groups {
-        ordered.push(rows[g.row])
-        for child in g.children {
-            ordered.push(rows[child])
-        }
-    }
-    ordered
-}
-
 priv fn kanban_band_groups(s: Snapshot, rows: Vec<u64>, all_groups: Vec<CardGroup>, lane: str) -> Vec<CardGroup> {
     let result: Vec<CardGroup> = []
     for g in all_groups {

@@ -174,7 +174,7 @@ priv struct View {
 priv fn lanes() -> Vec<str> { ["Waiting", "Running", "Review", "Queued", "Backlog", "Done"] }
 
 priv fn board_mode_title(mode: BoardMode) -> str {
-    match mode { .Kanban => "Kanban", .Live => "Live", .Swarm => "Swarm" }
+    match mode { .Kanban => "Kanban", .Live => "Machines", .Swarm => "Swarm" }
 }
 
 priv fn next_mode(mode: BoardMode) -> BoardMode {
@@ -399,22 +399,28 @@ priv fn retain_project(mut v: View, s: Snapshot) {
     v.cursor = 0
 }
 
+priv fn side_group(s: Snapshot, v: View, c: Card) -> str {
+    if v.mode == .Live { card_machine_key(s, c) } else { c.lane.clone() }
+}
+
 priv fn side(mut v: View, s: Snapshot, rows: Vec<u64>, forward: bool) {
     if rows.is_empty() || v.page != .Board { return }
-    let lane = s.cards[rows[v.cursor]].lane
+    let group = side_group(s, v, s.cards[rows[v.cursor]])
     let start = v.cursor
-    while start > 0 && s.cards[rows[start - 1]].lane == lane { start -= 1 }
+    while start > 0 && side_group(s, v, s.cards[rows[start - 1]]) == group { start -= 1 }
     let offset = v.cursor - start
     if forward {
-        while start < rows.len() && s.cards[rows[start]].lane == lane { start += 1 }
+        while start < rows.len() && side_group(s, v, s.cards[rows[start]]) == group { start += 1 }
         if start == rows.len() { return }
     } else {
         if start == 0 { return }
         start -= 1
-        while start > 0 && s.cards[rows[start - 1]].lane == s.cards[rows[start]].lane { start -= 1 }
+        let prev_group = side_group(s, v, s.cards[rows[start]])
+        while start > 0 && side_group(s, v, s.cards[rows[start - 1]]) == prev_group { start -= 1 }
     }
+    let next_group = side_group(s, v, s.cards[rows[start]])
     let end = start
-    while end + 1 < rows.len() && s.cards[rows[end + 1]].lane == s.cards[rows[start]].lane { end += 1 }
+    while end + 1 < rows.len() && side_group(s, v, s.cards[rows[end + 1]]) == next_group { end += 1 }
     v.cursor = std.num.min(end, start + offset)
 }
 

@@ -33,43 +33,15 @@ priv fn live_order(lane: str) -> u64 {
     }
 }
 
-// The stream has its own order and preserves the Kanban fold state. Keep
-// related stages together so left/right navigation can still skip a group.
-priv fn live_rows(s: Snapshot, v: View) -> Vec<u64> {
-    let rows: Vec<u64> = []
-    for i in 0..s.cards.len() {
-        if live_matches(s.cards[i], v) { rows.push(i) }
-    }
-    rows.sort_by { i, j =>
-        let a = s.cards[i]
-        let b = s.cards[j]
-        let left = live_order(a.lane)
-        let right = live_order(b.lane)
-        if left != right { left.cmp(right) }
-        else if a.touched != b.touched { b.touched.cmp(a.touched) }
-        else if a.age != b.age { a.age.cmp(b.age) }
-        else { a.id.cmp(b.id) }
-    }
-    order_live_rows(s, rows)
-}
-
-priv fn live_stats(s: Snapshot, rows: Vec<u64>) -> LiveStats {
-    let stats = LiveStats {}
-    for i in rows {
-        let t = s.cards[i]
-        if needs_decision(t) { stats.decisions += 1 }
-        match t.lane {
-            "Running" => stats.running += 1, "Waiting" => stats.waiting += 1,
-            "Queued" => stats.queued += 1, "Backlog" => stats.backlog += 1,
-            "Review" => stats.review += 1, "Done" => stats.done += 1, _ => {}
-        }
-    }
-    stats
-}
-
-priv fn live_rail_label(t: Card) -> str {
-    let title = board_title(t)
-    if t.group.is_empty() || project_heading(t) { title } else { "${t.group} · $title" }
+priv struct MachineColumn {
+    hostId: str = "",
+    hostName: str = "",
+    host: Option<Node> = .None,
+    cards: Vec<u64> = [],
+    running: u64 = 0,
+    waiting: u64 = 0,
+    review: u64 = 0,
+    decisions: u64 = 0
 }
 
 priv fn machine_name(s: Snapshot, id: str) -> str {
@@ -119,286 +91,390 @@ priv fn live_activity(t: Card) -> str {
     ""
 }
 
-priv fn roster_surface(mut g: terminal.Grid, t: Card, y: u64, width: u64, selected: bool) {
-    shade(mut g, 1, y, width, 1, card_surface(t, selected, panel()))
-    if selected { label(mut g, 1, y, 1, "▌", mint()) }
-}
-
-// Both side lists address the exact same row numbers as the center stream.
-priv fn live_roster(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, stats: LiveStats,
-        width: u64, top: u64, bottom: u64, mut hits: Vec<Hit>) {
-    shade(mut g, 1, top, width, bottom - top, panel())
-    let half = (bottom - top - 5) / 2
-    let pending = stats.queued + stats.backlog
-    let agents = std.num.min(stats.running, half + std.u64.saturating_sub(half, pending))
-    label(mut g, 2, top, width - 2, "RUNNING   ${stats.running}", blue(), true)
-    let shown_running: u64 = 0
-    for i in 0..rows.len() {
-        if shown_running >= agents { break }
-        let t = s.cards[rows[i]]
-        if t.lane != "Running" { continue }
-        let y = top + 1 + shown_running
-        roster_surface(mut g, t, y, width, i == v.cursor)
-        let mark = if main_agent(t) { avatar_glyph(t.id, t.agent, t.provider) }
-            else if subagent(t) && !t.agent.is_empty() { "↳" } else { "" }
-        let offset = if mark.is_empty() { 0 } else { std.text.str_width(mark) + 1 }
-        if offset > 0 { label(mut g, 2, y, offset, mark, if main_agent(t) { live_ink(t.id, false, t.agent, t.provider) } else { blue() }) }
-        let thinking = width >= offset + 16 && card_thinking(s, t)
-        label(mut g, 2 + offset, y, width - offset - if thinking { 9 } else { 7 }, live_rail_label(t), ink())
-        if thinking { label(mut g, width - 6, y, 1, thinking_glyph(v.pulse), blue(), true) }
-        label(mut g, width - 4, y, 5, age(t.age), muted())
-        hits.push(Hit { x: 1, y, w: width, index: i })
-        shown_running += 1
-    }
-    if shown_running == 0 { label(mut g, 2, top + 1, width - 2, "No tasks running", muted()) }
-    if shown_running < stats.running { label(mut g, 2, top + shown_running + 1, width - 2, "+${stats.running - shown_running} more", muted()) }
-    let queue = top + 3 + shown_running
-    label(mut g, 2, queue, width - 2, "QUEUED   ${stats.queued}", mint(), true)
-    let y = queue + 1
-    for i in 0..rows.len() {
-        if y >= bottom { break }
-        let t = s.cards[rows[i]]
-        if t.lane != "Queued" { continue }
-        roster_surface(mut g, t, y, width, i == v.cursor)
-        label(mut g, 2, y, 1, if t.urgent { "▲" } else { "›" }, if t.urgent { amber() } else { muted() })
-        label(mut g, 4, y, width - 4, t.title, ink())
-        hits.push(Hit { x: 1, y, w: width, index: i })
-        y += 1
-    }
-    if stats.backlog > 0 && y + 2 < bottom {
-        y += 1
-        label(mut g, 2, y, width - 2, "BACKLOG   ${stats.backlog}", lilac(), true)
-        y += 1
-        for i in 0..rows.len() {
-            if y >= bottom { break }
-            let t = s.cards[rows[i]]
-            if t.lane != "Backlog" { continue }
-            roster_surface(mut g, t, y, width, i == v.cursor)
-            label(mut g, 2, y, 1, if t.urgent { "▲" } else { "›" }, if t.urgent { amber() } else { muted() })
-            label(mut g, 4, y, width - 4, t.title, ink())
-            hits.push(Hit { x: 1, y, w: width, index: i })
-            y += 1
-        }
-    }
-    if pending == 0 { label(mut g, 2, queue + 1, width - 2, "No tasks queued", muted()) }
-}
-
-// The left rail avoids duplicating Running rows from the center stream while
-// still addressing the exact same row indices as the stream.
-priv fn live_rail(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, stats: LiveStats,
-        width: u64, top: u64, bottom: u64, mut hits: Vec<Hit>) {
-    shade(mut g, 1, top, width, bottom - top, panel())
-    let y = top
-    let pending = stats.queued + stats.backlog
-    if stats.waiting > 0 && y < bottom {
-        label(mut g, 2, y, width - 2, "NEEDS YOU   ${stats.waiting}", amber(), true)
-        y += 1
-        let room = std.u64.saturating_sub(bottom, y)
-        let cap = if pending == 0 { room } else { std.num.min(room, std.num.max(2, (bottom - top) / 3)) }
-        let shown: u64 = 0
-        for i in 0..rows.len() {
-            let t = s.cards[rows[i]]
-            if t.lane != "Waiting" { continue }
-            if shown >= cap || y >= bottom { break }
-            if shown + 1 == cap && stats.waiting > cap {
-                label(mut g, 2, y, width - 2, "+${stats.waiting - shown} more", muted())
-                y += 1
-                break
-            }
-            roster_surface(mut g, t, y, width, i == v.cursor)
-            label(mut g, 2, y, 1, "●", amber())
-            label(mut g, 4, y, width - 4, live_rail_label(t), ink())
-            hits.push(Hit { x: 1, y, w: width, index: i })
-            y += 1
-            shown += 1
-        }
-        if y < bottom { y += 1 }
-    }
-    if y >= bottom { return }
-    label(mut g, 2, y, width - 2, "QUEUED   ${stats.queued}", mint(), true)
-    y += 1
-    if stats.queued == 0 {
-        if y < bottom {
-            label(mut g, 2, y, width - 2, "Queue clear", muted())
-            y += 1
-        }
-    } else {
-        let reserve: u64 = if stats.backlog > 0 { 3 } else { 0 }
-        let cap = std.u64.saturating_sub(bottom, y + reserve)
-        let limit = if stats.backlog > 0 { std.num.max(1, cap) } else { std.u64.saturating_sub(bottom, y) }
-        let shown: u64 = 0
-        for i in 0..rows.len() {
-            let t = s.cards[rows[i]]
-            if t.lane != "Queued" { continue }
-            if shown >= limit || y >= bottom { break }
-            if shown + 1 == limit && stats.queued > limit {
-                label(mut g, 2, y, width - 2, "+${stats.queued - shown} more", muted())
-                y += 1
-                break
-            }
-            roster_surface(mut g, t, y, width, i == v.cursor)
-            label(mut g, 2, y, 1, if t.urgent { "▲" } else { "›" }, if t.urgent { amber() } else { muted() })
-            label(mut g, 4, y, width - 4, live_rail_label(t), ink())
-            hits.push(Hit { x: 1, y, w: width, index: i })
-            y += 1
-            shown += 1
-        }
-    }
-    if y + 1 >= bottom { return }
-    y += 1
-    label(mut g, 2, y, width - 2, "BACKLOG   ${stats.backlog}", lilac(), true)
-    y += 1
-    if stats.backlog == 0 {
-        if y < bottom { label(mut g, 2, y, width - 2, "No backlog tasks", muted()) }
-    } else {
-        let limit = std.u64.saturating_sub(bottom, y)
-        let shown: u64 = 0
-        for i in 0..rows.len() {
-            let t = s.cards[rows[i]]
-            if t.lane != "Backlog" { continue }
-            if shown >= limit || y >= bottom { break }
-            if shown + 1 == limit && stats.backlog > limit {
-                label(mut g, 2, y, width - 2, "+${stats.backlog - shown} more", muted())
-                y += 1
-                break
-            }
-            roster_surface(mut g, t, y, width, i == v.cursor)
-            label(mut g, 2, y, 1, if t.urgent { "▲" } else { "›" }, if t.urgent { amber() } else { muted() })
-            label(mut g, 4, y, width - 4, live_rail_label(t), ink())
-            hits.push(Hit { x: 1, y, w: width, index: i })
-            y += 1
-            shown += 1
-        }
-    }
-}
-
-priv fn live_usage(mut g: terminal.Grid, s: Snapshot, width: u64, top: u64,
-        bottom: u64, mut hits: Vec<Hit>) {
-    let x = g.cols - width
-    let room = width - 2
-    let totals = fleet_totals(s)
-    let c = totals.capacity
-    shade(mut g, x - 1, top, width, bottom - top, panel())
-    label(mut g, x, top, room, "COMPUTE   ${totals.online}/${totals.hosts} online", mint(), true)
-    label(mut g, x, top + 1, room, pool_slots_label(totals), ink())
-    label(mut g, x, top + 2, room, "CPU   ${c.cpuFree} free", blue())
-    label(mut g, x, top + 3, room, "RAM   ${c.ramFree} free", blue())
-    label(mut g, x, top + 4, room, "Disk  ${compact_disk(c)} free", blue())
-    let y = top + 6
-    let shown: u64 = 0
+priv fn find_host_by_id(s: Snapshot, id: str) -> Option<str> {
+    if id.is_empty() { return .None }
     for h in s.hosts {
-        if y + 2 >= bottom { break }
-        let active = h.status == "live"
-        let status = host_slots_label(s, h)
-        let span = std.num.min(room / 2, std.text.str_width(status))
-        label(mut g, x, y, room - span - 1, h.name, if active { ink() } else { amber() }, true)
-        label(mut g, x + room - span, y, span, status, if active { mint() } else { amber() })
-        if active {
-            let cap = host_capacity(h)
-            let text = "Free  CPU ${cap.cpuFree}  RAM ${cap.ramFree}"
-            let disk = "  Disk ${compact_disk(cap)}"
-            if std.text.str_width(text) + std.text.str_width(disk) <= room { text.push(disk) }
-            label(mut g, x, y + 1, room, text, muted())
-        }
-        y += 3
-        shown += 1
+        if h.id == id { return .Some(h.id.clone()) }
     }
-    let tail = if shown < totals.hosts { "  ·  +${totals.hosts - shown} more" } else { "" }
-    label(mut g, x, bottom - 1, room, "f Fleet$tail", muted())
-    hits.push(Hit { x: x - 1, y: top, w: width, h: bottom - top, code: 'f' })
+    .None
 }
 
-priv fn live_card(mut g: terminal.Grid, t: Card, family: FamilyCounts, selected: bool,
-        index: u64, x: u64, y: u64, width: u64, mut hits: Vec<Hit>,
-        thinking: bool = false, pulse: u64 = 0, host: str = "") {
-    let accent = tone(t.lane)
-    shade(mut g, x, y, width, 3, card_surface(t, selected, panel()))
-    for j in 0..3 {
-        label(mut g, x, y + j, 1, if selected { "▌" } else { "│" }, if selected { mint() } else { border() })
+priv fn find_host_by_name(s: Snapshot, name: str) -> Option<str> {
+    if name.is_empty() { return .None }
+    for h in s.hosts {
+        if h.name == name { return .Some(h.id.clone()) }
     }
-    // A capped card on a compact screen has no room for the full portrait.
-    let small = width < 34
-    let mark: u64 = if !main_agent(t) { 0 } else if small { 4 } else { 9 }
-    if mark > 0 && small { label(mut g, x + 2, y + 1, 3, avatar_glyph(t.id, t.agent, t.provider), live_ink(t.id, false, t.agent, t.provider), selected) }
-    else if mark > 0 {
-        let art = avatar_rows(t.id, t.agent, t.provider)
-        for j in 0..3 { label(mut g, x + 2, y + j, 8, art[j], live_ink(t.id, j == 1, t.agent, t.provider), selected) }
+    let low = std.text.lower(name)
+    for h in s.hosts {
+        if std.text.lower(h.name) == low { return .Some(h.id.clone()) }
     }
-    let left = x + 2 + mark
-    let room = width - 3 - mark
-    let active = thinking && !needs_decision(t)
-    let state = if needs_decision(t) { "Needs you" } else if active { thinking_badge(pulse) } else { t.lane.clone() }
-    let right = if room < 38 { state.clone() } else { "$state  ${age(t.age)}" }
-    let tag = std.text.str_width(right)
-    label(mut g, left, y, room - tag - 1, board_title(t), ink(), true)
-    label(mut g, left + room - tag, y, tag, right, if active { blue() } else { accent }, selected || active)
-    let prompt = needs_decision(t) || !t.waitReason.is_empty()
-    let detail = live_activity(t)
-    let description = if prompt { "› $detail" } else { detail.clone() }
-    let w = tile_info(mut g, t, left, y + 1, room, family, false, host)
-    if w > 0 { hits.push(Hit { x: left + room - w, y: y + 1, w, index, code: 'F' }) }
-    label(mut g, left, y + 2, room, description, if prompt { amber() } else { muted() })
-    if !t.waitReason.is_empty() { hits.push(Hit { x: left, y: y + 2, w: room, index, code: 'W' }) }
-    hits.push(Hit { x, y, w: width, h: 3, index })
+    .None
+}
+
+// Resolve the physical machine key where card `c` executes (or "unassigned").
+priv fn card_machine_key(s: Snapshot, c: Card) -> str {
+    if find_host_by_id(s, c.machine) is .Some(id) { return id }
+    if !c.linked.is_empty() {
+        for linked in s.cards {
+            if linked.id != c.linked { continue }
+            if find_host_by_id(s, linked.machine) is .Some(id) { return id }
+            if find_host_by_name(s, linked.host) is .Some(id) { return id }
+            break
+        }
+    }
+    if !c.target.is_empty() {
+        for p in s.projects {
+            if p.name == c.target && !p.machine.is_empty() {
+                if find_host_by_id(s, p.machine) is .Some(id) { return id }
+            }
+        }
+    }
+    let host_name = card_host(s, c)
+    if !host_name.is_empty() {
+        if find_host_by_name(s, host_name) is .Some(id) { return id }
+        return "host:$host_name"
+    }
+    "unassigned"
+}
+
+priv fn machine_card_rank(c: Card) -> u64 {
+    if needs_decision(c) { 0 } else { 1 + live_order(c.lane) }
+}
+
+priv fn machine_col_bucket(col: MachineColumn) -> u64 {
+    if col.hostId == "unassigned" && col.host.is_none() { 3 }
+    else if col.decisions > 0 { 0 }
+    else if !col.cards.is_empty() { 1 }
+    else { 2 }
+}
+
+// Group every visible row index (0..rows.len()) directly under the physical
+// machine where it executes. Never nest a remote subagent inside its parent's
+// machine column.
+priv fn build_machine_columns(s: Snapshot, rows: Vec<u64>) -> Vec<MachineColumn> {
+    let cols: Vec<MachineColumn> = []
+    let index: Map<str, u64> = Map.new()
+    for h in s.hosts {
+        if h.id.is_empty() || index.contains(h.id) { continue }
+        let name = if h.name.is_empty() { h.id.clone() } else { h.name.clone() }
+        index.insert(h.id.clone(), cols.len())
+        cols.push(MachineColumn { hostId: h.id.clone(), hostName: name, host: .Some(h.clone()) })
+    }
+    for row_idx in 0..rows.len() {
+        let c = s.cards[rows[row_idx]]
+        let key = card_machine_key(s, c)
+        let slot = if index.get_cloned(key) is .Some(existing) { existing } else {
+            let next = cols.len()
+            let label = if key == "unassigned" { "Unassigned" }
+                else if key.starts_with("host:") { key[5..key.len()].clone() }
+                else { key.clone() }
+            index.insert(key.clone(), next)
+            cols.push(MachineColumn { hostId: key.clone(), hostName: label, host: .None })
+            next
+        }
+        cols[slot].cards.push(row_idx)
+        if needs_decision(c) { cols[slot].decisions += 1 }
+        match c.lane {
+            "Running" => cols[slot].running += 1,
+            "Waiting" => cols[slot].waiting += 1,
+            "Review" => cols[slot].review += 1,
+            _ => {}
+        }
+    }
+    for ci in 0..cols.len() {
+        if cols[ci].cards.len() < 2 { continue }
+        let items = std.mem.take(mut cols[ci].cards)
+        items.sort_by { a, b =>
+            let ca = s.cards[rows[a]]
+            let cb = s.cards[rows[b]]
+            let ra = machine_card_rank(ca)
+            let rb = machine_card_rank(cb)
+            if ra != rb { ra.cmp(rb) }
+            else if ca.touched != cb.touched { cb.touched.cmp(ca.touched) }
+            else if ca.age != cb.age { ca.age.cmp(cb.age) }
+            else { ca.id.cmp(cb.id) }
+        }
+        cols[ci].cards = move items
+    }
+    cols.sort_by { a, b =>
+        let ba = machine_col_bucket(a)
+        let bb = machine_col_bucket(b)
+        if ba != bb { ba.cmp(bb) }
+        else if a.decisions != b.decisions { b.decisions.cmp(a.decisions) }
+        else if a.running != b.running { b.running.cmp(a.running) }
+        else if a.cards.len() != b.cards.len() { b.cards.len().cmp(a.cards.len()) }
+        else {
+            let la = std.text.lower(a.hostName)
+            let lb = std.text.lower(b.hostName)
+            if la != lb { la.cmp(lb) }
+            else if a.hostName != b.hostName { a.hostName.cmp(b.hostName) }
+            else { a.hostId.cmp(b.hostId) }
+        }
+    }
+    cols
+}
+
+// Machines view orders visible cards by machine column so up/down navigation
+// walks cleanly top-to-bottom through each host and then to the next host.
+priv fn live_rows(s: Snapshot, v: View) -> Vec<u64> {
+    let raw: Vec<u64> = []
+    for i in 0..s.cards.len() {
+        if live_matches(s.cards[i], v) { raw.push(i) }
+    }
+    let cols = build_machine_columns(s, raw)
+    let ordered: Vec<u64> = []
+    for col in cols {
+        for row_idx in col.cards {
+            ordered.push(raw[row_idx])
+        }
+    }
+    ordered
+}
+
+priv fn live_stats(s: Snapshot, rows: Vec<u64>) -> LiveStats {
+    let stats = LiveStats {}
+    for i in rows {
+        let t = s.cards[i]
+        if needs_decision(t) { stats.decisions += 1 }
+        match t.lane {
+            "Running" => stats.running += 1, "Waiting" => stats.waiting += 1,
+            "Queued" => stats.queued += 1, "Backlog" => stats.backlog += 1,
+            "Review" => stats.review += 1, "Done" => stats.done += 1, _ => {}
+        }
+    }
+    stats
+}
+
+priv fn host_gpu_used_percent(h: Node) -> Option<u64> {
+    if h.status != "live" { return .None }
+    let .Some(g) = h.gpu else { return .None }
+    if g.stale || g.gpus.is_empty() { return .None }
+    let sum = 0.0
+    let count: u64 = 0
+    for d in g.gpus {
+        if d.utilPercent >= 0.0 && d.utilPercent <= 100.0 {
+            sum += d.utilPercent
+            count += 1
+        }
+    }
+    if count == 0 { return .None }
+    .Some(std.f64.round(sum / count.to_f64()).to_u64())
+}
+
+priv fn machine_count_label(count: u64) -> str {
+    if count == 1 { "1 machine" } else { "$count machines" }
+}
+
+priv fn machine_telemetry_line(s: Snapshot, h: Node, tight: bool) -> str {
+    let parts: Vec<str> = [host_slots_label(s, h)]
+    if h.status == "live" {
+        if h.cpu >= 0 { parts.push("CPU ${h.cpu}%") }
+        if h.memory >= 0 { parts.push("RAM ${h.memory}%") }
+        if host_gpu_used_percent(h) is .Some(gpu) { parts.push("GPU $gpu%") }
+    } else if !h.error.is_empty() {
+        parts.push(h.error.clone())
+    }
+    std.text.join(parts, if tight { " · " } else { "  ·  " })
+}
+
+@derive(Copy)
+priv enum MachineLine {
+    Header { colIndex: u64 },
+    Card { rowIndex: u64 },
+    Idle,
+    Spacer
+}
+
+priv fn draw_machine_header(mut g: terminal.Grid, s: Snapshot, col: MachineColumn, y: u64, width: u64, mut hits: Vec<Hit>) {
+    let w = std.u64.saturating_sub(width, 2)
+    if w < 6 { return }
+    shade(mut g, 1, y, w, 1, panel())
+    let online = match col.host {
+        .Some(h) => h.status == "live",
+        .None => col.hostId != "unassigned" && !col.cards.is_empty()
+    }
+    let dot_color = match col.host {
+        .Some(h) => if h.status == "live" { if col.decisions > 0 { amber() } else { mint() } } else { amber() },
+        .None => if col.hostId == "unassigned" { muted() }
+            else if col.decisions > 0 { amber() }
+            else if !col.cards.is_empty() { mint() }
+            else { muted() }
+    }
+    label(mut g, 2, y, 1, "●", dot_color, true)
+    let count_text = "(${col.cards.len()})"
+    let count_w = std.text.str_width(count_text)
+    let count_x = 1 + w - count_w - 1
+    let count_color = if col.decisions > 0 { amber() } else if col.running > 0 { blue() } else { muted() }
+    label(mut g, count_x, y, count_w, count_text, count_color, col.decisions > 0 || col.running > 0)
+    let body_end = std.u64.saturating_sub(count_x, 1)
+    let name_room = std.u64.saturating_sub(body_end, 4)
+    let name_safe = terminal.sanitize_visible(col.hostName)
+    let name_w = std.num.min(name_room, std.text.str_width(name_safe))
+    label(mut g, 4, y, name_w, col.hostName, if online || col.host.is_none() { ink() } else { amber() }, true)
+    if col.host is .Some(h) {
+        let info_x = 4 + name_w + 3
+        if info_x < body_end {
+            let avail = body_end - info_x
+            let full = machine_telemetry_line(s, h, false)
+            let text = if std.text.str_width(full) <= avail { full } else { machine_telemetry_line(s, h, true) }
+            label(mut g, info_x, y, avail, text, if h.status == "live" { muted() } else { amber() })
+        }
+        hits.push(Hit { x: 1, y, w, h: 1, code: 'f' })
+    }
+}
+
+priv fn draw_machine_card_row(mut g: terminal.Grid, s: Snapshot, v: View, c: Card, row_idx: u64,
+        y: u64, width: u64, mut hits: Vec<Hit>) {
+    let w = std.u64.saturating_sub(width, 2)
+    if w < 10 { return }
+    let selected = row_idx == v.cursor
+    shade(mut g, 1, y, w, 1, card_surface(c, selected, canvas()))
+    if selected { label(mut g, 1, y, 1, "▌", mint(), true) }
+    let cur_x: u64 = 3
+    if main_agent(c) {
+        let glyph = avatar_glyph(c.id, c.agent, c.provider)
+        let gw = std.text.str_width(glyph)
+        label(mut g, cur_x, y, gw, glyph, live_ink(c.id, false, c.agent, c.provider), selected)
+        cur_x += gw + 1
+    } else if subagent(c) {
+        label(mut g, cur_x, y, 1, "↳", blue(), selected)
+        cur_x += 2
+    } else if c.urgent {
+        label(mut g, cur_x, y, 1, "▲", amber(), true)
+        cur_x += 2
+    } else {
+        cur_x += 2
+    }
+    let decision = needs_decision(c)
+    let thinking = !decision && card_thinking(s, c)
+    let state_text = if decision { "Needs you" }
+        else if thinking { thinking_badge(v.pulse) }
+        else { c.lane.clone() }
+    let state_color = if decision { amber() } else if thinking { blue() } else { tone(c.lane) }
+    let state_bold = decision || thinking || selected
+    let state_w = std.text.str_width(state_text)
+    label(mut g, cur_x, y, state_w, state_text, state_color, state_bold)
+    let badge_col = if w >= 72 { std.num.max(state_w, 10) } else { state_w }
+    cur_x += badge_col + 1
+
+    let right_end = 1 + w - 1
+    let stamp = age(c.age)
+    let stamp_w = std.text.str_width(stamp)
+    let meta_left = std.u64.saturating_sub(right_end, stamp_w)
+    if meta_left > cur_x + 4 {
+        label(mut g, meta_left, y, stamp_w, stamp, muted())
+    } else {
+        meta_left = right_end
+    }
+    if w >= 78 && !c.agent.is_empty() {
+        let agent_w = std.num.min(16, std.text.str_width(terminal.sanitize_visible(c.agent)))
+        if meta_left > cur_x + agent_w + 18 {
+            meta_left -= agent_w + 2
+            label(mut g, meta_left, y, agent_w, c.agent, muted())
+        }
+    }
+    if w >= 58 && !project_heading(c) && !c.group.is_empty() {
+        let group_w = std.num.min(14, std.text.str_width(terminal.sanitize_visible(c.group)))
+        if meta_left > cur_x + group_w + 16 {
+            meta_left -= group_w + 2
+            label(mut g, meta_left, y, group_w, c.group, muted())
+        }
+    }
+
+    let title_room = std.u64.saturating_sub(meta_left, cur_x + 1)
+    if title_room > 0 {
+        let title = board_title(c)
+        let title_safe = terminal.sanitize_visible(title)
+        let title_w = std.text.str_width(title_safe)
+        if subagent(c) && !c.parentTitle.is_empty() && title_room > title_w + 7 {
+            label(mut g, cur_x, y, title_w, title, ink(), selected)
+            let crumb = "of ${c.parentTitle}"
+            label(mut g, cur_x + title_w + 2, y, title_room - title_w - 2, crumb, muted())
+        } else {
+            label(mut g, cur_x, y, title_room, title, ink(), selected)
+        }
+    }
+    hits.push(Hit { x: 1, y, w, h: 1, index: row_idx })
 }
 
 priv fn draw_live(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>,
-        top: u64, bottom: u64, mut hits: Vec<Hit>, outer: u64 = 0) {
+        top: u64, bottom: u64, mut hits: Vec<Hit>) {
     if bottom <= top { return }
     let width = g.cols
     let stats = live_stats(s, rows)
     let count = if v.liveDone { stats.done } else { live_done_count(s, v) }
     let title = if v.liveDone { "a Hide Done $count" } else { "a Show Done $count" }
-    let rightEdge = width - title.len() - 3
+    let rightEdge = std.u64.saturating_sub(width, title.len() + 3)
     let button = rightEdge
     action(mut g, mut hits, mut button, top, 'a', title, v.liveDone)
-    let room = rightEdge - 2
+    let room = std.u64.saturating_sub(rightEdge, 2)
+    let pool = fleet_totals(s)
     if stats.waiting > 0 {
-        label(mut g, 1, top, room, "Needs you: ${stats.waiting}", amber(), true)
+        let head = "Needs you: ${stats.waiting}"
+        label(mut g, 1, top, room, head, amber(), true)
+        if !s.hosts.is_empty() {
+            let tail = "  ·  ${pool_slots_label(pool)}  ·  ${machine_count_label(s.hosts.len())}"
+            let head_w = std.text.str_width(head)
+            if head_w + 4 < room {
+                label(mut g, 1 + head_w, top, room - head_w, tail, muted())
+            }
+        }
+    } else if !s.hosts.is_empty() {
+        let summary = "${pool_slots_label(pool)}  ·  ${machine_count_label(s.hosts.len())}"
+        label(mut g, 1, top, room, summary, mint(), true)
     } else {
-        label(mut g, 1, top, room, "Active stream", muted())
+        label(mut g, 1, top, room, "Machines", muted())
     }
-    if rows.is_empty() { return }
-    let first = top + if bottom - top >= 13 { 2 } else { 1 }
+
+    let cols = build_machine_columns(s, rows)
+    if cols.is_empty() { return }
+    let first = top + if bottom - top >= 10 { 2 } else { 1 }
+    if bottom <= first { return }
     let height = bottom - first
-    let left: u64 = if height >= 11 && width >= 111 { std.num.min(34, width / 5) } else { 0 }
-    let right: u64 = if height >= 10 && width >= 85 && !s.hosts.is_empty() { std.num.min(38, std.num.max(26, width / 5)) } else { 0 }
-    if left > 0 { live_rail(mut g, s, v, rows, stats, left, first, bottom, mut hits) }
-    if right > 0 { live_usage(mut g, s, right, first, bottom, mut hits) }
-    let x = if left > 0 { left + 2 } else { 1 }
-    let center = width - x - if right > 0 { right + 2 } else { 1 }
-    let card_w = std.num.min(center, card_max_cols(width, outer))
-    let card_x = x + (center - card_w) / 2
-    let step: u64 = if height < 7 { 3 } else { 4 }
-    let slots = (height + step - 3) / step
-    let start = offset(v.cursor, rows.len(), slots)
-    let families = family_index(s)
-    let groups = build_card_groups(s, rows)
-    let parents: Vec<Option<u64>> = Vec.filled<Option<u64>>(rows.len(), .None)
-    for grp in groups {
-        for child in grp.children {
-            if child < parents.len() { parents[child] = .Some(grp.row) }
+
+    let lines: Vec<MachineLine> = []
+    let selected_line: u64 = 0
+    let header_line: u64 = 0
+    let found_selected = false
+    for ci in 0..cols.len() {
+        if ci > 0 && height >= 12 { lines.push(.Spacer) }
+        let hdr_idx = lines.len()
+        lines.push(.Header { colIndex: ci })
+        if cols[ci].cards.is_empty() {
+            if height >= 8 || rows.is_empty() { lines.push(.Idle) }
+        } else {
+            for row_idx in cols[ci].cards {
+                if row_idx == v.cursor {
+                    selected_line = lines.len()
+                    header_line = hdr_idx
+                    found_selected = true
+                }
+                lines.push(.Card { rowIndex: row_idx })
+            }
         }
     }
-    for i in start..std.num.min(rows.len(), start + slots) {
-        let t = s.cards[rows[i]]
-        let family = families.get_cloned(family_owner(t)) ?? FamilyCounts {}
-        let cy = first + (i - start) * step
-        if parents[i] is .Some(parent_pos) && card_w > 12 {
-            let more = i + 1 < rows.len() && parents[i + 1] == .Some(parent_pos)
-            if step == 4 && i > start && cy > first {
-                label(mut g, card_x + 1, cy - 1, 1, "│", border())
-            }
-            label(mut g, card_x + 1, cy, 2, if more { "├─" } else { "╰─" }, border())
-            if more {
-                label(mut g, card_x + 1, cy + 1, 1, "│", border())
-                label(mut g, card_x + 1, cy + 2, 1, "│", border())
-            }
-            live_card(mut g, t, family, i == v.cursor, i, card_x + 3, cy, card_w - 3, mut hits,
-                card_thinking(s, t), v.pulse, card_host(s, t))
-        } else {
-            live_card(mut g, t, family, i == v.cursor, i, card_x, cy, card_w, mut hits,
-                card_thinking(s, t), v.pulse, card_host(s, t))
+    if lines.is_empty() { return }
+
+    let start = if found_selected {
+        let base = offset(selected_line, lines.len(), height)
+        if selected_line < base { base = selected_line }
+        else if selected_line >= base + height { base = selected_line + 1 - height }
+        if header_line < base && selected_line - header_line < height { base = header_line }
+        let max_start = std.u64.saturating_sub(lines.len(), height)
+        if base > max_start && selected_line >= max_start && selected_line < max_start + height {
+            max_start
+        } else { base }
+    } else { 0 }
+
+    let idle_text = if !v.query.is_empty() || !v.project.is_empty() { "  Idle · no matching work" } else { "  Idle · no active work" }
+    let limit = std.num.min(lines.len(), start + height)
+    for li in start..limit {
+        let y = first + (li - start)
+        match lines[li] {
+            .Header { colIndex } => draw_machine_header(mut g, s, cols[colIndex], y, width, mut hits),
+            .Card { rowIndex } => draw_machine_card_row(mut g, s, v, s.cards[rows[rowIndex]], rowIndex, y, width, mut hits),
+            .Idle => label(mut g, 2, y, std.u64.saturating_sub(width, 4), idle_text, muted()),
+            .Spacer => {}
         }
     }
 }

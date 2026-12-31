@@ -12,14 +12,14 @@ priv fn native_thinking_board() -> Snapshot {
     ] }
 }
 
-test "native Kanban and Live mark the running thread and its linked task only" {
+test "native Kanban and Machines mark the running thread and its linked task only" {
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
         defer r.close()
         r.set_idle_wait_ms(0)
         let s = Desktop { data: native_thinking_board(), view: View { pulse: 2, collapsed: [], liveDone: true } }
         let content = ui.key("root").child("body").child("content")
-        let rails = content.child("live").child("rails")
+        let cols = content.child("live").child("machines")
         for live in [false, true] {
             s.view.mode = if live { .Live } else { .Kanban }
             r.invalidate_all()
@@ -28,12 +28,10 @@ test "native Kanban and Live mark the running thread and its linked task only" {
             defer r.restore_slot(0, move slot)
             let scene = slot.session.scene
             for c in s.data.cards {
-                let short = live && c.lane == "Done"
-                let parent = if live { rails.child(if short { "summary" } else { "feed" }) }
+                let parent = if live { cols.child("host-${card_machine_key(s.data, c)}").child("cards") }
                     else { content.child("board").child("${c.lane}-0") }
                 let open = parent.child(c.id).child("open")
-                let info = open.child(if short { "item" } else { "info" })
-                let meta = if live { info.child("meta") } else { info }
+                let meta = if live { open.child("meta") } else { open.child("info") }
                 let .Some(row) = scene.rect_of(meta) else { assert false; return }
                 let pill = meta.child("thinking")
                 if c.id == "source" || c.id == "task" {
@@ -41,17 +39,9 @@ test "native Kanban and Live mark the running thread and its linked task only" {
                     assert rect.h == 16.0 && rect.right() <= row.right() + 1.0
                     assert fleet_text(scene.slab.v.decl, pill) == thinking_badge(2)
                 } else { assert scene.rect_of(pill).is_none() }
-                if !live && c.id == "question" { assert scene.rect_of(meta.child("decision")).is_some() }
+                if c.id == "question" { assert scene.rect_of(meta.child("decision")).is_some() }
             }
         }
-        let _ = s.moving.insert("source")
-        r.invalidate_all()
-        assert desktop_frame(mut r, mut s)
-        let .Some(moving) = r.take_slot(0) else { assert false; return }
-        defer r.restore_slot(0, move moving)
-        let meta = rails.child("feed").child("source").child("open").child("info").child("meta")
-        assert moving.session.scene.rect_of(meta).is_some()
-        assert moving.session.scene.rect_of(meta.child("thinking")).is_none()
     }
 }
 

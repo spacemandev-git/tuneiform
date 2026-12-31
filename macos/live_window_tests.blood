@@ -1,6 +1,6 @@
 namespace tuneiform
 
-test "Kanban and Live give main agents and orchestrators matching portraits and tints" {
+test "Kanban and Machines give main agents and orchestrators matching portraits and tints" {
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
         defer r.close()
@@ -18,53 +18,44 @@ test "Kanban and Live give main agents and orchestrators matching portraits and 
             let .Some(slot) = r.take_slot(0) else { assert false; return }
             defer r.restore_slot(0, move slot)
             let scene = slot.session.scene
-            let rails = content.child("live").child("rails")
+            let cols = content.child("live").child("machines")
             let p = app_palette(theme_name(s.view.theme))
             for i in [0u64, 1, 2, 4] {
                 let c = s.data.cards[i]
-                let root_tile = if live { rails.child("feed") } else { content.child("board").child("Running-0") }
-                let card_id = if i == 1 || i == 2 {
-                    root_tile.child(s.data.cards[0].id).child("subagents").child(c.id)
-                } else { root_tile.child(c.id) }
+                let card_id = if live {
+                    cols.child("host-${card_machine_key(s.data, c)}").child("cards").child(c.id)
+                } else {
+                    let root_tile = content.child("board").child("Running-0")
+                    if i == 1 || i == 2 {
+                        root_tile.child(s.data.cards[0].id).child("subagents").child(c.id)
+                    } else { root_tile.child(c.id) }
+                }
                 let .Some(node) = scene.slab.v.decl.find(card_id) else { assert false; return }
                 let style = scene.slab.v.decl.style_of(node.to_u64())
                 let main = i == 0 || i == 4
                 assert (style.bg == rgb(p.agent) || style.bg == rgb(p.agentFocus)) == main
                 assert (style.hover_bg == rgb(p.agentFocus)) == main
                 let open = card_id.child("open")
-                let info = open.child("info")
-                let meta = if live { info.child("meta") } else { info }
-                let avatar = if live { open.child("avatar") } else { info.child("avatar") }
+                let meta = if live { open.child("meta") } else { open.child("info") }
+                let avatar = meta.child("avatar")
                 assert scene.rect_of(avatar).is_some() == main
                 let .Some(role) = scene.rect_of(meta.child("role")) else { assert false; return }
                 assert role.w > 45.0
-                if !live && i == 1 {
+                if i == 1 {
                     let .Some(prompt) = scene.rect_of(meta.child("decision")) else { assert false; return }
                     assert role.x + role.w < prompt.x
                 }
-                if live && c.lane == "Running" {
-                    assert scene.rect_of(rails.child("agents").child("worker-${c.id}")).is_none()
-                    assert scene.rect_of(rails.child("agents").child(c.id)).is_none()
-                }
             }
             if live {
-                let parent_tile = rails.child("feed").child(s.data.cards[0].id)
-                let .Some(parent_open) = scene.rect_of(parent_tile.child("open")) else { assert false; return }
-                let .Some(waiting_sub) = scene.rect_of(parent_tile.child("subagents").child(s.data.cards[1].id)) else { assert false; return }
-                let .Some(running_sub) = scene.rect_of(parent_tile.child("subagents").child(s.data.cards[2].id)) else { assert false; return }
-                assert waiting_sub.y >= parent_open.bottom() && waiting_sub.y < running_sub.y
-                assert scene.rect_of(rails.child("agents").child("projects")).is_some()
-                let summary = rails.child("summary")
-                assert scene.rect_of(summary.child("score").child("count")).is_some()
-                let fork = summary.child(s.data.cards[3].id).child("open")
-                assert scene.rect_of(fork.child("item").child("meta").child("role")).is_some()
-                assert scene.rect_of(fork.child("avatar")).is_none()
+                let fork = cols.child("host-${card_machine_key(s.data, s.data.cards[3])}").child("cards").child(s.data.cards[3].id).child("open")
+                assert scene.rect_of(fork.child("meta").child("role")).is_some()
+                assert scene.rect_of(fork.child("meta").child("avatar")).is_none()
             }
         }
     }
 }
 
-test "Top level keeps a queued parent's question count actionable in the Live sidebar" {
+test "Top level keeps a queued parent's question count actionable in Machines" {
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
         defer r.close()
@@ -75,91 +66,17 @@ test "Top level keeps a queued parent's question count actionable in the Live si
         s.view.mode = .Live
         s.view.scope = .Top
         assert desktop_frame(mut r, mut s)
-        let rail = ui.key("root").child("body").child("content").child("live").child("rails").child("agents")
-        let queued = rail.child(s.data.cards[0].id)
+        let cols = ui.key("root").child("body").child("content").child("live").child("machines")
+        let queued = cols.child("host-${card_machine_key(s.data, s.data.cards[0])}").child("cards").child(s.data.cards[0].id)
         let .Some(slot) = r.take_slot(0) else { assert false; return }
-        assert slot.session.scene.rect_of(queued.child("open").child("avatar")).is_some()
+        assert slot.session.scene.rect_of(queued.child("open").child("meta").child("avatar")).is_some()
         r.restore_slot(0, move slot)
         click_control(mut r, mut s, queued.child("family"))
         assert s.view.nav.open && s.view.nav.entries[1].prompt == "Which migration?"
     }
 }
 
-test "Live hands one queued card to the active feed and completion rail on successive snapshots" {
-    provide { ui.WindowHost } {
-        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
-        defer r.close()
-        r.set_idle_wait_ms(0)
-        let s = Desktop { data: Snapshot { demo: true, cards: [test_card("job", "Queued", "One")] } }
-        s.view.mode = .Live
-        s.view.liveDone = true
-        let live = ui.key("root").child("body").child("content").child("live").child("rails")
-        let places = ["agents", "feed", "summary"]
-        let lanes = ["Queued", "Running", "Done"]
-        for i in 0..3 {
-            s.data.cards[0].lane = lanes[i].clone()
-            track_live(mut s)
-            assert s.moving.contains("job") == (i != 0)
-            r.invalidate_all()
-            assert desktop_frame(mut r, mut s)
-            let .Some(slot) = r.take_slot(0) else { assert false; return }
-            defer r.restore_slot(0, move slot)
-            let scene = slot.session.scene
-            let key = live.child(places[i]).child("job")
-            assert scene.rect_of(key).is_some()
-            assert scene.slab.v.decl.shares.len() == 1
-            assert scene.slab.v.decl.shares[0].tag == ui.key("work-job")
-            let node = scene.slab.v.decl.shares[0].node.to_u64()
-            let style = scene.slab.v.decl.style_of(node)
-            assert style.bg == rgb(app_palette("Graphite").agent)
-            if i > 0 {
-                assert scene.rect_of(live.child(places[i - 1]).child("job")).is_none()
-                assert !scene.motion.handoffs.is_empty()
-                // The moving card paints in front of its neighbors and its
-                // clip spans the rails, including the column it started in.
-                assert style.overlay && !style.blocks_input
-                let clip = scene.slab.shown.clip[node]
-                assert clip.w == 0.0 || (clip.x < 50.0 && clip.w > 1200.0)
-            }
-        }
-        assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_RESIZE.to_u64(), 0, 1200 * 16, 800 * 16) == 1
-        assert desktop_frame(mut r, mut s)
-        assert s.moving.is_empty()
-        let .Some(slot) = r.take_slot(0) else { assert false; return }
-        defer r.restore_slot(0, move slot)
-        assert slot.session.scene.motion.handoffs.is_empty()
-    }
-}
-
-test "a new completion hands off only the finishing task when the completion rail is full" {
-    provide { ui.WindowHost } {
-        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
-        defer r.close()
-        r.set_idle_wait_ms(0)
-        let s = Desktop { data: Snapshot { demo: true, cards: [
-            test_card("fresh", "Running", "One"), test_card("a", "Done", "One"),
-            test_card("b", "Done", "One"), test_card("c", "Done", "One")
-        ] } }
-        s.view.mode = .Live
-        s.view.liveDone = true
-        track_live(mut s)
-        assert desktop_frame(mut r, mut s)
-        s.data.cards[0].lane = "Done"
-        s.data.cards[0].touched = 1
-        track_live(mut s)
-        r.invalidate_all()
-        assert desktop_frame(mut r, mut s)
-        let .Some(slot) = r.take_slot(0) else { assert false; return }
-        defer r.restore_slot(0, move slot)
-        let scene = slot.session.scene
-        let rails = ui.key("root").child("body").child("content").child("live").child("rails")
-        assert scene.rect_of(rails.child("feed").child("c")).is_some()
-        assert scene.rect_of(rails.child("summary").child("fresh")).is_some()
-        assert scene.motion.handoffs.len() == 1
-    }
-}
-
-test "Live keeps Done hidden until requested on single, double and triple column boards" {
+test "Machines keeps Done hidden until requested across responsive column counts" {
     provide { ui.WindowHost, std.sys.Host } {
         let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
         defer r.close()
@@ -174,11 +91,10 @@ test "Live keeps Done hidden until requested on single, double and triple column
         let content = ui.key("root").child("body").child("content")
         let heading = content.child("live-heading")
         let button = heading.child("done")
-        let rails = content.child("live").child("rails")
-        let summary = rails.child("summary")
-        let feed = rails.child("feed")
+        let live_scroll = content.child("live")
+        let demo_cards = live_scroll.child("machines").child("host-host:Demo").child("cards")
         assert desktop_frame(mut r, mut s)
-        for width in [480i64, 720, 815, 1079, 1080, 1340] {
+        for width in [480i64, 720, 1040, 1340, 1500] {
             assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_RESIZE.to_u64(), 0, width * 16, 500 * 16) == 1
             assert desktop_frame(mut r, mut s)
             assert desktop_frame(mut r, mut s)
@@ -187,7 +103,6 @@ test "Live keeps Done hidden until requested on single, double and triple column
                 let .Some(slot) = r.take_slot(0) else { assert false; return }
                 let scene = slot.session.scene
                 let .Some(toggle) = scene.rect_of(button) else { assert false; return }
-                assert scene.rect_of(heading.child("counts")).is_none()
                 assert scene.rect_of(heading.child("waiting-badge")).is_none()
                 assert toggle.x >= 0.0 && toggle.x + toggle.w <= width.to_f32()
                 let d = scene.slab.v.decl
@@ -195,14 +110,11 @@ test "Live keeps Done hidden until requested on single, double and triple column
                 let i = node.to_u64()
                 let start = d.text_at[i].to_u64()
                 let caption = std.text.from_utf8_slice(d.bytes.view_of()[start..start + d.text_len[i].to_u64()]) ?? ""
-                assert caption == (if expanded { "Hide Done   ·   4" } else { "Show Done   ·   4" })
-                assert scene.rect_of(feed.child("empty")).is_some() == !expanded
-                assert scene.rect_of(summary.child("score")).is_some() == (expanded && width >= 1080)
-                for i in 0..s.data.cards.len() {
-                    let id = s.data.cards[i].id
-                    let in_rail = width >= 1080 && i < 3
-                    assert scene.rect_of(summary.child(id)).is_some() == (expanded && in_rail)
-                    assert scene.rect_of(feed.child(id)).is_some() == (expanded && !in_rail && i < 4)
+                assert caption == (if expanded { "Hide Done · 4" } else { "Show Done · 4" })
+                assert scene.rect_of(live_scroll.child("empty")).is_some() == !expanded
+                for k in 0..s.data.cards.len() {
+                    let id = s.data.cards[k].id
+                    assert scene.rect_of(demo_cards.child(id)).is_some() == (expanded && k < 4)
                 }
                 r.restore_slot(0, move slot)
                 desktop_click(mut r, mut s, button)
@@ -213,7 +125,7 @@ test "Live keeps Done hidden until requested on single, double and triple column
     }
 }
 
-test "Live removes finished work from animation tracking when Done is hidden" {
+test "Machines removes finished work from animation tracking when Done is hidden" {
     let s = Desktop { data: sample_board(), view: View { mode: .Live } }
     track_live(mut s)
     assert s.liveStages.len() == 3
@@ -223,7 +135,7 @@ test "Live removes finished work from animation tracking when Done is hidden" {
     assert live_done_count(s.data, s.view) == 2
 }
 
-test "compact Live keeps active tasks in the feed across zoom and opens by stable ID" {
+test "compact Machines keeps active tasks in their machine columns across zoom and opens by stable ID" {
     provide { ui.WindowHost } {
         for name in palette_names() { check_live_zoom(name) }
     }
@@ -244,68 +156,122 @@ priv fn check_live_zoom(name: str) needs { ui.WindowHost } {
         let .Some(slot) = r.take_slot(0) else { assert false; return }
         defer r.restore_slot(0, move slot)
         let scroll = ui.key("root").child("body").child("content").child("live")
-        let feed = scroll.child("rails").child("feed")
+        let cols = scroll.child("machines")
         let .Some(port) = slot.session.scene.rect_of(scroll) else { assert false; return }
         let .Some(range) = slot.session.scene.scroll_range_of(scroll) else { assert false; return }
         assert port.w > 410.0 && port.h > 125.0
         let rows = visible(s.data, s.view)
         for pos in 0..rows.len() {
             let c = s.data.cards[rows[pos]]
-            let target = if grouped_parent(s.data, rows, pos) is .Some(p) {
-                feed.child(s.data.cards[rows[p]].id).child("subagents").child(c.id)
-            } else { feed.child(c.id) }
+            let target = cols.child("host-${card_machine_key(s.data, c)}").child("cards").child(c.id)
             let .Some(box) = slot.session.scene.rect_of(target) else { assert false; return }
             assert box.x >= port.x && box.x + box.w <= port.x + port.w + 1.0
             assert box.y + box.h <= port.y + range.height + range.most + 1.0
         }
     }
     let id = "t3:nova:retry"
-    let job = ui.key("root").child("body").child("content").child("live").child("rails").child("feed").child(id)
+    let job = ui.key("root").child("body").child("content").child("live").child("machines").child("host-nova").child("cards").child(id)
     click_control(mut r, mut s, job.child("open"))
     assert s.view.reader.id == id
 }
 
-test "Live pins Waiting above Running, summarizes projects without duplicating Running cards, and shows Queue clear" {
-    provide { ui.WindowHost } {
-        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
-        defer r.close()
-        r.set_idle_wait_ms(0)
-        let s = Desktop { data: demo_snapshot(2_000_000_000), view: View { mode: .Live } }
-        assert desktop_frame(mut r, mut s)
-        let content = ui.key("root").child("body").child("content")
-        let heading = content.child("live-heading")
-        let rails = content.child("live").child("rails")
-        let agents = rails.child("agents")
-        let feed = rails.child("feed")
-        let .Some(slot) = r.take_slot(0) else { assert false; return }
-        let scene = slot.session.scene
-        assert scene.rect_of(heading.child("counts")).is_none()
-        let .Some(badge) = scene.rect_of(heading.child("waiting-badge")) else { assert false; return }
-        let .Some(done_btn) = scene.rect_of(heading.child("done")) else { assert false; return }
-        assert badge.x + badge.w < done_btn.x
-        let .Some(wait_sec) = scene.rect_of(feed.child("lane-Waiting")) else { assert false; return }
-        let .Some(run_sec) = scene.rect_of(feed.child("lane-Running")) else { assert false; return }
-        assert wait_sec.y < run_sec.y
-        assert scene.rect_of(agents.child("workers")).is_none()
-        assert scene.rect_of(agents.child("projects")).is_some()
-        assert scene.rect_of(agents.child("queue-empty")).is_none()
-        assert scene.rect_of(agents.child("project-Orbit")).is_some()
-        assert scene.rect_of(agents.child("project-Atlas")).is_some()
-        for c in s.data.cards {
-            if c.lane == "Running" {
-                assert scene.rect_of(agents.child("worker-${c.id}")).is_none()
-                assert scene.rect_of(agents.child(c.id)).is_none()
-            }
-        }
-        r.restore_slot(0, move slot)
-        click_control(mut r, mut s, agents.child("project-Orbit"))
-        assert s.view.reader.id == "t3:studio:run-0-1"
-        s.view.reader = Reader {}
-        for card in mut s.data.cards { if card.lane == "Queued" { card.lane = "Running" } }
-        r.invalidate_all()
-        assert desktop_frame(mut r, mut s)
-        let .Some(cleared) = r.take_slot(0) else { assert false; return }
-        assert cleared.session.scene.rect_of(agents.child("queue-empty")).is_some()
-        r.restore_slot(0, move cleared)
+test "native Machines scene renders remote subagents on their executing host, column sorting, telemetry, Show Done, and board switcher" {
+    let base = demo_snapshot(2_000_000_000).hosts[0].clone()
+    let heart = Node { id: "env-heart", name: "ultralight-heart", cpu: 32, memory: 41, slots: 6, ..base.clone() }
+    let gym = Node { id: "env-gym", name: "ultralight-gym", cpu: 64, memory: 55, slots: 4, ..base.clone() }
+    let idle_host = Node { id: "env-idle", name: "alpha-idle", cpu: 5, memory: 12, slots: 8, ..base.clone() }
+    let parent = test_card("t3:heart:orch", "Running", "Atlas")
+    parent.orchestrator = true
+    parent.title = "Atlas Coordinator"
+    parent.machine = "env-heart"
+    parent.host = "ultralight-heart"
+    parent.agent = "claude-opus-5-6"
+    let remote_sub = test_card("t3:gym:sub", "Waiting", "Atlas")
+    remote_sub.parent = parent.id.clone()
+    remote_sub.parentTitle = parent.title.clone()
+    remote_sub.title = "Train embedding index"
+    remote_sub.machine = "env-gym"
+    remote_sub.host = "ultralight-gym"
+    remote_sub.agent = "gemini-4-neon"
+    remote_sub.reason = "Question"
+    remote_sub.questions = [Question { id: "q1", title: "Use FP16?", multiple: false, options: ["Yes", "No"] }]
+    remote_sub.waitReason = "Needs a decision"
+    let done_heart = test_card("t3:heart:done", "Done", "Atlas")
+    done_heart.machine = "env-heart"
+    done_heart.host = "ultralight-heart"
+    done_heart.title = "Finished indexing"
+    let floating = local_card("local-float", "Queued")
+    floating.title = "Unassigned draft"
+
+    let s = Desktop {
+        data: Snapshot {
+            demo: true,
+            hosts: [idle_host, heart, gym],
+            cards: [parent, remote_sub, done_heart, floating]
+        },
+        view: View { mode: .Live }
     }
+    link_children(mut s.data)
+
+    let scene = ui.Scene.open<Event>(4096, 1500.0, 900.0)
+    scene.prefer(.Instant)
+    media_frame(mut scene, s)
+
+    // 1. Board mode switcher shows Kanban | Machines | Swarm and keeps Machines selected.
+    let mode_bar = ui.key("root").child("actions").child("mode")
+    assert host_text(scene, mode_bar.child("Kanban")) == "Kanban"
+    assert host_text(scene, mode_bar.child("Machines")) == "Machines"
+    assert host_text(scene, mode_bar.child("Swarm")) == "Swarm"
+
+    // 2. Top bar shows fleet summary pill, Needs you badge, and Show Done · 1 button.
+    let content = ui.key("root").child("body").child("content")
+    let heading = content.child("live-heading")
+    assert host_text(scene, heading.child("fleet-summary")) == "1/19 slots · 3 machines"
+    assert host_text(scene, heading.child("waiting-badge")) == "●  Needs you · 1"
+    assert host_text(scene, heading.child("done")) == "Show Done · 1"
+
+    // 3. Columns sort left-to-right: ultralight-gym (decisions > 0) -> ultralight-heart (running) -> alpha-idle (idle) -> Unassigned.
+    let cols = content.child("live").child("machines")
+    let gym_col = cols.child("host-env-gym")
+    let heart_col = cols.child("host-env-heart")
+    let idle_col = cols.child("host-env-idle")
+    let unass_col = cols.child("host-unassigned")
+    let .Some(gym_r) = scene.rect_of(gym_col) else { assert false; return }
+    let .Some(heart_r) = scene.rect_of(heart_col) else { assert false; return }
+    let .Some(idle_r) = scene.rect_of(idle_col) else { assert false; return }
+    let .Some(unass_r) = scene.rect_of(unass_col) else { assert false; return }
+    assert gym_r.x < heart_r.x && heart_r.x < idle_r.x && idle_r.x < unass_r.x
+
+    // 4. Machine headers display exact used/total slots, CPU, RAM, GPU telemetry, and status summary pills.
+    assert host_text(scene, gym_col.child("header").child("title").child("name")) == "ultralight-gym"
+    assert host_text(scene, gym_col.child("header").child("title").child("summary")) == "1 needs you"
+    assert host_text(scene, gym_col.child("header").child("telemetry").child("slots")) == "0/4 slots"
+    assert host_text(scene, gym_col.child("header").child("telemetry").child("cpu")) == "CPU 64%"
+    assert host_text(scene, gym_col.child("header").child("telemetry").child("ram")) == "RAM 55%"
+    assert host_text(scene, gym_col.child("header").child("telemetry").child("gpu")) == "GPU 24%"
+    assert host_text(scene, heart_col.child("header").child("title").child("summary")) == "1 running"
+    assert host_text(scene, heart_col.child("header").child("telemetry").child("slots")) == "1/7 slots"
+    assert host_text(scene, idle_col.child("header").child("title").child("summary")) == "Idle"
+    assert host_text(scene, idle_col.child("cards").child("idle")) == "Idle · no active work"
+    assert host_text(scene, unass_col.child("header").child("title").child("name")) == "Unassigned"
+
+    // 5. Remote subagent appears directly inside ultralight-gym (NOT inside ultralight-heart) with parent breadcrumb.
+    let sub_card = gym_col.child("cards").child("t3:gym:sub")
+    let parent_card = heart_col.child("cards").child("t3:heart:orch")
+    assert scene.rect_of(sub_card).is_some()
+    assert scene.rect_of(heart_col.child("cards").child("t3:gym:sub")).is_none()
+    assert scene.rect_of(parent_card.child("subagents")).is_none()
+    assert host_text(scene, sub_card.child("open").child("sub-meta").child("parent")) == "↳ of Atlas Coordinator"
+    assert host_text(scene, sub_card.child("open").child("sub-meta").child("info")) == "Atlas · gemini-4-neon"
+    assert scene.rect_of(sub_card.child("waiting")).is_some()
+    assert scene.rect_of(parent_card.child("family")).is_some()
+    assert scene.rect_of(heart_col.child("cards").child("t3:heart:done")).is_none()
+
+    // 6. Toggling Show Done reveals t3:heart:done directly inside ultralight-heart's column.
+    s.view.liveDone = true
+    let done_scene = ui.Scene.open<Event>(4096, 1500.0, 900.0)
+    done_scene.prefer(.Instant)
+    media_frame(mut done_scene, s)
+    assert host_text(done_scene, heading.child("done")) == "Hide Done · 1"
+    assert done_scene.rect_of(heart_col.child("cards").child("t3:heart:done")).is_some()
 }

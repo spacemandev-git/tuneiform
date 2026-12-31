@@ -99,22 +99,13 @@ test "terminal Kanban, Live, and Swarm render model-matched avatars for orchestr
         assert role_row(kg, 2).contains(avatar_glyph(c.id, c.agent, c.provider))
         assert terminal.cell_style(kg, 3, 2).fg == live_ink(c.id, false, c.agent, c.provider)
 
-        // Full Live card shows the model's 3x8 portrait.
-        let lg = terminal.new_grid(46, 6)
+        // Machines view row shows the model's 3-column glyph and ink.
+        let lg = terminal.new_grid(64, 6)
         let hits: Vec<Hit> = []
-        live_card(mut lg, c, FamilyCounts {}, false, 0, 1, 1, 44, mut hits)
-        let expected = avatar_rows(c.id, c.agent, c.provider)
-        for row in 0..3 {
-            let text = ""
-            for x in 3..11 { text.push(terminal.cell_text(lg, x, 1 + row)) }
-            assert text == expected[row]
-        }
-
-        // Compact Live card shows the model's 3-column glyph.
-        let cg = terminal.new_grid(34, 4)
-        let chits: Vec<Hit> = []
-        live_card(mut cg, c, FamilyCounts {}, false, 0, 1, 0, 28, mut chits)
-        assert role_row(cg, 1).contains(avatar_glyph(c.id, c.agent, c.provider))
+        let ms = Snapshot { cards: [c.clone()] }
+        draw_machine_card_row(mut lg, ms, View { mode: .Live }, c, 0, 1, 64, mut hits)
+        assert role_row(lg, 1).contains(avatar_glyph(c.id, c.agent, c.provider))
+        assert terminal.cell_style(lg, 3, 1).fg == live_ink(c.id, false, c.agent, c.provider)
 
         // Swarm map shows the model's 3-column glyph.
         let s = Snapshot { cards: [c.clone()] }
