@@ -30,7 +30,7 @@ priv struct Fragment {
 // A row of styled text needs explicit break points. Measure words in their
 // actual faces, but give the UI one node per contiguous run, not per word.
 // A single long URL/path gets a row to itself for native Unicode wrapping.
-priv fn prose_fragments(mut v: ui.View<Event>, p: AppPalette, line: MdLine, width: f32, size: f32) -> Vec<Fragment> {
+priv fn prose_fragments(mut v: ui.View<Event>, p: AppPalette, line: MdLine, width: f32, size: f32, align: u8 = 0) -> Vec<Fragment> {
     let runs: Vec<Fragment> = []
     let used: f32 = 0.0
     let row: u64 = 0
@@ -39,6 +39,7 @@ priv fn prose_fragments(mut v: ui.View<Event>, p: AppPalette, line: MdLine, widt
         let font = prose_font(line, span, size)
         let style = v.style(ui.Style {
             color: rgb(prose_color(p, line, span)), font,
+            text_align: if align == 1 { .Some(.Center) } else if align == 2 { .Some(.Right) } else { .None },
             hover_color: if span.target.is_empty() { .None } else { .Some(tone_tint(p.accent, p.text, 0.25)) }
         })
         let start: u64 = 0
@@ -65,19 +66,25 @@ priv fn prose_fragments(mut v: ui.View<Event>, p: AppPalette, line: MdLine, widt
     runs
 }
 
-priv fn inline_text(mut v: ui.View<Event>, p: AppPalette, line: MdLine, width: f32, size: f32, body: ui.Id, selection: NativeSelection) {
+priv fn inline_text(mut v: ui.View<Event>, p: AppPalette, line: MdLine, width: f32, size: f32, body: ui.Id, selection: NativeSelection, align: u8 = 0) {
     if line.spans.len() == 1 && !line.spans[0].strike && line.spans[0].target.is_empty() {
         let span = line.spans[0]
-        let style = v.style(ui.Style { color: rgb(prose_color(p, line, span)), font: prose_font(line, span, size) })
+        let style = v.style(ui.Style {
+            color: rgb(prose_color(p, line, span)), font: prose_font(line, span, size),
+            text_align: if align == 1 { .Some(.Center) } else if align == 2 { .Some(.Right) } else { .None }
+        })
         v.text_box("body", span.text, .Fill, .Hug, style)
         return
     }
-    let runs = prose_fragments(mut v, p, line, width, size)
+    let runs = prose_fragments(mut v, p, line, width, size, align)
     let first: u64 = 0
     while first < runs.len() {
         let last = first + 1
         while last < runs.len() && runs[last].row == runs[first].row { last += 1 }
-        v.row_ix(first, ui.Box { align: .Baseline }) { mut v =>
+        v.row_ix(first, ui.Box {
+            align: .Baseline,
+            justify: if align == 1 { .Center } else if align == 2 { .End } else { .Start }
+        }) { mut v =>
             paint_selection(mut v, p, selection)
             for i in first..last {
                 let part = runs[i]
@@ -152,10 +159,17 @@ priv fn measure_cell_width(mut v: ui.View<Event>, spans: Vec<MdSpan>, size: f32,
     total
 }
 
+priv fn table_fits(col_count: u64, table_w: f32) -> bool {
+    if col_count == 0 { return false }
+    let dividers_w = if col_count > 1 { (col_count - 1).to_f32() } else { 0.0 }
+    col_count.to_f32() * 24.0 + dividers_w <= table_w
+}
+
 priv fn table_column_widths(mut v: ui.View<Event>, lines: Vec<MdLine>, row_indices: Vec<u64>,
     col_count: u64, table_w: f32, cell_pad_x: f32, cell_size: f32) -> Vec<f32> {
+    if !table_fits(col_count, table_w) { return [] }
     let dividers_w = if col_count > 1 { (col_count - 1).to_f32() } else { 0.0 }
-    let avail_w = std.num.max(col_count.to_f32() * 24.0, table_w - dividers_w)
+    let avail_w = table_w - dividers_w
     let pad_total = 2.0 * cell_pad_x + 2.0
     let min_col = std.num.min(64.0, avail_w / col_count.to_f32())
     let tiny_floor = std.num.min(36.0, min_col)
@@ -235,11 +249,13 @@ priv fn table_column_widths(mut v: ui.View<Event>, lines: Vec<MdLine>, row_indic
 }
 
 priv fn render_table_box(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>, start: u64,
-    row_indices: Vec<u64>, col_count: u64, avail_width: f32, size: f32, body: ui.Id, selection: NativeSelection) {
-    let table_w = std.num.max(120.0, avail_width - 2.0)
+    row_indices: Vec<u64>, col_count: u64, avail_width: f32, size: f32, body: ui.Id, selection: NativeSelection) -> bool {
+    let table_w = std.num.max(0.0, avail_width - 2.0)
+    if !table_fits(col_count, table_w) { return false }
     let cell_size = std.num.max(11.0, size - 1.0)
     let cell_pad_x: f32 = if table_w < 360.0 || col_count >= 5 { 6.0 } else { 10.0 }
     let col_widths = table_column_widths(mut v, lines, row_indices, col_count, table_w, cell_pad_x, cell_size)
+    if col_widths.is_empty() { return false }
     let outer_style = v.style(ui.Style {
         bg: rgb(p.base), border: .Some(border_subtle(p)), border_w: 1.0,
         pad: ui.Insets.all(1.0), radius: CONTROL_RADIUS
@@ -262,15 +278,17 @@ priv fn render_table_box(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine
                         v.rect("vsep-$c", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: divider_style })
                     }
                     let cell_w = col_widths[c]
+                    let cell_align: u8 = if c < row.tableAlign.len() { row.tableAlign[c] } else { 0u8 }
                     v.col("cell-$c", ui.Box {
                         w: if c + 1 == col_count { .Fill } else { .Fixed { pt: cell_w } },
+                        align: if cell_align == 1 { .Center } else if cell_align == 2 { .End } else { .Start },
                         pad: ui.Insets.xy(cell_pad_x, 7.0)
                     }) { mut v =>
                         paint_selection(mut v, p, selection)
                         if c < row.cells.len() && !row.cells[c].is_empty() {
                             let cell_line = MdLine { kind: .Body, spans: row.cells[c].clone() }
                             let inner_w = std.num.max(24.0, cell_w - 2.0 * cell_pad_x)
-                            inline_text(mut v, p, cell_line, inner_w, cell_size, body, selection)
+                            inline_text(mut v, p, cell_line, inner_w, cell_size, body, selection, cell_align)
                         } else {
                             v.spacer("empty", .Fill, .Fixed { pt: 1.0 })
                         }
@@ -279,10 +297,11 @@ priv fn render_table_box(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine
             }
         }
     }
+    true
 }
 
 priv fn markdown_table(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>, start: u64, end: u64,
-    width: f32, size: f32, body: ui.Id, selection: NativeSelection) {
+    width: f32, size: f32, body: ui.Id, selection: NativeSelection) -> bool {
     let row_indices: Vec<u64> = []
     let col_count: u64 = 0
     for j in start..end {
@@ -291,21 +310,22 @@ priv fn markdown_table(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>,
             col_count = std.num.max(col_count, lines[j].cells.len())
         }
     }
-    if row_indices.is_empty() || col_count == 0 { return }
+    if row_indices.is_empty() || col_count == 0 { return false }
     let prefix = lines[start].prefix
     if prefix.is_empty() {
-        render_table_box(mut v, p, lines, start, row_indices, col_count, width, size, body, selection)
-        return
+        return render_table_box(mut v, p, lines, start, row_indices, col_count, width, size, body, selection)
     }
+    let font = ui.Font { size_pt: size, face: ui.FACE_SEMIBOLD }
+    let inset = v.measure_text(prefix, font) + 4.0
+    let inner_avail = std.num.max(0.0, width - inset)
+    if !table_fits(col_count, std.num.max(0.0, inner_avail - 2.0)) { return false }
     v.row("table-wrap-$start", ui.Box { w: .Fill }) { mut v =>
-        let font = ui.Font { size_pt: size, face: ui.FACE_SEMIBOLD }
         let color: u32 = if prefix.contains("│") { p.secondary } else { p.positive }
         let marker = v.style(ui.Style { color: rgb(color), font })
-        let inset = v.measure_text(prefix, font) + 4.0
         v.text_box("prefix", prefix, .Fixed { pt: inset }, .Hug, marker)
-        render_table_box(mut v, p, lines, start, row_indices, col_count,
-            std.num.max(120.0, width - inset), size, body, selection)
+        let _ = render_table_box(mut v, p, lines, start, row_indices, col_count, inner_avail, size, body, selection)
     }
+    true
 }
 
 priv fn rich_body(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>, width: f32, size: f32, selection: NativeSelection) {
@@ -328,9 +348,7 @@ priv fn rich_body(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>, widt
                 let structured = for j in i..end {
                     if !lines[j].cells.is_empty() { break true }
                 } else { false }
-                if structured {
-                    markdown_table(mut v, p, lines, i, end, width, size, body, selection)
-                } else {
+                if !structured || !markdown_table(mut v, p, lines, i, end, width, size, body, selection) {
                     monospace_block(mut v, p, lines, i, end, size, selection)
                 }
                 i = end

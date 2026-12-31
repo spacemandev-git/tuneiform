@@ -10,7 +10,7 @@ priv fn text_rows(mut layout: TranscriptLayout, msg: Message, body: Vec<MdLine>,
         else if mine { "${msg.localTime}   ·   $name" } else { "$name   ·   ${msg.localTime}" }
     let start = layout.rows.len()
     layout.rows.push(TextRow { text: title, color: accent, heading: true, edge: edge.clone() })
-    for line in body { layout_line(mut layout, line) }
+    layout_lines(mut layout, body)
     if msg.nextTextOffset.is_some() { layout.rows.push(TextRow { text: "+  Continue message", color: amber() }) }
     if mine {
         for i in start..layout.rows.len() { layout.rows[i].mine = true }

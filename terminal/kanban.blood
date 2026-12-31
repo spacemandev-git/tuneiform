@@ -36,26 +36,9 @@ priv fn pointer(mut v: View, data: Snapshot, hits: Vec<Hit>, x: u64, y: u64) nee
 }
 
 priv fn vertical(mut v: View, s: Snapshot, rows: Vec<u64>, down: bool) {
-    let lane = s.cards[rows[v.cursor]].lane
-    let first = v.cursor
-    let end = v.cursor + 1
-    while first > 0 && s.cards[rows[first - 1]].lane == lane { first -= 1 }
-    while end < rows.len() && s.cards[rows[end]].lane == lane { end += 1 }
-    let col = (v.cursor - first) % v.across
-    if down {
-        if v.cursor + v.across - col < end { v.cursor = std.num.min(v.cursor + v.across, end - 1) }
-        else if end < rows.len() {
-            let next = s.cards[rows[end]].lane
-            v.cursor = end
-            while v.cursor < end + col && v.cursor + 1 < rows.len() && s.cards[rows[v.cursor + 1]].lane == next { v.cursor += 1 }
-        }
-    } else if v.cursor >= first + v.across { v.cursor -= v.across }
-    else if first > 0 {
-        let prev = s.cards[rows[first - 1]].lane
-        let start = first - 1
-        while start > 0 && s.cards[rows[start - 1]].lane == prev { start -= 1 }
-        let last = first - 1
-        v.cursor = std.num.min(last, last - (last - start) % v.across + col)
+    let code = if down { terminal.KEY_DOWN } else { terminal.KEY_UP }
+    if kanban_nav_move(s, v, rows, code) is .Some(next) {
+        v.cursor = next
     }
 }
 

@@ -1,20 +1,28 @@
 namespace tuneiform
 
 test "avatar AI family classifies Claude, Neon, Astra, and generic models with model-over-provider priority" {
-    for name in ["claude-opus-5-6", "claude-sonnet-5-5", "claude-haiku-4-5", "Claude Fable"] {
+    for name in ["claude-opus-5-6", "claude-sonnet-5-5", "claude-haiku-4-5", "Claude Fable", "fable-1", "anthropic"] {
         assert avatar_ai_family(name) == "claude"
     }
     assert avatar_ai_family("", "claudeAgent") == "claude"
+    assert avatar_ai_family("custom", "anthropic") == "claude"
 
-    for name in ["gemini-4-neon", "gemini-4-carbon", "gemini-4-helium", "gemini-4-hydrogen", "antigravity"] {
+    for name in ["gemini-4-neon", "gemini-4-carbon", "gemini-4-helium", "gemini-4-hydrogen", "antigravity", "neon", "carbon-2"] {
         assert avatar_ai_family(name) == "neon"
     }
     assert avatar_ai_family("", "antigravity") == "neon"
 
-    for name in ["gpt-6.3-astra", "codex", "gpt-6-luna", "sol-preview", "terra-v2"] {
+    for name in ["gpt-6.3-astra", "codex", "gpt-6-luna", "sol-preview", "terra-v2", "openai", "luna"] {
         assert avatar_ai_family(name) == "astra"
     }
     assert avatar_ai_family("", "codex") == "astra"
+    assert avatar_ai_family("custom", "openai") == "astra"
+
+    // Short codenames must match on token boundaries only (never inside unrelated words).
+    for unrelated in ["console", "resolve", "isolated", "terraform", "console-worker", "terraform-plan", "lunar", "neonatal", "bicarbonate"] {
+        assert avatar_ai_family(unrelated) == ""
+        assert avatar_ai_family("", unrelated) == ""
+    }
 
     // Model name takes priority over provider when both are present.
     assert avatar_ai_family("gemini-4-neon", "claudeAgent") == "neon"
@@ -119,4 +127,23 @@ test "terminal Kanban, Live, and Swarm render model-matched avatars for orchestr
         } else { false }
         assert found
     }
+}
+
+test "covered direct local tasks inherit provider from their linked thread in snapshot" {
+    let e = Engine { demo: false, port: 0 }
+    let thread = test_card("t3:studio:direct-1", "Running", "Atlas")
+    thread.provider = "anthropic"
+    thread.agent = "custom-model"
+    e.data.cards.push(move thread)
+    let task = local_card("local-direct-1", "Running")
+    task.project = "Atlas"
+    task.group = "Atlas"
+    task.linked = "t3:studio:direct-1"
+    e.ledger.tasks.push(move task)
+    let snap = snapshot(e, 2_000_000_000)
+    let local_row = for c in snap.cards { if c.id == "local-direct-1" { break c } } else { local_card("missing", "Done") }
+    assert local_row.id == "local-direct-1"
+    assert local_row.agent == "custom-model"
+    assert local_row.provider == "anthropic"
+    assert avatar_ai_family(local_row.agent, local_row.provider) == "claude"
 }

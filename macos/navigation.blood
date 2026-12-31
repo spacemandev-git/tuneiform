@@ -116,11 +116,19 @@ priv fn follow_task(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) {
     let across = board_columns(viewport.w)
     let rows = visible(s.data, s.view)
     if s.view.cursor >= rows.len() || s.data.cards[rows[s.view.cursor]].id != id { return }
-    let first = s.view.cursor
-    while first > 0 && s.data.cards[rows[first - 1]].lane == t.lane { first -= 1 }
+    let all_groups = build_card_groups(s.data, rows)
+    let owner_row = grouped_parent(s.data, rows, s.view.cursor) ?? s.view.cursor
+    let owner_card = s.data.cards[rows[owner_row]]
+    let band_groups = kanban_band_groups(s.data, rows, all_groups, owner_card.lane)
+    let slot: Option<u64> = for j in 0..band_groups.len() {
+        if band_groups[j].row == owner_row { break .Some(j) }
+    } else { .None }
+    let .Some(slot_idx) = slot else { return }
     let list = ui.key("root").child("body").child("content").child("board")
-    let row = list.child("${t.lane}-${(s.view.cursor - first) / across}")
-    if reveal_row(mut r, list, row.child(id)) { s.revealedTask = key }
+    let row = list.child("${owner_card.lane}-${slot_idx / across}")
+    let target = if owner_row == s.view.cursor { row.child(id) }
+        else { row.child(owner_card.id).child("subagents").child(id) }
+    if reveal_row(mut r, list, target) { s.revealedTask = key }
 }
 
 priv fn follow_cursor(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) {

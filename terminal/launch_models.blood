@@ -125,7 +125,9 @@ priv fn parse_models(raw: std.json.Value) -> Option<ModelCatalog> {
             single = model_pair(id, candidate)
         }
     }
-    let choice = reported_default(raw)
+    let choice: Option<ModelSelection> = if reported_default(raw) is .Some(sel) && names.contains(sel.instanceId) {
+        .Some(sel)
+    } else { .None }
     if choice.is_none() { choice = marked_provider }
     if choice.is_none() { choice = marked_model }
     if choice.is_none() && accounts == 1 { choice = single }

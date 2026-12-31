@@ -144,10 +144,26 @@ priv fn host_high_load(h: Node) -> bool {
 
 priv fn host_used_slots(s: Snapshot, host_id: str) -> u64 {
     if host_id.is_empty() { return 0 }
+    let threads: Set<str> = Set.new()
+    for t in s.cards {
+        if t.kind == "thread" && !t.id.is_empty() {
+            let _ = threads.insert(t.id.clone())
+        }
+    }
     let used: u64 = 0
     for t in s.cards {
-        if !t.covered && t.machine == host_id && (t.lane == "Running" || t.status == "queued") {
-            used += 1
+        if t.machine != host_id { continue }
+        let active = t.lane == "Running" || t.status == "queued"
+        if t.kind == "thread" {
+            if active { used += 1 }
+        } else if t.kind == "local" {
+            if t.reserved && t.linked.is_empty() {
+                used += 1
+            } else if active && !t.orchestrated && (t.linked.is_empty() || !threads.contains(t.linked)) {
+                used += 1
+            }
+        } else if t.kind == "external" {
+            if !t.covered && active { used += 1 }
         }
     }
     used

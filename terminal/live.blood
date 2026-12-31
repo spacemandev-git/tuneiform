@@ -132,9 +132,12 @@ priv fn live_roster(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, 
     let pending = stats.queued + stats.backlog
     let agents = std.num.min(stats.running, half + std.u64.saturating_sub(half, pending))
     label(mut g, 2, top, width - 2, "RUNNING   ${stats.running}", blue(), true)
-    for i in 0..agents {
+    let shown_running: u64 = 0
+    for i in 0..rows.len() {
+        if shown_running >= agents { break }
         let t = s.cards[rows[i]]
-        let y = top + 1 + i
+        if t.lane != "Running" { continue }
+        let y = top + 1 + shown_running
         roster_surface(mut g, t, y, width, i == v.cursor)
         let mark = if main_agent(t) { avatar_glyph(t.id, t.agent, t.provider) }
             else if subagent(t) && !t.agent.is_empty() { "↳" } else { "" }
@@ -145,28 +148,37 @@ priv fn live_roster(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, 
         if thinking { label(mut g, width - 6, y, 1, thinking_glyph(v.pulse), blue(), true) }
         label(mut g, width - 4, y, 5, age(t.age), muted())
         hits.push(Hit { x: 1, y, w: width, index: i })
+        shown_running += 1
     }
-    if agents == 0 { label(mut g, 2, top + 1, width - 2, "No tasks running", muted()) }
-    if agents < stats.running { label(mut g, 2, top + agents + 1, width - 2, "+${stats.running - agents} more", muted()) }
-    let queue = top + 3 + agents
+    if shown_running == 0 { label(mut g, 2, top + 1, width - 2, "No tasks running", muted()) }
+    if shown_running < stats.running { label(mut g, 2, top + shown_running + 1, width - 2, "+${stats.running - shown_running} more", muted()) }
+    let queue = top + 3 + shown_running
     label(mut g, 2, queue, width - 2, "QUEUED   ${stats.queued}", mint(), true)
-    let start = stats.running + stats.waiting
     let y = queue + 1
-    for n in 0..pending {
-        if n == stats.queued {
-            if y + 2 >= bottom { break }
-            y += 1
-            label(mut g, 2, y, width - 2, "BACKLOG   ${stats.backlog}", lilac(), true)
-            y += 1
-        }
+    for i in 0..rows.len() {
         if y >= bottom { break }
-        let i = start + n
         let t = s.cards[rows[i]]
+        if t.lane != "Queued" { continue }
         roster_surface(mut g, t, y, width, i == v.cursor)
         label(mut g, 2, y, 1, if t.urgent { "▲" } else { "›" }, if t.urgent { amber() } else { muted() })
         label(mut g, 4, y, width - 4, t.title, ink())
         hits.push(Hit { x: 1, y, w: width, index: i })
         y += 1
+    }
+    if stats.backlog > 0 && y + 2 < bottom {
+        y += 1
+        label(mut g, 2, y, width - 2, "BACKLOG   ${stats.backlog}", lilac(), true)
+        y += 1
+        for i in 0..rows.len() {
+            if y >= bottom { break }
+            let t = s.cards[rows[i]]
+            if t.lane != "Backlog" { continue }
+            roster_surface(mut g, t, y, width, i == v.cursor)
+            label(mut g, 2, y, 1, if t.urgent { "▲" } else { "›" }, if t.urgent { amber() } else { muted() })
+            label(mut g, 4, y, width - 4, t.title, ink())
+            hits.push(Hit { x: 1, y, w: width, index: i })
+            y += 1
+        }
     }
     if pending == 0 { label(mut g, 2, queue + 1, width - 2, "No tasks queued", muted()) }
 }
@@ -361,9 +373,13 @@ priv fn draw_live(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>,
     let slots = (height + step - 3) / step
     let start = offset(v.cursor, rows.len(), slots)
     let families = family_index(s)
-    let owners = card_group_owners(s, rows)
-    let parents: Vec<Option<u64>> = []
-    for i in 0..rows.len() { parents.push(grouped_parent_with_map(s, rows, owners, i)) }
+    let groups = build_card_groups(s, rows)
+    let parents: Vec<Option<u64>> = Vec.filled<Option<u64>>(rows.len(), .None)
+    for grp in groups {
+        for child in grp.children {
+            if child < parents.len() { parents[child] = .Some(grp.row) }
+        }
+    }
     for i in start..std.num.min(rows.len(), start + slots) {
         let t = s.cards[rows[i]]
         let family = families.get_cloned(family_owner(t)) ?? FamilyCounts {}

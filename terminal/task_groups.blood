@@ -19,7 +19,8 @@ priv fn card_group_owners(s: Snapshot, rows: Vec<u64>) -> Map<str, u64> {
     }
     for j in 0..rows.len() {
         let c = s.cards[rows[j]]
-        if !c.linked.is_empty() && !owners.contains(c.linked) {
+        if !c.orchestrated && !c.linked.is_empty() && !owners.contains(c.linked) &&
+            card_by_id(s, c.linked) is .Some(linked) && linked.covered {
             owners.insert(c.linked.clone(), j)
         }
     }
@@ -32,17 +33,44 @@ priv fn grouped_parent_with_map(s: Snapshot, rows: Vec<u64>, owners: Map<str, u6
     if !subagent(c) { return .None }
     let found: Option<u64> = .None
     let visited: Set<str> = Set.new()
-    if !c.id.is_empty() { let _ = visited.insert(c.id.clone()) }
+    let walk_ids: Vec<str> = []
+    let walk_pos: Vec<Option<u64>> = []
+    if !c.id.is_empty() {
+        let _ = visited.insert(c.id.clone())
+        walk_ids.push(c.id.clone())
+        walk_pos.push(.Some(pos))
+    }
     let cur = c.parent.clone()
     for _ in 0..16 {
-        if cur.is_empty() || visited.contains(cur) { break }
+        if cur.is_empty() { break }
+        if visited.contains(cur) {
+            let cycle_start = for k in 0..walk_ids.len() {
+                if walk_ids[k] == cur { break k }
+            } else { walk_ids.len() }
+            let min_pos: Option<u64> = .None
+            for k in cycle_start..walk_pos.len() {
+                if walk_pos[k] is .Some(p) {
+                    min_pos = match min_pos {
+                        .Some(prev) => .Some(std.num.min(prev, p)),
+                        .None => .Some(p)
+                    }
+                }
+            }
+            if min_pos is .Some(anchor) {
+                if anchor == pos { return .None }
+                return .Some(anchor)
+            }
+            break
+        }
         let _ = visited.insert(cur.clone())
         if owners.get_cloned(cur) is .Some(parent_pos) {
-            if parent_pos == pos { break }
+            if parent_pos == pos { return .None }
             let parent_card = s.cards[rows[parent_pos]]
             // Never pull an active/waiting/review/queued child down into a Done parent.
             if parent_card.lane == "Done" && c.lane != "Done" { break }
             found = .Some(parent_pos)
+            walk_ids.push(cur.clone())
+            walk_pos.push(.Some(parent_pos))
             if subagent(parent_card) {
                 cur = parent_card.parent.clone()
                 continue
@@ -51,6 +79,8 @@ priv fn grouped_parent_with_map(s: Snapshot, rows: Vec<u64>, owners: Map<str, u6
         }
         if card_by_id(s, cur) is .Some(mid) {
             if subagent(mid) && !mid.parent.is_empty() {
+                walk_ids.push(cur.clone())
+                walk_pos.push(.None)
                 cur = mid.parent.clone()
                 continue
             }
@@ -134,4 +164,119 @@ priv fn kanban_band_groups(s: Snapshot, rows: Vec<u64>, all_groups: Vec<CardGrou
         }
     }
     result
+}
+
+priv fn kanban_nav_move(s: Snapshot, v: View, rows: Vec<u64>, code: u32) -> Option<u64> {
+    if rows.is_empty() || v.cursor >= rows.len() { return .None }
+    let down = code == terminal.KEY_DOWN || code == 'j'
+    let up = code == terminal.KEY_UP || code == 'k'
+    let right = code == terminal.KEY_RIGHT || code == 'l'
+    let left = code == terminal.KEY_LEFT || code == 'h'
+    if !down && !up && !right && !left { return .None }
+
+    let across = std.num.max(1, v.across)
+    let all_groups = build_card_groups(s, rows)
+    let grid: Vec<Vec<CardGroup>> = []
+    let flat_slots: Vec<CardGroup> = []
+    for stage in stages(s, v, rows) {
+        if stage.folded { continue }
+        let items = kanban_band_groups(s, rows, all_groups, stage.name)
+        if items.is_empty() { continue }
+        let lines = (items.len() + across - 1) / across
+        for line in 0..lines {
+            let start = line * across
+            let end = std.num.min(start + across, items.len())
+            let row_slots: Vec<CardGroup> = []
+            for idx in start..end {
+                let g = items[idx]
+                row_slots.push(CardGroup { row: g.row, children: g.children.clone() })
+                flat_slots.push(CardGroup { row: g.row, children: g.children.clone() })
+            }
+            grid.push(move row_slots)
+        }
+    }
+    if grid.is_empty() { return .None }
+
+    let found = false
+    let cur_r: u64 = 0
+    let cur_c: u64 = 0
+    let cur_stack: u64 = 0
+    let flat_idx: u64 = 0
+    let seen_slots: u64 = 0
+    for r in 0..grid.len() {
+        for c in 0..grid[r].len() {
+            let g = grid[r][c]
+            if g.row == v.cursor {
+                found = true
+                cur_r = r
+                cur_c = c
+                cur_stack = 0
+                flat_idx = seen_slots
+                break
+            }
+            for ci in 0..g.children.len() {
+                if g.children[ci] == v.cursor {
+                    found = true
+                    cur_r = r
+                    cur_c = c
+                    cur_stack = ci + 1
+                    flat_idx = seen_slots
+                    break
+                }
+            }
+            if found { break }
+            seen_slots += 1
+        }
+        if found { break }
+    }
+    if !found { return .None }
+
+    let slot = grid[cur_r][cur_c]
+    let stack_len = 1 + slot.children.len()
+    if down {
+        if cur_stack + 1 < stack_len {
+            return .Some(slot.children[cur_stack])
+        }
+        if cur_r + 1 < grid.len() {
+            let next_row = grid[cur_r + 1]
+            let next_col = std.num.min(cur_c, next_row.len() - 1)
+            return .Some(next_row[next_col].row)
+        }
+        return .Some(v.cursor)
+    }
+    if up {
+        if cur_stack > 0 {
+            return .Some(if cur_stack == 1 { slot.row } else { slot.children[cur_stack - 2] })
+        }
+        if cur_r > 0 {
+            let prev_row = grid[cur_r - 1]
+            let prev_col = std.num.min(cur_c, prev_row.len() - 1)
+            let prev_g = prev_row[prev_col]
+            return .Some(if prev_g.children.is_empty() { prev_g.row } else { prev_g.children[prev_g.children.len() - 1] })
+        }
+        return .Some(v.cursor)
+    }
+    if right {
+        if across == 1 && cur_stack + 1 < stack_len {
+            return .Some(slot.children[cur_stack])
+        }
+        if flat_idx + 1 < flat_slots.len() {
+            return .Some(flat_slots[flat_idx + 1].row)
+        }
+        return .Some(v.cursor)
+    }
+    if across == 1 {
+        if cur_stack > 0 {
+            return .Some(if cur_stack == 1 { slot.row } else { slot.children[cur_stack - 2] })
+        }
+        if flat_idx > 0 {
+            let prev_g = flat_slots[flat_idx - 1]
+            return .Some(if prev_g.children.is_empty() { prev_g.row } else { prev_g.children[prev_g.children.len() - 1] })
+        }
+        return .Some(v.cursor)
+    }
+    if flat_idx > 0 {
+        return .Some(flat_slots[flat_idx - 1].row)
+    }
+    .Some(v.cursor)
 }

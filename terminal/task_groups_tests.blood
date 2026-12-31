@@ -150,3 +150,119 @@ test "terminal Kanban stacks grouped subagents inside their parent column with c
         assert v.reader.id == "t3:studio:trace"
     }
 }
+
+test "orchestrated local tasks never hijack shared orchestrator subagents and cyclic parents preserve lane order" {
+    // 1. Shared orchestrator is in Done (collapsed/hidden), orchestrated local task is Running,
+    //    and subagent's parent is the shared orchestrator. The local task must NOT hijack the subagent.
+    let orch = test_card("t3:studio:orch", "Done", "Atlas")
+    orch.orchestrator = true
+    let orch_task = local_card("local:orch-work", "Running")
+    orch_task.group = "Atlas"
+    orch_task.project = "Atlas"
+    orch_task.orchestrated = true
+    orch_task.linked = orch.id.clone()
+    let orch_sub = test_card("t3:studio:orch-sub", "Running", "Atlas")
+    orch_sub.parent = orch.id.clone()
+    let s1 = Snapshot { cards: [orch, orch_task, orch_sub] }
+    let v1 = View { collapsed: ["Done"] }
+    let rows1 = visible(s1, v1)
+    let groups1 = build_card_groups(s1, rows1)
+    assert groups1.len() == 2
+    for g in groups1 { assert g.children.is_empty() }
+
+    // 2. Cyclic subagent parent links (A <-> B in Running, plus C in Queued) must keep A as a
+    //    Loop 1 root BEFORE Queued C (never reordered after Queued!), with B as A's child.
+    let cyc_a = test_card("t3:studio:cyc-a", "Running", "Atlas")
+    cyc_a.parent = "t3:studio:cyc-b"
+    let cyc_b = test_card("t3:studio:cyc-b", "Running", "Atlas")
+    cyc_b.parent = "t3:studio:cyc-a"
+    let later = test_card("t3:studio:later", "Queued", "Atlas")
+    let s2 = Snapshot { cards: [cyc_a, cyc_b, later] }
+    let v2 = View { collapsed: [] }
+    let rows2 = visible(s2, v2)
+    let groups2 = build_card_groups(s2, rows2)
+    assert groups2.len() == 2
+    assert s2.cards[rows2[groups2[0].row]].id == "t3:studio:cyc-a"
+    assert groups2[0].children.len() == 1
+    assert s2.cards[rows2[groups2[0].children[0]]].id == "t3:studio:cyc-b"
+    assert s2.cards[rows2[groups2[1].row]].id == "t3:studio:later"
+
+    // 3. draw_live derives child indentation from build_card_groups so cyclic cards never indent both.
+    provide { std.sys.Host } {
+        let lv = View { mode: .Live }
+        let lrows = visible(s2, lv)
+        let g = terminal.new_grid(120, 24)
+        let hits: Vec<Hit> = []
+        render(mut g, s2, mut lv, lrows, "", false, mut hits)
+        let hit_a = for hit in hits { if hit.code == 0 && hit.h == 3 && s2.cards[lrows[hit.index]].id == "t3:studio:cyc-a" { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
+        let hit_b = for hit in hits { if hit.code == 0 && hit.h == 3 && s2.cards[lrows[hit.index]].id == "t3:studio:cyc-b" { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
+        let hit_c = for hit in hits { if hit.code == 0 && hit.h == 3 && s2.cards[lrows[hit.index]].id == "t3:studio:later" { break hit } } else { Hit { x: 0, y: 0, w: 0 } }
+        assert hit_a.w > 0 && hit_b.w > 0 && hit_c.w > 0
+        // Root A aligns with standalone C; only child B is indented by 3 cells.
+        assert hit_a.x == hit_c.x && hit_b.x == hit_a.x + 3
+    }
+}
+
+test "Kanban keyboard navigation follows grouped container stacks across columns and bands" {
+    // Running band (2 cols):
+    //   slot(0,0): p0 with children [c0, c1]
+    //   slot(0,1): p1 (no children)
+    //   slot(1,0): p2 (no children)
+    // Queued band:
+    //   slot(0,0): q0
+    let p0 = test_card("p0", "Running", "Atlas")
+    p0.touched = 100
+    let c0 = test_card("c0", "Waiting", "Atlas")
+    c0.parent = "p0"
+    c0.reason = "Question"
+    c0.questions = [Question { id: "q", title: "Choose?", multiple: false, options: [] }]
+    c0.touched = 90
+    let c1 = test_card("c1", "Running", "Atlas")
+    c1.parent = "p0"
+    c1.touched = 80
+    let p1 = test_card("p1", "Running", "Atlas")
+    p1.touched = 70
+    let p2 = test_card("p2", "Running", "Atlas")
+    p2.touched = 60
+    let q0 = test_card("q0", "Queued", "Atlas")
+    q0.touched = 50
+    let s = Snapshot { cards: [p0, c0, c1, p1, p2, q0] }
+    let v = View { across: 2, collapsed: [] }
+    let rows = visible(s, v)
+
+    // Start at p0
+    v.cursor = for i in 0..rows.len() { if s.cards[rows[i]].id == "p0" { break i } } else { 99 }
+    assert s.cards[rows[v.cursor]].id == "p0"
+
+    // Down steps through p0's nested subagents, then to p2 (col 0 next row), then q0 (next band).
+    assert navigate(mut v, s, rows, terminal.KEY_DOWN) && s.cards[rows[v.cursor]].id == "c0"
+    assert navigate(mut v, s, rows, 'j') && s.cards[rows[v.cursor]].id == "c1"
+    assert navigate(mut v, s, rows, terminal.KEY_DOWN) && s.cards[rows[v.cursor]].id == "p2"
+    assert navigate(mut v, s, rows, terminal.KEY_DOWN) && s.cards[rows[v.cursor]].id == "q0"
+
+    // Up reverses cleanly: q0 -> p2 -> c1 (bottom of p0's stack!) -> c0 -> p0.
+    assert navigate(mut v, s, rows, terminal.KEY_UP) && s.cards[rows[v.cursor]].id == "p2"
+    assert navigate(mut v, s, rows, 'k') && s.cards[rows[v.cursor]].id == "c1"
+    assert navigate(mut v, s, rows, terminal.KEY_UP) && s.cards[rows[v.cursor]].id == "c0"
+    assert navigate(mut v, s, rows, terminal.KEY_UP) && s.cards[rows[v.cursor]].id == "p0"
+
+    // Right / Left move between slots' top cards (p0 -> p1 -> p2 -> q0) in multi-column mode.
+    assert navigate(mut v, s, rows, terminal.KEY_RIGHT) && s.cards[rows[v.cursor]].id == "p1"
+    // Down from p1 (col 1) clamps to p2 (row 1 only has col 0).
+    assert navigate(mut v, s, rows, terminal.KEY_DOWN) && s.cards[rows[v.cursor]].id == "p2"
+    assert navigate(mut v, s, rows, terminal.KEY_LEFT) && s.cards[rows[v.cursor]].id == "p1"
+    assert navigate(mut v, s, rows, 'h') && s.cards[rows[v.cursor]].id == "p0"
+    // Right from inside a child (c0) moves to the next slot's top card (p1).
+    assert navigate(mut v, s, rows, terminal.KEY_DOWN) && s.cards[rows[v.cursor]].id == "c0"
+    assert navigate(mut v, s, rows, 'l') && s.cards[rows[v.cursor]].id == "p1"
+
+    // In 1-column mode, Right/Left step through every item in visual order.
+    v.across = 1
+    v.cursor = for i in 0..rows.len() { if s.cards[rows[i]].id == "p0" { break i } } else { 99 }
+    assert navigate(mut v, s, rows, terminal.KEY_RIGHT) && s.cards[rows[v.cursor]].id == "c0"
+    assert navigate(mut v, s, rows, terminal.KEY_RIGHT) && s.cards[rows[v.cursor]].id == "c1"
+    assert navigate(mut v, s, rows, terminal.KEY_RIGHT) && s.cards[rows[v.cursor]].id == "p1"
+    assert navigate(mut v, s, rows, terminal.KEY_LEFT) && s.cards[rows[v.cursor]].id == "c1"
+    assert navigate(mut v, s, rows, terminal.KEY_LEFT) && s.cards[rows[v.cursor]].id == "c0"
+    assert navigate(mut v, s, rows, terminal.KEY_LEFT) && s.cards[rows[v.cursor]].id == "p0"
+}

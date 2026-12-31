@@ -19,18 +19,21 @@ priv fn fleet_slots_fixture() -> Snapshot {
         error: "Unreachable", cpu: -1, memory: -1, cores: 8, ram: 16, free: -1, slots: 4
     })
 
-    // alpha: 2 running + 1 queued = 3 used, 10 open -> 3/13 slots
+    // alpha: 2 running (one covered by a linked local task) + 1 queued = 3 used, 10 open -> 3/13 slots
     let run1 = test_card("a-run-1", "Running", "Atlas")
     run1.machine = "alpha"
     let run2 = test_card("a-run-2", "Running", "Atlas")
     run2.machine = "alpha"
+    run2.covered = true
+    // Covering local task linked to a-run-2 must NOT double-count the covered thread.
+    let local2 = local_card("a-local-2", "Running")
+    local2.group = "Atlas"
+    local2.project = "Atlas"
+    local2.machine = "alpha"
+    local2.linked = "a-run-2"
     let queued = test_card("a-queued", "Queued", "Atlas")
     queued.status = "queued"
     queued.machine = "alpha"
-    // Covered running card must NOT be double-counted.
-    let covered = test_card("a-covered", "Running", "Atlas")
-    covered.machine = "alpha"
-    covered.covered = true
     // Non-running lanes without queued status must NOT count as used slots.
     let waiting = test_card("a-waiting", "Waiting", "Atlas")
     waiting.machine = "alpha"
@@ -56,7 +59,7 @@ priv fn fleet_slots_fixture() -> Snapshot {
     let unassigned = test_card("u-run", "Running", "Atlas")
 
     s.cards = [
-        move run1, move run2, move queued, move covered,
+        move run1, move run2, move local2, move queued,
         move waiting, move review, move done, move backlog,
         move b1, move b2, move g1, move unassigned
     ]
@@ -154,4 +157,43 @@ test "TUI Fleet header, machine cards, detail view, board strip and Live rail re
         assert role_row(lg, 14).contains("idle") && role_row(lg, 14).contains("0/5 slots")
         assert role_row(lg, 17).contains("gamma") && role_row(lg, 17).contains("down") && !role_row(lg, 17).contains("slots")
     }
+}
+
+test "host_used_slots avoids double-counting orchestrated tasks and counts covered running direct threads" {
+    // (a) 3 orchestrated local tasks sharing 1 running orchestrator thread = 1 used slot (not 4!).
+    let orch = test_card("t3:alpha:orch", "Running", "Atlas")
+    orch.machine = "alpha"
+    orch.orchestrator = true
+    let s1 = Snapshot { cards: [orch] }
+    for idx in 0..3u64 {
+        let task = local_card("local-orch-$idx", "Running")
+        task.machine = "alpha"
+        task.orchestrated = true
+        task.linked = "t3:alpha:orch"
+        s1.cards.push(move task)
+    }
+    assert host_used_slots(s1, "alpha") == 1
+
+    // (b) A covered running direct thread whose local task moved to Review/Waiting still counts as 1 used slot.
+    let direct_thread = test_card("t3:alpha:direct", "Running", "Atlas")
+    direct_thread.machine = "alpha"
+    direct_thread.covered = true
+    let review_local = local_card("local-direct", "Review")
+    review_local.machine = "alpha"
+    review_local.linked = "t3:alpha:direct"
+    let s2 = Snapshot { cards: [direct_thread.clone(), review_local] }
+    assert host_used_slots(s2, "alpha") == 1
+
+    let wait_local = local_card("local-direct-wait", "Waiting")
+    wait_local.machine = "alpha"
+    wait_local.linked = "t3:alpha:direct"
+    let s3 = Snapshot { cards: [direct_thread, wait_local] }
+    assert host_used_slots(s3, "alpha") == 1
+
+    // (c) In-flight reserved local task (no linked thread yet) counts as 1 used slot.
+    let reserved = local_card("local-res", "Queued")
+    reserved.machine = "alpha"
+    reserved.reserved = true
+    let s4 = Snapshot { cards: [reserved] }
+    assert host_used_slots(s4, "alpha") == 1
 }
