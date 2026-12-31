@@ -420,3 +420,25 @@ test "native task long title stays on one line above six rows and a wrapped erro
         }
     }
 }
+
+test "opening a writable task thread automatically focuses its reply composer" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: sample_board() }
+        s.data.cards[1].reply = true
+        assert desktop_frame(mut r, mut s)
+        pick(mut s, 1)
+        assert !s.view.reader.id.is_empty()
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        let input = ui.key("root").child("composer").child("message")
+        assert s.compose.focused && s.compose.kind == .Message
+        let .Some(slot) = r.take_slot(0) else { assert false; return }
+        assert slot.session.scene.focused() == input
+        r.restore_slot(0, move slot)
+        assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_TEXT.to_u64(), 0, 0, 'H') == 1
+        assert desktop_frame(mut r, mut s) && s.view.draft == "H"
+    }
+}

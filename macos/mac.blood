@@ -767,9 +767,13 @@ priv fn desktop_frame(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) -> bool 
     if s.compose.kind != .None && field is .Some(area) {
         // The delivery toggle changes the route in place, without opening
         // a picker. Return focus after either choice, or a rejected save.
+        // Also focus the thread composer automatically when opening a card.
         let chosen = picking || s.pickingTaskOption || s.actions.contains(15)
-        if task_input(s.compose.kind) && !s.projectMenu && !panel_open(s.view) && s.view.request.is_empty() &&
-            (s.compose.width == 0.0 || chosen || (!s.view.message.is_empty() && !s.compose.focused)) {
+        let focus_task = task_input(s.compose.kind) &&
+            (s.compose.width == 0.0 || chosen || (!s.view.message.is_empty() && !s.compose.focused))
+        let focus_thread = !s.view.reader.id.is_empty() && s.compose.kind == .Message &&
+            s.compose.width == 0.0 && s.selection.text.is_empty() && !s.view.theme.open
+        if (focus_task || focus_thread) && !s.projectMenu && !panel_open(s.view) && s.view.request.is_empty() {
             let _ = slot.session.scene.eph.focus_to(input)
             s.compose.focused = true
             slot.session.invalidate()
