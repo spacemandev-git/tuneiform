@@ -1,0 +1,122 @@
+namespace tuneiform
+
+test "avatar AI family classifies Claude, Neon, Astra, and generic models with model-over-provider priority" {
+    for name in ["claude-opus-5-6", "claude-sonnet-5-5", "claude-haiku-4-5", "Claude Fable"] {
+        assert avatar_ai_family(name) == "claude"
+    }
+    assert avatar_ai_family("", "claudeAgent") == "claude"
+
+    for name in ["gemini-4-neon", "gemini-4-carbon", "gemini-4-helium", "gemini-4-hydrogen", "antigravity"] {
+        assert avatar_ai_family(name) == "neon"
+    }
+    assert avatar_ai_family("", "antigravity") == "neon"
+
+    for name in ["gpt-6.3-astra", "codex", "gpt-6-luna", "sol-preview", "terra-v2"] {
+        assert avatar_ai_family(name) == "astra"
+    }
+    assert avatar_ai_family("", "codex") == "astra"
+
+    // Model name takes priority over provider when both are present.
+    assert avatar_ai_family("gemini-4-neon", "claudeAgent") == "neon"
+    assert avatar_ai_family("gpt-6.3-astra", "antigravity") == "astra"
+    assert avatar_ai_family("claude-opus-5-6", "codex") == "claude"
+
+    // Provider acts as fallback when the model name is generic.
+    assert avatar_ai_family("custom-model", "claudeAgent") == "claude"
+    assert avatar_ai_family("custom-model", "antigravity") == "neon"
+    assert avatar_ai_family("custom-model", "codex") == "astra"
+
+    // Unknown or empty inputs fall back to generic seeded sprites.
+    assert avatar_ai_family("") == ""
+    assert avatar_ai_family("local-worker", "custom") == ""
+}
+
+test "Claude, Neon, and Astra have distinct three-column glyphs, portraits, and ink colors independent of card ID" {
+    let models = ["claude-opus-5-6", "gemini-4-neon", "gpt-6.3-astra"]
+    let ids = ["card-a", "card-b", "t3:nova:child"]
+
+    for model in models {
+        let g0 = avatar_glyph(ids[0], model)
+        let r0 = avatar_rows(ids[0], model)
+        let c0 = live_ink(ids[0], false, model)
+        let v0 = live_ink(ids[0], true, model)
+        assert std.text.str_width(g0) == 3 && terminal.sanitize_visible(g0) == g0
+        assert r0.len() == 3 && c0 != v0
+        for row in r0 {
+            assert terminal.sanitize_visible(row) == row && std.text.str_width(row) == 8
+        }
+        for id in ids {
+            assert avatar_glyph(id, model) == g0
+            assert avatar_rows(id, model) == r0
+            assert live_ink(id, false, model) == c0
+            assert live_ink(id, true, model) == v0
+        }
+    }
+
+    let claude_g = avatar_glyph("same", "claude-opus-5-6")
+    let neon_g = avatar_glyph("same", "gemini-4-neon")
+    let astra_g = avatar_glyph("same", "gpt-6.3-astra")
+    assert claude_g != neon_g && claude_g != astra_g && neon_g != astra_g
+
+    let claude_r = avatar_rows("same", "claude-opus-5-6")
+    let neon_r = avatar_rows("same", "gemini-4-neon")
+    let astra_r = avatar_rows("same", "gpt-6.3-astra")
+    assert claude_r != neon_r && claude_r != astra_r && neon_r != astra_r
+
+    let claude_c = live_ink("same", false, "claude-opus-5-6")
+    let neon_c = live_ink("same", false, "gemini-4-neon")
+    let astra_c = live_ink("same", false, "gpt-6.3-astra")
+    assert claude_c != neon_c && claude_c != astra_c && neon_c != astra_c
+
+    // Unknown/empty agent falls back deterministically to the seeded sprite.
+    for id in ids {
+        assert avatar_glyph(id, "", "") == avatar_glyph(id)
+        assert avatar_glyph(id, "mystery-bot", "") == avatar_glyph(id)
+        assert avatar_rows(id, "", "") == avatar_rows(id)
+        assert live_ink(id, false, "", "") == live_ink(id, false)
+        assert live_ink(id, true, "", "") == live_ink(id, true)
+    }
+}
+
+test "terminal Kanban, Live, and Swarm render model-matched avatars for orchestrators" {
+    let models = ["claude-opus-5-6", "gemini-4-neon", "gpt-6.3-astra"]
+    for model in models {
+        let c = test_card("t3:shared:lead", "Running", "Atlas")
+        c.orchestrator = true
+        c.agent = model.clone()
+
+        // Kanban tile shows the model's 3-column glyph and ink.
+        let kg = terminal.new_grid(50, 4)
+        let _ = task_tile(mut kg, c, 1, 0, 48, false, FamilyCounts {})
+        assert role_row(kg, 2).contains(avatar_glyph(c.id, c.agent, c.provider))
+        assert terminal.cell_style(kg, 3, 2).fg == live_ink(c.id, false, c.agent, c.provider)
+
+        // Full Live card shows the model's 3x8 portrait.
+        let lg = terminal.new_grid(46, 6)
+        let hits: Vec<Hit> = []
+        live_card(mut lg, c, FamilyCounts {}, false, 0, 1, 1, 44, mut hits)
+        let expected = avatar_rows(c.id, c.agent, c.provider)
+        for row in 0..3 {
+            let text = ""
+            for x in 3..11 { text.push(terminal.cell_text(lg, x, 1 + row)) }
+            assert text == expected[row]
+        }
+
+        // Compact Live card shows the model's 3-column glyph.
+        let cg = terminal.new_grid(34, 4)
+        let chits: Vec<Hit> = []
+        live_card(mut cg, c, FamilyCounts {}, false, 0, 1, 0, 28, mut chits)
+        assert role_row(cg, 1).contains(avatar_glyph(c.id, c.agent, c.provider))
+
+        // Swarm map shows the model's 3-column glyph.
+        let s = Snapshot { cards: [c.clone()] }
+        let v = View { mode: .Swarm }
+        let sg = terminal.new_grid(80, 12)
+        let shits: Vec<Hit> = []
+        draw_swarm(mut sg, s, v, visible(s, v), 1, 10, mut shits)
+        let found = for y in 1..10 {
+            if role_row(sg, y).contains(avatar_glyph(c.id, c.agent, c.provider)) { break true }
+        } else { false }
+        assert found
+    }
+}

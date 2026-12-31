@@ -177,7 +177,7 @@ priv fn agent_node(mut v: ui.View<Event>, s: Desktop, p: AppPalette, node: Swarm
             v.describe_label("$role · ${c.title} · $status · $info")
             v.row("meta", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, gap: 6.0 }) { mut v =>
                 paint_selection(mut v, p, s.selection)
-                if main { native_avatar(mut v, "avatar", c.id, 20.0) }
+                if main { native_avatar(mut v, "avatar", c.id, 20.0, c.agent, c.provider) }
                 v.text_box("role", role, .Fill, .Fixed { pt: 16.0 }, badge)
                 let glyph = if thinking { thinking_glyph(s.view.pulse) } else { "●" }
                 v.text("stage", "$glyph  $status", accent)
