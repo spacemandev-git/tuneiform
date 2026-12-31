@@ -128,10 +128,26 @@ test "native swarm menu offers thread actions without local stage or removal" {
         right_click_card(mut r, mut s, id)
         let choices = card_choices()
         for key in ["open", "finish", "handle", "snooze", "link"] { assert has_node(mut r, choices.child(key)) }
-        for key in ["remove", "stage", "reopen"] { assert !has_node(mut r, choices.child(key)) }
+        for key in ["remove", "stage", "reopen", "archive"] { assert !has_node(mut r, choices.child(key)) }
         click_control(mut r, mut s, choices.child("link"))
         assert s.pendingTarget == "t3-thread://west/main" && !s.cardMenu.open
     }
+}
+
+test "native card menu offers Archive thread for idle or failed T3 threads" {
+    let s = Desktop { data: swarm_fixture() }
+    s.data.cards[0].lane = "Waiting"
+    s.data.cards[0].status = "failed"
+    s.data.cards[0].canSettle = true
+    s.data.cards[0].threadId = "main"
+    s.data.cards[0].activeChildren = 0
+    s.data.cards[0].pendingChildren = false
+    open_card_menu(mut s, "t3:west:main", ui.key("thread"))
+    assert card_menu_items(s.data.cards[0]).any({ item => item.command == .Archive })
+    card_menu_action(mut s, .Archive)
+    assert !s.cardMenu.open && s.view.request == std.json.encode(Mark {
+        type: "archive", id: "t3:west:main", version: s.data.cards[0].version.clone(), action: "archive"
+    })
 }
 
 test "native card menu rechecks reserved tasks and writes marks for the target identity" {

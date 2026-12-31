@@ -11,16 +11,41 @@ priv fn panel_button(mut v: ui.View<Event>, p: AppPalette, key: str, label: str,
     v.button_styled(key, label, style, move event)
 }
 
+priv fn native_triage_switch(mut v: ui.View<Event>, p: AppPalette, current: str) {
+    let compact = v.width() < 1050.0
+    let track = v.style(ui.Style {
+        bg: rgb(p.tile), border: .Some(border_subtle(p)), border_w: 1.0,
+        radius: CONTROL_RADIUS, pad: ui.Insets.all(3.0)
+    })
+    let font = ui.Font { size_pt: if compact { 12.0 } else { 13.0 }, face: ui.FACE_MEDIUM }
+    let pad = ui.Insets.xy(if compact { 7.0 } else { 10.0 }, 5.0)
+    v.row("triage", ui.Box { w: .Hug, align: .Center, style: track, snap: true }) { mut v =>
+        for name in triage_names() {
+            let selected = name == current
+            let style = v.style(ui.Style {
+                bg: rgb(if selected { p.primary } else { p.tile }),
+                hover_bg: if selected { .Some(primary_hover(p)) } else { .Some(surface_hover(p)) },
+                color: rgb(if selected { 0xffffff } else { p.text }),
+                font, pad, radius: SUBTLE_RADIUS, animate: true
+            })
+            v.button_styled(name, name, style, .Triage { filter: name.clone() })
+            v.describe(if selected { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, name)
+        }
+    }
+}
+
+priv fn inbox_ack_count(s: Desktop, rows: Vec<u64>) -> u64 {
+    let count: u64 = 0
+    for i in rows { if acknowledgeable(s.data.cards[i]) { count += 1 } }
+    count
+}
+
 priv fn native_triage(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
     let p = active_palette(s)
-    v.row("triage", ui.Box { gap: 5.0, align: .Center }) { mut v =>
-        for name in triage_names() {
-            panel_button(mut v, p, name, name, .Triage { filter: name.clone() }, name == s.view.triage)
-        }
-        let count: u64 = 0
-        for i in rows { if acknowledgeable(s.data.cards[i]) { count += 1 } }
+    v.row("triage", ui.Box { gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+        native_triage_switch(mut v, p, s.view.triage)
+        let count = inbox_ack_count(s, rows)
         if count > 0 {
-            v.spacer("gap", .Fill, .Hug)
             control(mut v, p, "handle", "Handle ${std.num.min(count, 100)} done", 'A', false)
         }
     }

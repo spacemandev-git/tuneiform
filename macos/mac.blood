@@ -397,14 +397,7 @@ priv fn toolbar(mut v: ui.View<Event>, s: Desktop) {
     v.row("actions", ui.Box { gap: if tight { 4.0 } else { 8.0 }, align: .Center, snap: page == .Board }) { mut v =>
         if page == .Board || page == .Inbox || page == .Workspace {
             project_button(mut v, s, width)
-            if page == .Workspace {
-                control(mut v, p, "guide", if width < 820.0 { "Rules" } else { "Edit instructions" }, 'g', false)
-                control(mut v, p, "decision", if width < 820.0 { "Decision" } else { "Record decision" }, 'd', false)
-                if !s.data.demo {
-                    let swarm = if s.data.swarm { "Pause" } else { "Resume" }
-                    control(mut v, p, "swarm", if tight { swarm } else { "$swarm swarm" }, 'y', false)
-                }
-            } else {
+            if page != .Workspace {
                 let search = if s.view.query.is_empty() { "Search" }
                     else { fit_caption(mut v, s.view.query, width * 0.1, ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }) }
                 control(mut v, p, "search", search, '/', false)
@@ -414,9 +407,26 @@ priv fn toolbar(mut v: ui.View<Event>, s: Desktop) {
                     control(mut v, p, "scope", "$scope  ›", 'g', s.view.scope != .All)
                 }
             }
-            v.spacer("gap", .Fill, .Hug)
-            if width >= 1100.0 && !s.data.demo { v.text("state", swarm_label(s.data), status) }
-            if page == .Board { native_board_switch(mut v, p, s.view.mode) }
+            v.spacer("left-gap", .Fill, .Hug)
+            if page == .Board {
+                native_board_switch(mut v, p, s.view.mode)
+            } else if page == .Inbox && width >= 920.0 {
+                native_triage_switch(mut v, p, s.view.triage)
+            } else if page == .Workspace {
+                control(mut v, p, "guide", if width < 820.0 { "Rules" } else { "Edit instructions" }, 'g', false)
+                control(mut v, p, "decision", if width < 820.0 { "Decision" } else { "Record decision" }, 'd', false)
+                if !s.data.demo {
+                    let swarm = if s.data.swarm { "Pause" } else { "Resume" }
+                    control(mut v, p, "swarm", if tight { swarm } else { "$swarm swarm" }, 'y', false)
+                }
+            }
+            v.spacer("right-gap", .Fill, .Hug)
+            if page == .Inbox && width >= 920.0 {
+                let count = inbox_ack_count(s, visible(s.data, s.view))
+                if count > 0 {
+                    control(mut v, p, "handle", "Handle ${std.num.min(count, 100)} done", 'A', false)
+                }
+            }
             control(mut v, p, "new", if tight { "+ New" } else { "+  New task" }, 'n', true)
         } else {
             v.text("services", "T3 MCP servers", status)
@@ -794,7 +804,7 @@ priv fn content(mut v: ui.View<Event>, s: Desktop, width: f32, height: f32) {
         overview_strip(mut v, s, width, height)
     }
     if s.view.page == .Fleet && !s.data.hosts.is_empty() { pool_summary(mut v, p, s.data, s.selection, width) }
-    if s.view.page == .Inbox { native_triage(mut v, s, rows) }
+    if s.view.page == .Inbox && width < 920.0 { native_triage(mut v, s, rows) }
     if s.view.page == .Services && !s.data.boardTools.is_empty() && s.data.boardTools != REGISTERING {
         let status = type_style(mut v, if s.data.boardTools == ENABLED { p.positive } else { p.caution }, 14.0)
         selectable_text(mut v, p, s.selection, "tools-status", "Board tools    ·    ${s.data.boardTools}", status)

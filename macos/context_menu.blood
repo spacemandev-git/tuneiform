@@ -6,7 +6,7 @@ priv struct CardMenuState {
 }
 
 @derive(Copy, Eq)
-priv enum CardCommand { Up, Down, Activate, Open, Stage, Finish, Handle, Snooze, Reopen, Link, Remove }
+priv enum CardCommand { Up, Down, Activate, Open, Stage, Finish, Handle, Snooze, Reopen, Link, Remove, Archive }
 
 priv struct CardMenuItem { command: CardCommand, key: str, title: str }
 
@@ -25,6 +25,7 @@ priv fn card_menu_items(c: Card) -> Vec<CardMenuItem> {
         items.push(CardMenuItem { command: .Link, key: "link", title })
     }
     if can_remove(c) { items.push(CardMenuItem { command: .Remove, key: "remove", title: "Remove task" }) }
+    if can_archive(c) { items.push(CardMenuItem { command: .Archive, key: "archive", title: "Archive thread" }) }
     items
 }
 
@@ -65,6 +66,7 @@ priv fn card_menu_action(mut s: Desktop, command: CardCommand) {
         },
         .Link => s.pendingTarget = c.link.clone(),
         .Remove => start_remove(mut s.view, s.data, c),
+        .Archive => archive_thread(mut s.view, c),
         _ => {},
     }
 }
@@ -106,7 +108,7 @@ priv fn card_context_menu(mut v: ui.View<Event>, s: Desktop) {
                 for i in 0..items.len() {
                     let item = items[i]
                     let selected = i == s.cardMenu.choice % items.len()
-                    let caution = item.command == .Remove
+                    let caution = item.command == .Remove || item.command == .Archive
                     let tone = if caution { p.caution } else { p.text }
                     let style = v.style(ui.Style {
                         color: rgb(if selected && !caution { 0xffffff } else { tone }),
