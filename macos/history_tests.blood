@@ -112,16 +112,16 @@ priv fn check_header(mut r: ui.app.Runner<u64, Event>, s: Desktop, i: u64, has_e
     let .Some(body) = slot.session.scene.rect_of(panel.child("content")) else { assert false; return }
     let .Some(sender) = slot.session.scene.rect_of(header.child("author")) else { assert false; return }
     let .Some(time) = slot.session.scene.rect_of(header.child("time")) else { assert false; return }
-    assert std.f32.abs(card.x + card.w - full.x - full.w) < 1.0
     assert body.x == row.x && body.w == row.w
     if mine {
+        assert std.f32.abs(card.x + card.w - full.x - full.w) < 1.0
         assert card.x > full.x + 16.0 && sender.x > row.x + row.w * 0.5
         assert std.f32.abs(sender.x + sender.w - row.x - row.w) < 1.0
         assert time.x > row.x + row.w * 0.5 && time.x + time.w <= sender.x
         if badge is .Some(tag) { assert tag.x + tag.w <= time.x }
         return
     }
-    assert card.x == full.x && sender.x == row.x
+    assert card.x == full.x && card.x + card.w < full.x + full.w - 16.0 && sender.x == row.x
     assert sender.w > 0.0 && sender.x + sender.w <= time.x
     if badge is .Some(tag) {
         assert time.x + time.w <= tag.x && tag.x + tag.w <= row.x + row.w + 0.5

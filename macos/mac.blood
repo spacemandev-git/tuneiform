@@ -36,6 +36,8 @@ priv struct Desktop {
     selection: NativeSelection = NativeSelection {},
     compose: ComposerState = ComposerState {},
     composerIme: bool = false,
+    fieldFocused: bool = false, fieldCaret: FieldCaret = FieldCaret {},
+    caretBlinkOn: bool = true, caretBlinkAt: u64 = 0,
     threadTitle: ui.TextField = ui.TextField {},
     zoom: u64 = 1000,
     viewport: Option<ui.Size> = .None,
@@ -77,6 +79,8 @@ priv fn pick(mut state: Desktop, index: u64) {
 }
 
 priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Event>) {
+    // Every other event is direct input, including text for each native field.
+    if !(event is .Compose { .. }) { let _ = caret_solid(mut state) }
     match move event {
         .Theme { code } => {
             if state.view.theme.open { theme_key(mut state.view, code) }
@@ -666,7 +670,7 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
                 native_navigator(mut v, s)
             }
         }
-        style_fields(mut v, p)
+        style_fields(mut v, p, s.caretBlinkOn)
         return
     }
     if !s.view.theme.open && !compact_setup && !s.view.folders.open && !s.view.queue.open &&
@@ -678,7 +682,7 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
             }
             if stage_open { stage_menu(mut v, s) }
         }
-        style_fields(mut v, p)
+        style_fields(mut v, p, s.caretBlinkOn)
         return
     }
     v.col("root", ui.Box { style: root, h: .Fill, gap }) { mut v =>
@@ -736,7 +740,7 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
             if stage_open { stage_menu(mut v, s) }
         }
     }
-    style_fields(mut v, p)
+    style_fields(mut v, p, s.caretBlinkOn)
 }
 
 priv fn content(mut v: ui.View<Event>, s: Desktop, width: f32, height: f32) {
@@ -836,6 +840,7 @@ priv fn desktop_frame(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) -> bool 
         if (focus_task || focus_thread) && !s.projectMenu && !panel_open(s.view) && s.view.request.is_empty() {
             let _ = slot.session.scene.eph.focus_to(input)
             s.compose.focused = true
+            let _ = caret_solid(mut s)
             slot.session.invalidate()
         }
         if area.w != s.compose.width {
@@ -845,8 +850,9 @@ priv fn desktop_frame(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) -> bool 
     }
     s.pickingTaskOption = picking
     if s.compose.focused && field is .Some(area) && slot.session.scene.focused() == input {
-        let cursor = composer_ime(slot.session.scene.slab.v.decl, input, area, s)
-        s.composerIme = slot.sh.set_ime_cursor(cursor)
+        if composer_ime(slot.session.scene.slab.v.decl, input, area, s) is .Some(cursor) {
+            s.composerIme = slot.sh.set_ime_cursor(cursor)
+        }
     } else if s.composerIme {
         s.composerIme = false
         if slot.session.scene.slab.v.fields.is_empty() { let _ = slot.sh.set_ime_cursor(ui.ImeCursor.inactive()) }
@@ -854,6 +860,12 @@ priv fn desktop_frame(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) -> bool 
     if s.zoom != old_zoom || (s.viewport is .Some(old) && (old.w != w || old.h != h)) {
         slot.session.scene.reset_motion()
         slot.session.invalidate()
+    }
+    let caret = field_caret(slot.session.scene)
+    if caret != s.fieldCaret {
+        s.fieldCaret = caret
+        s.fieldFocused = field_blinks(caret)
+        if caret_solid(mut s) { slot.session.invalidate() }
     }
     s.viewport = .Some(ui.Size { w, h })
     sync_board_across(mut s)
@@ -958,7 +970,15 @@ needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sy
             rendered = s.view.pictureRev
             r.invalidate_all()
         }
-        r.set_idle_wait_ms(if poll.pending || s.view.panelBusy || loading_fleet(s.data) || s.view.reader.query.is_some() { 40 } else { 200 })
+        let wait: u64 = if poll.pending || s.view.panelBusy || loading_fleet(s.data) || s.view.reader.query.is_some() { 40 } else { 200 }
+        // Headless screenshots always keep a solid caret.
+        if capture.is_empty() {
+            let now = std.perf.now_ns()
+            let active = r.window(1) is .Some(info) && info.focused
+            if blink_caret(mut s, now, active) { r.invalidate_all() }
+            if active && caret_blinking(s, s.fieldFocused) { wait = caret_wait_ms(s, now, wait) }
+        }
+        r.set_idle_wait_ms(wait)
         if !desktop_frame(mut r, mut s) { break }
         follow_nav_host(mut r, mut s)
         follow_task(mut r, mut s)
