@@ -294,3 +294,209 @@ test "probe_parse_tailscale_serve handles https+insecure loopback proxies and Wi
     assert active.len() == 1
     assert active[0].name == "caddy" && active[0].url == "https://box.tail.ts.net:8443/" && active[0].uptimeSeconds == 1234
 }
+
+test "probe_is_generic_runtime detects generic interpreters and preserves native binaries" {
+    for rt in [
+        "node", "Node", "nodejs", "node20", "node2",
+        "python", "python2", "python3", "python3.12", "python2.7", "pypy", "pypy3",
+        "bun", "deno", "ruby", "ruby3.3", "java", "javaw", "dotnet",
+        "php", "php8.3", "perl", "sh", "bash", "zsh", "dash", "fish",
+        "pwsh", "powershell", "cmd", "npm", "npx", "pnpm", "yarn",
+        "tsx", "ts-node", "vite", "uvicorn", "gunicorn", "hypercorn", "flask",
+        "electron", "wscript", "cscript"
+    ] {
+        assert probe_is_generic_runtime(rt)
+    }
+    for native in [
+        "", "forgejo", "t3", "tuneiform", "Xvnc", "caddy", "nginx",
+        "T3 Code (Beta)", "node_exporter", "python-app", "boneyard"
+    ] {
+        assert !probe_is_generic_runtime(native)
+    }
+}
+
+test "probe_parse_linux_cgroup_service extracts service units and skips generic ones" {
+    assert probe_parse_linux_cgroup_service(
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/boneyard.service"
+    ) == "boneyard"
+    assert probe_parse_linux_cgroup_service(
+        "0::/system.slice/myapp@prod.service"
+    ) == "myapp"
+    assert probe_parse_linux_cgroup_service(
+        "12:pids:/user.slice/user-1000.slice/user@1000.service\n1:name=systemd:/system.slice/api-gateway.service"
+    ) == "api-gateway"
+    // Generic / session / container units must be ignored.
+    assert probe_parse_linux_cgroup_service("0::/user.slice/user-1000.slice/user@1000.service") == ""
+    assert probe_parse_linux_cgroup_service("0::/user.slice/user-1000.slice/session-2.scope") == ""
+    assert probe_parse_linux_cgroup_service("0::/system.slice/sshd.service") == ""
+    assert probe_parse_linux_cgroup_service("0::/system.slice/docker.service") == ""
+    assert probe_parse_linux_cgroup_service("0::/system.slice/containerd.service") == ""
+    assert probe_parse_linux_cgroup_service("0::/system.slice/systemd-journald.service") == ""
+    assert probe_parse_linux_cgroup_service("0::/user.slice/user-1000.slice/user@1000.service/tmux-spawn.service") == ""
+}
+
+test "probe_parse_macos_launchctl_label and lsof cwd parsing" {
+    let launchctl_out = std.text.join([
+        "PID\tStatus\tLabel",
+        "-\t0\tcom.apple.SafariHistoryServiceAgent",
+        "401\t0\tdev.spaceman.boneyard",
+        "402\t0\tcom.apple.Terminal",
+        "403\t0\tapplication.com.apple.Terminal.1152921500.99999",
+        "404\t0\thomebrew.mxcl.redis",
+        "405\t0\thomebrew.mxcl.postgresql@16",
+        "406\t0\tapplication.dev.spaceman.boneyard.12345.67890",
+        "407\t0\tcom.googlecode.iterm2",
+        "408\t0\tdev.warp.Warp-Stable",
+        "409\t0\tcom.mitchellh.ghostty",
+        "410\t0\tcom.microsoft.VSCode",
+        "411\t0\t-"
+    ], "\n")
+    assert probe_parse_macos_launchctl_label(launchctl_out, 401) == "boneyard"
+    assert probe_parse_macos_launchctl_label(launchctl_out, 402) == ""
+    assert probe_parse_macos_launchctl_label(launchctl_out, 403) == ""
+    assert probe_parse_macos_launchctl_label(launchctl_out, 404) == "redis"
+    assert probe_parse_macos_launchctl_label(launchctl_out, 405) == "postgresql@16"
+    assert probe_parse_macos_launchctl_label(launchctl_out, 406) == "boneyard"
+    assert probe_parse_macos_launchctl_label(launchctl_out, 407) == ""
+    assert probe_parse_macos_launchctl_label(launchctl_out, 408) == ""
+    assert probe_parse_macos_launchctl_label(launchctl_out, 409) == ""
+    assert probe_parse_macos_launchctl_label(launchctl_out, 410) == ""
+    assert probe_parse_macos_launchctl_label(launchctl_out, 411) == ""
+    assert probe_parse_macos_launchctl_label(launchctl_out, 999) == ""
+
+    let lsof_cwd = "p401\nfcwd\nn/Users/alice/Projects/boneyard\np402\nfcwd\nn/tmp\n"
+    let cwds = probe_parse_macos_lsof_cwd(lsof_cwd)
+    assert cwds.get_cloned(401) == .Some("/Users/alice/Projects/boneyard")
+    assert cwds.get_cloned(402) == .Some("/tmp")
+}
+
+test "probe_parse_manifest_name and probe_meaningful_dir_name resolve project names safely" {
+    assert probe_parse_manifest_name("package.json", r#"{"name": "@spaceman/boneyard", "version": "1.0.0"}"#) == "boneyard"
+    assert probe_parse_manifest_name("package.json", r#"{"name": "plain-app"}"#) == "plain-app"
+    assert probe_parse_manifest_name("package.blood", "Package {\n    name: \"tuneiform\"\n    deps: [\n        Dep { name: \"terminal\" }\n    ]\n}\n") == "tuneiform"
+    assert probe_parse_manifest_name("pyproject.toml", "[build-system]\nrequires = []\n\n[project]\nname = \"billing-api\" # comment\nversion = \"0.1.0\"\n") == "billing-api"
+    assert probe_parse_manifest_name("pyproject.toml", "[tool.poetry]\nname = 'poetry-svc'\n") == "poetry-svc"
+    assert probe_parse_manifest_name("Cargo.toml", "[dependencies]\nname = \"wrong\"\n\n[package]\nname = \"rust-worker\"\n") == "rust-worker"
+
+    assert probe_meaningful_dir_name("/home/spacemandev/Projects/bones-workspace/boneyard", "/home/spacemandev") == "boneyard"
+    assert probe_meaningful_dir_name("/home/spacemandev", "/home/spacemandev") == ""
+    assert probe_meaningful_dir_name("/home/spacemandev/", "/home/spacemandev") == ""
+    assert probe_meaningful_dir_name("/tmp", "/home/spacemandev") == ""
+    assert probe_meaningful_dir_name("/", "/home/spacemandev") == ""
+    assert probe_meaningful_dir_name("/srv/boneyard/dist", "/home/spacemandev") == ""
+    assert probe_meaningful_dir_name("/home/spacemandev/projects", "/home/spacemandev") == ""
+    assert probe_meaningful_dir_name("/home/spacemandev/worktrees", "/home/spacemandev") == ""
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/srv/proj-dir")?
+        std.sys.Fs.write("/srv/proj-dir/package.json", bytes_of(r#"{"name":"@org/manifest-wins"}"#))?
+        assert probe_resolve_name_from_cwd("/srv/proj-dir", "/home/spacemandev") == "manifest-wins"
+
+        std.sys.Fs.make_dir_all("/srv/folder-fallback")?
+        assert probe_resolve_name_from_cwd("/srv/folder-fallback", "/home/spacemandev") == "folder-fallback"
+
+        std.sys.Fs.make_dir_all("/srv/dist")?
+        assert probe_resolve_name_from_cwd("/srv/dist", "/home/spacemandev") == ""
+    }
+}
+
+test "probe_extract_script_name and probe_sanitize_service_label enforce privacy" {
+    assert probe_extract_script_name(["node", "bridge/main.mjs"]) == "bridge"
+    assert probe_extract_script_name(["node", "/opt/myapp/dist/index.js"]) == "myapp"
+    assert probe_extract_script_name(["node", "--env-file", ".env.secret", "-r", "dotenv/config", "bridge/main.mjs", "--token", "secret123"]) == "bridge"
+    assert probe_extract_script_name(["python3", "-m", "uvicorn", "billing.api:app", "--port", "8000"]) == "billing"
+    assert probe_extract_script_name(["python3", "-m", "http.server", "8080"]) == "http.server"
+    assert probe_extract_script_name(["python3", "-m", "myapp.server"]) == "myapp"
+    assert probe_extract_script_name(["java", "-Xmx512m", "-jar", "/srv/orders/build/app.jar"]) == "orders"
+    assert probe_extract_script_name(["bun", "run", "/srv/boneyard/server.ts"]) == "boneyard"
+    assert probe_extract_script_name(["python3", "app.py"]) == ""
+    assert probe_extract_script_name(["node", "-e", "require('http').createServer().listen(8000)"]) == ""
+
+    // Privacy rejections: flags, URLs, key-value, query strings, long hex/base64 secrets.
+    assert probe_extract_script_name(["node", "--token=supersecret"]) == ""
+    assert probe_extract_script_name(["node", "https://user:pass@internal.host/api"]) == ""
+    assert probe_extract_script_name(["node", "a1b2c3d4e5f60718293a4b5c6d7e8f90"]) == ""
+    assert probe_extract_script_name(["node", "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo"]) == ""
+    assert probe_sanitize_service_label("--secret") == ""
+    assert probe_sanitize_service_label("API_KEY=12345") == ""
+    assert probe_sanitize_service_label("foo?bar=1&baz=2") == ""
+    assert probe_sanitize_service_label("ghp_AbCdEfGhIjKlMnOpQrStUvWxYz123456") == ""
+    assert probe_sanitize_service_label("my-very-long-service-name-with-many-clean-segments-extra") == "my-very-long-service-name-with-many-clea"
+
+    // NUL-delimited Linux /proc/<pid>/cmdline and macOS `ps -o pid=,args=` parsers.
+    let raw_cmd = bytes_of("/usr/bin/node\0bridge/main.mjs\0--port\07460\0")
+    let argv = probe_parse_proc_cmdline(raw_cmd.view_of())
+    assert argv.len() == 4 && probe_extract_script_name(argv.view_of()) == "bridge"
+
+    let ps_args = probe_parse_ps_args("  401 /opt/homebrew/bin/node /Users/alice/boneyard/dist/index.js --port 7460\n  603 /usr/bin/python3 -m uvicorn billing.api:app --port 8000\n")
+    assert probe_extract_script_name((ps_args.get_cloned(401) ?? []).view_of()) == "boneyard"
+    assert probe_extract_script_name((ps_args.get_cloned(603) ?? []).view_of()) == "billing"
+}
+
+test "probe_assemble_tailscale_services applies resolved names only to generic runtimes and Windows parser handles serviceName/scriptHint" {
+    let serve_json = r#"{
+        "TCP": {
+            "443": { "HTTPS": true },
+            "3443": { "HTTPS": true },
+            "8443": { "HTTPS": true },
+            "8444": { "HTTPS": true },
+            "5999": { "TCPForward": "localhost:5999" }
+        },
+        "Web": {
+            "heart.tail.ts.net:443": { "Handlers": { "/": { "Proxy": "http://127.0.0.1:3773" } } },
+            "heart.tail.ts.net:3443": { "Handlers": { "/": { "Proxy": "http://127.0.0.1:3000" } } },
+            "heart.tail.ts.net:8443": { "Handlers": { "/": { "Proxy": "http://127.0.0.1:7460" } } },
+            "heart.tail.ts.net:8444": { "Handlers": { "/": { "Proxy": "http://127.0.0.1:7461" } } }
+        }
+    }"#
+    let routes = probe_parse_tailscale_serve(serve_json, "heart.tail.ts.net")
+    let listeners: Vec<ProbeListener> = [
+        ProbeListener { port: 3773, pid: 100, name: "t3" },
+        ProbeListener { port: 3000, pid: 200, name: "forgejo" },
+        ProbeListener { port: 7460, pid: 300, name: "node-MainThread" },
+        ProbeListener { port: 7461, pid: 301, name: "python3.12" },
+        ProbeListener { port: 5999, pid: 400, name: "Xvnc" }
+    ]
+    let uptimes: Map<i64, (i64, str)> = Map.new()
+    uptimes.insert(100, (500, "t3"))
+    uptimes.insert(200, (600, "forgejo"))
+    uptimes.insert(300, (700, "node-MainThread"))
+    uptimes.insert(301, (800, "python3.12"))
+    uptimes.insert(400, (900, "Xvnc"))
+
+    let resolved: Map<i64, str> = Map.new()
+    // Even if resolved has entries for native binaries, native binaries stay untouched.
+    resolved.insert(100, "should-not-override-t3")
+    resolved.insert(200, "should-not-override-forgejo")
+    resolved.insert(300, "boneyard")
+    // Unsafe resolved value must be rejected and fall back to clean runtime name ("python3.12").
+    resolved.insert(301, "--secret=leak")
+    resolved.insert(400, "should-not-override-xvnc")
+
+    let services = probe_assemble_tailscale_services(routes, listeners, uptimes, true, resolved)
+    assert services.len() == 5
+    // Sorted: boneyard, forgejo, python3.12, t3, Xvnc
+    assert services[0].name == "boneyard" && services[0].url == "https://heart.tail.ts.net:8443/" && services[0].uptimeSeconds == 700
+    assert services[1].name == "forgejo" && services[1].url == "https://heart.tail.ts.net:3443/"
+    assert services[2].name == "python3.12" && services[2].url == "https://heart.tail.ts.net:8444/"
+    assert services[3].name == "t3" && services[3].url == "https://heart.tail.ts.net/"
+    assert services[4].name == "Xvnc" && services[4].url == "tcp://heart.tail.ts.net:5999"
+
+    // Windows PowerShell script safety and JSON parsing of serviceName + scriptHint.
+    assert !PROBE_WINDOWS_LISTENERS_SCRIPT.contains(r"$pid=")
+    assert !PROBE_WINDOWS_LISTENERS_SCRIPT.contains(r"$pid ")
+    assert PROBE_WINDOWS_LISTENERS_SCRIPT.contains("Win32_Service")
+    assert PROBE_WINDOWS_LISTENERS_SCRIPT.contains("serviceName")
+    assert PROBE_WINDOWS_LISTENERS_SCRIPT.contains("scriptHint")
+
+    let win_json = r#"[
+        {"port":7460,"pid":501,"name":"node","uptimeSeconds":120,"localAddress":"127.0.0.1","serviceName":"BoneyardSvc","scriptHint":"C:\\Apps\\other\\index.js"},
+        {"port":7461,"pid":502,"name":"node","uptimeSeconds":240,"localAddress":"127.0.0.1","serviceName":"","scriptHint":"C:\\Apps\\boneyard\\dist\\index.js"},
+        {"port":7462,"pid":503,"name":"python","uptimeSeconds":360,"localAddress":"127.0.0.1","serviceName":"","scriptHint":"--token=secret12345678901234567890"}
+    ]"#
+    let (wl, wu, wr) = probe_parse_windows_listeners_with_names(win_json)
+    assert wl.len() == 3 && wu.get_cloned(501) == .Some((120, "node"))
+    assert wr.get_cloned(501) == .Some("BoneyardSvc")
+    assert wr.get_cloned(502) == .Some("boneyard")
+    assert wr.get_cloned(503).is_none()
+}

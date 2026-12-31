@@ -176,13 +176,13 @@ needs { http.Client, std.sys.Fs, std.sys.Random } {
 }
 
 priv fn refresh_local_tailscale_services(store: std.sync.Mutex<Engine>, cli: str) -> u64
-needs { std.sys.Process, std.sys.Clock } {
-    let generation: Option<u64> = store.with { mut e =>
+needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let target: Option<(u64, str)> = store.with { mut e =>
         if e.demo || e.data.connection != "connected" || e.localT3.is_empty() { return .None }
-        .Some(e.generation)
+        .Some((e.generation, e.localHome.clone()))
     }
-    let .Some(gen) = generation else { return 3000 }
-    let snap = probe_sample_tailscale_services(cli, [])
+    let .Some((gen, home_dir)) = target else { return 3000 }
+    let snap = probe_sample_tailscale_services(cli, [], home_dir)
     let now = clock_ms()
     store.with { mut e =>
         if e.generation == gen {

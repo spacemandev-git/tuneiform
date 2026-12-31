@@ -1001,13 +1001,14 @@ priv fn probe_tailscale_sampler_loop(
     cache: std.sync.Mutex<str>,
     stopping: std.sync.Atomic<bool>,
     ts_cli: str,
-    ts_cli_env: Vec<str>
-) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    ts_cli_env: Vec<str>,
+    home_dir: str
+) needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     let wait_dur = std.time.seconds(PROBE_TAILSCALE_INTERVAL_S.to_i64())
     while !stopping.load(.Acquire) && !std.tasks.scope_cancelled() {
         if (try std.tasks.sleep(wait_dur)).is_err() { break }
         if stopping.load(.Acquire) || std.tasks.scope_cancelled() { break }
-        let ts = probe_sample_tailscale_services(ts_cli, ts_cli_env.view_of())
+        let ts = probe_sample_tailscale_services(ts_cli, ts_cli_env.view_of(), home_dir)
         let encoded = state.with { mut st =>
             probe_apply_tailscale_snapshot(mut st.sample, move ts)
             st.encoded = std.json.encode(st.sample)
@@ -1238,7 +1239,8 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs, 
     probe_apply_disk_snapshot(mut initial_sample, move initial_disk)
     let ts_service_cli = if ts_cli.is_empty() { tailscale_cli() } else { ts_cli.clone() }
     let ts_service_env = if ts_cli_env.is_empty() { probe_env_with_term_dumb() } else { ts_cli_env.clone() }
-    let initial_ts = probe_sample_tailscale_services(ts_service_cli, ts_service_env.view_of())
+    let home_dir = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+    let initial_ts = probe_sample_tailscale_services(ts_service_cli, ts_service_env.view_of(), home_dir)
     probe_apply_tailscale_snapshot(mut initial_sample, move initial_ts)
     let initial_source = initial_sample.source.clone()
     let initial_disk_source = initial_sample.diskSource.clone()
@@ -1268,7 +1270,7 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs, 
             probe_disk_sampler_loop(state, cache, stopping, cfg.diskIntervalSeconds, cfg.includeDisks, cfg.includeDiskNetwork, cfg.includeDiskPaths)
         }
         let ts_sampler = fork {
-            probe_tailscale_sampler_loop(state, cache, stopping, ts_service_cli, ts_service_env)
+            probe_tailscale_sampler_loop(state, cache, stopping, ts_service_cli, ts_service_env, home_dir)
         }
         exit_code = probe_serve_loop(
             mut listeners,
