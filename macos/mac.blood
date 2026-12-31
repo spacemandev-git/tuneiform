@@ -7,6 +7,7 @@ priv enum Event {
     OpenCardMenu { id: str, anchor: ui.Id }, DismissCardMenu, CardMenuAction { command: CardCommand },
     OpenCard { id: str }, SelectMode { mode: BoardMode }, Swarm { action: MapAction },
     RenameThread { id: str }, EditThreadTitle { change: ui.FieldChange },
+    ClearInbox { id: str, version: str },
     FinishInbox { id: str, version: str },
     AnswerQuestion { key: str, action: AnswerAction },
     Compose { event: ui.InputEvent, step: f32, limit: u64 },
@@ -151,6 +152,7 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
             state.revealAgent = mode == .Swarm
             track_live(mut state)
         },
+        .ClearInbox { id, version } => clear_inbox_card(mut state, id, version),
         .FinishInbox { id, version } => finish_card(mut state, id, version),
         .AnswerQuestion { key, action } => answer_question(mut state, key, move action),
         .Compose { event: ev, step, limit } => composer_event(mut state, move ev, step, limit),
@@ -288,9 +290,9 @@ priv fn list_page(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
             }
             if s.view.page == .Inbox || s.view.page == .Board {
                 let c = s.data.cards[index]
-                let finish = can_finish(c)
-                let text_cols = if finish { cols - (if v.width() < 650.0 { 12 } else { 18 }) } else { cols }
-                // The checkmark and thread are siblings with distinct hit areas.
+                let clear = s.view.page == .Inbox && can_clear_inbox(c)
+                let text_cols = if clear { cols - 12 } else { cols }
+                // The clear button and thread are siblings with distinct hit areas.
                 v.row(c.id, ui.Box { align: .Center, gap: 12.0, style }) { mut v =>
                     card_menu_trigger(mut v, c.id)
                     v.col("open", ui.Box { gap: 7.0 }) { mut v =>
@@ -304,7 +306,7 @@ priv fn list_page(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
                         v.text_box("title", c.title, .Fill, .Hug, body)
                         lines_of(mut v, c.detail, text_cols, 3, muted_text)
                     }
-                    if finish { finish_control(mut v, p, c) }
+                    if clear { clear_inbox_control(mut v, p, c) }
                 }
                 continue
             }

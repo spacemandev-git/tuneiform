@@ -405,6 +405,7 @@ priv fn submit(mut v: View, s: Snapshot) {
 priv fn submitted(mut v: View, message: str) {
     let request = std.json.Cursor.new(v.request)
     let kind = request.str_or("type", "") ?? ""
+    let was_completing = v.message == "Completing task…"
     let close_archive = kind == "archive" && !v.reader.id.is_empty() && (request.str_or("id", "") ?? "") == v.reader.id
     v.request = ""
     v.message = message.clone()
@@ -421,7 +422,8 @@ priv fn submitted(mut v: View, message: str) {
         return
     }
     if message == "Saved" && (kind == "settle" || kind == "archive") {
-        v.message = if kind == "archive" { "Archived in T3" } else { "Moved to Done" }
+        v.message = if kind == "archive" { "Archived in T3" }
+            else if was_completing { "Task completed" } else { "Thread settled" }
         if kind == "archive" && !close_archive { return }
         clear_picture(mut v)
         v.serial += 1

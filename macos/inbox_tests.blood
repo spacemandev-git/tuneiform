@@ -1,6 +1,6 @@
 namespace tuneiform
 
-test "native inbox checkmark targets the visible card without opening it and works after handling" {
+test "native inbox clear button handles notification without opening or settling, while reader settles separately" {
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
         defer r.close()
@@ -15,13 +15,19 @@ test "native inbox checkmark targets the visible card without opening it and wor
         let items = ui.key("root").child("body").child("content").child("items")
         assert r.next(mut s, window, paint, apply_event)
         let .Some(slot) = r.take_slot(0) else { assert false; return }
+        // Inbox rows never render the settle/complete ("done") button; they render "clear" for Open notifications.
+        assert slot.session.scene.rect_of(items.child("B").child("done")).is_none()
         assert slot.session.scene.rect_of(items.child("C").child("done")).is_none()
+        assert slot.session.scene.rect_of(items.child("B").child("clear")).is_some()
+        assert slot.session.scene.rect_of(items.child("C").child("clear")).is_some()
         r.restore_slot(0, move slot)
-        click_control(mut r, mut s, items.child("B").child("done"))
-        let expected = std.json.encode(Mark { type: "settle", id: "B", version: "v2", action: "settle" })
-        assert s.view.request == expected && s.view.reader.id.is_empty() && s.view.cursor == 0
+        click_control(mut r, mut s, items.child("B").child("clear"))
+        let cleared = std.json.encode(Mark { type: "mark", id: "B", version: "v2", action: "handle" })
+        assert s.view.request == cleared && s.view.reader.id.is_empty() && s.view.cursor == 0
         s.view.request = ""
         let cmds = ui.Cmds.new<Event>()
+        apply_event(mut s, .ClearInbox { id: "B", version: "v1" }, mut cmds)
+        assert s.view.request.is_empty()
         apply_event(mut s, .FinishInbox { id: "B", version: "v1" }, mut cmds)
         assert s.view.request.is_empty()
         r.invalidate_all()
@@ -32,6 +38,7 @@ test "native inbox checkmark targets the visible card without opening it and wor
         r.invalidate_all()
         assert r.next(mut s, window, paint, apply_event)
         click_control(mut r, mut s, thread_root().child("heading").child("done"))
-        assert s.view.request == expected && s.view.reader.id == "B"
+        let settled = std.json.encode(Mark { type: "settle", id: "B", version: "v2", action: "settle" })
+        assert s.view.request == settled && s.view.reader.id == "B"
     }
 }

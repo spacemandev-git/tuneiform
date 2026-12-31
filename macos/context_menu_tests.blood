@@ -110,7 +110,7 @@ test "native card menu consumes keyboard navigation and dismisses on backdrop, m
     }
 }
 
-test "native swarm menu offers thread actions without local stage or removal" {
+test "native swarm menu offers thread actions without local stage or removal and protects orchestrators" {
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
         defer r.close()
@@ -121,16 +121,32 @@ test "native swarm menu offers thread actions without local stage or removal" {
         s.data.cards[0].threadId = "main"
         s.data.cards[0].reason = "Review"
         s.data.cards[0].link = "t3-thread://west/main"
+        s.data.cards[4].lane = "Review"
+        s.data.cards[4].inbox = "Open"
+        s.data.cards[4].canSettle = true
+        s.data.cards[4].threadId = "solo"
+        s.data.cards[4].reason = "Review"
+        s.data.cards[4].link = "t3-thread://west/solo"
         assert desktop_frame(mut r, mut s)
         let .Some(slot) = r.take_slot(0) else { assert false; return }
-        let .Some(id) = rendered_agent(slot.session.scene, "t3:west:main") else { assert false; return }
+        let .Some(orch_id) = rendered_agent(slot.session.scene, "t3:west:main") else { assert false; return }
+        let .Some(solo_id) = rendered_agent(slot.session.scene, "t3:west:solo") else { assert false; return }
         r.restore_slot(0, move slot)
-        right_click_card(mut r, mut s, id)
+        // Persistent project orchestrator never offers Settle thread.
+        right_click_card(mut r, mut s, orch_id)
         let choices = card_choices()
-        for key in ["open", "finish", "handle", "snooze", "link"] { assert has_node(mut r, choices.child(key)) }
-        for key in ["remove", "stage", "reopen", "archive"] { assert !has_node(mut r, choices.child(key)) }
+        for key in ["open", "handle", "snooze", "link"] { assert has_node(mut r, choices.child(key)) }
+        for key in ["finish", "remove", "stage", "reopen", "archive"] { assert !has_node(mut r, choices.child(key)) }
+        map_press(mut r, mut s, 27)
+        // Non-orchestrator finished/review thread offers Settle thread and Archive thread.
+        right_click_card(mut r, mut s, solo_id)
+        for key in ["open", "finish", "handle", "snooze", "link", "archive"] { assert has_node(mut r, choices.child(key)) }
+        for key in ["remove", "stage", "reopen"] { assert !has_node(mut r, choices.child(key)) }
+        let .Some(menu) = r.take_slot(0) else { assert false; return }
+        assert fleet_text(menu.session.scene.slab.v.decl, choices.child("finish")) == "Settle thread"
+        r.restore_slot(0, move menu)
         click_control(mut r, mut s, choices.child("link"))
-        assert s.pendingTarget == "t3-thread://west/main" && !s.cardMenu.open
+        assert s.pendingTarget == "t3-thread://west/solo" && !s.cardMenu.open
     }
 }
 
@@ -152,6 +168,10 @@ test "native card menu offers Archive thread for idle or failed T3 threads" {
 
 test "native card menu rechecks reserved tasks and writes marks for the target identity" {
     let s = Desktop { data: menu_board() }
+    // Waiting local task must not offer Complete task.
+    assert !card_menu_items(s.data.cards[1]).any({ item => item.command == .Finish })
+    s.data.cards[1].lane = "Review"
+    s.data.cards[1].status = "review"
     for command in [CardCommand.Handle, .Snooze, .Reopen, .Finish] {
         s.view.request = ""
         s.data.cards[1].inbox = if command == .Reopen { "Snoozed" } else { "Open" }

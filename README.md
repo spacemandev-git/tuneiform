@@ -189,7 +189,7 @@ Filter by **All**, **Needs you**, **Failed** or **Done**. **Handle done** (**A**
 
 **Done** appears in the inbox even when the Done stage is collapsed. Opening the thread moves that completion to **Handled** once its messages load. A new completed run brings it back. Tuneiform skips settled or snoozed completions and avoids duplicating a linked review. T3’s MCP server omits the time you last viewed a thread, so Tuneiform tracks this locally. A thread already read in T3 can appear once in Tuneiform.
 
-Click **✓ Move to Done** or press **d** to settle an eligible T3 completion, review or failure. The item stays visible if T3 does not confirm settlement. For a local task, this records Done on the board and leaves the linked T3 thread alone. **Handle** and **Snooze** organize the local inbox. Use **o** for the source.
+Click **✓ Clear** or press **x** on an inbox row to mark the notification **Handled** locally without closing the task or settling the T3 thread. **Snooze** (**z**) hides it for an hour. Use **Complete task** (for local tasks in Review) or **Settle thread** (for finished or failed non-orchestrator T3 threads) from the thread header, right-click menu or **d** on the board/reader when you want to close work explicitly. The item stays visible if T3 does not confirm settlement. Persistent project orchestrators are never settled from Tuneiform. Use **o** for the source.
 
 ### Answer a question
 

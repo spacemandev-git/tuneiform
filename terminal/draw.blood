@@ -367,8 +367,8 @@ priv fn lines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u
         if v.page == .Board || v.page == .Inbox {
             shade(mut g, 0, y, w, 1, card_surface(s.cards[index], active, canvas()))
         } else if active { shade(mut g, 0, y, w, 1, focus()) }
-        let finish = v.page == .Inbox && can_finish(s.cards[index])
-        if finish { hits.push(Hit { x: w - 5, y, w: 5, index: i, code: 'd' }) }
+        let clear = v.page == .Inbox && can_clear_inbox(s.cards[index])
+        if clear { hits.push(Hit { x: w - 5, y, w: 5, index: i, code: 'x' }) }
         hits.push(Hit { x: 0, y, w, index: i })
         if v.page == .Workspace {
             let note = s.notes[index]
@@ -388,11 +388,11 @@ priv fn lines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u
             label(mut g, 14, y, 12, role_label(c), role_ink(c), card_role(c) == "Orchestrator")
             let title: u64 = if w >= 80 { 45 } else { 28 }
             if w >= 80 && !project_heading(c) { label(mut g, 28, y, 15, c.group, muted()) }
-            let tail: u64 = if w >= 105 { 31 } else if w >= 56 { 12 } else if finish { 5 } else { 1 }
+            let tail: u64 = if w >= 105 { 31 } else if w >= 56 { 12 } else if clear { 5 } else { 1 }
             label(mut g, title, y, w - title - tail, board_title(c), ink())
             if w >= 105 { label(mut g, w - tail + 1, y, 17, card_host(s, c), muted()) }
             if w >= 56 { label(mut g, w - 11, y, 5, age(c.age), muted()) }
-            if finish { label(mut g, w - 4, y, 4, "✓ d", mint(), true) }
+            if clear { label(mut g, w - 4, y, 4, "✓ x", mint(), true) }
         }
     }
 }
@@ -739,7 +739,7 @@ priv fn footer_actions(s: Snapshot, v: View, rows: Vec<u64>, room: u64, method: 
                 parts.push("Enter open")
                 if requires_t3(c) { parts.push("e open in T3") }
                 else if !c.questions.is_empty() || c.lane == "Waiting" || c.reason == "Question" { parts.push("e answer") }
-                if can_finish(c) { parts.push("d done") }
+                if can_finish(c) { parts.push(if c.kind == "local" { "d complete" } else { "d settle" }) }
                 if c.children > 0 || subagent(c) { parts.push("F family") }
                 if !c.waitReason.is_empty() { parts.push("W blocker") }
                 if can_remove(c) { parts.push("X remove") }
@@ -760,11 +760,10 @@ priv fn footer_actions(s: Snapshot, v: View, rows: Vec<u64>, room: u64, method: 
             if selected {
                 let c = s.cards[rows[v.cursor]]
                 parts.push("Enter open")
-                if can_finish(c) { parts.push("d done") }
                 if !c.questions.is_empty() || c.reason == "Question" { parts.push("e answer") }
                 else { parts.push("e reply") }
                 if c.inbox == "Open" {
-                    parts.push("x handle")
+                    parts.push("x clear")
                     parts.push("z snooze")
                 } else if !c.inbox.is_empty() {
                     parts.push("r reopen")

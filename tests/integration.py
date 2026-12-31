@@ -1840,6 +1840,9 @@ def test_board():
     command(type="answer", **ref(q), decision=True, answers={"format": "unsafe"}, status=409)
     fail_read.set()
     command(type="answer", **ref(q), decision=True, answers={"format": "CSV"})
+    answered_card = next(t for t in api()["cards"] if t["id"] == q["id"])
+    assert not answered_card["questions"] and not answered_card["requestId"]
+    assert answered_card["lane"] == "Running" and not answered_card["reason"] and not answered_card["inbox"]
     command(type="answer", **ref(q), decision=True, answers={"format": "CSV"}, status=409)
     stale = wait_for(lambda data: data if data["connection"] == "error" else None)
     assert stale["projects"] == s["projects"] and stale["slots"] == 0

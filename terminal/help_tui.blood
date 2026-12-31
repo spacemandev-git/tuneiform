@@ -77,7 +77,7 @@ priv fn help_cards_tasks() -> Vec<HelpRow> {
         HelpRow { key: "Enter / Space", desc: "Open thread / details" },
         HelpRow { key: "n", desc: "New task" },
         HelpRow { key: "e", desc: "Answer or reply" },
-        HelpRow { key: "d", desc: "Mark Done" },
+        HelpRow { key: "d", desc: "Complete / settle" },
         HelpRow { key: "F / W", desc: "Family / blocker" },
         HelpRow { key: "D", desc: "Edit prerequisites" },
         HelpRow { key: "o / v / t", desc: "Link, stage, launch" },
@@ -87,7 +87,7 @@ priv fn help_cards_tasks() -> Vec<HelpRow> {
 
 priv fn help_inbox_thread() -> Vec<HelpRow> {
     [
-        HelpRow { key: "x / z / r", desc: "Handle, snooze, open" },
+        HelpRow { key: "x / z / r", desc: "Clear, snooze, reopen" },
         HelpRow { key: "a / T", desc: "Inbox / triage filter" },
         HelpRow { key: "A", desc: "Batch inbox actions" },
         HelpRow { key: "c / s", desc: "Catch up / sort order" },
