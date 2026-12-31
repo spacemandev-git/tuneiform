@@ -169,6 +169,32 @@ priv fn subagent_needs_inbox(t: Card) -> bool {
     needs_decision(t) || t.reason == "Blocked" || t.reason == "Failed" || t.status == "failed"
 }
 
+priv fn idle_context_label(s: Snapshot, c: Card) -> str {
+    if c.reason != "Idle" { return "" }
+    if !c.linked.is_empty() {
+        if card_by_id(s, c.linked) is .Some(th) {
+            let title = board_title(th)
+            if !title.is_empty() { return "↗ $title" }
+        }
+    }
+    if !c.parent.is_empty() {
+        if card_by_id(s, c.parent) is .Some(par) {
+            let title = board_title(par)
+            if !title.is_empty() { return "of $title" }
+        }
+    }
+    if !c.parentTitle.is_empty() {
+        let title = if c.parentTitle == "Project orchestrator · ${c.group}" {
+            "${c.group} orchestrator"
+        } else {
+            c.parentTitle.clone()
+        }
+        return "of $title"
+    }
+    if c.kind == "local" { return "No thread linked" }
+    "Idle 2h+"
+}
+
 priv fn snapshot(e: Engine, now: u64) -> Snapshot {
     let s = e.data.clone()
     s.doneDays = if valid_done_days(e.ledger.doneDays) { e.ledger.doneDays } else { 30 }
@@ -324,9 +350,19 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
             t.lane = "Backlog"
         } else if t.reserved { t.lane = "Queued" }
         explain_wait(mut t, e, now)
+        let live_thread = t.kind == "thread" &&
+            (!t.activeRunId.is_empty() || t.status == "running" || t.status == "starting" || t.status == "preparing")
         if t.lane == "Running" && t.age >= 120 && t.reason.is_empty() && t.status != "waiting" &&
-            !t.pendingChildren && t.activeChildren == 0 {
-            t.reason = "Quiet"
+            !t.pendingChildren && t.activeChildren == 0 && !live_thread {
+            t.lane = "Review"
+            t.reason = "Idle"
+            if t.detail.is_empty() {
+                t.detail = if t.kind == "local" && t.linked.is_empty() {
+                    "Idle for 2h+ · no T3 thread linked."
+                } else {
+                    "Idle for 2h+ with no updates."
+                }
+            }
         }
         // Wait for link_children and the task handoff before notifying. T3's
         // list has no last-visited marker, so use a local mark for each run.
@@ -349,6 +385,15 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
         if expired_completion(t, now, s.doneDays) { t.inbox = "" }
     }
     for i in 0..s.cards.len() {
+        if s.cards[i].reason == "Idle" && s.cards[i].detail == "Idle for 2h+ with no updates." &&
+            !s.cards[i].linked.is_empty() {
+            if card_by_id(s, s.cards[i].linked) is .Some(th) {
+                let title = board_title(th)
+                if !title.is_empty() {
+                    s.cards[i].detail = "Idle for 2h+ · linked to $title."
+                }
+            }
+        }
         if !needs_decision(s.cards[i]) { continue }
         if decision_thread(s, s.cards[i]) is .Some(asking) {
             if asking.id != s.cards[i].id && s.cards[i].waitTarget.is_empty() {

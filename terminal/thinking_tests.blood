@@ -82,7 +82,7 @@ test "a thread thinks only while its own run makes progress" {
     demo.pendingChildren = true
     assert !thread_card_thinking(demo)
     demo.pendingChildren = false
-    demo.reason = "Quiet"
+    demo.reason = "Idle"
     assert !thread_card_thinking(demo)
 }
 
@@ -238,7 +238,7 @@ test "a Kanban tile shows the badge, or the glyph when its second row is taken" 
         match change {
             "title" => c.title = "An important title that needs more room",
             "parent" => { c.parent = "lead"; c.parentTitle = "Atlas lead" },
-            "reason" => c.reason = "Quiet",
+            "reason" => c.reason = "Idle",
             _ => c.waitReason = "Waiting for a slot",
         }
         terminal.clear(mut g)

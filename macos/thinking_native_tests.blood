@@ -4,7 +4,7 @@ priv fn native_thinking_board() -> Snapshot {
     let task = test_card("task", "Running", "Atlas")
     task.kind = "local"
     task.linked = "source"
-    task.reason = "Quiet"
+    task.reason = "Idle"
     let question = asking("question")
     question.lane = "Waiting"
     Snapshot { demo: true, cards: [
@@ -141,4 +141,57 @@ test "native thread distinguishes an empty live page, older history, board log, 
             assert scene.rect_of(history.child("post-0").child("thinking-live")).is_none()
         }
     }
+}
+
+test "native Kanban renders Idle cards in Review with Idle badge and thread or unlinked context" {
+    let lead = test_card("t3:west:lead", "Running", "Atlas")
+    lead.title = "Atlas Lead Thread"
+    lead.activeRunId = "run-1"
+    lead.host = "West"
+
+    let idle_unlinked = work_item("local-unlinked", "Orbit", 100, "Orbit", "Stale MCP task")
+    idle_unlinked.lane = "Review"
+    idle_unlinked.reason = "Idle"
+    idle_unlinked.age = 150
+
+    let idle_linked = work_item("local-linked", "Atlas", 100, "Atlas", "Stale linked task")
+    idle_linked.lane = "Review"
+    idle_linked.reason = "Idle"
+    idle_linked.linked = "t3:west:lead"
+    idle_linked.age = 180
+
+    let idle_sub = test_card("t3:west:idle-sub", "Review", "Atlas")
+    idle_sub.parent = "t3:west:lead"
+    idle_sub.parentTitle = "Atlas Lead Thread"
+    idle_sub.reason = "Idle"
+    idle_sub.age = 140
+    idle_sub.host = "West"
+
+    let s = Desktop {
+        data: Snapshot { cards: [lead, idle_unlinked, idle_linked, idle_sub] },
+        view: View { collapsed: [] }
+    }
+    let scene = ui.Scene.open<Event>(2048, 1280.0, 820.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, { s, mut v => paint(1, s, mut v) })
+
+    let board = ui.key("root").child("body").child("content").child("board")
+    // Unlinked and non-orchestrated linked idle local tasks sit standalone in Review with "Idle" badge and context.
+    let unlinked_open = board.child("Review-0").child("local-unlinked").child("open")
+    assert scene.rect_of(unlinked_open.child("info").child("thinking")).is_none()
+    assert fleet_text(scene.slab.v.decl, unlinked_open.child("info").child("reason")) == "Idle"
+    assert fleet_text(scene.slab.v.decl, unlinked_open.child("worker").child("agent")) == "No thread linked"
+
+    let linked_open = board.child("Review-0").child("local-linked").child("open")
+    assert scene.rect_of(linked_open.child("info").child("thinking")).is_none()
+    assert fleet_text(scene.slab.v.decl, linked_open.child("info").child("reason")) == "Idle"
+    assert fleet_text(scene.slab.v.decl, linked_open.child("worker").child("agent")) == "↗ Atlas Lead Thread"
+
+    // Grouped idle subagent under lead shows "Idle" badge and parent context.
+    let sub_open = board.child("Running-0").child("t3:west:lead").child("subagents").child("t3:west:idle-sub").child("open")
+    assert scene.rect_of(sub_open.child("info").child("thinking")).is_none()
+    assert fleet_text(scene.slab.v.decl, sub_open.child("info").child("reason")) == "Idle"
+    assert fleet_text(scene.slab.v.decl, sub_open.child("worker").child("agent")) == "of Atlas Lead Thread"
 }
