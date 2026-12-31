@@ -1,0 +1,169 @@
+namespace tuneiform
+
+// Include both rail breakpoints and a window wide enough to cap a three-column feed.
+priv fn card_test_widths() -> Vec<i64> { [480, 530, 720, 815, 1080, 1340, 2000, 2400] }
+
+priv fn resize_cards(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, width: i64) needs { ui.WindowHost } {
+    // Measure the settled layout, without sampling a spring from the previous width.
+    let _ = leave_board(mut r)
+    assert ui.WindowHost.post_event(r.window_handle(1), ui.engine.EV_RESIZE.to_u64(), 0, width * 16, 900 * 16) == 1
+    assert desktop_frame(mut r, mut s)
+    assert desktop_frame(mut r, mut s)
+}
+
+test "native list and history still scroll when the pointer is beside a card" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: sample_board(), view: View { page: .Workspace, newestFirst: true } }
+        let text = std.text.repeat("A long note with enough lines to scroll.\n", 60)
+        s.data.notes[0].text = text.clone()
+        for thread in [false, true] {
+            if thread {
+                s.view.reader.id = "B"
+                s.view.reader.page.items.push(Message { author: "Agent", text: text.clone() })
+                cache_lines(mut s.view.reader)
+            }
+            r.invalidate_all()
+            assert desktop_frame(mut r, mut s)
+            let id = if thread { history_id(s.view) } else { ui.key("root").child("body").child("content").child("items") }
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            let .Some(port) = slot.session.scene.rect_of(id) else { assert false; return }
+            r.restore_slot(0, move slot)
+            let host = r.window_handle(1)
+            assert ui.WindowHost.post_event(host, ui.engine.EV_MOVE.to_u64(), 0,
+                ((port.x + 8.0) * 16.0).to_i64(), ((port.y + port.h * 0.5) * 16.0).to_i64()) == 1
+            assert ui.WindowHost.post_event(host, ui.engine.EV_SCROLL.to_u64(), 0, 0, -100 * 16) == 1
+            assert desktop_frame(mut r, mut s)
+            assert desktop_frame(mut r, mut s)
+            let .Some(scrolled) = r.take_slot(0) else { assert false; return }
+            assert scrolled.session.scene.scroll_of(id) > 0.0
+            r.restore_slot(0, move scrolled)
+        }
+    }
+}
+
+priv fn check_card_width(scene: ui.Scene<Event>, id: ui.Id, width: f32, centered: bool) {
+    let .Some(card) = scene.rect_of(id) else { assert false; return }
+    assert card.w > 180.0 && card.h > 0.0 && card.w <= width * 0.70 + 1.0
+    assert card.x >= horizontal_padding(width) - 1.0 && card.right() <= width - horizontal_padding(width) + 1.0
+    if centered { assert std.f32.abs(card.x + card.right() - width) <= 1.0 }
+}
+
+priv fn check_card_scroll(scene: ui.Scene<Event>, id: ui.Id, width: f32) {
+    let .Some(port) = scene.rect_of(id) else { assert false; return }
+    assert std.f32.abs(port.w - content_width(width)) <= 1.0
+    assert std.f32.abs(port.x + port.right() - width) <= 1.0
+}
+
+test "native list cards stay centered within 70 percent while scrolling spans the content" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: demo_snapshot(2_000_000_000) }
+        s.data.notes.push(Note { id: "guide", project: "", label: "Guidance", text: std.text.repeat("Ask before deployment. ", 20) })
+        let items = ui.key("root").child("body").child("content").child("items")
+        for page in [Page.Inbox, .Workspace, .Fleet, .Services] {
+            s.view.page = page
+            r.invalidate_all()
+            assert desktop_frame(mut r, mut s)
+            let rows = visible(s.data, s.view)
+            assert !rows.is_empty()
+            for w in card_test_widths() {
+                resize_cards(mut r, mut s, w)
+                let .Some(slot) = r.take_slot(0) else { assert false; return }
+                defer r.restore_slot(0, move slot)
+                let scene = slot.session.scene
+                check_card_scroll(scene, items, w.to_f32())
+                for i in rows {
+                    check_card_width(scene, items.child(row_id(s.data, page, i)), w.to_f32(), true)
+                }
+            }
+        }
+    }
+}
+
+test "native Kanban, Live and Swarm keep every task within 70 percent across column changes" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: sample_board(), view: View { collapsed: [], liveDone: true } }
+        s.data.cards.push(test_card("queued", "Queued", "one"))
+        let content = ui.key("root").child("body").child("content")
+        for mode in [BoardMode.Kanban, .Live, .Swarm] {
+            s.view.mode = mode
+            if mode == .Swarm { s.data = swarm_fixture() }
+            r.invalidate_all()
+            assert desktop_frame(mut r, mut s)
+            let rows = visible(s.data, s.view)
+            assert rows.len() == s.data.cards.len()
+            for w in card_test_widths() {
+                resize_cards(mut r, mut s, w)
+                let width = w.to_f32()
+                let .Some(slot) = r.take_slot(0) else { assert false; return }
+                defer r.restore_slot(0, move slot)
+                let scene = slot.session.scene
+                if mode == .Kanban {
+                    let across = board_columns(width)
+                    for band in stages(s.data, s.view, rows) {
+                        for i in 0..band.count {
+                            let row = content.child("board").child("${band.name}-${i / across}")
+                            check_card_width(scene, row.child(s.data.cards[rows[band.first + i]].id), width, across == 1)
+                        }
+                    }
+                } else if mode == .Live {
+                    let rails = content.child("live").child("rails")
+                    for c in s.data.cards {
+                        let column = if w >= 815 && c.lane == "Queued" { "agents" }
+                            else if w >= 1080 && c.lane == "Done" { "summary" } else { "feed" }
+                        check_card_width(scene, rails.child(column).child(c.id), width, w < 815)
+                    }
+                } else {
+                    for c in s.data.cards {
+                        let .Some(id) = rendered_agent(scene, c.id) else { assert false; return }
+                        check_card_width(scene, id, width, w <= 530 && c.parent.is_empty())
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "native history centers the summary and posts and constrains wide previews and thinking" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: Snapshot { cards: [thinking_card("t")] }, view: thinking_reader(true) }
+        s.view.reader.summary = true
+        s.view.reader.page.items[1].author = "You"
+        cache_lines(mut s.view.reader)
+        assert desktop_frame(mut r, mut s)
+        let img = image.Image { w: 2500, h: 50, pixels: Vec.filled<u8>(2500 * 50 * 4, 255) }
+        assert r.with_window(1, { mut win =>
+            s.image = .Some(win.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64()))
+        })
+        s.view.preview = .Some(move img)
+        let history = history_id(s.view)
+        for w in card_test_widths() {
+            resize_cards(mut r, mut s, w)
+            let width = w.to_f32()
+            let .Some(slot) = r.take_slot(0) else { assert false; return }
+            defer r.restore_slot(0, move slot)
+            let scene = slot.session.scene
+            check_card_scroll(scene, history, width)
+            check_card_width(scene, history.child("summary"), width, true)
+            check_card_width(scene, history.child("preview"), width, false)
+            for i in 0..s.view.reader.page.items.len() {
+                let post = history.child("post-$i")
+                check_card_width(scene, post, width, true)
+                check_card_width(scene, post.child("panel"), width, i == 0)
+            }
+            let .Some(thinking) = scene.rect_of(history.child("post-0").child("thinking-live")) else { assert false; return }
+            assert thinking.w > 0.0 && thinking.w <= width * 0.70 + 1.0
+        }
+    }
+}

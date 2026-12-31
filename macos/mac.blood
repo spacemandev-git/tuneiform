@@ -245,11 +245,13 @@ priv fn tile_style(mut v: ui.View<Event>, p: AppPalette, selected: bool, is_main
 
 priv fn list_page(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
     let p = active_palette(s)
-    let cols = ((content_width(v.width()) - 40.0) / 8.5).to_u64()
+    let card_w = max_card_width(v.width())
+    let side = (content_width(v.width()) - card_w) * 0.5
+    let cols = ((card_w - 40.0) / 8.5).to_u64()
     let heading = strong(mut v, p.accent, 14.0)
     let body = type_style(mut v, p.text, 15.0)
     let muted_text = type_style(mut v, p.subtle, 13.0)
-    v.scroll("items", ui.Box { h: .Fill, gap: 9.0 }) { mut v =>
+    v.scroll("items", ui.Box { h: .Fill, gap: 9.0, pad: ui.Insets.xy(side, 0.0) }) { mut v =>
         for i in 0..rows.len() {
             let index = rows[i]
             let style = tile_style(mut v, p, s.view.cursor == i, s.view.page == .Inbox && main_agent(s.data.cards[index]))
@@ -503,6 +505,10 @@ priv fn vertical_padding(height: f32) -> f32 {
 
 priv fn content_width(width: f32) -> f32 { width - 2.0 * horizontal_padding(width) }
 priv fn content_height(height: f32) -> f32 { height - 2.0 * vertical_padding(height) }
+
+priv fn max_card_width(window_width: f32) -> f32 {
+    std.num.min(content_width(window_width), window_width * 0.70)
+}
 
 priv fn sync_board_across(mut s: Desktop) {
     let width = if s.viewport is .Some(size) { size.w } else if s.compact { 720.0 } else { 1340.0 }

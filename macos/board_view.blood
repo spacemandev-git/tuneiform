@@ -43,7 +43,9 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
     let alert = strong(mut v, p.caution, 12.0)
     let rule = v.style(ui.Style { bg: rgb(p.edge) })
     let across = board_columns(width)
-    let inner = (content_width(width) + 10.0) / across.to_f32() - 40.0
+    let card_w = if across == 1 { max_card_width(width) } else { (content_width(width) + 10.0) / across.to_f32() - 10.0 }
+    let side = if across == 1 { (content_width(width) - card_w) * 0.5 } else { 0.0 }
+    let inner = card_w - 30.0
     let chars = ((inner - 8.0) / 8.2).to_u64()
     let lane_style = v.style(ui.Style {
         hover_bg: .Some(surface_hover(p)), radius: SUBTLE_RADIUS,
@@ -76,7 +78,7 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
                     let actions = (if family.total > 0 { 1u64 } else { 0 }) + (if c.waitReason.is_empty() { 0u64 } else { 1 })
                     if actions > 0 { height = std.num.max(height, 99.0 + actions.to_f32() * 28.0) }
                 }
-                v.row("$name-$line", ui.Box { gap: 10.0 }) { mut v =>
+                v.row("$name-$line", ui.Box { gap: 10.0, pad: ui.Insets.xy(side, 0.0) }) { mut v =>
                     for col in 0..across {
                         let i = start + line * across + col
                         if i >= end { v.spacer("space-$col", .Fill, .Hug); continue }
