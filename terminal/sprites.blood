@@ -8,32 +8,65 @@ priv fn avatar_seed(seed: str) -> u64 {
     n
 }
 
-priv fn avatar_glyph(seed: str) -> str {
+priv fn match_ai_family(text: str) -> str {
+    let info = std.text.lower(text)
+    if info.contains("claude") || info.contains("opus") || info.contains("sonnet") ||
+        info.contains("haiku") || info.contains("fable") { return "claude" }
+    if info.contains("neon") || info.contains("gemini") || info.contains("antigravity") ||
+        info.contains("carbon") || info.contains("helium") || info.contains("hydrogen") { return "neon" }
+    if info.contains("astra") || info.contains("codex") || info.contains("gpt") ||
+        info.contains("sol") || info.contains("terra") || info.contains("luna") { return "astra" }
+    ""
+}
+
+priv fn avatar_ai_family(agent: str, provider: str = "") -> str {
+    let from_agent = match_ai_family(agent)
+    if !from_agent.is_empty() { return from_agent }
+    match_ai_family(provider)
+}
+
+priv fn avatar_glyph(seed: str, agent: str = "", provider: str = "") -> str {
     // Keep each roster tag three columns wide, even without an emoji font.
-    match avatar_seed(seed) % 6 {
-        0 => "•‿•", 1 => "─◉─", 2 => "›_‹", 3 => "> <", 4 => "▪‿▪", _ => "╲━▶"
+    match avatar_ai_family(agent, provider) {
+        "claude" => "✦‿✦",
+        "neon" => "◈‿◈",
+        "astra" => "✧━✧",
+        _ => match avatar_seed(seed) % 6 {
+            0 => "•‿•", 1 => "─◉─", 2 => "›_‹", 3 => "> <", 4 => "▪‿▪", _ => "╲━▶"
+        }
     }
 }
 
-priv fn avatar_rows(seed: str) -> Vec<str> {
-    // Courier, hover drone, arcade monitor, ninja, antenna bot and racer.
-    match avatar_seed(seed) % 6 {
-        0 => [" ╭━┯━╮  ", "▐│•‿•│▌ ", " ╰─┬─╯◈ "],
-        1 => ["─┬╭──╮┬─", " ┴│◉◉│┴ ", "  ╰┬┬╯  "],
-        2 => ["╭─────╮ ", "│ ›_‹ │ ", "╰━┷┷━◈╯ "],
-        3 => ["  ╱━╲   ", " ╱> <╲  ", " ╲▰▰▰╱≋ "],
-        4 => ["   ●    ", "▐[▪‿▪]▌ ", " └┬─┬┘  "],
-        _ => [" ╭━━╲   ", " ◈╲━━▶  ", " ╰━┷━╯  "]
+priv fn avatar_rows(seed: str, agent: str = "", provider: str = "") -> Vec<str> {
+    // AI-family portraits for Claude, Neon/Gemini, and Astra/Codex; otherwise
+    // courier, hover drone, arcade monitor, ninja, antenna bot and racer.
+    match avatar_ai_family(agent, provider) {
+        "claude" => ["  ╲✦╱   ", "╭│✦‿✦│╮ ", "╰─┴─┴─╯ "],
+        "neon" => [" ╱◈━◈╲  ", "▐[◈‿◈]▌ ", " ╰━┳━╯◈ "],
+        "astra" => [" ╭✧─✧╮  ", "╱│✧━✧│╲ ", " ╰═╤═╯✧ "],
+        _ => match avatar_seed(seed) % 6 {
+            0 => [" ╭━┯━╮  ", "▐│•‿•│▌ ", " ╰─┬─╯◈ "],
+            1 => ["─┬╭──╮┬─", " ┴│◉◉│┴ ", "  ╰┬┬╯  "],
+            2 => ["╭─────╮ ", "│ ›_‹ │ ", "╰━┷┷━◈╯ "],
+            3 => ["  ╱━╲   ", " ╱> <╲  ", " ╲▰▰▰╱≋ "],
+            4 => ["   ●    ", "▐[▪‿▪]▌ ", " └┬─┬┘  "],
+            _ => [" ╭━━╲   ", " ◈╲━━▶  ", " ╰━┷━╯  "]
+        }
     }
 }
 
-priv fn live_ink(seed: str, visor: bool = false) -> terminal.Color {
-    // Use the native suit's palette index, with theme-aware terminal colors.
-    match avatar_seed(seed) / 6 % 4 {
-        0 => if visor { mint() } else { lilac() },
-        1 => if visor { amber() } else { blue() },
-        2 => if visor { mint() } else { amber() },
-        _ => if visor { mint() } else { ink() }
+priv fn live_ink(seed: str, visor: bool = false, agent: str = "", provider: str = "") -> terminal.Color {
+    // Use AI-family colors when known; otherwise the native suit's palette index.
+    match avatar_ai_family(agent, provider) {
+        "claude" => if visor { ink() } else { amber() },
+        "neon" => if visor { mint() } else { lilac() },
+        "astra" => if visor { blue() } else { mint() },
+        _ => match avatar_seed(seed) / 6 % 4 {
+            0 => if visor { mint() } else { lilac() },
+            1 => if visor { amber() } else { blue() },
+            2 => if visor { mint() } else { amber() },
+            _ => if visor { mint() } else { ink() }
+        }
     }
 }
 

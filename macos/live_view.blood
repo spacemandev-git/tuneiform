@@ -123,7 +123,7 @@ priv fn live_tile(mut v: ui.View<Event>, p: AppPalette, s: Desktop, c: Card, fam
         v.row("open", ui.Box { gap: 15.0, align: if moving { .Start } else { .Center } }) { mut v =>
             selectable_box(mut v, p, s.selection, .OpenCard { id: c.id.clone() })
             v.describe(0u8, tile_description(c, thinking, host))
-            if main { native_avatar(mut v, "avatar", c.id, if narrow || moving { 40.0 } else { 60.0 }) }
+            if main { native_avatar(mut v, "avatar", c.id, if narrow || moving { 40.0 } else { 60.0 }, c.agent, c.provider) }
             v.col("info", ui.Box { gap: 5.0, min_h: 60.0 }) { mut v =>
                 paint_selection(mut v, p, s.selection)
                 v.row("meta", ui.Box { gap: 10.0, align: .Center }) { mut v =>
@@ -192,7 +192,7 @@ priv fn live_short(mut v: ui.View<Event>, p: AppPalette, s: Desktop, c: Card, fa
         v.row("open", ui.Box { gap: 9.0, align: .Center }) { mut v =>
             selectable_box(mut v, p, s.selection, .OpenCard { id: c.id.clone() })
             v.describe(0u8, tile_description(c, thinking, host))
-            if main { native_avatar(mut v, "avatar", c.id, 20.0) }
+            if main { native_avatar(mut v, "avatar", c.id, 20.0, c.agent, c.provider) }
             v.col("item", ui.Box { gap: 3.0 }) { mut v =>
                 paint_selection(mut v, p, s.selection)
                 v.row("meta", ui.Box { align: .Center, gap: 5.0 }) { mut v =>

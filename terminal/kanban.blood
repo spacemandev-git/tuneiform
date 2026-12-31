@@ -130,7 +130,7 @@ priv fn task_tile(mut g: terminal.Grid, c: Card, x: u64, y: u64, w: u64, selecte
     else if subagent(c) && !c.parentTitle.is_empty() { label(mut g, x + 2, y + 1, w - 3, parent_caption(c), muted()) }
     else if thinking { label(mut g, x + 2, y + 1, w - 3, thinking_badge(pulse), blue(), true); badge = true }
     let mark: u64 = if main_agent(c) { 4 } else { 0 }
-    if mark > 0 { label(mut g, x + 2, y + 2, 3, avatar_glyph(c.id), live_ink(c.id)) }
+    if mark > 0 { label(mut g, x + 2, y + 2, 3, avatar_glyph(c.id, c.agent, c.provider), live_ink(c.id, false, c.agent, c.provider)) }
     if thinking && !badge {
         label(mut g, x + 2 + mark, y + 2, 1, thinking_glyph(pulse), blue(), true)
         mark += 2

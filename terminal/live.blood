@@ -136,10 +136,10 @@ priv fn live_roster(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, 
         let t = s.cards[rows[i]]
         let y = top + 1 + i
         roster_surface(mut g, t, y, width, i == v.cursor)
-        let mark = if main_agent(t) { avatar_glyph(t.id) }
+        let mark = if main_agent(t) { avatar_glyph(t.id, t.agent, t.provider) }
             else if subagent(t) && !t.agent.is_empty() { "↳" } else { "" }
         let offset = if mark.is_empty() { 0 } else { std.text.str_width(mark) + 1 }
-        if offset > 0 { label(mut g, 2, y, offset, mark, if main_agent(t) { live_ink(t.id) } else { blue() }) }
+        if offset > 0 { label(mut g, 2, y, offset, mark, if main_agent(t) { live_ink(t.id, false, t.agent, t.provider) } else { blue() }) }
         let thinking = width >= offset + 16 && card_thinking(s, t)
         label(mut g, 2 + offset, y, width - offset - if thinking { 9 } else { 7 }, live_rail_label(t), ink())
         if thinking { label(mut g, width - 6, y, 1, thinking_glyph(v.pulse), blue(), true) }
@@ -307,10 +307,10 @@ priv fn live_card(mut g: terminal.Grid, t: Card, family: FamilyCounts, selected:
     // A capped card on a compact screen has no room for the full portrait.
     let small = width < 34
     let mark: u64 = if !main_agent(t) { 0 } else if small { 4 } else { 9 }
-    if mark > 0 && small { label(mut g, x + 2, y + 1, 3, avatar_glyph(t.id), live_ink(t.id), selected) }
+    if mark > 0 && small { label(mut g, x + 2, y + 1, 3, avatar_glyph(t.id, t.agent, t.provider), live_ink(t.id, false, t.agent, t.provider), selected) }
     else if mark > 0 {
-        let art = avatar_rows(t.id)
-        for j in 0..3 { label(mut g, x + 2, y + j, 8, art[j], live_ink(t.id, j == 1), selected) }
+        let art = avatar_rows(t.id, t.agent, t.provider)
+        for j in 0..3 { label(mut g, x + 2, y + j, 8, art[j], live_ink(t.id, j == 1, t.agent, t.provider), selected) }
     }
     let left = x + 2 + mark
     let room = width - 3 - mark

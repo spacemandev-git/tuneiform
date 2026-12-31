@@ -103,7 +103,7 @@ priv fn swarm_branch(mut g: terminal.Grid, s: Snapshot, v: View, nodes: Vec<Swar
         left += 2
     }
     if main_agent(c) {
-        label(mut g, left, y, 3, avatar_glyph(c.id), live_ink(c.id))
+        label(mut g, left, y, 3, avatar_glyph(c.id, c.agent, c.provider), live_ink(c.id, false, c.agent, c.provider))
         left += 4
     }
     if fold {

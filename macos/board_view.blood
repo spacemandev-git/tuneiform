@@ -213,7 +213,7 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
                                     v.describe(0u8, tile_description(c, thinking, host))
                                     v.row("info", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
                                         paint_selection(mut v, p, s.selection)
-                                        if main { native_avatar(mut v, "avatar", c.id, 20.0) }
+                                        if main { native_avatar(mut v, "avatar", c.id, 20.0, c.agent, c.provider) }
                                         if c.urgent { v.text("priority", "▲", alert) }
                                         native_role(mut v, p, c)
                                         if project_heading(c) { v.spacer("gap", .Fill, .Hug) }
@@ -247,7 +247,7 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
                                     v.describe(0u8, tile_description(c, thinking, host))
                                     v.row("info", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
                                         paint_selection(mut v, p, s.selection)
-                                        if main { native_avatar(mut v, "avatar", c.id, 20.0) }
+                                        if main { native_avatar(mut v, "avatar", c.id, 20.0, c.agent, c.provider) }
                                         if c.urgent { v.text("priority", "▲", alert) }
                                         native_role(mut v, p, c)
                                         if project_heading(c) { v.spacer("gap", .Fill, .Hug) }

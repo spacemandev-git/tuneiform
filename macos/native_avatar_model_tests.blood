@@ -1,0 +1,111 @@
+namespace tuneiform
+
+priv fn avatar_paint_summary(scene: ui.Scene<Event>, key: ui.Id) -> Vec<ui.PaintRect> {
+    let out: Vec<ui.PaintRect> = []
+    let d = scene.slab.v.decl
+    let .Some(node) = d.find(key) else { return out }
+    for paint in d.paints {
+        if paint.node == node { out.push(paint.mark) }
+    }
+    out
+}
+
+priv fn paints_contain_color(paints: Vec<ui.PaintRect>, color: u32) -> bool {
+    let target = ui.Color.from_rgb(color, 1.0)
+    for mark in paints {
+        if mark.fill == target { return true }
+    }
+    false
+}
+
+priv fn paints_equal(a: Vec<ui.PaintRect>, b: Vec<ui.PaintRect>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].at != b[i].at || a[i].fill != b[i].fill { return false }
+    }
+    true
+}
+
+test "all nine native 20x20 pixel sprites are valid and AI-family sprites and palettes are distinct" {
+    for kind in 0..9 {
+        let art = avatar_pixels(kind)
+        assert art.len() == 419
+        for y in 0..19 { assert art.byte(y * 21 + 20) == '\n' }
+        assert art.contains("C") && art.contains("P")
+    }
+
+    let claude_art = avatar_pixels(6)
+    let neon_art = avatar_pixels(7)
+    let astra_art = avatar_pixels(8)
+    assert claude_art != neon_art && claude_art != astra_art && neon_art != astra_art
+    for base in 0..6 {
+        let orig = avatar_pixels(base)
+        assert claude_art != orig && neon_art != orig && astra_art != orig
+    }
+
+    let hash = avatar_seed("same-orchestrator")
+    let claude_suit = suit_for_ai("claude", hash)
+    let neon_suit = suit_for_ai("neon", hash)
+    let astra_suit = suit_for_ai("astra", hash)
+    assert claude_suit.shell != neon_suit.shell && claude_suit.shell != astra_suit.shell && neon_suit.shell != astra_suit.shell
+    assert claude_suit.lamp != neon_suit.lamp && claude_suit.lamp != astra_suit.lamp && neon_suit.lamp != astra_suit.lamp
+
+    let fallback = suit_for_ai("", hash)
+    let seeded = suit_for(hash)
+    assert fallback.shell == seeded.shell && fallback.lamp == seeded.lamp && fallback.trim == seeded.trim
+}
+
+test "native Kanban, Live, and Swarm paint distinct AI pixel avatars even for the same card ID" {
+    let claude_card = test_card("t3:same:orch", "Running", "Atlas")
+    claude_card.orchestrator = true
+    claude_card.agent = "claude-opus-5-6"
+
+    let neon_card = claude_card.clone()
+    neon_card.agent = "gemini-4-neon"
+
+    let astra_card = claude_card.clone()
+    astra_card.agent = "gpt-6.3-astra"
+
+    let generic_card = claude_card.clone()
+    generic_card.agent = ""
+
+    let content = ui.key("root").child("body").child("content")
+    let modes = [BoardMode.Kanban, BoardMode.Live, BoardMode.Swarm]
+    for mode in modes {
+        let painted: Vec<Vec<ui.PaintRect>> = []
+        for card in [claude_card.clone(), neon_card.clone(), astra_card.clone(), generic_card.clone()] {
+            let s = Desktop { data: Snapshot { demo: true, cards: [card.clone()] }, view: View { mode } }
+            let scene = media_scene()
+            media_frame(mut scene, s)
+            let avatar_key = match mode {
+                .Kanban => content.child("board").child("Running-0").child("t3:same:orch").child("open").child("info").child("avatar"),
+                .Live => content.child("live").child("rails").child("feed").child("t3:same:orch").child("open").child("avatar"),
+                .Swarm => content.child("map").child("plot").child("tier-0").child("t3:same:orch").child("card").child("meta").child("avatar")
+            }
+            let marks = avatar_paint_summary(scene, avatar_key)
+            assert !marks.is_empty()
+            painted.push(move marks)
+        }
+
+        // Claude, Neon, and Astra must produce distinct painted pixel avatars.
+        assert !paints_equal(painted[0], painted[1])
+        assert !paints_equal(painted[0], painted[2])
+        assert !paints_equal(painted[1], painted[2])
+        assert !paints_equal(painted[0], painted[3])
+        assert !paints_equal(painted[1], painted[3])
+        assert !paints_equal(painted[2], painted[3])
+
+        // Verify each AI family paints its signature palette shell and lamp colors.
+        let claude_suit = suit_for_ai("claude", 0)
+        let neon_suit = suit_for_ai("neon", 0)
+        let astra_suit = suit_for_ai("astra", 0)
+        assert paints_contain_color(painted[0], claude_suit.shell) && paints_contain_color(painted[0], claude_suit.lamp)
+        assert !paints_contain_color(painted[0], neon_suit.shell) && !paints_contain_color(painted[0], astra_suit.shell)
+
+        assert paints_contain_color(painted[1], neon_suit.shell) && paints_contain_color(painted[1], neon_suit.lamp)
+        assert !paints_contain_color(painted[1], claude_suit.shell) && !paints_contain_color(painted[1], astra_suit.shell)
+
+        assert paints_contain_color(painted[2], astra_suit.shell) && paints_contain_color(painted[2], astra_suit.lamp)
+        assert !paints_contain_color(painted[2], claude_suit.shell) && !paints_contain_color(painted[2], neon_suit.shell)
+    }
+}
