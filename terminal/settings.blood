@@ -106,7 +106,7 @@ priv fn cycle_sound(mut v: View, demo: bool) {
 priv fn choose_font(mut v: View, demo: bool, name: str) {
     if !valid_font(name) { return }
     if v.font.font == name { return }
-    v.font = FontPrefs { font: name.clone() }
+    v.font.font = name.clone()
     v.fontSave = !demo
 }
 
@@ -116,6 +116,36 @@ priv fn cycle_font(mut v: View, demo: bool) {
         if names[i] == v.font.font { break (i + 1) % names.len() }
     } else { 0 }
     choose_font(mut v, demo, names[next])
+}
+
+priv fn choose_font_size(mut v: View, demo: bool, size: str) {
+    if !valid_font_size(size) { return }
+    if v.font.size == size { return }
+    v.font.size = size.clone()
+    v.fontSave = !demo
+}
+
+priv fn cycle_font_size(mut v: View, demo: bool) {
+    let names = font_size_names()
+    let next = for i in 0..names.len() {
+        if names[i] == v.font.size { break (i + 1) % names.len() }
+    } else { 0 }
+    choose_font_size(mut v, demo, names[next])
+}
+
+priv fn choose_line_spacing(mut v: View, demo: bool, spacing: str) {
+    if !valid_line_spacing(spacing) { return }
+    if v.font.spacing == spacing { return }
+    v.font.spacing = spacing.clone()
+    v.fontSave = !demo
+}
+
+priv fn cycle_line_spacing(mut v: View, demo: bool) {
+    let names = line_spacing_names()
+    let next = for i in 0..names.len() {
+        if names[i] == v.font.spacing { break (i + 1) % names.len() }
+    } else { 0 }
+    choose_line_spacing(mut v, demo, names[next])
 }
 
 priv fn settings_key(mut v: View, s: Snapshot, code: u32) {
@@ -221,6 +251,8 @@ priv fn settings_key(mut v: View, s: Snapshot, code: u32) {
         return
     }
     if code == 'F' { cycle_font(mut v, s.demo); return }
+    if code == 'z' { cycle_font_size(mut v, s.demo); return }
+    if code == 'l' { cycle_line_spacing(mut v, s.demo); return }
     if code == 'n' { toggle_sound(mut v, s.demo); return }
     if code == 'q' { toggle_sound_questions_only(mut v, s.demo); return }
     if code == 'b' { cycle_sound(mut v, s.demo); return }
