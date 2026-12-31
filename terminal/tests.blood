@@ -863,7 +863,7 @@ test "TUI Workspace shows x Remove on decisions, protects guide, and dispatches 
     }
 }
 
-test "subagent inbox only surfaces actionable items and keeps routine Done, Review and Quiet out of Inbox" {
+test "subagent inbox only surfaces actionable items and keeps routine Done, Review and Idle out of Inbox" {
     let e = Engine { demo: false, port: 7400 }
     let now: u64 = 10_000_000
 
@@ -884,7 +884,7 @@ test "subagent inbox only surfaces actionable items and keeps routine Done, Revi
 
     let sub_quiet = test_card("t3:w:sub-quiet", "Running", "p")
     sub_quiet.parent = "t3:w:parent"
-    sub_quiet.status = "running"
+    sub_quiet.status = "completed"
     sub_quiet.touched = now - 130 * 60_000
 
     // Actionable subagents that MUST enter Inbox:
@@ -951,7 +951,7 @@ test "subagent inbox only surfaces actionable items and keeps routine Done, Revi
     let .Some(c_sub_rev) = card_by_id(s, "t3:w:sub-review") else { assert false; return }
     assert c_sub_rev.reason == "Review" && c_sub_rev.inbox.is_empty()
     let .Some(c_sub_quiet) = card_by_id(s, "t3:w:sub-quiet") else { assert false; return }
-    assert c_sub_quiet.reason == "Quiet" && c_sub_quiet.inbox.is_empty()
+    assert c_sub_quiet.lane == "Review" && c_sub_quiet.reason == "Idle" && c_sub_quiet.inbox.is_empty()
 
     // Actionable subagents enter Inbox and honor marks.
     for id in ["t3:w:sub-q", "t3:w:sub-qlist", "t3:w:sub-t3req", "t3:w:sub-blocked", "t3:w:sub-failed"] {
@@ -970,4 +970,147 @@ test "subagent inbox only surfaces actionable items and keeps routine Done, Revi
     assert c_fork_done.reason == "Done" && c_fork_done.inbox == "Open"
     let .Some(c_local_rev) = card_by_id(s, "local-rev") else { assert false; return }
     assert c_local_rev.inbox == "Open"
+}
+
+test "idle cards move to Review, allow finish, free slots, and keep active runs or parents in Running" {
+    let e = Engine { demo: false, port: 7400 }
+    let now: u64 = 20_000_000
+    let stale_ts = now - 130 * 60_000
+
+    // 1. Stale unlinked local task (empty detail) -> Review, Idle, can_finish, frees host slot.
+    let stale_local = work_item("local-stale", "Atlas", stale_ts, "t3:west:atlas", "Stale unlinked task")
+    stale_local.status = "doing"
+    stale_local.lane = "Running"
+    stale_local.machine = "west"
+    stale_local.touched = stale_ts
+
+    // 2. Stale linked local task (empty detail) -> Review, Idle, detail names linked thread.
+    let orch = test_card("t3:west:orch", "Running", "t3:west:atlas")
+    orch.title = "Atlas Lead Thread"
+    orch.orchestrator = true
+    orch.activeRunId = "run-live"
+    orch.machine = "west"
+    orch.touched = stale_ts
+
+    let live_status_thread = test_card("t3:west:live-status", "Running", "t3:west:atlas")
+    live_status_thread.status = "running"
+    live_status_thread.machine = "west"
+    live_status_thread.touched = stale_ts
+
+    let stale_linked = work_item("local-linked-idle", "Atlas", stale_ts, "t3:west:atlas", "Stale linked task")
+    stale_linked.status = "doing"
+    stale_linked.lane = "Running"
+    stale_linked.linked = "t3:west:orch"
+    stale_linked.orchestrated = true
+    stale_linked.touched = stale_ts
+
+    // 3. Running card with activeChildren > 0 stays in Running (NOT marked Idle).
+    let with_active = test_card("t3:west:has-active", "Running", "t3:west:atlas")
+    with_active.activeChildren = 1
+    with_active.machine = "west"
+    with_active.touched = stale_ts
+
+    // 4. Running card with pendingChildren == true stays in Running (NOT marked Idle).
+    let with_pending = test_card("t3:west:has-pending", "Running", "t3:west:atlas")
+    with_pending.pendingChildren = true
+    with_pending.machine = "west"
+    with_pending.touched = stale_ts
+
+    // 5. Stale subagent with no activeRunId moves to Review/Idle and stays out of Inbox.
+    let idle_sub = test_card("t3:west:idle-sub", "Running", "t3:west:atlas")
+    idle_sub.parent = "t3:west:orch"
+    idle_sub.parentTitle = "Atlas Lead Thread"
+    idle_sub.machine = "west"
+    idle_sub.touched = stale_ts
+
+    // 6. Stale top-level thread with no activeRunId moves to Review/Idle and enters Inbox.
+    let idle_thread = test_card("t3:west:idle-top", "Running", "t3:west:atlas")
+    idle_thread.machine = "west"
+    idle_thread.detail = ""
+    idle_thread.touched = stale_ts
+
+    e.data.cards = [orch, live_status_thread, with_active, with_pending, idle_sub, idle_thread]
+    e.ledger.tasks = [stale_local, stale_linked]
+
+    let s = snapshot(e, now)
+
+    let .Some(c_stale) = card_by_id(s, "local-stale") else { assert false; return }
+    assert c_stale.lane == "Review" && c_stale.reason == "Idle"
+    assert c_stale.detail == "Idle for 2h+ · no T3 thread linked."
+    assert c_stale.inbox == "Open" && can_finish(c_stale) && c_stale.waitReason.is_empty()
+
+    let .Some(c_linked) = card_by_id(s, "local-linked-idle") else { assert false; return }
+    assert c_linked.lane == "Review" && c_linked.reason == "Idle"
+    assert c_linked.detail == "Idle for 2h+ · linked to Atlas Lead Thread."
+    assert c_linked.inbox == "Open" && can_finish(c_linked)
+
+    // Actively running T3 threads (activeRunId or running status) stay Running.
+    let .Some(c_orch) = card_by_id(s, "t3:west:orch") else { assert false; return }
+    assert c_orch.lane == "Running" && c_orch.reason.is_empty()
+    let .Some(c_live_status) = card_by_id(s, "t3:west:live-status") else { assert false; return }
+    assert c_live_status.lane == "Running" && c_live_status.reason.is_empty()
+
+    // Active or pending children keep card in Running.
+    let .Some(c_active) = card_by_id(s, "t3:west:has-active") else { assert false; return }
+    assert c_active.lane == "Running" && c_active.reason.is_empty()
+    let .Some(c_pending) = card_by_id(s, "t3:west:has-pending") else { assert false; return }
+    assert c_pending.lane == "Running" && c_pending.reason.is_empty()
+
+    // Idle subagent moves to Review/Idle and stays out of Inbox.
+    let .Some(c_sub) = card_by_id(s, "t3:west:idle-sub") else { assert false; return }
+    assert c_sub.lane == "Review" && c_sub.reason == "Idle" && c_sub.inbox.is_empty()
+
+    // Idle top-level thread moves to Review/Idle with generic detail.
+    let .Some(c_top) = card_by_id(s, "t3:west:idle-top") else { assert false; return }
+    assert c_top.lane == "Review" && c_top.reason == "Idle"
+    assert c_top.detail == "Idle for 2h+ with no updates." && c_top.inbox == "Open"
+
+    // Only the 4 still-Running threads on "west" count as used slots; Idle cards in Review do not.
+    assert host_used_slots(s, "west") == 4
+}
+
+test "idle_context_label formats linked thread, parent title, unlinked local task, and top-level thread" {
+    let linked_thread = test_card("t3:west:lead", "Running", "p")
+    linked_thread.title = "Atlas Lead Thread"
+    let parent_thread = test_card("t3:west:parent", "Running", "p")
+    parent_thread.title = "Feature Parent"
+
+    let idle_linked = work_item("local-1", "Atlas", 100, "p", "Linked idle")
+    idle_linked.lane = "Review"
+    idle_linked.reason = "Idle"
+    idle_linked.linked = "t3:west:lead"
+
+    let idle_sub = test_card("t3:west:sub", "Review", "p")
+    idle_sub.reason = "Idle"
+    idle_sub.parent = "t3:west:parent"
+
+    let idle_orphan_sub = test_card("t3:west:orphan", "Review", "p")
+    idle_orphan_sub.reason = "Idle"
+    idle_orphan_sub.parent = "t3:west:gone"
+    idle_orphan_sub.parentTitle = "Archived Parent"
+
+    let idle_unlinked = work_item("local-2", "Atlas", 100, "p", "Unlinked idle")
+    idle_unlinked.lane = "Review"
+    idle_unlinked.reason = "Idle"
+
+    let idle_top = test_card("t3:west:top", "Review", "p")
+    idle_top.reason = "Idle"
+
+    let non_idle = work_item("local-3", "Atlas", 100, "p", "Normal review")
+    non_idle.lane = "Review"
+    non_idle.reason = "Review"
+
+    let s = Snapshot {
+        cards: [
+            linked_thread, parent_thread,
+            idle_linked.clone(), idle_sub.clone(), idle_orphan_sub.clone(),
+            idle_unlinked.clone(), idle_top.clone(), non_idle.clone()
+        ]
+    }
+    assert idle_context_label(s, idle_linked) == "↗ Atlas Lead Thread"
+    assert idle_context_label(s, idle_sub) == "of Feature Parent"
+    assert idle_context_label(s, idle_orphan_sub) == "of Archived Parent"
+    assert idle_context_label(s, idle_unlinked) == "No thread linked"
+    assert idle_context_label(s, idle_top) == "Idle 2h+"
+    assert idle_context_label(s, non_idle).is_empty()
 }
