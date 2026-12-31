@@ -378,25 +378,25 @@ test "probe_parse_manifest_name and probe_meaningful_dir_name resolve project na
     assert probe_parse_manifest_name("pyproject.toml", "[tool.poetry]\nname = 'poetry-svc'\n") == "poetry-svc"
     assert probe_parse_manifest_name("Cargo.toml", "[dependencies]\nname = \"wrong\"\n\n[package]\nname = \"rust-worker\"\n") == "rust-worker"
 
-    assert probe_meaningful_dir_name("/home/spacemandev/Projects/bones-workspace/boneyard", "/home/spacemandev") == "boneyard"
-    assert probe_meaningful_dir_name("/home/spacemandev", "/home/spacemandev") == ""
-    assert probe_meaningful_dir_name("/home/spacemandev/", "/home/spacemandev") == ""
-    assert probe_meaningful_dir_name("/tmp", "/home/spacemandev") == ""
-    assert probe_meaningful_dir_name("/", "/home/spacemandev") == ""
-    assert probe_meaningful_dir_name("/srv/boneyard/dist", "/home/spacemandev") == ""
-    assert probe_meaningful_dir_name("/home/spacemandev/projects", "/home/spacemandev") == ""
-    assert probe_meaningful_dir_name("/home/spacemandev/worktrees", "/home/spacemandev") == ""
+    assert probe_meaningful_dir_name("/home/alice/Projects/bones-workspace/boneyard", "/home/alice") == "boneyard"
+    assert probe_meaningful_dir_name("/home/alice", "/home/alice") == ""
+    assert probe_meaningful_dir_name("/home/alice/", "/home/alice") == ""
+    assert probe_meaningful_dir_name("/tmp", "/home/alice") == ""
+    assert probe_meaningful_dir_name("/", "/home/alice") == ""
+    assert probe_meaningful_dir_name("/srv/boneyard/dist", "/home/alice") == ""
+    assert probe_meaningful_dir_name("/home/alice/projects", "/home/alice") == ""
+    assert probe_meaningful_dir_name("/home/alice/worktrees", "/home/alice") == ""
 
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/srv/proj-dir")?
         std.sys.Fs.write("/srv/proj-dir/package.json", bytes_of(r#"{"name":"@org/manifest-wins"}"#))?
-        assert probe_resolve_name_from_cwd("/srv/proj-dir", "/home/spacemandev") == "manifest-wins"
+        assert probe_resolve_name_from_cwd("/srv/proj-dir", "/home/alice") == "manifest-wins"
 
         std.sys.Fs.make_dir_all("/srv/folder-fallback")?
-        assert probe_resolve_name_from_cwd("/srv/folder-fallback", "/home/spacemandev") == "folder-fallback"
+        assert probe_resolve_name_from_cwd("/srv/folder-fallback", "/home/alice") == "folder-fallback"
 
         std.sys.Fs.make_dir_all("/srv/dist")?
-        assert probe_resolve_name_from_cwd("/srv/dist", "/home/spacemandev") == ""
+        assert probe_resolve_name_from_cwd("/srv/dist", "/home/alice") == ""
     }
 }
 

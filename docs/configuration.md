@@ -230,6 +230,23 @@ Use **Copy URL** (**y**), **Copy token** (**k**) or **Copy pair** (**p**) in **S
 
 ## Storage
 
+- `media/` (configurable via `media.dir` in `config.json` or `TUNEIFORM_MEDIA_DIR`) archives images and videos uploaded through Tuneiform (`uploads/` + `index.json`, bounded by `media.maxBytes`, default 512 MiB, and `media.maxItems`, default 500) so sent attachments stay viewable in thread history across restarts and remote clients. The server also streams media cited in threads over authenticated `GET /api/v1/media?id=<handle>` using server-minted opaque handles (never raw paths).
+- For multi-machine clusters with a shared NAS, NFS, or SMB mount, configure `media.pathAliases` in `config.json` (or `TUNEIFORM_MEDIA_ALIASES="from1=to1;from2=to2"`) so paths cited from worker machines resolve on the Tuneiform server:
+
+```json
+{
+  "media": {
+    "dir": "/path/to/tuneiform-media",
+    "maxBytes": 536870912,
+    "maxItems": 500,
+    "pathAliases": [
+      { "from": "/Users/alice/NAS/team-share", "to": "/mnt/team-share" },
+      { "from": "Z:\\team-share", "to": "/mnt/team-share" }
+    ]
+  }
+}
+```
+
 - `client.json` records the client's local/remote target selection and saved remote URL and bearer token. Treat it as a credential.
 - `remote_access.json` records the server's remote operator access state, bearer token, digest and managed Tailscale Serve port. Treat it as a credential.
 
