@@ -62,12 +62,13 @@ priv struct MapLayout {
 
 // Lay out leaves first, then center each parent between its first and last
 // child. Further generations nest vertically in the last available column.
-priv fn map_layout(nodes: Vec<SwarmNode>, width: f32) -> MapLayout {
+priv fn map_layout(nodes: Vec<SwarmNode>, window_width: f32) -> MapLayout {
+    let width = content_width(window_width) - 12.0
     let levels: u64 = 1
     for n in nodes { levels = std.num.max(levels, n.depth + 1) }
     let capacity = std.num.clamp(((width + NODE_LINK) / (248.0 + NODE_LINK)).to_u64(), 1, 4)
     let columns = if levels == 1 { capacity } else { std.num.min(capacity, levels) }
-    let w = (width + NODE_LINK) / columns.to_f32() - NODE_LINK
+    let w = std.num.min((width + NODE_LINK) / columns.to_f32() - NODE_LINK, max_card_width(window_width))
     let layout = MapLayout { columns, width: w }
     let solo: u64 = 0
     for i in 0..nodes.len() {
@@ -243,10 +244,10 @@ priv fn native_swarm(mut v: ui.View<Event>, s: Desktop, width: f32) {
         v.text_box("no-agents", why, .Fill, .Fill, dim)
         return
     }
-    let space = content_width(width) - 12.0
-    let layout = map_layout(nodes, space)
+    let layout = map_layout(nodes, width)
+    let side = if layout.columns == 1 { (content_width(width) - layout.width) * 0.5 } else { 0.0 }
     let solo_label = strong(mut v, p.subtle, 12.0)
-    v.scroll("map", ui.Box { h: .Fill }) { mut v =>
+    v.scroll("map", ui.Box { h: .Fill, pad: ui.Insets.xy(side, 0.0) }) { mut v =>
         v.row("plot", ui.Box { gap: NODE_LINK, h: .Fixed { pt: layout.height } }) { mut v =>
             map_edges(mut v, p, nodes, layout, s.view.cursor)
             if layout.soloY is .Some(sep) {

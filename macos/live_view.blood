@@ -246,7 +246,7 @@ priv fn native_live(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, width: f3
     let families = family_index(s.data)
     let left = width >= 815.0
     let right = width >= 1080.0
-    let narrow = width < 640.0 || (left && width < 940.0) || (right && width < 1180.0)
+    let narrow = width < 940.0 || (right && width < 1180.0)
     let dim = type_style(mut v, p.subtle, 14.0)
     let quiet = type_style(mut v, p.subtle, 12.0)
     // Keep the filter in reach even when the feed is empty or scrolled.
@@ -264,7 +264,7 @@ priv fn native_live(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, width: f3
         panel_button(mut v, p, "done", "$label   ·   $completed", .Key { code: 'a' }, s.view.liveDone)
     }
     v.scroll("live", ui.Box { h: .Fill }) { mut v =>
-        v.row("rails", ui.Box { gap: 18.0, align: .Start }) { mut v =>
+        v.row("rails", ui.Box { gap: 18.0, align: .Start, justify: .Center }) { mut v =>
             if left {
                 v.col("agents", ui.Box { w: .Fixed { pt: 236.0 }, h: .Hug, gap: 7.0 }) { mut v =>
                     live_projects(mut v, p, s, rows)
@@ -283,7 +283,7 @@ priv fn native_live(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, width: f3
                     if !right { live_fleet(mut v, p, s) }
                 }
             }
-            v.col("feed", ui.Box { h: .Hug, gap: 9.0 }) { mut v =>
+            v.col("feed", ui.Box { max_w: max_card_width(width), h: .Hug, gap: 9.0 }) { mut v =>
                 if rows.is_empty() {
                     v.text("empty", if completed > 0 { "No active tasks." } else { "No matching tasks." }, dim)
                 }
