@@ -154,13 +154,21 @@ test "a narrow tile shortens the project before the machine and adds the model w
     assert role_row(g, 3).contains("nova") && !role_row(g, 3).contains("@")
 }
 
-test "Live cards, list rows and details show the resolved machine" {
+test "Machines view, list rows and details show the resolved machine" {
     let s = host_board()
     let task = local_card("task", "Queued")
     task.target = "t3:env-3:api"
     task.agent = "a-model-name-much-longer-than-any-card-could-ever-hold-on-one-line-of-the-terminal"
     s.cards = [move task]
-    for width in [64u64, 80, 120, 169] { assert tile_rows(s, width, .Live).contains("@ builder") }
+    for width in [64u64, 80, 120, 169] {
+        let v = View { mode: .Live }
+        let g = terminal.new_grid(width, 24)
+        let hits: Vec<Hit> = []
+        render(mut g, s, mut v, visible(s, v), "", false, mut hits)
+        let builder_y = row_of(g, "builder")
+        let task_y = row_of(g, "Work task")
+        assert builder_y < task_y
+    }
     let g = terminal.new_grid(120, 6)
     let hits: Vec<Hit> = []
     lines(mut g, s, View { list: true }, [0], 0, 1, mut hits)

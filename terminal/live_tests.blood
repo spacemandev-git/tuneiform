@@ -1,6 +1,6 @@
 namespace tuneiform
 
-test "live board keeps ranked lanes, scopes and selection independent of Kanban folds" {
+test "Machines view groups by host, sorts decisions first, and stays independent of Kanban folds" {
     let s = navigator_fixture()
     s.cards[0].touched = 35
     s.cards.push(test_card("queued", "Queued", "studio:atlas"))
@@ -11,8 +11,8 @@ test "live board keeps ranked lanes, scopes and selection independent of Kanban 
     let v = View { mode: .Live, liveDone: true, collapsed: ["Running", "Done"] }
     let rows = visible(s, v)
     let stats = live_stats(s, rows)
-    // Subagents (1: Waiting, 2: Running) group immediately beneath their Running parent (0).
-    assert rows == [0, 1, 2, 6, 4, 5, 3]
+    // Nova (1 decision) comes first, then Demo (1 running, 5 cards: Running->Review->Queued->Backlog->Done), then Studio (1 running, 1 card).
+    assert rows == [1, 2, 6, 4, 5, 3, 0]
     assert stats.running == 2 && stats.waiting == 1 && stats.decisions == 1
     assert stats.backlog == 1 && stats.queued == 1 && stats.review == 1 && stats.done == 1
     assert live_activity(s.cards[1]) == "Which migration?"
@@ -29,7 +29,7 @@ test "live board keeps ranked lanes, scopes and selection independent of Kanban 
     assert v.mode == .Kanban && v.collapsed.contains("Running") && v.collapsed.contains("Done")
 }
 
-test "live board cards remain selectable at minimum and wide widths" {
+test "Machines view cards remain selectable and keep their host header visible at minimum and wide widths" {
     let s = demo_snapshot(2_000_000_000)
     let v = View { mode: .Live }
     let rows = visible(s, v)
@@ -44,10 +44,10 @@ test "live board cards remain selectable at minimum and wide widths" {
             let found = false
             for hit in hits {
                 assert hit.x + hit.w <= width && hit.y + hit.h <= height
-                if hit.code == 0 && hit.h == 3 && hit.index == v.cursor {
+                if hit.code == 0 && hit.h == 1 && hit.index == v.cursor {
                     found = true
                     assert terminal.cell_text(g, hit.x, hit.y) == "▌"
-                    assert terminal.cell_style(g, hit.x, hit.y).bg == focus()
+                    assert terminal.cell_style(g, hit.x, hit.y).bg == card_surface(s.cards[rows[v.cursor]], true, canvas())
                 }
             }
             let foot = role_row(g, height - 1)
@@ -57,20 +57,18 @@ test "live board cards remain selectable at minimum and wide widths" {
     }
 }
 
-test "live board draws every orchestrator portrait without clipping or shifting the title" {
-    let g = terminal.new_grid(40, 12)
+test "Machines view draws every orchestrator avatar glyph without clipping or shifting the title" {
+    let s = Snapshot {}
+    let g = terminal.new_grid(48, 12)
     let hits: Vec<Hit> = []
     for id in ["a", "b", "c", "d", "e", "f"] {
         let t = test_card(id, "Running", "test")
         t.orchestrator = true
-        live_card(mut g, t, FamilyCounts {}, true, 0, 1, 3, 38, mut hits)
-        let art = avatar_rows(id)
-        for y in 0..3 {
-            let text = ""
-            for x in 3..11 { text.push(terminal.cell_text(g, x, 3 + y)) }
-            assert text == art[y]
-        }
-        assert terminal.cell_text(g, 12, 3) == "W"
+        s.cards = [t.clone()]
+        terminal.clear(mut g)
+        draw_machine_card_row(mut g, s, View { mode: .Live }, t, 0, 3, 48, mut hits)
+        let row = role_row(g, 3)
+        assert row.contains(avatar_glyph(id)) && row.contains("Work $id")
     }
 }
 
@@ -88,7 +86,7 @@ test "compact cards reserve portrait space for main agents and project orchestra
     lead.kind = "local"
     s.cards.push(lead.clone())
     let roles = ["Main agent", "↳ Subagent", "↳ Subagent", "Fork", "Orchestrator", "Task"]
-    let g = terminal.new_grid(40, 12)
+    let g = terminal.new_grid(48, 12)
     let family = FamilyCounts { total: 2, decisions: 1 }
     for i in 0..s.cards.len() {
         let t = s.cards[i]
@@ -99,11 +97,10 @@ test "compact cards reserve portrait space for main agents and project orchestra
         let footer = role_row(g, 2)
         assert family_w > 0 && footer.contains(roles[i]) && footer.contains("1?")
         assert footer.contains(avatar_glyph(t.id)) == (i == 0 || i == 4)
-        live_card(mut g, t, family, true, i, 1, 3, 38, mut hits)
-        let title = if i == 0 || i == 4 { 12u64 } else { 3 }
-        assert terminal.cell_text(g, title, 3) == t.title[0..1]
-        assert role_row(g, 4).contains(roles[i]) && role_row(g, 5).contains(live_activity(t))
-        assert hits[0].code == 'F' && hits[1].code == 'W' && hits[0].y != hits[1].y
+        draw_machine_card_row(mut g, s, View { mode: .Live, cursor: i }, t, i, 4, 48, mut hits)
+        let mrow = role_row(g, 4)
+        assert mrow.contains(avatar_glyph(t.id)) == (i == 0 || i == 4)
+        assert mrow.contains(t.title[0..4]) && hits[0].code == 0 && hits[0].index == i
         lines(mut g, s, View { list: true }, [i], 6, 7, mut hits)
         assert role_row(g, 6).contains(roles[i]) && terminal.cell_text(g, 28, 6) == t.title[0..1]
     }
@@ -137,7 +134,7 @@ test "a subagent shows its parent when a second line is free" {
     assert role_row(g, 1).contains("more room")
 }
 
-test "live board theme, roster clicks and layout shortcuts preserve the visible destination" {
+test "Machines view theme, card clicks and layout shortcuts preserve the visible destination" {
     provide { std.sys.Host } {
         let s = demo_snapshot(2_000_000_000)
         let v = View {}
@@ -155,11 +152,11 @@ test "live board theme, roster clicks and layout shortcuts preserve the visible 
         assert v.theme.open && v.mode == .Live
         input(mut v, s, rows, terminal.KEY_ESCAPE)
         assert !v.theme.open && v.mode == .Live
-        let roster = for hit in hits { if hit.x == 1 && hit.code == 0 && hit.h == 1 { break hit } }
+        let card_hit = for hit in hits { if hit.x == 1 && hit.code == 0 && hit.h == 1 { break hit } }
             else { Hit { x: 0, y: 0, w: 0 } }
-        assert roster.w > 0
-        pointer(mut v, s, hits, roster.x, roster.y)
-        assert v.reader.id == s.cards[rows[roster.index]].id
+        assert card_hit.w > 0
+        pointer(mut v, s, hits, card_hit.x, card_hit.y)
+        assert v.reader.id == s.cards[rows[card_hit.index]].id
         input(mut v, s, rows, terminal.KEY_ESCAPE)
         input(mut v, s, rows, 'm')
         assert v.reader.id.is_empty() && v.mode == .Kanban && v.list
@@ -181,7 +178,7 @@ test "one terminal board selector cycles views without changing filters or the o
         let live = swarm_hit(hits, 0, 'L')
         let swarm = swarm_hit(hits, 0, 'G')
         assert kanban.x + kanban.w == live.x && live.x + live.w == swarm.x
-        assert role_row(g, 1).contains("Kanban  Live  Swarm")
+        assert role_row(g, 1).contains("Kanban  Machines  Swarm")
         pointer(mut v, s, hits, live.x, live.y)
         assert v.mode == .Live && !v.liveDone
         pointer(mut v, s, hits, live.x, live.y)
@@ -199,7 +196,7 @@ test "one terminal board selector cycles views without changing filters or the o
     }
 }
 
-test "Live hides completed rows by default and Show Done works with only completed search results" {
+test "Machines hides completed rows by default and Show Done works with only completed search results" {
     provide { std.sys.Host } {
         let s = navigator_fixture()
         s.cards[3].title = "Finished"
@@ -224,89 +221,99 @@ test "Live hides completed rows by default and Show Done works with only complet
     }
 }
 
-test "Live rail omits duplicate Running rows, avoids bare model names, and maps clicks accurately" {
+test "build_machine_columns places remote subagents on their executing host and sorts decisions, active, idle, and unassigned" {
+    let base = demo_snapshot(2_000_000_000).hosts[0].clone()
+    let heart = Node { id: "env-heart", name: "ultralight-heart", cpu: 32, memory: 41, slots: 6, ..base.clone() }
+    let gym = Node { id: "env-gym", name: "ultralight-gym", cpu: 64, memory: 55, slots: 4, ..base.clone() }
+    let idle_a = Node { id: "env-alpha", name: "alpha-idle", cpu: 4, memory: 12, slots: 8, ..base.clone() }
+    let idle_z = Node { id: "env-zeta", name: "zeta-idle", cpu: 2, memory: 10, slots: 8, ..base.clone() }
+    let parent = test_card("t3:heart:orch", "Running", "Atlas")
+    parent.orchestrator = true
+    parent.title = "Atlas Coordinator"
+    parent.machine = "env-heart"
+    parent.host = "ultralight-heart"
+    let remote_sub = test_card("t3:gym:sub", "Waiting", "Atlas")
+    remote_sub.parent = parent.id.clone()
+    remote_sub.parentTitle = parent.title.clone()
+    remote_sub.title = "Train embedding index"
+    remote_sub.machine = "env-gym"
+    remote_sub.host = "ultralight-gym"
+    remote_sub.reason = "Question"
+    remote_sub.questions = [Question { id: "q1", title: "Use FP16?", multiple: false, options: ["Yes", "No"] }]
+    let done_heart = test_card("t3:heart:done", "Done", "Atlas")
+    done_heart.machine = "env-heart"
+    done_heart.host = "ultralight-heart"
+    let local_unassigned = local_card("local-float", "Queued")
+    local_unassigned.title = "Unassigned draft"
+
+    // 1. Without unassigned cards, the "unassigned" column is omitted.
+    let s_no_u = Snapshot {
+        demo: true,
+        hosts: [idle_z.clone(), heart.clone(), idle_a.clone(), gym.clone()],
+        cards: [parent.clone(), remote_sub.clone(), done_heart.clone()]
+    }
+    let rows_no_u = visible(s_no_u, View { mode: .Live })
+    let cols_no_u = build_machine_columns(s_no_u, rows_no_u)
+    assert cols_no_u.len() == 4
+    // Order: ultralight-gym (decisions=1) -> ultralight-heart (running=1) -> alpha-idle -> zeta-idle.
+    assert cols_no_u[0].hostId == "env-gym" && cols_no_u[0].decisions == 1 && cols_no_u[0].cards.len() == 1
+    assert s_no_u.cards[rows_no_u[cols_no_u[0].cards[0]]].id == "t3:gym:sub"
+    assert cols_no_u[1].hostId == "env-heart" && cols_no_u[1].running == 1 && cols_no_u[1].cards.len() == 1
+    assert s_no_u.cards[rows_no_u[cols_no_u[1].cards[0]]].id == "t3:heart:orch"
+    assert cols_no_u[2].hostId == "env-alpha" && cols_no_u[2].cards.is_empty()
+    assert cols_no_u[3].hostId == "env-zeta" && cols_no_u[3].cards.is_empty()
+
+    // 2. With an unassigned card, "unassigned" appears last after idle hosts.
+    let s = Snapshot {
+        demo: true,
+        hosts: [idle_z, heart, idle_a, gym],
+        cards: [parent, remote_sub, done_heart, local_unassigned]
+    }
+    let v = View { mode: .Live }
+    let rows = visible(s, v)
+    let cols = build_machine_columns(s, rows)
+    assert cols.len() == 5
+    assert cols[4].hostId == "unassigned" && cols[4].hostName == "Unassigned" && cols[4].cards.len() == 1
+    assert s.cards[rows[cols[4].cards[0]]].id == "local-float"
+
+    // 3. TUI renders machine telemetry headers, remote subagent directly under ultralight-gym with parent breadcrumb, and idle lines.
     provide { std.sys.Host } {
-        let s = demo_snapshot(2_000_000_000)
-        s.cards.push(test_card("queued-1", "Queued", "Orbit"))
-        s.cards[s.cards.len() - 1].title = "Verify nightly sync"
-        let v = View { mode: .Live }
-        let rows = visible(s, v)
-        let stats = live_stats(s, rows)
-        assert stats.waiting > 0 && stats.running > 0 && stats.queued >= 1 && stats.backlog >= 1
-        assert s.cards[rows[0]].lane == "Waiting"
-        // Top-level Waiting tasks precede top-level Running tasks, while grouped subagents follow their parent.
-        let top_groups = build_card_groups(s, rows)
-        assert s.cards[rows[top_groups[0].row]].lane == "Waiting"
-        let first_running_group: u64 = 0
-        for gi in 0..top_groups.len() {
-            if s.cards[rows[top_groups[gi].row]].lane == "Running" { first_running_group = gi; break }
-        }
-        assert first_running_group > 0 && s.cards[rows[top_groups[first_running_group - 1].row]].lane == "Waiting"
         let g = terminal.new_grid(145, 34)
         let hits: Vec<Hit> = []
         render(mut g, s, mut v, rows, "", false, mut hits)
-        let heading = role_row(g, 3)
-        assert heading.contains("Needs you: ${stats.waiting}") && !heading.contains("running  ·")
-        let rail_text = ""
-        for y in 5..32 {
-            let line = ""
-            for x in 1..30 { line.push(terminal.cell_text(g, x, y)) }
-            rail_text.push(line)
-            rail_text.push("\n")
-        }
-        assert rail_text.contains("NEEDS YOU") && rail_text.contains("QUEUED") && rail_text.contains("BACKLOG")
-        assert !rail_text.contains("RUNNING") && !rail_text.contains("GPT-5.4") && !rail_text.contains("Claude Opus")
-        assert rail_text.contains("Relay · Choose") && rail_text.contains("Orbit · Verify")
-        let saw_waiting = false
-        let saw_queued = false
-        let saw_backlog = false
-        for hit in hits {
-            if hit.x == 1 && hit.code == 0 && hit.h == 1 {
-                let card = s.cards[rows[hit.index]]
-                assert card.lane != "Running"
-                if card.lane == "Waiting" { saw_waiting = true }
-                if card.lane == "Queued" { saw_queued = true }
-                if card.lane == "Backlog" { saw_backlog = true }
-                let probe = View { mode: .Live }
-                pointer(mut probe, s, hits, hit.x, hit.y)
-                assert probe.reader.id == card.id
-            }
-        }
-        assert saw_waiting && saw_queued && saw_backlog
-        for card in mut s.cards { if card.lane == "Waiting" { card.lane = "Running" } }
-        let no_wait = visible(s, v)
-        let g2 = terminal.new_grid(145, 34)
-        let hits2: Vec<Hit> = []
-        render(mut g2, s, mut v, no_wait, "", false, mut hits2)
-        assert role_row(g2, 3).contains("Active stream")
-    }
-}
+        let body = ""
+        for y in 2..33 { body.push(role_row(g, y)); body.push("\n") }
+        assert body.contains("Machines  /  All projects")
+        assert body.contains("ultralight-gym") && body.contains("CPU 64%") && body.contains("RAM 55%") && body.contains("GPU 24%")
+        assert body.contains("ultralight-heart") && body.contains("CPU 32%") && body.contains("RAM 41%")
+        assert body.contains("Train embedding index") && body.contains("of Atlas Coordinator")
+        assert body.contains("alpha-idle") && body.contains("Idle · no active work")
+        assert body.contains("Unassigned") && body.contains("Unassigned draft")
+        // Verify ultralight-gym header precedes remote subagent which precedes ultralight-heart header!
+        let gym_y = row_of(g, "ultralight-gym")
+        let sub_y = row_of(g, "Train embedding index")
+        let heart_y = row_of(g, "ultralight-heart")
+        assert gym_y + 1 == sub_y && sub_y < heart_y
+        assert role_row(g, sub_y).contains("of Atlas Coordinator")
+        assert role_row(g, heart_y + 1).contains("Atlas Coordinator") && !role_row(g, heart_y + 1).contains("of Atlas")
 
-test "live_roster filters by actual lane when Waiting and Review precede Running, Queued and Backlog" {
-    let s = Snapshot { cards: [
-        test_card("wait-1", "Waiting", "Atlas"),
-        test_card("run-1", "Running", "Orbit"),
-        test_card("rev-1", "Review", "Prism"),
-        test_card("q-1", "Queued", "Relay"),
-        test_card("b-1", "Backlog", "Atlas")
-    ] }
-    s.cards[0].title = "Wait task"
-    s.cards[1].title = "Run task"
-    s.cards[2].title = "Review task"
-    s.cards[3].title = "Queued task"
-    s.cards[4].title = "Backlog task"
-    let v = View { mode: .Live }
-    let rows = visible(s, v)
-    let stats = live_stats(s, rows)
-    let g = terminal.new_grid(40, 24)
-    let hits: Vec<Hit> = []
-    live_roster(mut g, s, v, rows, stats, 30, 0, 20, mut hits)
-    let text = ""
-    for y in 0..20 { text.push(role_row(g, y)); text.push("\n") }
-    assert text.contains("Run task") && text.contains("Queued task") && text.contains("Backlog task")
-    assert !text.contains("Wait task") && !text.contains("Review task")
-    assert hits.len() == 3
-    assert s.cards[rows[hits[0].index]].id == "run-1"
-    assert s.cards[rows[hits[1].index]].id == "q-1"
-    assert s.cards[rows[hits[2].index]].id == "b-1"
+        // Show Done toggles done_heart into ultralight-heart's column!
+        input(mut v, s, rows, 'a')
+        assert v.liveDone
+        let done_rows = visible(s, v)
+        let done_cols = build_machine_columns(s, done_rows)
+        assert done_cols[1].hostId == "env-heart" && done_cols[1].cards.len() == 2
+        assert s.cards[done_rows[done_cols[1].cards[0]]].id == "t3:heart:orch"
+        assert s.cards[done_rows[done_cols[1].cards[1]]].id == "t3:heart:done"
+
+        // Left/Right navigation jumps between machine columns.
+        v.cursor = 0
+        assert s.cards[done_rows[v.cursor]].id == "t3:gym:sub"
+        assert navigate(mut v, s, done_rows, terminal.KEY_RIGHT)
+        assert s.cards[done_rows[v.cursor]].id == "t3:heart:orch"
+        assert navigate(mut v, s, done_rows, terminal.KEY_RIGHT)
+        assert s.cards[done_rows[v.cursor]].id == "local-float"
+        assert navigate(mut v, s, done_rows, terminal.KEY_LEFT)
+        assert s.cards[done_rows[v.cursor]].id == "t3:heart:orch"
+    }
 }

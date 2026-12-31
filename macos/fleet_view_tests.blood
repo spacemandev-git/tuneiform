@@ -135,7 +135,7 @@ test "native fleet aligns four metric columns across host cards on wide window a
     }
 }
 
-test "native fleet on Kanban and Live shows one row of free resources with disk GB fallback" {
+test "native fleet on Kanban shows free resources with disk fallback and Machines shows inline host telemetry" {
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
         defer r.close()
@@ -156,18 +156,31 @@ test "native fleet on Kanban and Live shows one row of free resources with disk 
             defer r.restore_slot(0, move slot)
             let scene = slot.session.scene
             let d = scene.slab.v.decl
-            for item in [("studio", "CPU 62%", "RAM 67%", "Disk 67%"), ("forge-01", "CPU 100%", "RAM 100%", "Disk 12345 GB")] {
-                let card = if mode == .Live { content.child("live").child("rails").child("summary").child("host-${item.0}") }
-                    else { content.child("compute").child("machines").child(item.0) }
-                let metrics = card.child("metrics")
-                assert scene.rect_of(card.child("chart")).is_none()
-                assert fleet_text(d, metrics.child("label")) == "Free"
-                assert fleet_text(d, metrics.child("cpu")) == item.1
-                assert fleet_text(d, metrics.child("ram")) == item.2
-                assert fleet_text(d, metrics.child("disk")) == item.3
-                let .Some(stats) = scene.rect_of(metrics) else { assert false; return }
-                let .Some(bounds) = scene.rect_of(card) else { assert false; return }
-                assert stats.h < 18.0 && stats.right() <= bounds.right() && stats.bottom() <= bounds.bottom()
+            if mode == .Kanban {
+                for item in [("studio", "CPU 62%", "RAM 67%", "Disk 67%"), ("forge-01", "CPU 100%", "RAM 100%", "Disk 12345 GB")] {
+                    let card = content.child("compute").child("machines").child(item.0)
+                    let metrics = card.child("metrics")
+                    assert scene.rect_of(card.child("chart")).is_none()
+                    assert fleet_text(d, metrics.child("label")) == "Free"
+                    assert fleet_text(d, metrics.child("cpu")) == item.1
+                    assert fleet_text(d, metrics.child("ram")) == item.2
+                    assert fleet_text(d, metrics.child("disk")) == item.3
+                    let .Some(stats) = scene.rect_of(metrics) else { assert false; return }
+                    let .Some(bounds) = scene.rect_of(card) else { assert false; return }
+                    assert stats.h < 18.0 && stats.right() <= bounds.right() && stats.bottom() <= bounds.bottom()
+                }
+            } else {
+                let cols = content.child("live").child("machines")
+                for item in [("studio", "CPU 38%", "RAM 33%", "GPU 24%"), ("forge-01", "CPU 0%", "RAM 0%", "GPU 78%")] {
+                    let card = cols.child("host-${item.0}")
+                    let tel = card.child("header").child("telemetry")
+                    assert fleet_text(d, tel.child("cpu")) == item.1
+                    assert fleet_text(d, tel.child("ram")) == item.2
+                    assert fleet_text(d, tel.child("gpu")) == item.3
+                    let .Some(stats) = scene.rect_of(tel) else { assert false; return }
+                    let .Some(bounds) = scene.rect_of(card) else { assert false; return }
+                    assert stats.h < 18.0 && stats.right() <= bounds.right() && stats.bottom() <= bounds.bottom()
+                }
             }
         }
     }

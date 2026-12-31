@@ -50,23 +50,16 @@ test "native Kanban overview strip and Live fleet rail show used/total slots on 
     assert native_fleet_slots_text(scene_expanded, machines.child("idle").child("name").child("slots")) == "0/5 slots"
     assert native_fleet_slots_text(scene_expanded, machines.child("gamma").child("name").child("slots")) == "down"
 
-    // Live view right rail (wide) and feed footer (narrow)
+    // Machines view across wide and narrow widths
     let live = Desktop { data: fleet_slots_fixture(), view: View { page: .Board, mode: .Live } }
-    let scene_wide = native_fleet_slots_scene(1340.0)
-    media_frame(mut scene_wide, live)
-    let summary = content.child("live").child("rails").child("summary")
-    assert native_fleet_slots_text(scene_wide, summary.child("pool").child("count")) == "5/20 slots"
-    assert native_fleet_slots_text(scene_wide, summary.child("host-alpha").child("info").child("status")) == "3/13 slots"
-    assert native_fleet_slots_text(scene_wide, summary.child("host-beta").child("info").child("status")) == "2/2 slots"
-    assert native_fleet_slots_text(scene_wide, summary.child("host-idle").child("info").child("status")) == "0/5 slots"
-    assert native_fleet_slots_text(scene_wide, summary.child("host-gamma").child("info").child("status")) == "down"
-
-    let scene_narrow = native_fleet_slots_scene(720.0)
-    media_frame(mut scene_narrow, live)
-    let feed = content.child("live").child("rails").child("feed")
-    assert native_fleet_slots_text(scene_narrow, feed.child("pool").child("count")) == "5/20 slots"
-    assert native_fleet_slots_text(scene_narrow, feed.child("host-alpha").child("info").child("status")) == "3/13 slots"
-    assert native_fleet_slots_text(scene_narrow, feed.child("host-beta").child("info").child("status")) == "2/2 slots"
-    assert native_fleet_slots_text(scene_narrow, feed.child("host-idle").child("info").child("status")) == "0/5 slots"
-    assert native_fleet_slots_text(scene_narrow, feed.child("host-gamma").child("info").child("status")) == "down"
+    for w in [1340.0f32, 720.0] {
+        let scene = native_fleet_slots_scene(w)
+        media_frame(mut scene, live)
+        assert native_fleet_slots_text(scene, content.child("live-heading").child("fleet-summary")) == "5/20 slots · 4 machines"
+        let cols = content.child("live").child("machines")
+        assert native_fleet_slots_text(scene, cols.child("host-alpha").child("header").child("telemetry").child("slots")) == "3/13 slots"
+        assert native_fleet_slots_text(scene, cols.child("host-beta").child("header").child("telemetry").child("slots")) == "2/2 slots"
+        assert native_fleet_slots_text(scene, cols.child("host-idle").child("header").child("telemetry").child("slots")) == "0/5 slots"
+        assert native_fleet_slots_text(scene, cols.child("host-gamma").child("header").child("telemetry").child("slots")) == "down"
+    }
 }

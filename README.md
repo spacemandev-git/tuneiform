@@ -60,9 +60,9 @@ Agents with access to this board’s MCP tools can send a longer brief with `tas
 
 ![Terminal board with four demo machines, queued tasks, active subagents and collapsed Done](docs/terminal.png)
 
-Click **Kanban**, **Live** or **Swarm** on the board, or press **Shift+V** to cycle through them. Switching views keeps your project and search. Each view remembers its own Done setting.
+Click **Kanban**, **Machines** or **Swarm** on the board, or press **Shift+V** to cycle through them. Switching views keeps your project and search. Each view remembers its own Done setting.
 
-**Main agents** and **Orchestrators** have tinted cards in Kanban, Live, the Swarm map, Inbox, Jump and the agent family view. On Kanban, Live and the map they also have pixel portraits. An orchestrator is the main agent Tuneiform reuses for new project tasks. Both can delegate work. Subagents have neutral backgrounds. Forks and tasks have their own labels.
+**Main agents** and **Orchestrators** have tinted cards in Kanban, Machines, the Swarm map, Inbox, Jump and the agent family view. On Kanban, Machines and the map they also have pixel portraits. An orchestrator is the main agent Tuneiform reuses for new project tasks. Both can delegate work. Subagents have neutral backgrounds. Forks and tasks have their own labels.
 
 Click **All work** or press **g** to cycle through **All work**, **Subagents**, **Tasks** and **Top level**. Top level hides delegated cards while keeping their counts and pending decisions on their parent. Open the count to see the family. The filter leaves the inbox and scheduling unchanged.
 
@@ -137,11 +137,11 @@ The map reads the board snapshot without opening transcripts. A thread with a mi
 
 </details>
 
-### Live view
+### Machines view
 
-Choose **Live** or press **⌘L** on Mac or **L** in the terminal. **Done** starts hidden. Choose **Show Done** or press **a** to include completed tasks. The Mac window animates tasks moving between stages. Both interfaces mark subagents with a branch arrow and show their parent when space permits.
+Choose **Machines** or press **⌘L** on Mac or **L** in the terminal to view active work grouped by physical machine alongside each host's slot usage and CPU, RAM, and GPU telemetry. Remote subagents appear directly under the machine where they execute with a `↳ of <parent>` breadcrumb. **Done** starts hidden; choose **Show Done** or press **a** to include completed tasks.
 
-![Terminal Live view with the active roster, task stream and available capacity](docs/live.png)
+![Terminal Machines view grouping tasks by host with slot and resource telemetry](docs/live.png)
 
 ### Work inside a card
 
@@ -205,7 +205,7 @@ For approvals and private requests, choose **Open in T3**. Paste secrets only in
 
 **Fleet** shows free CPU, RAM and disk as percentages and as free / total amounts. The summary combines online machines. For example, a machine with eight cores at 25% utilization contributes six free cores. **Open slots** estimates how many more threads the scheduler could start given memory, running work and access limits.
 
-Kanban and Live show the same free percentages in a compact form. If T3 reports only free disk space, the board shows free GB and Fleet marks the missing total and percentage with a dash. See [disk totals](docs/configuration.md#fleet-capacity) for older T3 servers.
+Kanban shows the same free percentages in a compact form, while Machines displays per-host slots and CPU, RAM, and GPU utilization above each machine's tasks. If T3 reports only free disk space, the board shows free GB and Fleet marks the missing total and percentage with a dash. See [disk totals](docs/configuration.md#fleet-capacity) for older T3 servers.
 
 To expose GPU metrics (utilization, VRAM, temperature, power and active GPU processes) and disk volume capacities (total, used and free space) from Linux, macOS or Windows machines, run `tuneiform --probe` on each host. The lightweight read-only HTTP probe serves cached readings at `GET /v1/probe` (default port `17403`), binds to loopback and Tailscale IPv4 or an explicit private interface (`--listen`), restricts callers to loopback plus `--allow`, and supports `--no-processes`, `--no-disk-paths`, `--no-disks` and `--disk-network`. See [Machine probe](docs/configuration.md#machine-probe) for flags, sources and service examples.
 
@@ -254,8 +254,8 @@ Open **Settings** with **⌘,** on Mac or **,** in the terminal.
 | `,` · `1` `2` `3` `0` in Settings | Open Settings · hide Done after 7, 30 or 90 days, or turn cleanup off |
 | Arrows, `j` `k`, Home, End, Page Up / Down | Navigate |
 | `p` · `/` · Esc | Cycle active projects · search · back or clear filters |
-| `V` on board · `K` · `L` · `G` | Cycle views · select Kanban · toggle Live · toggle Swarm |
-| `g` in Kanban or Live · `m` on board | Cycle All work, Subagents, Tasks and Top level · toggle list or stage rows |
+| `V` on board · `K` · `L` · `G` | Cycle views · select Kanban · toggle Machines · toggle Swarm |
+| `g` in Kanban or Machines · `m` on board | Cycle All work, Subagents, Tasks and Top level · toggle list or stage rows |
 | `←` `→` in Swarm · `Y` | Navigate or fold branches · open Appearance |
 | `J` or Ctrl+K · `F` | Jump to a project, machine or card · view a family |
 | `W` · `D` · Ctrl+G | Inspect blocker · edit prerequisites · choose prerequisites during a new task brief |

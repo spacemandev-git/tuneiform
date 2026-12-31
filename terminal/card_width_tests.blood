@@ -3,9 +3,6 @@ namespace tuneiform
 // The window widths, each drawn through the real viewport with its margins.
 priv fn card_windows() -> Vec<u64> { [40, 80, 120, 160, 220] }
 
-// Any leftover cell of an odd split goes to one side.
-priv fn centered(left: u64, right: u64) -> bool { std.num.max(left, right) - std.num.min(left, right) <= 1 }
-
 test "the card cap is 70% of the window and keeps 28 columns on the smallest screen" {
     for full in 40u64..=320 {
         let outer = terminal_viewport(full, 34).x.to_u64()
@@ -43,7 +40,7 @@ test "Kanban tiles stay within the card cap" {
     }
 }
 
-test "Live cards stay within the cap, centered between the side rails" {
+test "Machines view rows stay within bounds and open their cards across window widths" {
     let s = demo_snapshot(2_000_000_000)
     for hosts in [true, false] {
         if !hosts { s.hosts.clear() }
@@ -54,33 +51,15 @@ test "Live cards stay within the cap, centered between the side rails" {
             let rows = visible(s, v)
             let hits: Vec<Hit> = []
             let _ = draw_terminal(mut screen, mut body, s, mut v, rows, "", false, mut hits)
-            // Rail rows start at column 1. The compute rail is one target.
-            let left: u64 = 1
-            let right = body.cols - 1
-            for hit in hits {
-                if hit.x == 1 && hit.h == 1 && hit.code == 0 { left = hit.x + hit.w + 1 }
-                if hit.code == 'f' && hit.h > 1 { right = hit.x - 1 }
-            }
             let cards: u64 = 0
-            let expected_w = std.num.min(right - left, card_max_cols(body.cols, (full - body.cols) / 2))
             for hit in hits {
-                if hit.code != 0 || hit.h != 3 { continue }
+                assert hit.x + hit.w <= body.cols && hit.y + hit.h <= body.rows
+                if hit.code != 0 || hit.h != 1 { continue }
                 cards += 1
-                let end = hit.x + hit.w
-                let grouped = grouped_parent(s, rows, hit.index).is_some() && expected_w > 12
-                let indent: u64 = if grouped { 3 } else { 0 }
-                assert hit.w <= full * 70 / 100 && hit.w + indent == expected_w
-                assert hit.x >= left + indent && end <= right && centered(hit.x - indent - left, right - end)
-                // The shaded surface covers exactly the clickable cells.
-                let edge = terminal.cell_text(body, hit.x, hit.y)
-                assert edge == "│" || edge == "▌"
                 let card = s.cards[rows[hit.index]]
-                let bg = card_surface(card, hit.index == v.cursor, panel())
-                for y in hit.y..hit.y + 3 {
-                    assert terminal.cell_style(body, hit.x, y).bg == bg && terminal.cell_style(body, end - 1, y).bg == bg
-                    assert terminal.cell_style(body, end, y).bg == canvas()
-                    if hit.x > 0 { assert terminal.cell_style(body, hit.x - 1, y).bg == canvas() }
-                }
+                let bg = card_surface(card, hit.index == v.cursor, canvas())
+                assert terminal.cell_style(body, hit.x, hit.y).bg == bg
+                assert terminal.cell_style(body, hit.x + hit.w - 1, hit.y).bg == bg
                 let probe = View { mode: .Live }
                 provide { std.sys.Host } { pointer(mut probe, s, hits, hit.x, hit.y) }
                 assert probe.reader.id == card.id
@@ -90,14 +69,16 @@ test "Live cards stay within the cap, centered between the side rails" {
     }
 }
 
-test "a compact Live card shows the small avatar and leaves room for the title" {
-    let g = terminal.new_grid(40, 4)
-    let hits: Vec<Hit> = []
+test "a compact Machines row shows the avatar glyph, Thinking badge, and title" {
     let t = thinking_card("t")
     assert main_agent(t)
-    live_card(mut g, t, FamilyCounts {}, false, 0, 6, 0, 28, mut hits, true)
-    assert role_row(g, 0).contains("Work t") && role_row(g, 0).contains("Thinking")
-    assert role_row(g, 1).contains(avatar_glyph("t")) && role_row(g, 1).contains(role_label(t))
+    let s = Snapshot { cards: [t.clone()] }
+    let g = terminal.new_grid(40, 4)
+    let hits: Vec<Hit> = []
+    draw_machine_card_row(mut g, s, View { mode: .Live }, t, 0, 0, 40, mut hits)
+    assert role_row(g, 0).contains(avatar_glyph("t"))
+    assert role_row(g, 0).contains("Thinking")
+    assert role_row(g, 0).contains("Work t")
 }
 
 test "reader aligns agents left and users right within the cap and preserves links and selection" {

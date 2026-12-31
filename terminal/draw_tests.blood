@@ -49,7 +49,7 @@ test "fleet header and cards render four columns, wrap 2x2 on narrow screens, an
     }
 }
 
-test "Board and Live show free resources when T3 only reports free disk space" {
+test "Board and Machines show host capacity and slots with offline hosts and missing disk totals" {
     let s = demo_snapshot(2_000_000_000)
     s.hosts[0].diskTotal = -1
     s.hosts[1].status = "offline"
@@ -63,9 +63,14 @@ test "Board and Live show free resources when T3 only reports free disk space" {
         assert machine.contains("CPU 62%") && machine.contains("RAM 67%") && machine.contains("1/8 slots")
         assert role_row(g, 4).contains("offline") && !role_row(g, 4).contains("slots")
         if w >= 64 { assert title.contains("1510 GB") && machine.contains("670 GB") }
-        live_usage(mut g, s, 38, 2, 28, mut hits)
-        assert role_row(g, 3).contains("4/31 slots")
-        assert role_row(g, 6).contains("1510 GB free")
-        assert role_row(g, 8).contains("1/8 slots") && role_row(g, 9).contains("Free  CPU 62%")
+        let mg = terminal.new_grid(w, 36)
+        let mv = View { mode: .Live }
+        draw_live(mut mg, s, mv, visible(s, mv), 2, 35, mut hits)
+        if w >= 64 { assert role_row(mg, 2).contains("4/31 slots") }
+        let studio_y = row_of(mg, "studio")
+        assert role_row(mg, studio_y).contains("1/8 slots")
+        if w >= 64 { assert role_row(mg, studio_y).contains("CPU 38%") && role_row(mg, studio_y).contains("RAM 33%") }
+        let forge_y = row_of(mg, "forge-01")
+        assert role_row(mg, forge_y).contains("offline") && !role_row(mg, forge_y).contains("slots")
     }
 }

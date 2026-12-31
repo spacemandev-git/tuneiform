@@ -63,7 +63,7 @@ priv fn help_navigation() -> Vec<HelpRow> {
 
 priv fn help_board_views() -> Vec<HelpRow> {
     [
-        HelpRow { key: "V", desc: "Kanban / Live / Swarm" },
+        HelpRow { key: "V", desc: "Kanban / Machines / Swarm" },
         HelpRow { key: "K / L / G", desc: "Pick board view" },
         HelpRow { key: "m", desc: "List / Kanban layout" },
         HelpRow { key: "1–6", desc: "Fold / unfold stage" },

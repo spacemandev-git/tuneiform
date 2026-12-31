@@ -293,17 +293,17 @@ test "idle, waiting and finished cards never show the indicator" {
     }
 }
 
-test "the Live roster keeps the age beside the glyph" {
+test "Machines card row shows the Thinking badge and age when running and omits it when waiting" {
     let s = Snapshot { cards: [thinking_card("t")] }
-    s.cards[0].title = "A long title that fills the whole roster row"
-    let rows: Vec<u64> = [0]
-    let g = terminal.new_grid(40, 16)
+    s.cards[0].title = "A long title that fills the whole machine row"
+    let g = terminal.new_grid(64, 4)
     let hits: Vec<Hit> = []
-    live_roster(mut g, s, View {}, rows, live_stats(s, rows), 24, 0, 16, mut hits)
-    assert glyph_at(g, "⠋") == (18, 1) && role_row(g, 1).contains("⠋ 3m")
+    draw_machine_card_row(mut g, s, View { mode: .Live }, s.cards[0], 0, 1, 64, mut hits)
+    let _ = glyph_at(g, "⠋")
+    assert role_row(g, 1).contains("⠋ Thinking") && role_row(g, 1).contains("3m")
     s.cards[0].status = "waiting"
     terminal.clear(mut g)
-    live_roster(mut g, s, View {}, rows, live_stats(s, rows), 24, 0, 16, mut hits)
+    draw_machine_card_row(mut g, s, View { mode: .Live }, s.cards[0], 0, 1, 64, mut hits)
     assert !grid_spins(g) && role_row(g, 1).contains("3m")
 }
 

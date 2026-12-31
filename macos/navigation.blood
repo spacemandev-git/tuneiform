@@ -113,9 +113,16 @@ priv fn follow_task(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) {
     let key = "$id-${t.lane}"
     if key == s.revealedTask { return }
     let .Some(viewport) = s.viewport else { return }
-    let across = board_columns(viewport.w)
     let rows = visible(s.data, s.view)
     if s.view.cursor >= rows.len() || s.data.cards[rows[s.view.cursor]].id != id { return }
+    if s.view.mode == .Live {
+        let list = ui.key("root").child("body").child("content").child("live")
+        let machine_key = card_machine_key(s.data, t)
+        let target = list.child("machines").child("host-$machine_key").child("cards").child(id)
+        if reveal_row(mut r, list, target) { s.revealedTask = key }
+        return
+    }
+    let across = board_columns(viewport.w)
     let all_groups = build_card_groups(s.data, rows)
     let owner_row = grouped_parent(s.data, rows, s.view.cursor) ?? s.view.cursor
     let owner_card = s.data.cards[rows[owner_row]]
@@ -148,17 +155,11 @@ priv fn follow_cursor(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) {
     }
     let content = ui.key("root").child("body").child("content")
     if s.view.page == .Board && s.view.mode == .Live {
-        let id = s.data.cards[rows[s.view.cursor]].id
+        let c = s.data.cards[rows[s.view.cursor]]
         let list = content.child("live")
-        let rails = list.child("rails")
-        let parent_id = if grouped_parent(s.data, rows, s.view.cursor) is .Some(p) { s.data.cards[rows[p]].id.clone() } else { "" }
-        for col in ["feed", "agents", "summary"] {
-            let target = if !parent_id.is_empty() {
-                rails.child(col).child(parent_id).child("subagents").child(id)
-            } else { rails.child(col).child(id) }
-            if reveal_visible(mut r, list, target) { break }
-            if !parent_id.is_empty() && reveal_visible(mut r, list, rails.child(col).child(id)) { break }
-        }
+        let machine_key = card_machine_key(s.data, c)
+        let target = list.child("machines").child("host-$machine_key").child("cards").child(c.id)
+        let _ = reveal_visible(mut r, list, target)
     } else if s.view.page == .Board {
         let c = s.data.cards[rows[s.view.cursor]]
         let width = if s.viewport is .Some(size) { size.w } else if s.compact { 720.0 } else { 1340.0 }

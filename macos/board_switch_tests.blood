@@ -20,7 +20,7 @@ test "native board switch selects each view directly and keeps the selected view
             let .Some(track) = scene.rect_of(bar) else { assert false; return }
             if x == 0.0 { x = track.x }
             assert std.f32.abs(track.x - x) < 0.5 && scene.rect_of(actions.child("scope")).is_some() == (mode != .Swarm)
-            for label in ["Kanban", "Live", "Swarm"] {
+            for label in ["Kanban", "Machines", "Swarm"] {
                 let .Some(i) = scene.slab.v.decl.find(bar.child(label)) else { assert false; return }
                 let style = scene.slab.v.decl.style_of(i.to_u64())
                 assert (style.bg == rgb(app_palette("Graphite").primary)) == (board_mode_title(mode) == label)
@@ -57,7 +57,7 @@ test "native board switch shows every choice with long filters at minimum width 
             let .Some(bounds) = scene.rect_of(actions) else { assert false; return }
             let x = bounds.x
             for key in [actions.child("project"), actions.child("search"), actions.child("scope"),
-                bar.child("Kanban"), bar.child("Live"), bar.child("Swarm"), actions.child("new")] {
+                bar.child("Kanban"), bar.child("Machines"), bar.child("Swarm"), actions.child("new")] {
                 let .Some(rect) = scene.rect_of(key) else { assert false; return }
                 assert rect.x >= x - 0.5 && rect.w >= 30.0 && rect.h >= 22.0 && rect.right() <= bounds.right() + 1.0
                 x = rect.right()

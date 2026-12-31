@@ -59,7 +59,7 @@ test "native Kanban groups spawned subagents inside their parent container card 
     assert s.view.reader.id == "t3:studio:trace"
 }
 
-test "native Live groups spawned subagents inside their parent container within 70 percent width and keeps orphans standalone" {
+test "native Machines places remote subagents directly in their executing machine column with parent breadcrumb" {
     let s = Desktop { data: navigator_fixture(), view: View { mode: .Live } }
     s.data.cards[0].touched = 100
     s.data.cards[2].host = "Studio"
@@ -68,26 +68,29 @@ test "native Live groups spawned subagents inside their parent container within 
     orphan.title = "Orphan worker"
     orphan.host = "Studio"
     s.data.cards.push(move orphan)
-    let feed = ui.key("root").child("body").child("content").child("live").child("rails").child("feed")
-    let parent_id = feed.child("t3:studio:run")
-    let sub_wait = parent_id.child("subagents").child("t3:nova:run")
-    let sub_run = parent_id.child("subagents").child("t3:studio:trace")
-    let orphan_id = feed.child("t3:studio:orphan")
+    let cols = ui.key("root").child("body").child("content").child("live").child("machines")
+    let nova_col = cols.child("host-host:Nova")
+    let studio_col = cols.child("host-host:Studio")
+    let sub_wait = nova_col.child("cards").child("t3:nova:run")
+    let parent_card = studio_col.child("cards").child("t3:studio:run")
+    let sub_run = studio_col.child("cards").child("t3:studio:trace")
+    let orphan_card = studio_col.child("cards").child("t3:studio:orphan")
     for w in [720.0f32, 1340.0, 2000.0] {
         let scene = task_group_scene(w)
         media_frame(mut scene, s)
-        let .Some(outer) = scene.rect_of(parent_id) else { assert false; return }
-        let .Some(parent_open) = scene.rect_of(parent_id.child("open")) else { assert false; return }
+        let .Some(nova_rect) = scene.rect_of(nova_col) else { assert false; return }
+        let .Some(studio_rect) = scene.rect_of(studio_col) else { assert false; return }
         let .Some(wait_rect) = scene.rect_of(sub_wait) else { assert false; return }
+        let .Some(parent_rect) = scene.rect_of(parent_card) else { assert false; return }
         let .Some(run_rect) = scene.rect_of(sub_run) else { assert false; return }
-        let .Some(orphan_rect) = scene.rect_of(orphan_id) else { assert false; return }
-        assert outer.w <= w * 0.70 + 1.0 && orphan_rect.w <= w * 0.70 + 1.0
-        assert wait_rect.x > outer.x && wait_rect.right() <= outer.right()
-        assert run_rect.x > outer.x && run_rect.right() <= outer.right()
-        assert parent_open.bottom() <= wait_rect.y && wait_rect.bottom() <= run_rect.y
-        assert run_rect.bottom() <= outer.bottom() && outer.bottom() <= orphan_rect.y
-        assert scene.rect_of(sub_wait.child("open").child("info").child("meta").child("decision")).is_some()
-        assert host_text(scene, sub_wait.child("open").child("info").child("meta").child("machine")) == "Nova"
+        let .Some(orphan_rect) = scene.rect_of(orphan_card) else { assert false; return }
+        // Remote subagent t3:nova:run is in Nova's column (not nested inside Studio's parent card).
+        assert wait_rect.x >= nova_rect.x && wait_rect.right() <= nova_rect.right()
+        assert scene.rect_of(parent_card.child("subagents")).is_none()
+        assert parent_rect.x >= studio_rect.x && run_rect.x >= studio_rect.x && orphan_rect.x >= studio_rect.x
+        assert scene.rect_of(sub_wait.child("open").child("meta").child("decision")).is_some()
+        assert host_text(scene, sub_wait.child("open").child("sub-meta").child("parent")) == "↳ of Atlas lead"
+        assert host_text(scene, sub_run.child("open").child("sub-meta").child("parent")) == "↳ of Atlas lead"
         if w == 1340.0 {
             media_click(mut scene, mut s, sub_wait.child("open"))
             assert s.view.reader.id == "t3:nova:run"
@@ -134,24 +137,16 @@ test "native Kanban and Live keep machine names whole inside grouped parent and 
     let done = test_card("finished", "Done", "Atlas")
     done.host = "spacespark"
     s.data.cards.push(move done)
-    let rails = ui.key("root").child("body").child("content").child("live").child("rails")
+    let cols = ui.key("root").child("body").child("content").child("live").child("machines")
     for w in [720.0f32, 815.0, 1080.0, 1340.0] {
         let scene = task_group_scene(w)
         media_frame(mut scene, s)
         let rows = visible(s.data, s.view)
         for pos in 0..rows.len() {
             let c = s.data.cards[rows[pos]]
-            let parent_opt = grouped_parent(s.data, rows, pos)
-            let owner = if parent_opt is .Some(p) { s.data.cards[rows[p]] } else { c }
-            let rail = if w >= 815.0 && owner.lane == "Queued" { "agents" }
-                else if w >= 1080.0 && owner.lane == "Done" { "summary" } else { "feed" }
-            let tile = if parent_opt is .Some(_) {
-                rails.child(rail).child(owner.id).child("subagents").child(c.id)
-            } else { rails.child(rail).child(c.id) }
-            let short = rail != "feed" || owner.lane == "Done"
-            let id = if short { tile.child("open").child("item").child("machine") }
-                else { tile.child("open").child("info").child("meta").child("machine") }
-            assert host_text(scene, id) == card_host(s.data, c)
+            let col_id = cols.child("host-${card_machine_key(s.data, c)}")
+            assert scene.rect_of(col_id.child("cards").child(c.id)).is_some()
+            assert host_text(scene, col_id.child("header").child("title").child("name")) == card_host(s.data, c)
         }
     }
 }
@@ -233,8 +228,9 @@ test "native Kanban and Live render grouped local tasks, mixed tasks and subagen
     s.view.mode = .Live
     let live_scene = task_group_scene(1340.0)
     media_frame(mut live_scene, s)
-    let live_parent = ui.key("root").child("body").child("content").child("live").child("rails").child("feed").child("t3:studio:boneyard-orch")
-    assert host_text(live_scene, live_parent.child("subagents").child("header").child("label")) == "↳ 3 tasks & subagents"
-    assert live_scene.rect_of(live_parent.child("subagents").child("local-parity-1")).is_some()
-    assert live_scene.rect_of(live_parent.child("subagents").child("t3:studio:boneyard-sub")).is_some()
+    let cols = ui.key("root").child("body").child("content").child("live").child("machines")
+    let studio_cards = cols.child("host-host:Studio").child("cards")
+    assert live_scene.rect_of(studio_cards.child("t3:studio:boneyard-orch")).is_some()
+    assert live_scene.rect_of(studio_cards.child("t3:studio:boneyard-sub")).is_some()
+    assert live_scene.rect_of(cols.child("host-unassigned").child("cards").child("local-parity-1")).is_some()
 }

@@ -45,7 +45,7 @@ test "native right click on scrolled kanban, inbox, list and Live targets a loca
             let content = ui.key("root").child("body").child("content")
             let list = content.child(if surface == "kanban" { "board" } else if surface == "live" { "live" } else { "items" })
             let row = if surface == "kanban" { list.child("Waiting-1") }
-                else if surface == "live" { list.child("rails").child("feed") } else { list }
+                else if surface == "live" { list.child("machines").child("host-host:Demo").child("cards") } else { list }
             assert desktop_frame(mut r, mut s)
             let .Some(slot) = r.take_slot(0) else { assert false; return }
             let .Some(range) = slot.session.scene.scroll_range_of(list) else { assert false; return }
