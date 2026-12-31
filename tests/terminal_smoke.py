@@ -206,15 +206,15 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
 
                 assert b"[ ] pages" in thread and b"Esc back" in thread
 
-                # On the 145 x 34 screen (2-row top/bottom margin, 2-line idle reader footer) the 101-column card is centered,
-                # so the last reply starts at (25, 27).
+                # At 145 x 34 the agent text starts at column 9 (four viewport cells,
+                # two margin cells, two speaker cells, then one-based mouse coordinates).
                 # The thinking row of this Running thread and two gaps follow it, so this also selects while it animates.
                 # Hold the button through the link and check the highlight before release.
-                send("\x1b[<0;25;27M\x1b[<32;46;27M")
+                send("\x1b[<0;9;27M\x1b[<32;30;27M")
                 drag = expect(b"review complete")
                 # Graphite uses its primary blue for the selected range.
                 assert b"48;2;33;95;203" in drag and b"Summer " in drag, drag
-                send("\x1b[<0;46;27my")
+                send("\x1b[<0;30;27my")
                 # Capture the OSC 52 write at the PTY, never forwarding it to a real terminal.
                 expect(b"\x1b]52;c;" + base64.b64encode(b"Summer review complete") + b"\x07")
                 send("q")
@@ -420,6 +420,13 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
                 expect(b"ed to Done")
                 review = next(t for t in snapshot()["cards"] if t["id"] == "t3:studio:review")
                 assert review["settled"] and not review["inbox"] and review["lane"] == "Done"
+                # The settled review is still searchable under Open → Done.
+                send("4/session refresh\r\r")
+                expect(b"Z Archive")
+                send("Z")
+                expect(b"ived in T3")
+                assert not any(t["id"] == review["id"] for t in snapshot()["cards"])
+                send("\x1b")
                 send("wpdUse the queue é\x7fonly\r")
                 expect(b"Use the queue only")
                 note = snapshot()["notes"][1]

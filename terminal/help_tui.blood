@@ -91,6 +91,7 @@ priv fn help_inbox_thread() -> Vec<HelpRow> {
         HelpRow { key: "a / T", desc: "Inbox / triage filter" },
         HelpRow { key: "A", desc: "Batch inbox actions" },
         HelpRow { key: "c / s", desc: "Catch up / sort order" },
+        HelpRow { key: "Z", desc: "Archive open thread" },
         HelpRow { key: "N / Q / V", desc: "Rename, queue, PR" },
         HelpRow { key: "P / p", desc: "Parent / attach file" },
         HelpRow { key: "Home / End", desc: "Top / bottom of view" },

@@ -1,7 +1,7 @@
 namespace tuneiform
 
 // How long one frame of the indicator stays on screen.
-priv const PULSE_NS: u64 = 200_000_000
+priv const PULSE_NS: u64 = 100_000_000
 
 // The terminal and Mac clients share these rules. A thread is thinking only
 // while its own run makes progress, never while it waits on the operator, on

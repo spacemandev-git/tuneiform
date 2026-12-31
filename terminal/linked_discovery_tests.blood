@@ -68,3 +68,26 @@ test "linked discovery requires the full parent identity before suppressing a pe
     assert !local.reply && local.parent == "t3:west:lead" && local.title == "Working"
     assert s.loadedThreads == 3 && s.hosts[0].slots == 2 && s.hosts[1].slots == 3
 }
+
+test "settled threads leave triage and keep the outcome of the run" {
+    let data = linked_scan(r#"
+        {"threadId":"failed","status":"failed","settled":true},
+        {"threadId":"interrupted","status":"interrupted","settled":true},
+        {"threadId":"waiting","status":"waiting","settled":true},
+        {"threadId":"idle","status":"idle","settled":true},
+        {"threadId":"pr","status":"completed","openPullRequestCount":1,"settled":true},
+        {"threadId":"running","status":"running","settled":true}"#, r#"
+        {"threadId":"failed","status":"failed"},
+        {"threadId":"pr","status":"completed","openPullRequestCount":1}"#)
+    let s = snapshot(Engine { demo: false, port: 1, data }, 1)
+    for id in ["failed", "interrupted", "waiting", "idle", "pr", "running"] {
+        let .Some(t) = card_by_id(s, "t3:west:$id") else { assert false; return }
+        assert t.settled && t.inbox.is_empty() && !can_finish(t)
+        assert t.lane == (if id == "running" { "Running" } else { "Done" })
+        assert t.reason == (match id { "failed" => "Failed", "interrupted" => "Interrupted", _ => "" })
+    }
+    let .Some(failed) = card_by_id(s, "t3:east:failed") else { assert false; return }
+    let .Some(pr) = card_by_id(s, "t3:east:pr") else { assert false; return }
+    assert failed.lane == "Waiting" && failed.reason == "Failed" && failed.inbox == "Open"
+    assert pr.lane == "Review" && pr.reason == "Review" && pr.inbox == "Open"
+}

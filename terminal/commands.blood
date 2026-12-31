@@ -400,12 +400,13 @@ priv fn submit(mut v: View, s: Snapshot) {
 }
 
 priv fn submitted(mut v: View, message: str) {
-    let settled = message == "Saved" && v.request.contains("\"type\":\"settle\"")
-    let removed = v.request.contains("\"type\":\"remove\"")
+    let request = std.json.Cursor.new(v.request)
+    let kind = request.str_or("type", "") ?? ""
+    let close_archive = kind == "archive" && !v.reader.id.is_empty() && (request.str_or("id", "") ?? "") == v.reader.id
     v.request = ""
     v.message = message.clone()
     if v.editing == .Update { finish_edit(mut v); return }
-    if removed {
+    if kind == "remove" {
         // A conflict closes the confirmation too. Its version is now stale.
         if message == "Saved" {
             v.message = "Removed from board"
@@ -416,8 +417,9 @@ priv fn submitted(mut v: View, message: str) {
         finish_edit(mut v)
         return
     }
-    if settled {
-        v.message = "Moved to Done"
+    if message == "Saved" && (kind == "settle" || kind == "archive") {
+        v.message = if kind == "archive" { "Archived in T3" } else { "Moved to Done" }
+        if kind == "archive" && !close_archive { return }
         clear_picture(mut v)
         v.serial += 1
         v.reader = Reader {}

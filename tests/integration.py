@@ -41,7 +41,9 @@ fail_read = threading.Event()
 board_fetched = threading.Event()
 sender_fixture = threading.Event()
 secret_fixture = threading.Event()
-fail_settle = threading.Event()
+fail_organize = threading.Event()
+archive_fixture = threading.Event()
+archive_read = threading.Event()
 fail_queue = threading.Event()
 fail_review = threading.Event()
 queues = {machine: [dict(queuedRunId="q1", text="queue-only-" + "x" * 1000 + " original"),
@@ -291,6 +293,8 @@ class T3(BaseHTTPRequestHandler):
             if not east:
                 rows.extend(dict(thread, **row) for row in completion_rows
                             if row["settled"] == args.get("settled", False))
+            if east and archive_fixture.is_set() and not args.get("settled"):
+                rows.append(dict(thread, threadId="to-archive", status="idle"))
             if attention_phase and not east and not args.get("settled"):
                 for kind in ("command", "monitor", "background_task"):
                     rows.append(dict(thread, threadId=kind, status="waiting",
@@ -369,8 +373,16 @@ class T3(BaseHTTPRequestHandler):
             titles[east, args["threadId"]] = args["title"]
             return value(dict(action="rename", threadId=args["threadId"], title=args["title"], sequence=22))
         if name == "t3_thread_organize":
+            if args["action"] == "archive":
+                assert args == {"threadId": "to-archive", "action": "archive", "environmentId": "east"}
+                if fail_organize.is_set():
+                    return value(dict(ok=True))  # No sequence, so the write is unconfirmed.
+                release.set()
+                assert archive_read.wait(3), "Conversation worker blocked during archive"
+                archive_fixture.clear()
+                return value(dict(sequence=23))
             assert args == {"threadId": "done", "action": "settle"}
-            if fail_settle.is_set():
+            if fail_organize.is_set():
                 return result(dict(isError=True, content=[]))
             for row in completion_rows:
                 if row.get("threadId") == "done":
@@ -394,6 +406,8 @@ class T3(BaseHTTPRequestHandler):
             assert args["attachments"][0]["id"] == "pending"
             return value(dict(messageId="m", runId="r", threadId=args["threadId"]))
         if name == "t3_thread_read":
+            if archive_fixture.is_set() and args["threadId"] == "b":
+                archive_read.set()
             if args.get("maxCharsPerItem") == 1:
                 assert args == dict(threadId="a", environmentId="east", limit=1, maxCharsPerItem=1)
                 return value(dict(thread=dict(activeRunId="active"), items=[]))
@@ -880,9 +894,9 @@ def test_completion_inbox():
         command(type="settle", **ref(next_rows["question"]), status=409)
         command(type="settle", **ref(next_rows["background"]), status=409)
         assert not any(name == "t3_thread_organize" for name, _ in calls[start:])
-        fail_settle.set()
+        fail_organize.set()
         command(type="settle", **ref(newer), status=409)
-        fail_settle.clear()
+        fail_organize.clear()
         assert lookup(api())["done"]["inbox"] == "Open"
         command(type="settle", **ref(newer))
         wait_for(lambda s: "done" not in lookup(s))
@@ -892,6 +906,45 @@ def test_completion_inbox():
     refresh()
     wait_for(lambda s: "done" not in lookup(s))
     print("Passed Done inbox priority, handling and reopening on a new run without reading transcripts")
+
+
+def test_archive():
+    start = len(calls)
+    def lookup(s):
+        return {c["id"]: c for c in s["cards"]}
+
+    archive_fixture.set()
+    try:
+        source = lookup(api())["t3:west:a"]
+        receipt = command(type="message", text="Refresh simulated archive", **ref(source))
+        history(source, ticket=receipt["ticket"])
+        card = wait_for(lambda s: lookup(s).get("t3:east:to-archive"))
+        request = dict(type="archive", **ref(card))
+        command(**dict(request, version="stale"), status=409)
+        command(type="archive", **ref(source), status=409)
+        assert not any(name == "t3_thread_organize" for name, _ in calls[start:])
+        fail_organize.set()
+        command(**request, status=409)
+        fail_organize.clear()
+        assert card["id"] in lookup(api())
+
+        # The listener serves commands synchronously. The conversation worker
+        # must still acquire the board mutex to move from read a to read b
+        # while T3 holds the archive response.
+        archive_read.clear()
+        hold("t3_thread_read", threadId="a")
+        command(type="thread", id=source["id"])
+        def during_read():
+            command(type="thread", id="t3:west:b")
+            assert command(**request)["ok"]
+        while_blocked(during_read)
+        assert card["id"] not in lookup(api())
+        command(**request, status=409)
+        assert sum(name == "t3_thread_organize" for name, _ in calls[start:]) == 2
+    finally:
+        fail_organize.clear()
+        archive_fixture.clear()
+    print("Passed scoped thread archive with concurrent reads, stale and unconfirmed writes")
 
 
 def test_child_cards():
@@ -1712,6 +1765,7 @@ def test_board():
     test_reviews()
     test_attention()
     test_completion_inbox()
+    test_archive()
     test_child_cards()
     imported = next(t for t in s["cards"] if t["id"] == "abc")
     assert [m["text"] for m in history(imported)["items"]] == ["Which format?", "Export logs"]

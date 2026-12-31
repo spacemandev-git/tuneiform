@@ -261,10 +261,22 @@ priv fn visible(s: Snapshot, v: View) -> Vec<u64> {
             if scope.is_empty() || v.project.is_empty() || v.project == scope { rows.push(i) }
         }
     } else if v.page == .Inbox {
+        let history = v.box == "Open" && v.triage == "Done"
         for i in 0..s.cards.len() {
             let c = s.cards[i]
-            if (c.inbox == v.box || (c.id == v.reader.id && c.reason == "Done" && v.box == "Open" && c.inbox == "Handled")) &&
-                in_triage(c, v.triage) && matches(c, v) { rows.push(i) }
+            let reading = c.id == v.reader.id && c.reason == "Done" && v.box == "Open" && c.inbox == "Handled"
+            let notification = (c.inbox == v.box || reading) && in_triage(c, v.triage)
+            if (notification || (history && recent_done(c, s.doneDays))) && matches(c, v) { rows.push(i) }
+        }
+        if history {
+            rows.sort_by { i, j =>
+                let a = s.cards[i]
+                let b = s.cards[j]
+                if (a.inbox == "Open") != (b.inbox == "Open") {
+                    if a.inbox == "Open" { .Less } else { .Greater }
+                } else if a.touched != b.touched { b.touched.cmp(a.touched) }
+                else { i.cmp(j) }
+            }
         }
     } else {
         for name in lanes() {

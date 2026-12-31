@@ -167,16 +167,18 @@ test "help overlay opens, scrolls and closes cleanly across compact and wide scr
         let seen_cards = false
         let seen_inbox = false
         let seen_general = false
-        for step in 0..8 {
+        let seen_archive = false
+        for step in 0..10 {
             input(mut v, s, rows, if step % 2 == 0 { terminal.KEY_PAGE_DOWN } else { 'j' })
             render(mut small, s, mut v, rows, "", false, mut hits)
             let view_text = grid_text(small, 2, 11)
             if view_text.contains("Board & Views") { seen_board = true }
             if view_text.contains("Cards & Tasks") { seen_cards = true }
             if view_text.contains("Inbox & Thread") { seen_inbox = true }
+            if view_text.contains("Archive open thread") { seen_archive = true }
             if view_text.contains("General") { seen_general = true }
         }
-        assert seen_board && seen_cards && seen_inbox && seen_general
+        assert seen_board && seen_cards && seen_inbox && seen_archive && seen_general
         input(mut v, s, rows, terminal.KEY_END)
         render(mut small, s, mut v, rows, "", false, mut hits)
         let max_scroll = v.helpScroll

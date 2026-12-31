@@ -374,6 +374,7 @@ priv fn reader_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process 
             v.reader.summary = false
             reset_page(mut v)
         } else if code == 'd' { finish_inbox(mut v, t) }
+        else if code == 'Z' { archive_thread(mut v, t) }
         else if code == 'o' { v.message = open_link(t.link) }
         else if code == 'v' { start_stage(mut v, t) }
         else if code == 't' && t.dispatch {

@@ -134,7 +134,7 @@ priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.s
             else if code == 'e' && !c.questions.is_empty() { v.editing = .Answer }
             else if code == 'e' && c.reply { v.editing = .Reply }
             else { v.message = "Action unavailable for this card" }
-        } else if v.page == .Inbox && (code == 'z' || code == 'x' || code == 'r') {
+        } else if v.page == .Inbox && !c.inbox.is_empty() && (code == 'z' || code == 'x' || code == 'r') {
             let action = if code == 'r' { "reopen" } else if code == 'z' { "snooze" } else { "handle" }
             v.request = std.json.encode(Mark { type: "mark", id: c.id.clone(), version: c.version.clone(), action })
             v.message = "Updating board…"

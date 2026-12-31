@@ -15,16 +15,29 @@ priv fn finish_inbox(mut v: View, t: Card) {
     v.message = "Moving to Done…"
 }
 
-priv enum Settlement {
+priv fn can_archive(t: Card) -> bool {
+    t.kind == "thread" && t.canSettle && !t.threadId.is_empty() && !t.reserved &&
+        t.lane != "Running" && !t.pendingChildren && t.activeChildren == 0
+}
+
+priv fn archive_thread(mut v: View, t: Card) {
+    if !can_archive(t) || !v.request.is_empty() || v.editing != .None || sending(v.reader) { return }
+    v.request = std.json.encode(Mark { type: "archive", id: t.id.clone(), version: t.version.clone(), action: "archive" })
+    v.message = "Archiving thread…"
+}
+
+priv enum Organization {
     Reply { response: http.Response },
     Remote { session: Session, generation: u64, args: str }
 }
 
-priv fn prepare_settle(mut e: Engine, id: str, version: str, now: u64) -> Settlement needs { std.sys.Fs } {
+priv fn prepare_organization(mut e: Engine, id: str, version: str, archive: bool, now: u64) -> Organization needs { std.sys.Fs } {
     let data = snapshot(e, now)
     let .Some(t) = card_by_id(data, id) else { return .Reply { response: error_reply("Card no longer on the board.") } }
-    if !can_finish(t) || t.version != version {
-        return .Reply { response: error_reply("This item changed or cannot be settled. Check the thread.") }
+    let eligible = if archive { can_archive(t) } else { can_finish(t) }
+    if !eligible || t.version != version {
+        let reason = if archive { "archived" } else { "settled" }
+        return .Reply { response: error_reply("This item changed or cannot be $reason. Check the thread.") }
     }
     if t.kind == "local" {
         let b = e.ledger.clone()
@@ -43,34 +56,39 @@ priv fn prepare_settle(mut e: Engine, id: str, version: str, now: u64) -> Settle
         return .Reply { response: commit_board(mut e, move b) }
     }
     if e.demo {
-        apply_settlement(mut e, id, version)
+        apply_organization(mut e, id, version, archive)
         return .Reply { response: json_reply(200, "{\"ok\":true}") }
     }
     if e.data.connection != "connected" || !e.t3.tools.contains("t3_thread_organize") {
-        return .Reply { response: error_reply("T3 is unavailable for settlement.") }
+        return .Reply { response: error_reply("T3 is unavailable for thread organization.") }
     }
-    let args = scoped(e.t3, t.machine, "\"threadId\":${quote(t.threadId)},\"action\":\"settle\"")
+    let action = if archive { "archive" } else { "settle" }
+    let args = scoped(e.t3, t.machine, "\"threadId\":${quote(t.threadId)},\"action\":\"$action\"")
     let session = e.t3.clone()
     // Reserve this single RPC's sequence before releasing the mutex.
     e.t3.serial += 1
     .Remote { session, generation: e.generation, args }
 }
 
-priv fn apply_settlement(mut e: Engine, id: str, version: str) {
+priv fn apply_organization(mut e: Engine, id: str, version: str, archive: bool) {
+    if archive {
+        e.data.cards = e.data.cards.filter { card => card.id != id || card.version != version }
+        return
+    }
     for card in mut e.data.cards {
         if card.id != id || card.version != version { continue }
         card.settled = true
         card.lane = "Done"
-        card.reason = ""
+        if card.reason != "Failed" && card.reason != "Interrupted" { card.reason = "" }
     }
 }
 
 // Never hold the board mutex during a remote write. On return, only update
 // the selected run, and invalidate any fleet scan that predates this change.
-priv fn settle(store: std.sync.Mutex<Engine>, cmd: std.json.Value) -> http.Response needs { http.Client, std.sys.Clock, std.sys.Fs } {
+priv fn organize_thread(store: std.sync.Mutex<Engine>, cmd: std.json.Value, archive: bool) -> http.Response needs { http.Client, std.sys.Clock, std.sys.Fs } {
     let id = str_field(cmd, "id")
     let version = str_field(cmd, "version")
-    let work = store.with { mut e => prepare_settle(mut e, id, version, clock_ms()) }
+    let work = store.with { mut e => prepare_organization(mut e, id, version, archive, clock_ms()) }
     match move work {
         .Reply { response } => response,
         .Remote { session, generation, args } => {
@@ -80,9 +98,10 @@ priv fn settle(store: std.sync.Mutex<Engine>, cmd: std.json.Value) -> http.Respo
                 e.t3.serial = std.num.max(e.t3.serial, session.serial)
                 e.next = 0
                 if field(result, "sequence").as_u64().is_none() {
-                    return error_reply("T3 did not confirm settlement. Check the source.")
+                    let action = if archive { "archiving" } else { "settlement" }
+                    return error_reply("T3 did not confirm $action. Check the source.")
                 }
-                apply_settlement(mut e, id, version)
+                apply_organization(mut e, id, version, archive)
                 json_reply(200, "{\"ok\":true}")
             }
         }
