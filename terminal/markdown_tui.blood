@@ -45,8 +45,254 @@ priv fn literal_break(text: str, start: u64, width: u64, method: ui.tokens.Width
     ui.tokens.LineBreak { end: pos, next: pos, cols }
 }
 
+priv struct WrappedCellLine { spans: Vec<MdSpan> = [], cols: u64 = 0 }
+
+@derive(Copy)
+priv struct CellSpanRange { start: u64, end: u64, span: u64 }
+
+priv fn table_tui_widths(natural: Vec<u64>, avail: u64) -> Option<Vec<u64>> {
+    let cols = natural.len()
+    if cols == 0 { return .None }
+    let sep_total = if cols > 1 { 3 * (cols - 1) } else { 0 }
+    if avail < sep_total + cols { return .None }
+    let budget = avail - sep_total
+    let nat_sum: u64 = 0
+    for w in natural { nat_sum += std.num.max(1, w) }
+    if nat_sum <= budget {
+        let exact: Vec<u64> = []
+        for w in natural { exact.push(std.num.max(1, w)) }
+        return .Some(move exact)
+    }
+    let widths = Vec.filled<u64>(cols, 0)
+    let done = Vec.filled<bool>(cols, false)
+    let remaining = budget
+    let rem_cols = cols
+    let floor_w = std.num.min(4, budget / cols)
+    while rem_cols > 0 {
+        let share = remaining / rem_cols
+        let locked = for c in 0..cols {
+            if done[c] { continue }
+            let nat = std.num.max(1, natural[c])
+            if nat <= share {
+                widths[c] = nat
+                done[c] = true
+                remaining -= nat
+                rem_cols -= 1
+                break true
+            }
+        } else { false }
+        if !locked { break }
+    }
+    if rem_cols > 0 {
+        let total_weight: u64 = 0
+        for c in 0..cols {
+            if done[c] { continue }
+            widths[c] = floor_w
+            total_weight += std.num.min(60, std.num.max(1, natural[c]))
+        }
+        let extra = remaining - rem_cols * floor_w
+        let given: u64 = 0
+        for c in 0..cols {
+            if done[c] { continue }
+            let weight = std.num.min(60, std.num.max(1, natural[c]))
+            let add = if total_weight > 0 { extra * weight / total_weight } else { 0 }
+            widths[c] += add
+            given += add
+        }
+        let leftover = extra - given
+        let c: u64 = 0
+        while leftover > 0 && c < cols {
+            if !done[c] {
+                widths[c] += 1
+                leftover -= 1
+            }
+            c += 1
+        }
+    }
+    .Some(move widths)
+}
+
+priv fn wrap_table_cell(spans: Vec<MdSpan>, col_w: u64, method: ui.tokens.WidthMethod) -> Vec<WrappedCellLine> {
+    let text = ""
+    let ranges: Vec<CellSpanRange> = []
+    for i in 0..spans.len() {
+        let s = spans[i]
+        if s.text.is_empty() { continue }
+        let start = text.len()
+        text.push(s.text)
+        ranges.push(CellSpanRange { start, end: text.len(), span: i })
+    }
+    if text.is_empty() { return [WrappedCellLine {}] }
+    let out: Vec<WrappedCellLine> = []
+    let pos: u64 = 0
+    while pos < text.len() {
+        let part = ui.tokens.wrap_break_with(text, pos, text.len(), col_w, method)
+        let line_end = part.end
+        let next_pos = part.next
+        let cols = part.cols
+        if next_pos <= pos {
+            line_end = std.text.cluster_bounded(text, pos, text.len()).end
+            next_pos = line_end
+            cols = ui.tokens.str_width_with(text[pos..line_end], method)
+        }
+        let seg_spans: Vec<MdSpan> = []
+        for r in ranges {
+            if r.end <= pos { continue }
+            if r.start >= line_end { break }
+            let lo = std.num.max(pos, r.start) - r.start
+            let hi = std.num.min(line_end, r.end) - r.start
+            if hi > lo {
+                let src = spans[r.span]
+                seg_spans.push(MdSpan {
+                    text: src.text[lo..hi].clone(), strong: src.strong, emphasis: src.emphasis,
+                    code: src.code, strike: src.strike, link: src.link, target: src.target.clone()
+                })
+            }
+        }
+        out.push(WrappedCellLine { spans: move seg_spans, cols })
+        pos = next_pos
+    }
+    if out.is_empty() { out.push(WrappedCellLine {}) }
+    out
+}
+
+priv fn push_table_text(mut layout: TranscriptLayout, line: MdLine, span: MdSpan) {
+    if span.text.is_empty() { return }
+    layout.text.push(span.text)
+    if !span.target.is_empty() { layout.targets.push(span.target.clone()) }
+    layout.runs.push(TextRun {
+        end: layout.text.len(),
+        style: run_style(line, span),
+        link: if span.target.is_empty() { 0 } else { layout.targets.len() }
+    })
+}
+
+priv fn table_continuation_prefix(prefix: str, method: ui.tokens.WidthMethod) -> str {
+    if !prefix.contains("│") { return "" }
+    let out = ""
+    let pos: u64 = 0
+    while pos < prefix.len() {
+        let end = std.text.cluster_bounded(prefix, pos, prefix.len()).end
+        let glyph = prefix[pos..end]
+        if glyph == "│" { out.push("│") }
+        else { out.push(std.text.repeat(" ", ui.tokens.str_width_with(glyph, method))) }
+        pos = end
+    }
+    out
+}
+
+priv fn layout_table_line(mut layout: TranscriptLayout, line: MdLine, natural: Vec<u64>) -> bool {
+    if layout.width < 2 || natural.is_empty() { return false }
+    let indent = std.num.min(layout.width - 2, ui.tokens.str_width_with(line.prefix, layout.method))
+    let avail = layout.width - indent
+    let cols = natural.len()
+    let sep_total = if cols > 1 { 3 * (cols - 1) } else { 0 }
+    if avail < sep_total + cols { return false }
+    let nat_total = sep_total
+    for w in natural { nat_total += std.num.max(1, w) }
+    // Keep narrow tables identical to the existing single-line path when spans exist.
+    if nat_total <= avail && !line.spans.is_empty() { return false }
+    let .Some(col_widths) = table_tui_widths(natural, avail) else { return false }
+    if line.tableRule {
+        let bars: Vec<str> = []
+        for w in col_widths { bars.push(std.text.repeat("─", w)) }
+        let start = layout.text.len()
+        let first_run = layout.runs.len()
+        push_table_text(mut layout, line, MdSpan { text: std.text.join(bars, "─┼─") })
+        layout.rows.push(TextRow {
+            kind: .Table, prefix: line.prefix.clone(), indent,
+            start, end: layout.text.len(), run: first_run
+        })
+        return true
+    }
+    if line.cells.is_empty() { return false }
+    let wrapped: Vec<Vec<WrappedCellLine>> = []
+    let max_lines: u64 = 1
+    for c in 0..cols {
+        let cell_lines: Vec<WrappedCellLine> = if c < line.cells.len() {
+            wrap_table_cell(line.cells[c], col_widths[c], layout.method)
+        } else { [WrappedCellLine {}] }
+        max_lines = std.num.max(max_lines, cell_lines.len())
+        wrapped.push(move cell_lines)
+    }
+    let cont_prefix = table_continuation_prefix(line.prefix, layout.method)
+    for sub in 0..max_lines {
+        let start = layout.text.len()
+        let first_run = layout.runs.len()
+        for c in 0..cols {
+            if c > 0 { push_table_text(mut layout, line, MdSpan { text: " │ " }) }
+            let w = col_widths[c]
+            if sub < wrapped[c].len() {
+                let seg = wrapped[c][sub]
+                let pad = std.u64.saturating_sub(w, seg.cols)
+                let align = if c < line.tableAlign.len() { line.tableAlign[c] } else { 0u8 }
+                let left_pad = if align == 2 { pad } else if align == 1 { pad / 2 } else { 0 }
+                let right_pad = pad - left_pad
+                if left_pad > 0 {
+                    push_table_text(mut layout, line, MdSpan { text: std.text.repeat(" ", left_pad) })
+                }
+                for span in seg.spans { push_table_text(mut layout, line, span) }
+                if right_pad > 0 {
+                    push_table_text(mut layout, line, MdSpan { text: std.text.repeat(" ", right_pad) })
+                }
+            } else {
+                push_table_text(mut layout, line, MdSpan { text: std.text.repeat(" ", w) })
+            }
+        }
+        let prefix = if sub == 0 { line.prefix.clone() } else { cont_prefix.clone() }
+        layout.rows.push(TextRow {
+            kind: .Table, prefix, indent,
+            start, end: layout.text.len(), run: first_run
+        })
+    }
+    true
+}
+
+priv fn layout_lines(mut layout: TranscriptLayout, lines: Vec<MdLine>) {
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].kind == .Table {
+            let end = i + 1
+            while end < lines.len() && lines[end].kind == .Table { end += 1 }
+            let col_count: u64 = 0
+            for j in i..end {
+                col_count = std.num.max(col_count, lines[j].cells.len())
+                col_count = std.num.max(col_count, lines[j].tableWidths.len())
+            }
+            if col_count > 0 {
+                let natural = Vec.filled<u64>(col_count, 1)
+                for j in i..end {
+                    for c in 0..std.num.min(col_count, lines[j].tableWidths.len()) {
+                        natural[c] = std.num.max(natural[c], lines[j].tableWidths[c])
+                    }
+                    if lines[j].tableRule { continue }
+                    for c in 0..lines[j].cells.len() {
+                        let w: u64 = 0
+                        for span in lines[j].cells[c] {
+                            w += ui.tokens.str_width_with(span.text, layout.method)
+                        }
+                        natural[c] = std.num.max(natural[c], w)
+                    }
+                }
+                for j in i..end {
+                    if !layout_table_line(mut layout, lines[j], natural) {
+                        layout_line(mut layout, lines[j])
+                    }
+                }
+                i = end
+                continue
+            }
+        }
+        layout_line(mut layout, lines[i])
+        i += 1
+    }
+}
+
 priv fn layout_line(mut layout: TranscriptLayout, line: MdLine) {
     if layout.width < 2 { return }
+    if line.kind == .Table && !line.tableWidths.is_empty() && (line.tableRule || !line.cells.is_empty()) {
+        if layout_table_line(mut layout, line, line.tableWidths) { return }
+    }
     let start = layout.text.len()
     let run = layout.runs.len()
     for span in line.spans {

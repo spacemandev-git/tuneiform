@@ -1,0 +1,147 @@
+namespace tuneiform
+
+priv fn table_test_scene(width: f32, height: f32 = 900.0) -> ui.Scene<Event> {
+    let scene = ui.Scene.open<Event>(2048, width, height)
+    scene.prefer(.Instant)
+    scene
+}
+
+priv fn table_test_frame(mut scene: ui.Scene<Event>, s: Desktop) {
+    let shell = ui.FakeShell {}
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, { s, mut v => paint(1, s, mut v) })
+}
+
+priv fn table_test_click(mut scene: ui.Scene<Event>, mut s: Desktop, id: ui.Id) {
+    let .Some(rect) = scene.rect_of(id) else { assert false; return }
+    let x = rect.x + rect.w * 0.5
+    let y = rect.y + rect.h * 0.5
+    for input in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] {
+        scene.input_with(mut s, input, { s, mut v => paint(1, s, mut v) }, { mut s, move event, move cmds =>
+            apply_event(mut s, move event, mut cmds)
+            cmds
+        })
+    }
+}
+
+priv fn table_test_desktop(markdown: str, compact: bool = false) -> Desktop {
+    let s = Desktop { data: sample_board(), compact }
+    s.data.cards[1].reply = true
+    s.view.reader.id = "B"
+    s.view.reader.page.items.push(Message { author: "Agent", text: markdown.clone() })
+    cache_lines(mut s.view.reader)
+    s
+}
+
+priv fn table_collect_texts(d: ui.engine.Decl, root: ui.Id) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(node) = d.find(root) else { return out }
+    let at = node.to_u64()
+    for i in at..d.end[at].to_u64() {
+        if !(d.kind[i] is .Text) || d.text_len[i] == 0 { continue }
+        let start = d.text_at[i].to_u64()
+        out.push(std.text.from_utf8_slice(d.bytes.view_of()[start..start + d.text_len[i].to_u64()]) ?? "")
+    }
+    out
+}
+
+priv fn table_find_link_node(d: ui.engine.Decl, root: ui.Id, label: str) -> Option<ui.Id> {
+    let .Some(node) = d.find(root) else { return .None }
+    let at = node.to_u64()
+    for i in at..d.end[at].to_u64() {
+        if !(d.kind[i] is .Text) || d.text_len[i] == 0 { continue }
+        let start = d.text_at[i].to_u64()
+        let txt = std.text.from_utf8_slice(d.bytes.view_of()[start..start + d.text_len[i].to_u64()]) ?? ""
+        if txt.contains(label) { return .Some(d.id[i]) }
+    }
+    .None
+}
+
+test "native thread renders wide 4-column Markdown table with wrapped columns, no ASCII rules, and clickable links" {
+    let url = "https://docs.example/scorecard"
+    let md = std.text.join([
+        "| Area | Status | What's Built | What's Missing |",
+        "| :--- | :---: | :--- | :--- |",
+        "| **Board** | Done | Multi-lane Kanban, Live view, and `queue` controls with fast keyboard shortcuts across workspaces | Bulk drag reordering and custom saved lane filters |",
+        "| Fleet | Partial | Live CPU, RAM, disk, and GPU utilization with [Metrics Guide]($url) and sparklines | Alert thresholds and historical CSV export |",
+        "| Short | OK | Brief |  |"
+    ], "\n")
+
+    for width in [720.0f32, 1340.0f32] {
+        let compact = width <= 720.0
+        let s = table_test_desktop(md, compact)
+        let scene = table_test_scene(width, 900.0)
+        table_test_frame(mut scene, s)
+
+        let post = history_id(s.view).child("post-0")
+        let card_id = post.child("panel")
+        let content_id = card_id.child("content")
+        let table_id = content_id.child("table-0")
+
+        let .Some(card) = scene.rect_of(card_id) else { assert false; return }
+        let .Some(table) = scene.rect_of(table_id) else { assert false; return }
+        // Table stays strictly inside the 70%-capped card width.
+        assert table.w > 120.0 && table.x >= card.x - 0.5 && table.right() <= card.right() + 1.0
+
+        // Structured header + 3 data rows (4 rows total, ASCII rule skipped).
+        assert scene.rect_of(table_id.child("row-3")).is_some()
+        assert scene.rect_of(table_id.child("row-4")).is_none()
+
+        let prev_bottom: f32 = table.y
+        for r in 0..4u64 {
+            let row_id = table_id.child("row-$r")
+            let .Some(row_rect) = scene.rect_of(row_id) else { assert false; return }
+            assert row_rect.y >= prev_bottom - 0.5
+            assert row_rect.right() <= table.right() + 1.0
+            prev_bottom = row_rect.bottom()
+
+            let prev_right: f32 = row_rect.x
+            for c in 0..4u64 {
+                let .Some(cell) = scene.rect_of(row_id.child("cell-$c")) else { assert false; return }
+                assert cell.w > 20.0 && cell.h > 0.0
+                if c > 0 {
+                    // Columns sit side-by-side horizontally without overlapping.
+                    assert prev_right <= cell.x + 1.5
+                }
+                assert cell.right() <= table.right() + 1.0
+                prev_right = cell.right()
+            }
+        }
+
+        // Long prose row wraps vertically taller than the short single-line row.
+        let .Some(long_row) = scene.rect_of(table_id.child("row-1")) else { assert false; return }
+        let .Some(short_row) = scene.rect_of(table_id.child("row-3")) else { assert false; return }
+        assert long_row.h > short_row.h
+
+        // Raw ASCII table divider string must NOT be rendered.
+        let texts = table_collect_texts(scene.slab.v.decl, table_id)
+        assert !texts.is_empty()
+        for t in texts {
+            assert !t.contains("─┼─") && !t.contains("───")
+        }
+
+        // Clicking a link inside a table cell emits OpenTarget / sets pendingTarget.
+        let link_cell = table_id.child("row-2").child("cell-2")
+        let .Some(link_id) = table_find_link_node(scene.slab.v.decl, link_cell, "Metrics") else { assert false; return }
+        assert s.pendingTarget.is_empty()
+        table_test_click(mut scene, mut s, link_id)
+        assert s.pendingTarget == url
+    }
+}
+
+test "native thread renders blockquoted tables with prefix inset inside the card" {
+    let md = "> | Col A | Col B |\n> | --- | --- |\n> | Left | Right with enough words to stay neatly bounded |"
+    let s = table_test_desktop(md, true)
+    let scene = table_test_scene(720.0, 900.0)
+    table_test_frame(mut scene, s)
+
+    let card_id = history_id(s.view).child("post-0").child("panel")
+    let wrap_id = card_id.child("content").child("table-wrap-0")
+    let table_id = wrap_id.child("table-0")
+    let .Some(card) = scene.rect_of(card_id) else { assert false; return }
+    let .Some(prefix) = scene.rect_of(wrap_id.child("prefix")) else { assert false; return }
+    let .Some(table) = scene.rect_of(table_id) else { assert false; return }
+    assert prefix.right() <= table.x + 1.0
+    assert table.right() <= card.right() + 1.0
+    assert scene.rect_of(table_id.child("row-1").child("cell-1")).is_some()
+}

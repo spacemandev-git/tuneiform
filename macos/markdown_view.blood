@@ -90,7 +90,11 @@ priv fn inline_text(mut v: ui.View<Event>, p: AppPalette, line: MdLine, width: f
                             fill: ui.Color.from_rgb(p.subtle, 1.0), pin_y: .Center })
                         v.text("strike", text, part.style)
                     }
-                } else if !span.target.is_empty() { v.text("link-$i", text, part.style) }
+                } else if !span.target.is_empty() {
+                    if last == first + 1 && part.width > width {
+                        v.text_box("link-$i", text, .Fill, .Hug, part.style)
+                    } else { v.text("link-$i", text, part.style) }
+                }
                 else if last == first + 1 { v.text_box("whole", text, .Fill, .Hug, part.style) }
                 else { v.label_styled(text, part.style) }
                 if !span.target.is_empty() {
@@ -126,29 +130,211 @@ priv fn monospace_block(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>
     }
 }
 
+priv fn measure_cell_width(mut v: ui.View<Event>, spans: Vec<MdSpan>, size: f32, max_chars: u64 = 0) -> f32 {
+    let body_line = MdLine { kind: .Body }
+    let total: f32 = 0.0
+    let seen: u64 = 0
+    for span in spans {
+        if span.text.is_empty() { continue }
+        let font = prose_font(body_line, span, size)
+        if max_chars == 0 {
+            total += v.measure_text(span.text, font)
+            continue
+        }
+        let pos: u64 = 0
+        while pos < span.text.len() && seen < max_chars {
+            pos = std.text.cluster_bounded(span.text, pos, span.text.len()).end
+            seen += 1
+        }
+        if pos > 0 { total += v.measure_text(span.text[0..pos], font) }
+        if seen >= max_chars { break }
+    }
+    total
+}
+
+priv fn table_column_widths(mut v: ui.View<Event>, lines: Vec<MdLine>, row_indices: Vec<u64>,
+    col_count: u64, table_w: f32, cell_pad_x: f32, cell_size: f32) -> Vec<f32> {
+    let dividers_w = if col_count > 1 { (col_count - 1).to_f32() } else { 0.0 }
+    let avail_w = std.num.max(col_count.to_f32() * 24.0, table_w - dividers_w)
+    let pad_total = 2.0 * cell_pad_x + 2.0
+    let min_col = std.num.min(64.0, avail_w / col_count.to_f32())
+    let tiny_floor = std.num.min(36.0, min_col)
+    let natural = Vec.filled<f32>(col_count, tiny_floor)
+    let weight = Vec.filled<f32>(col_count, tiny_floor)
+    for r_idx in row_indices {
+        let row = lines[r_idx]
+        let limit = std.num.min(col_count, row.cells.len())
+        for c in 0..limit {
+            let full_w = measure_cell_width(mut v, row.cells[c], cell_size) + pad_total
+            let cap_w = measure_cell_width(mut v, row.cells[c], cell_size, 60) + pad_total
+            natural[c] = std.num.max(natural[c], full_w)
+            weight[c] = std.num.max(weight[c], cap_w)
+        }
+    }
+    let nat_sum: f32 = 0.0
+    for c in 0..col_count { nat_sum += natural[c] }
+    let widths = Vec.filled<f32>(col_count, min_col)
+    if nat_sum <= avail_w {
+        let spare = avail_w - nat_sum
+        let total_w: f32 = 0.0
+        for c in 0..col_count { total_w += weight[c] }
+        for c in 0..col_count {
+            let share = if total_w > 0.0 { spare * (weight[c] / total_w) } else { spare / col_count.to_f32() }
+            widths[c] = natural[c] + share
+        }
+    } else {
+        let done = Vec.filled<bool>(col_count, false)
+        let remaining = avail_w
+        let rem_cols = col_count
+        while rem_cols > 0 {
+            let equal_share = remaining / rem_cols.to_f32()
+            let locked = for c in 0..col_count {
+                if done[c] { continue }
+                if natural[c] <= equal_share {
+                    widths[c] = std.num.max(tiny_floor, natural[c])
+                    done[c] = true
+                    remaining -= widths[c]
+                    rem_cols -= 1
+                    break true
+                }
+            } else { false }
+            if !locked { break }
+        }
+        while rem_cols > 0 {
+            let total_w: f32 = 0.0
+            for c in 0..col_count {
+                if !done[c] { total_w += std.num.max(min_col, weight[c]) }
+            }
+            let clamped = for c in 0..col_count {
+                if done[c] { continue }
+                let w = std.num.max(min_col, weight[c])
+                let proposed = if total_w > 0.0 { remaining * (w / total_w) } else { remaining / rem_cols.to_f32() }
+                if proposed < min_col {
+                    widths[c] = min_col
+                    done[c] = true
+                    remaining -= min_col
+                    rem_cols -= 1
+                    break true
+                }
+            } else { false }
+            if !clamped {
+                for c in 0..col_count {
+                    if done[c] { continue }
+                    let w = std.num.max(min_col, weight[c])
+                    widths[c] = if total_w > 0.0 { remaining * (w / total_w) } else { remaining / rem_cols.to_f32() }
+                    done[c] = true
+                }
+                rem_cols = 0
+            }
+        }
+    }
+    let used: f32 = 0.0
+    for c in 0..col_count { used += widths[c] }
+    widths[col_count - 1] = std.num.max(tiny_floor, widths[col_count - 1] + (avail_w - used))
+    widths
+}
+
+priv fn render_table_box(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>, start: u64,
+    row_indices: Vec<u64>, col_count: u64, avail_width: f32, size: f32, body: ui.Id, selection: NativeSelection) {
+    let table_w = std.num.max(120.0, avail_width - 2.0)
+    let cell_size = std.num.max(11.0, size - 1.0)
+    let cell_pad_x: f32 = if table_w < 360.0 || col_count >= 5 { 6.0 } else { 10.0 }
+    let col_widths = table_column_widths(mut v, lines, row_indices, col_count, table_w, cell_pad_x, cell_size)
+    let outer_style = v.style(ui.Style {
+        bg: rgb(p.base), border: .Some(border_subtle(p)), border_w: 1.0,
+        pad: ui.Insets.all(1.0), radius: CONTROL_RADIUS
+    })
+    let divider_style = v.style(ui.Style { bg: rgb(p.edge) })
+    let header_style = v.style(ui.Style { bg: rgb(p.tile) })
+    let body_style = v.style(ui.Style { bg: rgb(p.base) })
+    let zebra_style = v.style(ui.Style { bg: .Some(tone_tint(p.base, p.tile, 0.35)) })
+    v.col("table-$start", ui.Box { style: outer_style, w: .Fill }) { mut v =>
+        for r in 0..row_indices.len() {
+            if r > 0 {
+                v.rect("sep-$r", ui.Box { h: .Fixed { pt: 1.0 }, style: divider_style })
+            }
+            let row = lines[row_indices[r]]
+            let row_style = if row.tableHeader { header_style }
+                else if r % 2 == 0 { zebra_style } else { body_style }
+            v.row("row-$r", ui.Box { w: .Fill, style: row_style }) { mut v =>
+                for c in 0..col_count {
+                    if c > 0 {
+                        v.rect("vsep-$c", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: divider_style })
+                    }
+                    let cell_w = col_widths[c]
+                    v.col("cell-$c", ui.Box {
+                        w: if c + 1 == col_count { .Fill } else { .Fixed { pt: cell_w } },
+                        pad: ui.Insets.xy(cell_pad_x, 7.0)
+                    }) { mut v =>
+                        paint_selection(mut v, p, selection)
+                        if c < row.cells.len() && !row.cells[c].is_empty() {
+                            let cell_line = MdLine { kind: .Body, spans: row.cells[c].clone() }
+                            let inner_w = std.num.max(24.0, cell_w - 2.0 * cell_pad_x)
+                            inline_text(mut v, p, cell_line, inner_w, cell_size, body, selection)
+                        } else {
+                            v.spacer("empty", .Fill, .Fixed { pt: 1.0 })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn markdown_table(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>, start: u64, end: u64,
+    width: f32, size: f32, body: ui.Id, selection: NativeSelection) {
+    let row_indices: Vec<u64> = []
+    let col_count: u64 = 0
+    for j in start..end {
+        if !lines[j].tableRule && !lines[j].cells.is_empty() {
+            row_indices.push(j)
+            col_count = std.num.max(col_count, lines[j].cells.len())
+        }
+    }
+    if row_indices.is_empty() || col_count == 0 { return }
+    let prefix = lines[start].prefix
+    if prefix.is_empty() {
+        render_table_box(mut v, p, lines, start, row_indices, col_count, width, size, body, selection)
+        return
+    }
+    v.row("table-wrap-$start", ui.Box { w: .Fill }) { mut v =>
+        let font = ui.Font { size_pt: size, face: ui.FACE_SEMIBOLD }
+        let color: u32 = if prefix.contains("│") { p.secondary } else { p.positive }
+        let marker = v.style(ui.Style { color: rgb(color), font })
+        let inset = v.measure_text(prefix, font) + 4.0
+        v.text_box("prefix", prefix, .Fixed { pt: inset }, .Hug, marker)
+        render_table_box(mut v, p, lines, start, row_indices, col_count,
+            std.num.max(120.0, width - inset), size, body, selection)
+    }
+}
+
 priv fn rich_body(mut v: ui.View<Event>, p: AppPalette, lines: Vec<MdLine>, width: f32, size: f32, selection: NativeSelection) {
     v.col("content", ui.Box { gap: 4.0 }) { mut v =>
         let body = v.scope_id()
         select_gesture(mut v, body, .Markdown { target: "" })
         let i: u64 = 0
-        let table_end: u64 = 0
         while i < lines.len() {
             let line = lines[i]
-            if line.kind == .Code || (line.kind == .Table && i >= table_end) {
+            if line.kind == .Code {
                 let end = i + 1
-                while end < lines.len() && lines[end].kind == line.kind { end += 1 }
-                // Tables with links need separate hit regions, still in the table's fixed-width font.
-                if line.kind == .Table {
-                    for j in i..end {
-                        for span in lines[j].spans { if !span.target.is_empty() { table_end = end; break } }
-                        if table_end == end { break }
-                    }
-                }
-                if i >= table_end {
+                while end < lines.len() && lines[end].kind == .Code { end += 1 }
+                monospace_block(mut v, p, lines, i, end, size, selection)
+                i = end
+                continue
+            }
+            if line.kind == .Table {
+                let end = i + 1
+                while end < lines.len() && lines[end].kind == .Table { end += 1 }
+                let structured = for j in i..end {
+                    if !lines[j].cells.is_empty() { break true }
+                } else { false }
+                if structured {
+                    markdown_table(mut v, p, lines, i, end, width, size, body, selection)
+                } else {
                     monospace_block(mut v, p, lines, i, end, size, selection)
-                    i = end
-                    continue
                 }
+                i = end
+                continue
             }
             if line.kind == .Rule {
                 let rule = v.style(ui.Style { bg: rgb(p.edge) })
