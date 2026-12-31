@@ -221,7 +221,8 @@ priv fn composer_changed(mut s: Desktop) {
     s.compose.last = s.view.draft.clone()
 }
 
-priv fn composer_clipboard(mut s: Desktop, host: u64) -> bool needs { ui.WindowHost } {
+priv fn composer_clipboard(mut s: Desktop, host: u64) -> bool
+needs { ui.WindowHost, std.sys.Process, std.sys.Fs, std.sys.Env } {
     if s.compose.edit.copy.is_empty() && !s.compose.edit.paste { return false }
     reconcile_composer(mut s)
     let _ = caret_solid(mut s)
@@ -232,6 +233,12 @@ priv fn composer_clipboard(mut s: Desktop, host: u64) -> bool needs { ui.WindowH
         s.compose.edit.cut = false
     }
     if s.compose.edit.paste {
+        if !s.view.reader.id.is_empty() && s.compose.kind == .Message && paste_clipboard_image() is .Some(path) &&
+            attach_pasted_image(mut s.view, s.data, path) {
+            s.compose.edit.paste = false
+            composer_changed(mut s)
+            return true
+        }
         if ui.engine.host_clipboard_read(host) is .Some(value) {
             draft_paste(mut s.compose.edit, mut s.view.draft, value)
         } else { s.view.message = "Clipboard unavailable" }

@@ -1,0 +1,139 @@
+namespace tuneiform
+
+priv fn paste_desktop() -> Desktop {
+    let s = Desktop { data: sample_board() }
+    s.data.cards[1].reply = true
+    s.data.cards[1].attachments = true
+    s.data.cards[1].threadId = "thread-b"
+    s.view.reader.id = "B"
+    s
+}
+
+test "pasted image attaches to an empty composer and Enter sends it" {
+    provide { std.sys.Host } {
+        let s = paste_desktop()
+        reconcile_composer(mut s)
+        assert attach_pasted_image(mut s.view, s.data, "/tmp/paste-1.png")
+        composer_changed(mut s)
+        reconcile_composer(mut s)
+        assert s.view.editing == .Message && s.view.attachment == "/tmp/paste-1.png"
+        assert s.view.draft.is_empty() && s.view.message.is_empty() && s.compose.kind == .Message
+        desktop_input(mut s.view, s.data, terminal.KEY_ENTER)
+        assert s.view.message == "Sending…"
+        assert s.view.reader.query is .Some(q) && q.type == "message" && q.id == "B" && q.text.is_empty() &&
+            q.fileName == "paste-1.png"
+        // A second paste must not replace the image during the send.
+        assert !attach_pasted_image(mut s.view, s.data, "/tmp/paste-2.png")
+        assert s.view.attachment == "/tmp/paste-1.png"
+    }
+}
+
+test "pasted image keeps the typed text and caret as its caption" {
+    provide { std.sys.Host } {
+        for kind in [Editing.Reply, .Message] {
+            let s = paste_desktop()
+            s.view.editing = kind
+            s.view.selected = "B"
+            s.view.revision = "thread-b"
+            s.view.draft = "Look at this"
+            reconcile_composer(mut s)
+            s.compose.edit.anchor = 4
+            s.compose.edit.caret = 4
+            assert attach_pasted_image(mut s.view, s.data, "/tmp/Photo.JPEG")
+            composer_changed(mut s)
+            reconcile_composer(mut s)
+            assert s.view.editing == .Message && s.view.attachment == "/tmp/Photo.JPEG"
+            assert s.view.draft == "Look at this" && s.compose.edit.caret == 4
+            desktop_input(mut s.view, s.data, terminal.KEY_ENTER)
+            assert s.view.reader.query is .Some(q) && q.text == "Look at this" && q.fileName == "Photo.JPEG"
+        }
+    }
+}
+
+test "pasted image explains a thread without attachments" {
+    let s = paste_desktop()
+    s.data.cards[1].attachments = false
+    s.view.draft = "Text"
+    s.view.editing = .Message
+    assert attach_pasted_image(mut s.view, s.data, "/tmp/paste-1.png")
+    assert s.view.message == "Attachments unavailable for this thread (use Open in T3)."
+    assert s.view.attachment.is_empty() && s.view.draft == "Text"
+}
+
+test "pasted image leaves read-only, busy and unsupported states alone" {
+    let s = paste_desktop()
+    for path in ["/tmp/movie.mp4", "/tmp/notes.txt", "/tmp/image"] {
+        assert attach_pasted_image(mut s.view, s.data, path)
+        assert s.view.message.contains("PNG") && s.view.attachment.is_empty() && s.view.editing == .None
+    }
+    s.view.message = ""
+    s.data.cards[1].reply = false
+    assert !attach_pasted_image(mut s.view, s.data, "/tmp/paste-1.png")
+    s.data.cards[1].reply = true
+    s.view.request = "{}"
+    assert !attach_pasted_image(mut s.view, s.data, "/tmp/paste-1.png")
+    s.view.request = ""
+    s.view.editing = .Rename
+    assert !attach_pasted_image(mut s.view, s.data, "/tmp/paste-1.png")
+    s.view.editing = .None
+    s.view.reader.id = ""
+    assert !attach_pasted_image(mut s.view, s.data, "/tmp/paste-1.png")
+    assert s.view.attachment.is_empty() && s.view.message.is_empty() && s.view.editing == .None
+}
+
+test "pasted image never retargets an open message" {
+    let s = paste_desktop()
+    s.view.editing = .Message
+    s.view.selected = "B"
+    s.view.revision = "earlier-thread"
+    assert attach_pasted_image(mut s.view, s.data, "/tmp/paste-1.png")
+    assert s.view.message.contains("Destination changed") && s.view.attachment.is_empty()
+    assert s.view.revision == "earlier-thread"
+}
+
+test "clearing the caption keeps the pasted image, clearing a plain reply closes it" {
+    let s = paste_desktop()
+    s.view.draft = "Caption"
+    s.view.editing = .Message
+    reconcile_composer(mut s)
+    assert attach_pasted_image(mut s.view, s.data, "/tmp/paste-1.png")
+    s.view.draft = ""
+    composer_changed(mut s)
+    assert s.view.editing == .Message && s.view.attachment == "/tmp/paste-1.png"
+    let plain = paste_desktop()
+    plain.view.draft = "Reply"
+    plain.view.editing = .Reply
+    reconcile_composer(mut plain)
+    plain.view.draft = ""
+    composer_changed(mut plain)
+    assert plain.view.editing == .None
+}
+
+test "clipboard image path accepts only an existing absolute path" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.write_text("/tmp/My image.png", "png")?
+        assert clipboard_image_path("/tmp/My image.png\n") is .Some(path) && path == "/tmp/My image.png"
+        for output in ["", "\n", "My image.png\n", "/tmp/missing.png\n"] {
+            assert clipboard_image_path(output).is_none()
+        }
+    }
+}
+
+// Leave the real pasteboard alone when the tests run on a Mac. Host 0 has no
+// clipboard, so the text paste after the image check reports it unavailable.
+@target(os: "linux")
+test "Command-V falls through to a text paste without a macOS pasteboard" {
+    provide { ui.WindowHost, std.sys.Host } {
+        assert paste_clipboard_image().is_none()
+        let s = paste_desktop()
+        let paste = draft_key_test(.Char { ch: 'v' }, ui.Mods { cmd: true })
+        assert composer_reply(paste.clone(), 8.0, 6, false, false) is .Send(_)
+        composer_event(mut s, move paste, 8.0, 6)
+        assert s.compose.edit.paste
+        assert composer_clipboard(mut s, 0)
+        assert !s.compose.edit.paste && s.view.attachment.is_empty() && s.view.editing == .None
+        assert s.view.draft.is_empty() && s.view.message == "Clipboard unavailable"
+        assert !composer_clipboard(mut s, 0)
+    }
+}
