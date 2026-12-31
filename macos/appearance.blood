@@ -5,6 +5,58 @@ priv const PANEL_RADIUS: f32 = 14.0
 priv const CONTROL_RADIUS: f32 = 8.0
 priv const SUBTLE_RADIUS: f32 = 6.0
 
+priv const FONT_USER_REGULAR: u8 = 16u8
+priv const FONT_USER_MEDIUM: u8 = 17u8
+priv const FONT_USER_SEMIBOLD: u8 = 18u8
+priv const FONT_USER_BOLD: u8 = 19u8
+
+priv fn mono_type(mut v: ui.View<Event>, color: u32, size: f32) -> ui.StyleId {
+    v.style(ui.Style { color: rgb(color), font: ui.Font { face: ui.FACE_MONO, size_pt: size } })
+}
+
+priv fn font_family_spec(name: str) -> str {
+    match name {
+        "Avenir Next" => "Avenir Next",
+        "Helvetica Neue" => "Helvetica Neue",
+        "Georgia" => "Georgia",
+        _ => ""
+    }
+}
+
+priv fn remap_font_face(face: u8, font: str, custom_ready: bool) -> u8 {
+    if face == ui.FACE_MONO || face == ui.FACE_TABULAR_MONO { return face }
+    if font == "SF Mono" {
+        if face <= ui.FACE_BOLD || face == ui.FACE_LIGHT { return ui.FACE_MONO }
+        return face
+    }
+    if !custom_ready || font_family_spec(font).is_empty() { return face }
+    if face == ui.FACE_REGULAR || face == ui.FACE_LIGHT { return FONT_USER_REGULAR }
+    if face == ui.FACE_MEDIUM { return FONT_USER_MEDIUM }
+    if face == ui.FACE_SEMIBOLD { return FONT_USER_SEMIBOLD }
+    if face == ui.FACE_BOLD { return FONT_USER_BOLD }
+    face
+}
+
+priv fn style_fonts(mut v: ui.View<Event>, font: str, custom_ready: bool) {
+    if font == DEFAULT_FONT || (font != "SF Mono" && (!custom_ready || font_family_spec(font).is_empty())) { return }
+    let count = v.decl.style.len()
+    for node in 0..count {
+        let f = v.decl.font[node]
+        let next_face = remap_font_face(f.face, font, custom_ready)
+        if next_face != f.face {
+            v.decl.font[node] = ui.Font { face: next_face, explicit_face: true, ..f }
+        }
+        let style = v.decl.style_of(node)
+        let next_style_face = remap_font_face(style.font.face, font, custom_ready)
+        if next_style_face != style.font.face {
+            let next_font = ui.Font { face: next_style_face, explicit_face: true, ..style.font }
+            let next = ui.Style { font: next_font, ..style }
+            let slot = v.decl.intern_style(ui.engine.NO_SLOT, next)
+            v.decl.style[node] = slot
+        }
+    }
+}
+
 priv fn active_palette(s: Desktop) -> AppPalette {
     app_palette(theme_name(s.view.theme))
 }

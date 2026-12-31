@@ -119,6 +119,7 @@ priv struct View {
     helpOpen: bool = false, helpScroll: u64 = 0,
     mcp: BoardMcp = BoardMcp {},
     theme: ThemePicker = ThemePicker {},
+    font: FontPrefs = FontPrefs {}, fontSave: bool = false,
     sound: SoundPrefs = SoundPrefs {}, soundTest: str = "", soundSave: bool = false,
     nav: Navigator = Navigator {}, queue: QueueState = QueueState {}, review: ReviewState = ReviewState {},
     panelBusy: bool = false, panelBody: str = "", panelKind: str = "", panelId: str = "", panelRev: u64 = 0,

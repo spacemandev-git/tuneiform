@@ -23,7 +23,7 @@ priv fn native_service(mut v: ui.View<Event>, p: AppPalette, service: Endpoint, 
             v.text_box("name", "${service.name}     ·     ${service.host}     ·     ${service.transport}", .Fill, .Hug, heading)
             v.text("state", if service.enabled { "Enabled in T3" } else { "Disabled in T3" }, status)
             if !url.is_empty() {
-                let mono = live_type(mut v, p.text, 13.0)
+                let mono = mono_type(mut v, p.text, 13.0)
                 v.row("tailscale", ui.Box { gap: 10.0, align: .Start }) { mut v =>
                     paint_selection(mut v, p, selection)
                     v.text("label", "Tailscale", dim)
@@ -40,7 +40,7 @@ priv fn native_service(mut v: ui.View<Event>, p: AppPalette, service: Endpoint, 
 
 priv fn mcp_field(mut v: ui.View<Event>, p: AppPalette, key: str, name: str, value: str) {
     let label = type_style(mut v, p.subtle, 12.0)
-    let mono = live_type(mut v, p.text, 13.0)
+    let mono = mono_type(mut v, p.text, 13.0)
     v.col(key, ui.Box { gap: 3.0 }) { mut v =>
         v.text("name", name, label)
         v.text("value", value, mono)

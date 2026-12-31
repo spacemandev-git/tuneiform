@@ -97,6 +97,21 @@ priv fn cycle_sound(mut v: View, demo: bool) {
     choose_sound(mut v, demo, names[next])
 }
 
+priv fn choose_font(mut v: View, demo: bool, name: str) {
+    if !valid_font(name) { return }
+    if v.font.font == name { return }
+    v.font = FontPrefs { font: name.clone() }
+    v.fontSave = !demo
+}
+
+priv fn cycle_font(mut v: View, demo: bool) {
+    let names = font_names()
+    let next = for i in 0..names.len() {
+        if names[i] == v.font.font { break (i + 1) % names.len() }
+    } else { 0 }
+    choose_font(mut v, demo, names[next])
+}
+
 priv fn settings_key(mut v: View, s: Snapshot, code: u32) {
     if !v.settings.open { return }
     if code == terminal.KEY_ESCAPE || code == ',' { close_settings(mut v); return }
@@ -193,6 +208,7 @@ priv fn settings_key(mut v: View, s: Snapshot, code: u32) {
         }
         return
     }
+    if code == 'F' { cycle_font(mut v, s.demo); return }
     if code == 'n' { toggle_sound(mut v, s.demo); return }
     if code == 'b' { cycle_sound(mut v, s.demo); return }
     if code == 't' { preview_sound(mut v); return }

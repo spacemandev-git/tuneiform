@@ -1,0 +1,46 @@
+namespace tuneiform
+
+priv const DEFAULT_FONT: str = "System Sans"
+
+priv fn font_names() -> Vec<str> {
+    ["System Sans", "Avenir Next", "Helvetica Neue", "Georgia", "SF Mono"]
+}
+
+@derive(std.Json)
+priv struct FontPrefs { font: str = "System Sans" }
+
+priv fn valid_font(name: str) -> bool {
+    font_names().contains(name)
+}
+
+priv fn read_font_prefs(home: str) -> FontPrefs needs { std.sys.Fs } {
+    let file = std.path.join(home, "font.json")
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(file, 4096) else { return FontPrefs {} }
+    let .Ok(prefs) = try std.json.decode<FontPrefs>(std.text.from_utf8_lossy(bytes.view_of())) else { return FontPrefs {} }
+    if valid_font(prefs.font) { move prefs } else { FontPrefs {} }
+}
+
+priv fn write_font_prefs(home: str, prefs: FontPrefs) -> bool needs { std.sys.Fs } {
+    if !valid_font(prefs.font) { return false }
+    if !(std.sys.Fs.exists(home) ?? false) && (try std.sys.Fs.create_dir_mode(home, 448)).is_err() { return false }
+    let text = std.json.encode(prefs)
+    (try std.sys.Fs.write_atomic(std.path.join(home, "font.json"), bytes_of(text))).is_ok()
+}
+
+priv fn load_font(mut v: View, demo: bool) needs { std.sys.Env, std.sys.Fs } {
+    if demo { return }
+    v.font = read_font_prefs(config_home())
+}
+
+priv fn save_font_prefs(v: View, demo: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if demo { return true }
+    write_font_prefs(config_home(), v.font)
+}
+
+priv fn flush_font_save(mut v: View, demo: bool) needs { std.sys.Env, std.sys.Fs } {
+    if !v.fontSave { return }
+    v.fontSave = false
+    if !save_font_prefs(v, demo) {
+        v.message = "Font changed for this session. Could not save font.json."
+    }
+}

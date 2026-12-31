@@ -2,6 +2,7 @@ namespace tuneiform
 
 priv enum Event {
     Theme { code: u32 },
+    ChooseFont { name: str },
     Navigate { action: NavAction }, Queue { action: QueueAction }, Review { action: ReviewAction },
     Blocker { id: str }, Dependency { id: str }, Triage { filter: str },
     OpenCardMenu { id: str, anchor: ui.Id }, DismissCardMenu, CardMenuAction { command: CardCommand },
@@ -24,6 +25,8 @@ priv enum Event {
 priv struct Desktop {
     data: Snapshot = Snapshot {},
     view: View = View {},
+    appliedFont: str = "",
+    customFontReady: bool = false,
     offline: bool = false,
     compact: bool = false,
     showingPanel: bool = false,
@@ -103,6 +106,7 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
             if state.view.theme.open { theme_key(mut state.view, code) }
             else if code == 'Y' && !state.projectMenu { open_theme(mut state.view) }
         },
+        .ChooseFont { name } => choose_font(mut state.view, state.data.demo, name),
         .Navigate { action } => {
             if state.projectMenu { return }
             let opened = state.view.nav.open
@@ -718,6 +722,7 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
             }
         }
         style_fields(mut v, p, s.caretBlinkOn)
+        style_fonts(mut v, s.view.font.font, s.customFontReady)
         return
     }
     if !s.view.theme.open && !compact_setup && !s.view.folders.open && !s.view.queue.open &&
@@ -739,6 +744,7 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
             if stage_open { stage_menu(mut v, s) }
         }
         style_fields(mut v, p, s.caretBlinkOn)
+        style_fonts(mut v, s.view.font.font, s.customFontReady)
         return
     }
     v.col("root", ui.Box { style: root, h: .Fill, gap }) { mut v =>
@@ -800,6 +806,7 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
         }
     }
     style_fields(mut v, p, s.caretBlinkOn)
+    style_fonts(mut v, s.view.font.font, s.customFontReady)
 }
 
 priv fn content(mut v: ui.View<Event>, s: Desktop, width: f32, height: f32) {
@@ -945,6 +952,28 @@ priv fn desktop_frame(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) -> bool 
     true
 }
 
+priv fn sync_window_font(mut runner: ui.app.Runner<u64, Event>, mut s: Desktop) needs { ui.WindowHost } {
+    if s.appliedFont == s.view.font.font { return }
+    let spec = font_family_spec(s.view.font.font)
+    if spec.is_empty() {
+        s.customFontReady = false
+        s.appliedFont = s.view.font.font.clone()
+        runner.invalidate_all()
+        return
+    }
+    let reg = false
+    let ran = runner.with_window(1, { mut win =>
+        reg = win.font(FONT_USER_REGULAR, spec, 0u8)
+        let _ = win.font(FONT_USER_MEDIUM, spec, 1u8)
+        let _ = win.font(FONT_USER_SEMIBOLD, spec, 2u8)
+        let _ = win.font(FONT_USER_BOLD, spec, 3u8)
+    })
+    if !ran { return }
+    s.customFontReady = reg
+    s.appliedFont = s.view.font.font.clone()
+    runner.invalidate_all()
+}
+
 priv fn desktop(launch_state: LaunchState, updates: std.sync.Channel<str>, sounds: std.sync.Channel<str>, media: MediaLink, link: Link, capture: str, move owned: Option<std.sys.IoChild>) -> u8
 needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     defer close_owned(move owned)
@@ -963,6 +992,8 @@ needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sy
     }
     load_theme(mut s.view, launch_state.initial.demo)
     load_sound_prefs(mut s.view, launch_state.initial.demo)
+    load_font(mut s.view, launch_state.initial.demo)
+    sync_window_font(mut r, mut s)
     let rendered: u64 = 0
     let titlebar = false
     let .Some(mark) = brand_image() else { return 1 }
@@ -1064,6 +1095,10 @@ needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sy
         follow_agent(mut r, mut s)
         if follow_history(mut r, s.view, mut s.history) && !capture.is_empty() { continue }
         if !titlebar && capture.is_empty() { titlebar = install_titlebar(r.window_handle(1)) }
+        if s.appliedFont != s.view.font.font {
+            sync_window_font(mut r, mut s)
+            if !capture.is_empty() { continue }
+        }
         if s.mark.is_none() {
             let _ = r.with_window(1, { mut win =>
                 s.mark = .Some(win.upload_image(mark.pixels.view_of(), mark.w.to_u64(), mark.h.to_u64()))
@@ -1105,6 +1140,13 @@ needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sy
                 else if value.contains(" ") && (value.starts_with("https://") || value.starts_with("http://")) { "URL & token copied" }
                 else if value.starts_with("https://") || value.starts_with("http://") { "URL copied" }
                 else if value == s.view.mcp.command { "Command copied" } else { "JSON copied" }
+            r.invalidate_all()
+        }
+        if s.appliedFont != s.view.font.font {
+            sync_window_font(mut r, mut s)
+        }
+        if s.view.fontSave {
+            flush_font_save(mut s.view, launch_state.initial.demo)
             r.invalidate_all()
         }
         if s.view.soundSave {

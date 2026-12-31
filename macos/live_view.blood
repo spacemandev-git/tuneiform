@@ -18,7 +18,7 @@ priv fn track_live(mut s: Desktop) {
 }
 
 priv fn live_type(mut v: ui.View<Event>, color: u32, size: f32) -> ui.StyleId {
-    v.style(ui.Style { color: rgb(color), font: ui.Font { face: ui.FACE_MONO, size_pt: size } })
+    v.style(ui.Style { color: rgb(color), font: ui.Font { face: ui.FACE_REGULAR, size_pt: size } })
 }
 
 priv fn live_section(mut v: ui.View<Event>, p: AppPalette, key: str, title: str, label: str, color: u32) {

@@ -1,0 +1,92 @@
+namespace tuneiform
+
+test "default font is sans-serif System Sans and font_names lists all five presets" {
+    let v = View {}
+    assert DEFAULT_FONT == "System Sans"
+    assert v.font.font == "System Sans" && !v.fontSave
+    let names = font_names()
+    assert names == ["System Sans", "Avenir Next", "Helvetica Neue", "Georgia", "SF Mono"]
+    for name in names { assert valid_font(name) }
+    assert !valid_font("") && !valid_font("Comic Sans")
+}
+
+test "font preferences round-trip through font.json, reject unknown names, and stay in memory in demo" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("TUNEIFORM_HOME", "profile")
+        let v = View {}
+        load_font(mut v, false)
+        assert v.font.font == "System Sans"
+        assert write_font_prefs("profile", FontPrefs { font: "Avenir Next" })
+        assert read_font_prefs("profile").font == "Avenir Next"
+        assert !write_font_prefs("profile", FontPrefs { font: "Unknown Font" })
+        assert read_font_prefs("profile").font == "Avenir Next"
+
+        choose_font(mut v, false, "Georgia")
+        assert v.font.font == "Georgia" && v.fontSave
+        flush_font_save(mut v, false)
+        assert !v.fontSave && v.message.is_empty()
+        assert read_font_prefs("profile").font == "Georgia"
+
+        let demo = View {}
+        load_font(mut demo, true)
+        assert demo.font.font == "System Sans"
+        choose_font(mut demo, true, "SF Mono")
+        assert demo.font.font == "SF Mono" && !demo.fontSave
+        assert save_font_prefs(demo, true)
+        assert read_font_prefs("profile").font == "Georgia"
+
+        let reloaded = View {}
+        load_font(mut reloaded, false)
+        assert reloaded.font.font == "Georgia"
+
+        for bad in ["{", "null", r#"{"font":123}"#, r#"{"font":"Not A Real Font"}"#, r#"{"font":""}"#] {
+            std.sys.write_text("profile/font.json", bad)?
+            assert read_font_prefs("profile").font == "System Sans"
+        }
+    }
+}
+
+test "choose_font, cycle_font, and Settings General Shift-F update font and render in settings_tui" {
+    provide { std.sys.Host } {
+        let s = Snapshot { demo: true }
+        let v = View {}
+        open_settings(mut v, s)
+        assert v.font.font == "System Sans"
+        choose_font(mut v, s.demo, "Invalid Font")
+        assert v.font.font == "System Sans" && !v.fontSave
+
+        let names = font_names()
+        for i in 1..names.len() {
+            settings_key(mut v, s, 'F')
+            assert v.font.font == names[i] && !v.fontSave
+        }
+        settings_key(mut v, s, 'F')
+        assert v.font.font == "System Sans"
+
+        // Only Settings General handles Shift-F.
+        s.demo = false
+        for tab in "sR".chars() {
+            settings_key(mut v, s, tab)
+            settings_key(mut v, s, 'F')
+            assert v.font.font == "System Sans" && !v.fontSave
+        }
+        settings_key(mut v, s, 'g')
+        cycle_font(mut v, false)
+        assert v.font.font == "Avenir Next" && v.fontSave
+
+        let wide = terminal.new_grid(96, 20)
+        let hits: Vec<Hit> = []
+        draw_settings(mut wide, s, mut v, mut hits)
+        assert role_row(wide, 3).contains("F Font: Avenir Next")
+        assert role_row(wide, 3).contains("F cycle · applies to desktop app")
+        let btn = for hit in hits { if hit.code == 'F' { break hit } } else { assert false; return }
+        panel_click(mut v, s, hits, btn.x, btn.y)
+        assert v.font.font == "Helvetica Neue"
+
+        let compact = terminal.new_grid(40, 12)
+        draw_settings(mut compact, s, mut v, mut hits)
+        assert role_row(compact, 2).contains("F Font: Helvetica Neue")
+        let compact_btn = for hit in hits { if hit.code == 'F' { break hit } } else { assert false; return }
+        assert compact_btn.x + compact_btn.w <= compact.cols
+    }
+}
