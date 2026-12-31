@@ -29,7 +29,7 @@ priv fn config_home() -> str needs { std.sys.Env } {
 priv struct InboxMark { id: str, version: str, state: str, until: u64 }
 
 @derive(std.Json)
-priv struct ProjectOrchestrator { target: str, machine: str, threadId: str, linked: str = "" }
+priv struct ProjectOrchestrator { target: str, machine: str, threadId: str, linked: str = "", requestId: str = "" }
 
 @derive(std.Json)
 priv struct Ledger {

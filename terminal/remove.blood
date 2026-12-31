@@ -71,9 +71,14 @@ priv fn remove_key(mut v: View, s: Snapshot, code: u32) {
     v.message = "This item has changed. Reopen it to see the latest update."
 }
 
-priv fn bump_revision(mut t: Card, now: u64) {
-    t.touched = std.num.max(now, t.touched + 1)
-    t.version = "${t.touched}-${t.log.len()}"
+priv fn bump_version(mut t: Card, mut marks: Vec<InboxMark>, now: u64) {
+    let previous = t.version.clone()
+    let next = "${t.touched}-${t.log.len()}-r$now"
+    while next == previous { next.push("1") }
+    t.version = next.clone()
+    for mark in mut marks {
+        if mark.id == t.id && mark.version == previous { mark.version = next.clone() }
+    }
 }
 
 // The caller has checked the version and the launch reservation. Only the
@@ -88,21 +93,19 @@ priv fn remove_task(mut e: Engine, t: Card, now: u64) -> http.Response needs { s
     if (from_thread || t.id.starts_with("local-t3-") || t.id.starts_with("local-mcp-")) && !b.dismissed.contains(t.id) {
         b.dismissed.push(t.id.clone())
     }
-    // Keep the project's persistent orchestrator reachable even when no
-    // sibling task has received its thread ID yet.
+    // Keep the project's persistent orchestrator reachable with its original
+    // launch request ID, without promoting a sibling under a different ID.
     if t.orchestrator && !t.target.is_empty() && !t.threadId.is_empty() {
         let linked = if t.linked.is_empty() && !t.machine.is_empty() { "t3:${t.machine}:${t.threadId}" } else { t.linked.clone() }
+        let request = for saved in b.orchestrators {
+            if saved.target == t.target && saved.threadId == t.threadId && !saved.requestId.is_empty() {
+                break saved.requestId.clone()
+            }
+        } else { t.id.clone() }
         b.orchestrators = b.orchestrators.filter { saved => saved.target != t.target }
         b.orchestrators.push(ProjectOrchestrator {
-            target: t.target.clone(), machine: t.machine.clone(), threadId: t.threadId.clone(), linked
+            target: t.target.clone(), machine: t.machine.clone(), threadId: t.threadId.clone(), linked, requestId: request
         })
-        for other in mut b.tasks {
-            if other.orchestrated && other.target == t.target && other.machine == t.machine && other.threadId == t.threadId {
-                other.orchestrator = true
-                bump_revision(mut other, now)
-                break
-            }
-        }
     }
     // Completed work still satisfies its dependents. An unfinished
     // prerequisite stays as a missing edge, so its dependents never start.
@@ -110,7 +113,7 @@ priv fn remove_task(mut e: Engine, t: Card, now: u64) -> http.Response needs { s
         for i in 0..b.tasks.len() {
             if b.tasks[i].dependsOn.contains(t.id) {
                 b.tasks[i].dependsOn = b.tasks[i].dependsOn.filter { dep => dep != t.id }
-                bump_revision(mut b.tasks[i], now)
+                bump_version(mut b.tasks[i], mut b.marks, now)
             }
         }
     }

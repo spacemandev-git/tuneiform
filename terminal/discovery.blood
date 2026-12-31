@@ -411,7 +411,7 @@ priv fn inspect_host(mut s: Session, mut data: Snapshot, mut catalog: DiscoveryC
                     break
                 }
             }
-            if !matched && h.slots > 0 { h.slots -= 1 }
+            if !matched && (t.lane == "Running" || t.status == "queued") && h.slots > 0 { h.slots -= 1 }
         }
     } else { h.error = "Cannot read threads"; progress(prior) }
     if !writable || !h.error.is_empty() { h.slots = 0 }

@@ -112,7 +112,8 @@ priv fn finish_launch(mut e: Engine, job: Launch, result: std.json.Value) -> htt
         let target = b.tasks[i].target.clone()
         b.orchestrators = b.orchestrators.filter { saved => saved.target != target }
         b.orchestrators.push(ProjectOrchestrator {
-            target, machine: b.tasks[i].machine.clone(), threadId: id.clone(), linked: b.tasks[i].linked.clone()
+            target, machine: b.tasks[i].machine.clone(), threadId: id.clone(),
+            linked: b.tasks[i].linked.clone(), requestId: b.tasks[i].id.clone()
         })
     }
     let queued = str_field(result, "delivery") == "queued" || str_field(result, "status") == "queued"

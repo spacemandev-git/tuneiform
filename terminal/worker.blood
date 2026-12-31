@@ -26,12 +26,13 @@ priv fn start_scan(mut e: Engine, now: u64) -> Option<Scan> {
     let running = e.ledger.tasks.filter { t => (t.orchestrator || ((t.lane == "Running" || t.status == "queued") &&
         !t.orchestrated)) && !t.threadId.is_empty() }
     for saved in e.ledger.orchestrators {
-        if saved.threadId.is_empty() || saved.machine.is_empty() { continue }
+        if saved.threadId.is_empty() || saved.machine.is_empty() || saved.requestId.is_empty() { continue }
         let present = for item in running {
             if item.machine == saved.machine && item.threadId == saved.threadId { break true }
         } else { false }
         if !present {
-            let root = work_item(saved.linked, "", 0, saved.target, "")
+            // Query T3 with the original launch clientRequestId, not the composite card ID.
+            let root = work_item(saved.requestId, "", 0, saved.target, "")
             root.target = saved.target.clone()
             root.machine = saved.machine.clone()
             root.threadId = saved.threadId.clone()

@@ -79,7 +79,7 @@ test "a removed T3 submission stays removed on an otherwise empty board, and leg
     }
 }
 
-test "removing the orchestrator task hands its thread to one matching sibling" {
+test "removing the orchestrator task preserves its thread and original requestId without promoting siblings" {
     provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
         let e = Engine { demo: true, port: 1 }
         for name in ["root", "machine", "thread", "target", "direct", "next", "last"] {
@@ -93,11 +93,16 @@ test "removing the orchestrator task hands its thread to one matching sibling" {
         }
         let cmd = remove_command(e.ledger.tasks[0])
         assert change(mut e, cmd).status == 200 && e.ledger.tasks.len() == 6
-        for t in e.ledger.tasks { assert t.orchestrator == (t.id == "next") }
+        for t in e.ledger.tasks { assert !t.orchestrator }
+        assert e.ledger.orchestrators.len() == 1
+        assert e.ledger.orchestrators[0].requestId == "root" && e.ledger.orchestrators[0].threadId == "T1"
         let later = work_item("later", "P", 2, "p", "Later")
         later.target = "p"
         later.orchestrated = true
-        assert project_thread(e.ledger, later) is .Some(root) && root.id == "next" && root.threadId == "T1"
+        assert project_thread(e.ledger, later) is .Some(root) && root.threadId == "T1" && root.machine == "west"
+        e.t3.login.endpoint = "https://t3.example/mcp"
+        let .Some(scan) = start_scan(mut e, 10) else { assert false; return }
+        assert scan.running.len() == 1 && scan.running[0].id == "root" && scan.running[0].threadId == "T1"
     }
 }
 
@@ -322,7 +327,7 @@ test "removed MCP requestId tasks cannot be resurrected or satisfy old prerequis
     }
 }
 
-test "indirect updates from removal advance versions and toggle_dependency blocks missing reselection" {
+test "indirect updates from removal advance versions, keep inbox marks and touched, and block missing reselection" {
     provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
         let e = Engine { demo: true, port: 1 }
         let done_task = work_item("done-a", "P", 1, "p", "Done A")
@@ -330,28 +335,26 @@ test "indirect updates from removal advance versions and toggle_dependency block
         let dep = work_item("dep-b", "P", 3, "p", "Dep B")
         dep.dependsOn = ["done-a", "open-c"]
         let old_dep_version = dep.version.clone()
-        let open_c = work_item("open-c", "P", 4, "p", "Open C")
-        let root = work_item("root", "P", 5, "p", "Root")
-        root.target = "p"
-        root.machine = "west"
-        root.threadId = "T1"
-        root.orchestrated = true
-        root.orchestrator = true
-        let sibling = work_item("sib", "P", 6, "p", "Sibling")
-        sibling.target = "p"
-        sibling.machine = "west"
-        sibling.threadId = "T1"
-        sibling.orchestrated = true
-        let old_sib_version = sibling.version.clone()
-        e.ledger.tasks = [done_task.clone(), move dep, move open_c, root.clone(), move sibling]
+        let old_dep_touched = dep.touched
+        let review_dep = work_item("rev-d", "P", 4, "p", "Review D")
+        record(mut review_dep, "review", "Ready", "agent", 5)
+        review_dep.dependsOn = ["done-a"]
+        let old_rev_version = review_dep.version.clone()
+        let old_rev_touched = review_dep.touched
+        let open_c = work_item("open-c", "P", 6, "p", "Open C")
+        e.ledger.tasks = [done_task.clone(), move dep, move review_dep, move open_c]
+        e.ledger.marks.push(InboxMark { id: "rev-d", version: old_rev_version.clone(), state: "Handled", until: 0 })
         assert change(mut e, remove_command(done_task)).status == 200
         assert e.ledger.tasks[0].dependsOn == ["open-c"] && e.ledger.tasks[0].version != old_dep_version
+        assert e.ledger.tasks[0].touched == old_dep_touched
+        assert e.ledger.tasks[1].dependsOn.is_empty() && e.ledger.tasks[1].version != old_rev_version
+        assert e.ledger.tasks[1].touched == old_rev_touched
+        let snap_after_done = snapshot(e, 10)
+        assert card_by_id(snap_after_done, "rev-d") is .Some(handled) && handled.inbox == "Handled"
         let stale_dep = std.json.Value.parse("{\"type\":\"update\",\"id\":\"dep-b\",\"version\":${quote(old_dep_version)},\"state\":\"doing\",\"text\":\"Old\"}") ?? .Null
         assert change(mut e, stale_dep).status == 409
-        assert change(mut e, remove_command(root)).status == 200
-        assert e.ledger.tasks[2].orchestrator && e.ledger.tasks[2].version != old_sib_version
         // Unchecking a missing prerequisite works, and toggling again cannot reselect it.
-        let missing = e.ledger.tasks[1].clone()
+        let missing = e.ledger.tasks[2].clone()
         assert change(mut e, remove_command(missing)).status == 200
         let snap = snapshot(e, 10)
         let v = View {}

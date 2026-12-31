@@ -1847,7 +1847,9 @@ def test_remove():
     assert not any(n in ("t3_thread_organize", "t3_thread_update", "t3_thread_send", "t3_thread_launch")
                    for n, _ in calls[start:])
 
-    # Removing the launching orchestrator task keeps the project orchestrator thread for subsequent tasks.
+    # Removing the launching orchestrator task keeps the project orchestrator thread for subsequent tasks
+    # and does not cost its machine a dispatch slot when settled.
+    west_slots_before = next(h["slots"] for h in api()["hosts"] if h["id"] == "west")
     orch_before = len([n for n, _ in calls if n == "t3_thread_launch"])
     orch_first = command(type="create", title="Orch keep 1", brief="Start", project="West",
                          target="t3:west:empty", orchestrate=True)["id"]
@@ -1865,6 +1867,13 @@ def test_remove():
     assert len([n for n, _ in calls if n == "t3_thread_launch"]) == orch_before + 1
     command(type="remove", **ref(orch_second_card))
     assert card_by_id(orch_second) is None
+    # Mark the orchestrator thread settled and verify the next scan queries
+    # by the original launch request ID without leaking a host slot.
+    runs[orch_first]["status"] = "completed"
+    lookup_start = len(calls)
+    wait_for(lambda s: any(n == "t3_thread_list" and a.get("clientRequestId") == orch_first
+                           for n, a in calls[lookup_start:]))
+    wait_for(lambda s: next(h["slots"] for h in s["hosts"] if h["id"] == "west") == west_slots_before)
 
     # Board MCP must expose only the 7 existing tools and no remove/delete tool.
     child = subprocess.Popen([BINARY, "--mcp"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

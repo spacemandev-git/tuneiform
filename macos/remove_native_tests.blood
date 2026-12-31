@@ -139,10 +139,12 @@ test "native removal rejects swarm threads and works over a linked secret reques
 test "native dependency clicks cannot reselect a missing prerequisite" {
     let s = sample_board()
     s.cards[0].kind = "local"
+    s.cards[0].status = "open"
+    s.cards[0].lane = "Queued"
     s.cards[0].dependsOn = ["removed-prereq"]
     let state = Desktop { data: s }
     pick_dependencies(mut state.view, state.data, "C")
-    assert state.view.prerequisites.selected == ["removed-prereq"]
+    assert state.view.prerequisites.open && state.view.prerequisites.selected == ["removed-prereq"]
     let cmds = ui.Cmds.new<Event>()
     apply_event(mut state, .Dependency { id: "removed-prereq" }, mut cmds)
     assert state.view.prerequisites.selected.is_empty()
