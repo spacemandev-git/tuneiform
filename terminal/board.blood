@@ -341,6 +341,9 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
         e.folderPaths.clear()
         e.localServices = LocalServices {}
         e.serviceRoutes.clear()
+        e.localTailscaleServices.clear()
+        e.localTailscaleSampledAt = ""
+        e.localTailscaleReceivedAt = 0
         e.gpu.samples.clear()
         e.gpu.lastAttempt.clear()
         e.gpu.linkHosts.clear()

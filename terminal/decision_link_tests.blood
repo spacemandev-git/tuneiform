@@ -305,3 +305,34 @@ test "TUI reader draws asking thread banner and jumps via W" {
         assert v.reader.id == "t3:west:orch"
     }
 }
+
+test "resolve_linked_question rejects unrelated thread for unlinked decision taskId" {
+    provide { std.sys.Host } {
+        let orch = test_card("t3:west:orch", "Running", "t3:west:atlas")
+        orch.group = "Atlas"
+        orch.threadId = "orch"
+        orch.machine = "west"
+        orch.orchestrator = true
+        orch.version = "v-orch"
+
+        let other = test_card("t3:west:other", "Running", "t3:west:otherproj")
+        other.group = "Other"
+        other.threadId = "other"
+        other.machine = "west"
+        other.version = "v-other"
+
+        let task = work_item("local-ask", "Atlas", 100, "t3:west:atlas", "Approve?")
+        record(mut task, "waiting", "Proceed?", "agent", 200, true)
+
+        let e = Engine { demo: true, port: 1, data: Snapshot { connection: "connected", cards: [orch, other] } }
+        e.ledger.tasks.push(move task)
+
+        // Replying on unrelated thread must NOT clear Question on local-ask.
+        resolve_linked_question(mut e, "t3:west:other", "local-ask", "Not for Atlas", 300)
+        assert e.ledger.tasks[0].reason == "Question"
+
+        // Replying on the matching asking thread DOES clear Question on local-ask.
+        resolve_linked_question(mut e, "t3:west:orch", "local-ask", "Approved", 310)
+        assert e.ledger.tasks[0].reason.is_empty() && e.ledger.tasks[0].status == "doing"
+    }
+}

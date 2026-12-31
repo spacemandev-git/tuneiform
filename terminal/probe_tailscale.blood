@@ -71,8 +71,15 @@ priv fn probe_is_loopback_upstream(host: str) -> bool {
 priv fn probe_parse_loopback_port(raw: str) -> u16 {
     let s = raw.trim()
     if s.is_empty() { return 0 }
+    if s.starts_with("https+insecure://") {
+        let normalized = "https://${s[17..s.len()]}"
+        if (try http.parse_url(normalized)) is .Ok(u) && u.port > 0 && probe_is_loopback_upstream(u.host) {
+            return u.port
+        }
+        return 0
+    }
     if s.starts_with("http+insecure://") {
-        let normalized = "https://${s[16..s.len()]}"
+        let normalized = "http://${s[16..s.len()]}"
         if (try http.parse_url(normalized)) is .Ok(u) && u.port > 0 && probe_is_loopback_upstream(u.host) {
             return u.port
         }
@@ -494,7 +501,7 @@ priv fn probe_target_pids_csv(routes: [ProbeServeRoute], listeners: [ProbeListen
     std.text.join(parts, ",")
 }
 
-priv const PROBE_WINDOWS_LISTENERS_SCRIPT: str = r"$ErrorActionPreference='SilentlyContinue'; $now=[DateTime]::UtcNow; $conns=Get-NetTCPConnection -State Listen | Where-Object { $_.LocalAddress -in @('127.0.0.1','::1','0.0.0.0','::') }; $procs=@{}; foreach($p in Get-Process){ $procs[$p.Id]=$p }; $out=@(); foreach($c in $conns){ $pid=[int]$c.OwningProcess; $name=''; $up=-1; if($procs.ContainsKey($pid)){ $p=$procs[$pid]; $name=$p.ProcessName; try { $up=[int64][Math]::Floor(($now - $p.StartTime.ToUniversalTime()).TotalSeconds); if($up -lt 0){ $up=-1 } } catch {} }; $out += [PSCustomObject]@{ port=[int]$c.LocalPort; pid=$pid; name=$name; uptimeSeconds=$up; localAddress=$c.LocalAddress } }; if($out.Count -eq 0){ '[]' } else { ConvertTo-Json -InputObject @($out) -Compress }"
+priv const PROBE_WINDOWS_LISTENERS_SCRIPT: str = r"$ErrorActionPreference='SilentlyContinue'; $now=[DateTime]::UtcNow; $conns=Get-NetTCPConnection -State Listen | Where-Object { $_.LocalAddress -in @('127.0.0.1','::1','0.0.0.0','::') }; $procs=@{}; foreach($p in Get-Process){ $procs[$p.Id]=$p }; $out=@(); foreach($c in $conns){ $procId=[int]$c.OwningProcess; $name=''; $up=-1; if($procs.ContainsKey($procId)){ $p=$procs[$procId]; $name=$p.ProcessName; try { $up=[int64][Math]::Floor(($now - $p.StartTime.ToUniversalTime()).TotalSeconds); if($up -lt 0){ $up=-1 } } catch {} }; $out += [PSCustomObject]@{ port=[int]$c.LocalPort; pid=$procId; name=$name; uptimeSeconds=$up; localAddress=$c.LocalAddress } }; if($out.Count -eq 0){ '[]' } else { ConvertTo-Json -InputObject @($out) -Compress }"
 
 priv fn probe_run_tailscale_cli(cli: str, move args: Vec<str>, cli_env: [str]) -> ProbeCmdResult
 needs { std.sys.Process } {

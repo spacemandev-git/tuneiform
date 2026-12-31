@@ -273,3 +273,24 @@ test "TUI Settings Services and Fleet views render Tailscale services and copy U
         assert dbody.contains("t3") && dbody.contains("Up 1d 2h") && dbody.contains("https://studio.example.ts.net/")
     }
 }
+
+test "probe_parse_tailscale_serve handles https+insecure loopback proxies and Windows script avoids $pid" {
+    assert !PROBE_WINDOWS_LISTENERS_SCRIPT.contains(r"$pid=")
+    assert PROBE_WINDOWS_LISTENERS_SCRIPT.contains(r"$procId=")
+    assert probe_parse_loopback_port("https+insecure://127.0.0.1:8443") == 8443
+    assert probe_parse_loopback_port("https+insecure://localhost:9443/app") == 9443
+
+    let serve_json = r#"{"TCP":{"8443":{"HTTPS":true},"9443":{"HTTPS":true}},"Web":{"box.tail.ts.net:8443":{"Handlers":{"/":{"Proxy":"https+insecure://127.0.0.1:8443"}}},"box.tail.ts.net:9443":{"Handlers":{"/":{"Proxy":"https+insecure://127.0.0.1:9443"}}}}}"#
+    let routes = probe_parse_tailscale_serve(serve_json, "box.tail.ts.net")
+    assert routes.len() == 2
+    assert routes[0].localPort == 8443 && !routes[0].alwaysActive
+    assert routes[1].localPort == 9443 && !routes[1].alwaysActive
+
+    // Only port 8443 is listening; port 9443 is dead and must be filtered out.
+    let listeners: Vec<ProbeListener> = [ProbeListener { port: 8443, pid: 500, name: "caddy" }]
+    let uptimes: Map<i64, (i64, str)> = Map.new()
+    uptimes.insert(500, (1234, "caddy"))
+    let active = probe_assemble_tailscale_services(routes, listeners, uptimes, true)
+    assert active.len() == 1
+    assert active[0].name == "caddy" && active[0].url == "https://box.tail.ts.net:8443/" && active[0].uptimeSeconds == 1234
+}

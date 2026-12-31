@@ -210,6 +210,9 @@ needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     e.folderPaths.clear()
     e.localServices = LocalServices {}
     e.serviceRoutes.clear()
+    e.localTailscaleServices.clear()
+    e.localTailscaleSampledAt = ""
+    e.localTailscaleReceivedAt = 0
     fleet_reset(mut e)
     e.next = 0
     e.boardTools = if register { REGISTERING } else { "" }
@@ -261,6 +264,9 @@ priv fn authorize(mut e: Engine, query: str) -> http.Response needs { http.Clien
     e.folderPaths.clear()
     e.localServices = LocalServices {}
     e.serviceRoutes.clear()
+    e.localTailscaleServices.clear()
+    e.localTailscaleSampledAt = ""
+    e.localTailscaleReceivedAt = 0
     e.t3.nonce = ""
     if !exchange_token(mut e.t3, code, clock_ms()) || !handshake(mut e.t3) || connected(mut e).status != 200 {
         e.data.connection = "error"

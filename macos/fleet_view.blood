@@ -378,7 +378,7 @@ priv fn fleet_tailscale_services_section(mut v: ui.View<Event>, p: AppPalette, s
                 if !url.is_empty() {
                     v.row("actions", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
                         if is_web {
-                            v.button_styled("open", "Open ↗", btn_style, .OpenTarget { target: url.clone() })
+                            v.button_styled("open", "Open ↗", btn_style, .OpenTailscaleUrl { id: svc.id.clone(), url: url.clone() })
                             v.describe(0u8, "Open ${svc.name} on ${h.name}")
                         }
                         v.button_styled("copy", "Copy URL", btn_style, .CopyTailscaleUrl { id: svc.id.clone(), url: url.clone() })

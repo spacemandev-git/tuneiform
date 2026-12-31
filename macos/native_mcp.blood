@@ -14,24 +14,39 @@ priv fn copy_service_url(mut s: Desktop, id: str, url: str) {
     s.view.message = "Service address changed. Check the current URL."
 }
 
-priv fn copy_tailscale_url(mut s: Desktop, id: str, url: str) {
-    let settings_services = s.view.settings.open && s.view.settings.tab == "services" && !s.view.mcp.open
-    let fleet_page = s.view.page == .Fleet && !panel_open(s.view)
-    let page_services = s.view.page == .Services && !panel_open(s.view)
-    if (!settings_services && !fleet_page && !page_services) || s.view.editing != .None || s.view.theme.open || url.is_empty() { return }
+priv fn has_tailscale_service(s: Desktop, id: str, url: str) -> bool {
     for svc in s.data.tailscaleServices {
-        if svc.id == id && tailscale_service_url(svc.url) == url {
-            s.view.mcp.copy = url.clone()
-            return
-        }
+        if svc.id == id && tailscale_service_url(svc.url) == url { return true }
     }
     for host in s.data.hosts {
         for svc in host.tailscaleServices {
-            if svc.id == id && tailscale_service_url(svc.url) == url {
-                s.view.mcp.copy = url.clone()
-                return
-            }
+            if svc.id == id && tailscale_service_url(svc.url) == url { return true }
         }
+    }
+    false
+}
+
+priv fn tailscale_url_surface(s: Desktop) -> bool {
+    let settings_services = s.view.settings.open && s.view.settings.tab == "services" && !s.view.mcp.open
+    let fleet_page = s.view.page == .Fleet && !panel_open(s.view)
+    let page_services = s.view.page == .Services && !panel_open(s.view)
+    (settings_services || fleet_page || page_services) && s.view.editing == .None && !s.view.theme.open
+}
+
+priv fn copy_tailscale_url(mut s: Desktop, id: str, url: str) {
+    if !tailscale_url_surface(s) || url.is_empty() { return }
+    if has_tailscale_service(s, id, url) {
+        s.view.mcp.copy = url.clone()
+        return
+    }
+    s.view.message = "Tailscale service URL changed. Check the current URL."
+}
+
+priv fn open_tailscale_url(mut s: Desktop, id: str, url: str) {
+    if !tailscale_url_surface(s) || url.is_empty() { return }
+    if has_tailscale_service(s, id, url) {
+        s.pendingTarget = url.clone()
+        return
     }
     s.view.message = "Tailscale service URL changed. Check the current URL."
 }
@@ -61,7 +76,7 @@ priv fn native_tailscale_service_row(mut v: ui.View<Event>, p: AppPalette, svc: 
         if !url.is_empty() {
             v.row("actions", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
                 if is_web {
-                    panel_button(mut v, p, "open", "Open ↗", .OpenTarget { target: url.clone() })
+                    panel_button(mut v, p, "open", "Open ↗", .OpenTailscaleUrl { id: svc.id.clone(), url: url.clone() })
                     v.describe(0u8, "Open ${svc.name} on ${svc.host}")
                 }
                 panel_button(mut v, p, "copy", "Copy URL", .CopyTailscaleUrl { id: svc.id.clone(), url: url.clone() })

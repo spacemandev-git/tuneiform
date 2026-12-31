@@ -17,7 +17,7 @@ priv enum Event {
     HighlightDestination { name: str, offset: f32 }, ScrollDestinations { offset: f32 },
     Models { action: ModelAction }, Folders { action: NativeFolderAction },
     Remote { action: RemoteAction },
-    JumpHistory { edge: HistoryEdge }, OpenTarget { target: str }, CopyServiceUrl { id: str, url: str }, CopyTailscaleUrl { id: str, url: str },
+    JumpHistory { edge: HistoryEdge }, OpenTarget { target: str }, CopyServiceUrl { id: str, url: str }, CopyTailscaleUrl { id: str, url: str }, OpenTailscaleUrl { id: str, url: str },
     SelectText { body: ui.Id, drag: ui.DragEvent, action: ClickAction }, CopySelection, ClearSelection,
     RemoveAttachment, OpenMedia { source: str, mime: str }
 }
@@ -169,6 +169,7 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
         .RemoveAttachment => remove_attachment(mut state.view),
         .CopyServiceUrl { id, url } => copy_service_url(mut state, id, url),
         .CopyTailscaleUrl { id, url } => copy_tailscale_url(mut state, id, url),
+        .OpenTailscaleUrl { id, url } => open_tailscale_url(mut state, id, url),
         .SelectText { body, drag, action } => drag_text(mut state, body, drag, action),
         .ClearSelection => {},
         .CopySelection => state.selection.copy = true,

@@ -28,11 +28,16 @@ priv struct ConversationJob {
 priv fn resolve_linked_question(mut e: Engine, thread_card_id: str, task_id: str, reply_text: str, now: u64) needs { std.sys.Fs } {
     if thread_card_id.is_empty() { return }
     let b = e.ledger.clone()
+    let snap = if !task_id.is_empty() { snapshot(e, now) } else { Snapshot {} }
     let note = if reply_text.is_empty() { "Replied in thread." } else { reply_text.clone() }
     let changed = false
     for i in 0..b.tasks.len() {
         let matched = if !task_id.is_empty() {
-            b.tasks[i].id == task_id && (b.tasks[i].linked == thread_card_id || b.tasks[i].linked.is_empty()) && b.tasks[i].reason == "Question"
+            if b.tasks[i].id != task_id || b.tasks[i].reason != "Question" { false }
+            else if b.tasks[i].linked == thread_card_id { true }
+            else if b.tasks[i].linked.is_empty() {
+                if decision_thread(snap, b.tasks[i]) is .Some(asking) { asking.id == thread_card_id } else { false }
+            } else { false }
         } else {
             !b.tasks[i].orchestrated && b.tasks[i].linked == thread_card_id && b.tasks[i].reason == "Question"
         }
