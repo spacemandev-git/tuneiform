@@ -175,8 +175,11 @@ priv fn draw_settings(mut g: terminal.Grid, s: Snapshot, mut v: View, mut hits: 
         label(mut g, x + 1, 2 + gap, w - x - 2, "desktop app", muted())
     }
     let sound_row = 3 + 2 * gap
-    label(mut g, 2, sound_row, w - 4, "Inbox sound", ink(), true)
-    if w >= 52 { label(mut g, 16, sound_row, w - 18, "4–9 select a preset", muted()) }
+    label(mut g, 2, sound_row, 12, "Inbox sound", ink(), true)
+    x = 15
+    let q_label = if v.sound.questionsOnly { "q Questions only: On" } else { "q Questions only: Off" }
+    action(mut g, mut hits, mut x, sound_row, 'q', q_label, v.sound.enabled && v.sound.questionsOnly)
+    if w >= 60 && x + 20 < w { label(mut g, x + 1, sound_row, w - x - 2, "4–9 select a preset", muted()) }
     x = 1
     let name = file_name(v.sound.sound)
     let caption = if ui.tokens.str_width_with(name, g.width_method) <= w - 30 { name.clone() } else { "Custom" }

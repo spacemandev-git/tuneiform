@@ -155,3 +155,26 @@ test "native Kanban and Live keep machine names whole inside grouped parent and 
         }
     }
 }
+
+test "native Kanban keeps consistent band header counts when collapsing and expanding lanes with grouped subagents" {
+    let s = Desktop { data: navigator_fixture(), view: View { collapsed: [] } }
+    let orphan = test_card("t3:studio:orphan", "Running", "studio:atlas")
+    orphan.parent = "t3:studio:gone"
+    orphan.title = "Orphan worker"
+    orphan.host = "Studio"
+    s.data.cards.push(move orphan)
+
+    let board = ui.key("root").child("body").child("content").child("board")
+    let running_count = board.child("lane-Running").child("count")
+
+    // Expanded: t3:studio:run (+ 2 grouped subagents) and t3:studio:orphan -> 2 top-level containers.
+    let expanded = task_group_scene(1340.0)
+    media_frame(mut expanded, s)
+    assert host_text(expanded, running_count) == "2"
+
+    // Folded: Running header count must remain 2 instead of jumping to raw card count 3.
+    s.view.collapsed = ["Running"]
+    let folded = task_group_scene(1340.0)
+    media_frame(mut folded, s)
+    assert host_text(folded, running_count) == "2"
+}

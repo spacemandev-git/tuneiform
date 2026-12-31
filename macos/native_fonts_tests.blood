@@ -38,16 +38,20 @@ test "native settings General renders font tile with all five presets and update
         s.view.fontSave = false
     }
 
-    // Compact 720x500 layout and 1.5x-zoomed 480x333 layout keep all five font presets inside the panel bounds.
+    // Compact 720x500 layout and 1.5x-zoomed 480x333 layout keep all five font presets inside the panel bounds
+    // in both System Sans and SF Mono (widest monospace preset).
     let sizes: Vec<(f32, f32)> = [(720.0, 500.0), (480.0, 333.0)]
-    for size in sizes {
-        let compact = ui.Scene.open<Event>(1024, size.0, size.1)
-        let sh2 = ui.FakeShell {}
-        let _ = compact.step_with(s, mut sh2, ui.OutlineText {}, font_scene_draw)
-        let .Some(panel_rect) = compact.rect_of(ui.key("root").child("settings").child("panel")) else { assert false; return }
-        for name in font_names() {
-            let .Some(btn_rect) = compact.rect_of(presets.child(name)) else { assert false; return }
-            assert btn_rect.x >= panel_rect.x && btn_rect.right() <= panel_rect.right()
+    for font_name in ["SF Mono", "System Sans"] {
+        s.view.font.font = font_name.clone()
+        for size in sizes {
+            let compact = ui.Scene.open<Event>(1024, size.0, size.1)
+            let sh2 = ui.FakeShell {}
+            let _ = compact.step_with(s, mut sh2, ui.OutlineText {}, font_scene_draw)
+            let .Some(panel_rect) = compact.rect_of(ui.key("root").child("settings").child("panel")) else { assert false; return }
+            for name in font_names() {
+                let .Some(btn_rect) = compact.rect_of(presets.child(name)) else { assert false; return }
+                assert btn_rect.x >= panel_rect.x && btn_rect.right() <= panel_rect.right()
+            }
         }
     }
 
@@ -131,4 +135,80 @@ test "live_type uses sans-serif FACE_REGULAR by default instead of monospace" {
     assert v.decl.style_of(meta.to_u64()).font.face == ui.FACE_REGULAR
     assert v.decl.font[url.to_u64()].face == ui.FACE_MONO
     assert v.decl.style_of(url.to_u64()).font.face == ui.FACE_MONO
+}
+
+test "compact 720x500 Settings General keeps connection controls visible without scrolling and toggles questions-only" {
+    let root = ui.key("root")
+    let details = root.child("settings").child("panel").child("details")
+    let connection = details.child("connection")
+    let notifications = details.child("notifications")
+    let questions_btn = notifications.child("heading").child("questions-only")
+
+    for font_name in ["System Sans", "SF Mono"] {
+        for connected in [true, false] {
+            let s = Desktop { compact: true, data: demo_snapshot(2_000_000_000) }
+            s.data.demo = false
+            s.data.connection = if connected { "connected" } else { "disconnected" }
+            s.view.font.font = font_name.clone()
+            open_settings(mut s.view, s.data)
+            s.view.panelBusy = false
+            if connected {
+                s.view.settings.url = "http://127.0.0.1:3773/mcp"
+            } else {
+                s.view.settings.error = "Cannot show this MCP URL."
+            }
+
+            let scene = ui.Scene.open<Event>(1024, 720.0, 500.0)
+            let sh = ui.FakeShell {}
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, font_scene_draw)
+
+            let .Some(details_rect) = scene.rect_of(details) else { assert false; return }
+            let .Some(intake_rect) = scene.rect_of(connection.child("intake")) else { assert false; return }
+            let .Some(connect_rect) = scene.rect_of(connection.child("actions").child("connect")) else { assert false; return }
+            assert connect_rect.y >= details_rect.y && connect_rect.bottom() <= details_rect.bottom()
+            assert intake_rect.y >= details_rect.y && intake_rect.bottom() <= details_rect.bottom()
+
+            if connected {
+                let .Some(copy_rect) = scene.rect_of(connection.child("heading").child("copy")) else { assert false; return }
+                let .Some(disconnect_rect) = scene.rect_of(connection.child("actions").child("disconnect")) else { assert false; return }
+                assert copy_rect.y >= details_rect.y && copy_rect.bottom() <= details_rect.bottom()
+                assert disconnect_rect.y >= details_rect.y && disconnect_rect.bottom() <= details_rect.bottom()
+            } else {
+                assert scene.rect_of(connection.child("heading").child("copy")).is_none()
+                assert scene.rect_of(connection.child("actions").child("disconnect")).is_none()
+            }
+
+            // Clicking Questions only queues 'q' and toggles sound.questionsOnly.
+            assert fleet_text(scene.slab.v.decl, questions_btn) == "Questions only"
+            let .Some(q_rect) = scene.rect_of(questions_btn) else { assert false; return }
+            assert q_rect.y >= details_rect.y && q_rect.bottom() <= details_rect.bottom()
+            assert !s.view.sound.questionsOnly
+            scene.input_with(mut s, .Activate { id: questions_btn }, font_scene_draw, font_scene_on)
+            assert s.actions.len() == 1 && s.actions[0] == 'q'
+            settings_key(mut s.view, s.data, s.actions[0])
+            s.actions.clear()
+            assert s.view.sound.questionsOnly && s.view.soundSave
+            s.view.soundSave = false
+
+            // Pressing 'q' toggles it back off.
+            scene.input_with(mut s, .Key { key: .Char { ch: 'q' }, mods: ui.Mods {} }, font_scene_draw, font_scene_on)
+            assert s.actions.len() == 1 && s.actions[0] == 'q'
+            settings_key(mut s.view, s.data, s.actions[0])
+            s.actions.clear()
+            assert !s.view.sound.questionsOnly && s.view.soundSave
+        }
+    }
+}
+
+test "active_font remaps measurement faces consistently with style_fonts" {
+    let s = Desktop {}
+    let med = ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM }
+    assert active_font(s, med).face == ui.FACE_MEDIUM
+    s.view.font.font = "SF Mono"
+    assert active_font(s, med).face == ui.FACE_MONO
+    s.view.font.font = "Georgia"
+    s.customFontReady = true
+    assert active_font(s, med).face == FONT_USER_MEDIUM
+    s.customFontReady = false
+    assert active_font(s, med).face == ui.FACE_MEDIUM
 }

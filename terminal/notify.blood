@@ -1,7 +1,7 @@
 namespace tuneiform
 
 @derive(std.Json)
-priv struct SoundPrefs { enabled: bool = true, sound: str = "Glass" }
+priv struct SoundPrefs { enabled: bool = true, sound: str = "Glass", questionsOnly: bool = false }
 
 priv fn sound_names() -> Vec<str> { ["Glass", "Ping", "Pop", "Hero", "Submarine", "Tink"] }
 
@@ -73,7 +73,7 @@ priv fn absorb_card(mut alert: InboxAlert, s: Snapshot, id: str) {
 
 // True when a snapshot adds open inbox items. Several arrivals in one poll
 // share a single sound.
-priv fn track_inbox(mut alert: InboxAlert, s: Snapshot, offline: bool) -> bool {
+priv fn track_inbox(mut alert: InboxAlert, s: Snapshot, offline: bool, questions_only: bool = false) -> bool {
     if offline {
         reset_inbox_alert(mut alert)
         return false
@@ -89,7 +89,7 @@ priv fn track_inbox(mut alert: InboxAlert, s: Snapshot, offline: bool) -> bool {
         if c.inbox != "Open" { continue }
         if !connected && c.kind != "local" { continue }
         let added = alert.seen.insert(inbox_key(c))
-        if added && !(first_t3_sync && c.kind != "local") { arrived = true }
+        if added && !(first_t3_sync && c.kind != "local") && (!questions_only || needs_decision(c)) { arrived = true }
     }
     if !alert.ready {
         alert.ready = true

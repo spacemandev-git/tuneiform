@@ -62,12 +62,20 @@ test "only Settings General handles inbox sound shortcuts including demo preview
     settings_key(mut v, s, 'b')
     assert v.sound.sound == "Glass" && v.soundTest == "Glass"
     v.soundTest = ""
+    settings_key(mut v, s, 'q')
+    assert v.sound.questionsOnly && v.soundTest.is_empty()
+    settings_key(mut v, s, '5')
+    assert v.sound.enabled && v.sound.sound == "Ping" && v.sound.questionsOnly
+    settings_key(mut v, s, 'q')
+    assert !v.sound.questionsOnly
+    settings_key(mut v, s, '4')
+    v.soundTest = ""
     s.demo = false
     for tab in "sR".chars() {
         settings_key(mut v, s, tab)
-        for key in "nbt456789".chars() {
+        for key in "nqbt456789".chars() {
             settings_key(mut v, s, key)
-            assert v.sound.enabled && v.sound.sound == "Glass" && v.soundTest.is_empty() && !v.soundSave
+            assert v.sound.enabled && !v.sound.questionsOnly && v.sound.sound == "Glass" && v.soundTest.is_empty() && !v.soundSave
         }
     }
 }
@@ -81,14 +89,16 @@ test "compact terminal sound actions stay clickable with a long name and the sou
         let hits: Vec<Hit> = []
         settings_key(mut v, s, '8')
         v.soundTest = ""
-        for code in "ntb".chars() {
+        for code in "nqtb".chars() {
             draw_settings(mut g, s, mut v, mut hits)
-            assert role_row(g, 3).contains("Inbox sound") && role_row(g, 4).contains("b Sound: Submarine")
+            assert role_row(g, 3).contains("Inbox sound") && role_row(g, 3).contains("q Questions only:")
+            assert role_row(g, 4).contains("b Sound: Submarine")
             let button = for hit in hits { if hit.code == code { break hit } } else { assert false; return }
             panel_click(mut v, s, hits, button.x, button.y)
             if code == 'n' { assert !v.sound.enabled && v.soundTest.is_empty() }
+            if code == 'q' { assert v.sound.questionsOnly && v.soundTest.is_empty() }
             if code == 't' { assert !v.sound.enabled && v.soundTest == "Submarine" }
-            if code == 'b' { assert v.sound.enabled && v.soundTest == "Tink" }
+            if code == 'b' { assert v.sound.enabled && v.sound.questionsOnly && v.soundTest == "Tink" }
         }
     }
 }
