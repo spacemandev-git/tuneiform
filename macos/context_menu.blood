@@ -6,12 +6,15 @@ priv struct CardMenuState {
 }
 
 @derive(Copy, Eq)
-priv enum CardCommand { Up, Down, Activate, Open, Stage, Finish, Handle, Snooze, Reopen, Link, Remove, Archive }
+priv enum CardCommand { Up, Down, Activate, Open, AskingThread, Stage, Finish, Handle, Snooze, Reopen, Link, Remove, Archive }
 
 priv struct CardMenuItem { command: CardCommand, key: str, title: str }
 
-priv fn card_menu_items(c: Card) -> Vec<CardMenuItem> {
-    let items = [CardMenuItem { command: .Open, key: "open", title: "Open" }]
+priv fn card_menu_items(c: Card, s: Snapshot = Snapshot {}) -> Vec<CardMenuItem> {
+    let items: Vec<CardMenuItem> = [CardMenuItem { command: .Open, key: "open", title: "Open" }]
+    if needs_decision(c) && decision_thread(s, c) is .Some(asking) && asking.id != c.id {
+        items.push(CardMenuItem { command: .AskingThread, key: "asking-thread", title: "Open asking thread" })
+    }
     if c.kind == "local" { items.push(CardMenuItem { command: .Stage, key: "stage", title: "Change stage…" }) }
     if can_finish(c) {
         let label = if c.kind == "local" { "Complete task" } else { "Settle thread" }
@@ -23,7 +26,8 @@ priv fn card_menu_items(c: Card) -> Vec<CardMenuItem> {
     } else if c.inbox == "Handled" || c.inbox == "Snoozed" {
         items.push(CardMenuItem { command: .Reopen, key: "reopen", title: "Reopen" })
     }
-    if !c.link.is_empty() {
+    let link = card_link(s, c)
+    if !link.is_empty() {
         let title = if c.kind == "external" { "Open source ↗" } else { "Open in T3 ↗" }
         items.push(CardMenuItem { command: .Link, key: "link", title })
     }
@@ -50,7 +54,7 @@ priv fn card_menu_action(mut s: Desktop, command: CardCommand) {
     if !s.cardMenu.open { return }
     let .Some(c) = card_by_id(s.data, s.cardMenu.cardId) else { s.cardMenu = CardMenuState {}; return }
     if s.cardMenu.version != c.version { s.cardMenu = CardMenuState {}; return }
-    let items = card_menu_items(c)
+    let items = card_menu_items(c, s.data)
     let n = items.len()
     let current = s.cardMenu.choice % n
     if command == .Up { s.cardMenu.choice = (current + n - 1) % n; return }
@@ -60,6 +64,7 @@ priv fn card_menu_action(mut s: Desktop, command: CardCommand) {
     if s.view.editing != .None || !s.view.request.is_empty() || !items.any({ item => item.command == chosen }) { return }
     match chosen {
         .Open => open_card(mut s.view, c),
+        .AskingThread => if decision_thread(s.data, c) is .Some(asking) { open_card(mut s.view, asking) },
         .Stage => start_stage(mut s.view, c),
         .Finish => finish_inbox(mut s.view, c),
         .Handle | .Snooze | .Reopen => {
@@ -67,7 +72,7 @@ priv fn card_menu_action(mut s: Desktop, command: CardCommand) {
             s.view.request = std.json.encode(Mark { type: "mark", id: c.id.clone(), version: c.version.clone(), action })
             s.view.message = "Updating board…"
         },
-        .Link => s.pendingTarget = c.link.clone(),
+        .Link => s.pendingTarget = card_link(s.data, c),
         .Remove => start_remove(mut s.view, s.data, c),
         .Archive => archive_thread(mut s.view, c),
         _ => {},
@@ -82,7 +87,7 @@ priv fn card_menu_rect(scene: ui.Scene<Event>, s: Desktop) -> Option<ui.Rect> {
     let .Some(c) = card_by_id(s.data, s.cardMenu.cardId) else { return .None }
     if s.cardMenu.version != c.version { return .None }
     let w = std.num.min(196.0, area.w)
-    let h = std.num.min(area.h, 14.0 + 32.0 * card_menu_items(c).len().to_f32())
+    let h = std.num.min(area.h, 14.0 + 32.0 * card_menu_items(c, s.data).len().to_f32())
     let right = anchor.right() + 6.0
     let x = if right + w <= area.right() { right } else if anchor.x - w - 6.0 >= area.x { anchor.x - w - 6.0 }
         else { anchor.right() - w }
@@ -103,7 +108,7 @@ priv fn card_context_menu(mut v: ui.View<Event>, s: Desktop) {
         v.on_right_click(.DismissCardMenu)
         v.decorative()
         let .Some(rect) = s.cardMenu.rect else { return }
-        let items = card_menu_items(c)
+        let items = card_menu_items(c, s.data)
         let height = (rect.h - 14.0) / items.len().to_f32()
         let panel = menu_panel(mut v, p)
         v.row("anchor", ui.Box { pad: ui.Insets { left: rect.x, top: rect.y } }) { mut v =>

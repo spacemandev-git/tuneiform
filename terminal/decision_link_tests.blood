@@ -1,0 +1,307 @@
+namespace tuneiform
+
+test "decision_thread resolves direct, linked, source, threadId, and unique orchestrator without ambiguity" {
+    let orch_a = test_card("t3:west:orch-a", "Running", "t3:west:proj-a")
+    orch_a.group = "Alpha"
+    orch_a.threadId = "orch-a"
+    orch_a.machine = "west"
+    orch_a.orchestrator = true
+    orch_a.title = "Project orchestrator · Alpha"
+    orch_a.link = "t3-thread://west/orch-a"
+
+    let source_th = test_card("t3:east:src-1", "Waiting", "t3:east:proj-b")
+    source_th.group = "Beta"
+    source_th.threadId = "src-1"
+    source_th.machine = "east"
+    source_th.title = "Beta source thread"
+    source_th.link = "t3-thread://east/src-1"
+
+    let dup_west = test_card("t3:west:shared-tid", "Running", "t3:west:proj-c")
+    dup_west.threadId = "shared-tid"
+    dup_west.machine = "west"
+    dup_west.title = "West shared"
+
+    let dup_east = test_card("t3:east:shared-tid", "Running", "t3:east:proj-c")
+    dup_east.threadId = "shared-tid"
+    dup_east.machine = "east"
+    dup_east.title = "East shared"
+    dup_east.link = "t3-thread://east/shared-tid"
+
+    let amb_1 = test_card("t3:west:amb-1", "Running", "t3:west:proj-amb")
+    amb_1.group = "Ambiguous"
+    amb_1.orchestrator = true
+    let amb_2 = test_card("t3:east:amb-2", "Running", "t3:west:proj-amb")
+    amb_2.group = "Ambiguous"
+    amb_2.orchestrator = true
+
+    let settled_orch = test_card("t3:west:settled", "Done", "t3:west:proj-a")
+    settled_orch.group = "Alpha"
+    settled_orch.orchestrator = true
+    settled_orch.settled = true
+
+    let snap = Snapshot {
+        cards: [orch_a.clone(), source_th.clone(), dup_west.clone(), dup_east.clone(), amb_1, amb_2, settled_orch]
+    }
+
+    // 1. Thread card resolves to itself.
+    assert decision_thread(snap, source_th) is .Some(self_th) && self_th.id == "t3:east:src-1"
+    assert decision_target_label(orch_a) == "Alpha"
+    let blank_title = test_card("t3:west:blank", "Waiting", "t3:west:proj-a")
+    blank_title.title = "   "
+    assert decision_target_label(blank_title) == "t3:west:blank"
+
+    // 2. Linked local task resolves to its linked thread.
+    let linked_task = work_item("local-linked", "Alpha", 100, "t3:west:proj-a", "Linked task")
+    linked_task.linked = "t3:west:orch-a"
+    linked_task.reason = "Question"
+    assert decision_thread(snap, linked_task) is .Some(c2) && c2.id == "t3:west:orch-a"
+    assert decision_thread_id(snap, linked_task) == "t3:west:orch-a"
+
+    // 3. Source origin resolves to t3:<env>:<threadId>.
+    let source_task = work_item("local-source", "Beta", 100, "t3:east:proj-b", "Source task")
+    source_task.source = .Some(TaskSource { label: "T3", environmentId: "east", threadId: "src-1" })
+    source_task.reason = "Question"
+    assert decision_thread(snap, source_task) is .Some(c3) && c3.id == "t3:east:src-1"
+    assert card_link(snap, source_task) == "t3-thread://east/src-1"
+
+    // 4. Matching threadId prefers matching machine.
+    let tid_task = work_item("local-tid", "Gamma", 100, "t3:east:proj-c", "ThreadId task")
+    tid_task.threadId = "shared-tid"
+    tid_task.machine = "east"
+    tid_task.reason = "Question"
+    assert decision_thread(snap, tid_task) is .Some(c4) && c4.id == "t3:east:shared-tid"
+    assert card_link(snap, tid_task) == "t3-thread://east/shared-tid"
+
+    // 5. Unique active orchestrator resolves when needs_decision(t) is true (ignoring settled ones).
+    let orch_task = work_item("local-orch", "Alpha", 100, "t3:west:proj-a", "Orch question")
+    orch_task.reason = "Question"
+    assert decision_thread(snap, orch_task) is .Some(c5) && c5.id == "t3:west:orch-a"
+    assert card_link(snap, orch_task) == "t3-thread://west/orch-a"
+
+    // Without needs_decision, step 5 does not guess an orchestrator.
+    let quiet_task = work_item("local-quiet", "Alpha", 100, "t3:west:proj-a", "Quiet task")
+    assert decision_thread(snap, quiet_task).is_none()
+    assert decision_thread_id(snap, quiet_task).is_empty()
+    assert card_link(snap, quiet_task).is_empty()
+
+    // Ambiguous (2 active orchestrators for same project) returns .None.
+    let amb_task = work_item("local-amb", "Ambiguous", 100, "t3:west:proj-amb", "Ambiguous question")
+    amb_task.reason = "Question"
+    assert decision_thread(snap, amb_task).is_none()
+    assert decision_thread_id(snap, amb_task).is_empty()
+}
+
+test "decision_subagent prefers direct children and most recently touched descendants safely" {
+    let root = test_card("t3:w:root", "Running", "p")
+    let local_root = work_item("local-root", "P", 100, "p", "Root task")
+    local_root.linked = "t3:w:root"
+
+    let child_ok = test_card("t3:w:child-ok", "Running", "p")
+    child_ok.parent = "t3:w:root"
+
+    let grand_ask = test_card("t3:w:grand-ask", "Waiting", "p")
+    grand_ask.parent = "t3:w:child-ok"
+    grand_ask.reason = "Question"
+    grand_ask.touched = 900
+
+    let direct_older = test_card("t3:w:direct-old", "Waiting", "p")
+    direct_older.parent = "t3:w:root"
+    direct_older.reason = "Question"
+    direct_older.touched = 200
+    direct_older.age = 5
+
+    let direct_newer = test_card("t3:w:direct-new", "Waiting", "p")
+    direct_newer.parent = "t3:w:root"
+    direct_newer.reason = "Question"
+    direct_newer.touched = 400
+    direct_newer.age = 2
+
+    // Cycle should never hang traversal.
+    let cyc_a = test_card("t3:w:cyc-a", "Waiting", "p")
+    cyc_a.parent = "t3:w:cyc-b"
+    cyc_a.reason = "Question"
+    let cyc_b = test_card("t3:w:cyc-b", "Running", "p")
+    cyc_b.parent = "t3:w:cyc-a"
+
+    let s1 = Snapshot { cards: [root.clone(), local_root.clone(), child_ok.clone(), grand_ask.clone(), cyc_a.clone(), cyc_b.clone()] }
+    // No direct child needs a decision -> finds descendant grandchild.
+    assert decision_subagent(s1, root) is .Some(g) && g.id == "t3:w:grand-ask"
+    assert decision_subagent(s1, local_root) is .Some(g2) && g2.id == "t3:w:grand-ask"
+
+    // Direct child needing a decision beats grandchild; newer touched beats older.
+    let s2 = Snapshot { cards: [root.clone(), child_ok, grand_ask, direct_older, direct_newer, cyc_a, cyc_b] }
+    assert decision_subagent(s2, root) is .Some(d) && d.id == "t3:w:direct-new"
+
+    // Parent needing a decision itself returns .None.
+    let asking_root = root.clone()
+    asking_root.reason = "Question"
+    assert decision_subagent(s2, asking_root).is_none()
+}
+
+test "snapshot derives link and waitTarget for orchestrated and decision tasks without mutating ledger" {
+    let orch = test_card("t3:west:orch", "Running", "t3:west:atlas")
+    orch.group = "Atlas"
+    orch.threadId = "orch"
+    orch.machine = "west"
+    orch.orchestrator = true
+    orch.title = "Project orchestrator · Atlas"
+    orch.link = "t3-thread://west/orch"
+    orch.reply = true
+
+    let orch_task = work_item("local-orch-run", "Atlas", 100, "t3:west:atlas", "Orchestrated work")
+    orch_task.linked = "t3:west:orch"
+    orch_task.orchestrated = true
+    record(mut orch_task, "doing", "Working", "agent", 200)
+
+    let unlinked_q = work_item("local-unlinked-q", "Atlas", 100, "t3:west:atlas", "Needs schema decision")
+    record(mut unlinked_q, "waiting", "Use SQLite or Postgres?", "agent", 220, true)
+
+    let e = Engine {
+        demo: true, port: 1,
+        data: Snapshot { connection: "connected", cards: [orch] }
+    }
+    e.ledger.tasks = [orch_task, unlinked_q]
+
+    let snap = snapshot(e, 300)
+    let .Some(c_orch) = card_by_id(snap, "local-orch-run") else { assert false; return }
+    let .Some(c_q) = card_by_id(snap, "local-unlinked-q") else { assert false; return }
+
+    // Orchestrated task inherits link even when not needing a decision.
+    assert c_orch.link == "t3-thread://west/orch"
+
+    // Unlinked decision task gets derived waitReason, waitTarget, and link, while ledger.linked stays empty.
+    assert c_q.waitReason == "Needs a decision"
+    assert c_q.waitTarget == "t3:west:orch"
+    assert c_q.link == "t3-thread://west/orch"
+    assert e.ledger.tasks[1].linked.is_empty()
+}
+
+test "open_blocker, reader, conversation, and resolve_linked_question handle linked and derived decision threads" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let orch = test_card("t3:west:orch", "Running", "t3:west:atlas")
+        orch.group = "Atlas"
+        orch.threadId = "orch"
+        orch.machine = "west"
+        orch.orchestrator = true
+        orch.title = "Atlas orchestrator"
+        orch.link = "t3-thread://west/orch"
+        orch.reply = true
+        orch.version = "v-orch"
+        orch.log.push(Note { id: "m1", project: "Atlas", label: "Agent", text: "Should we enable WAL?" })
+
+        let linked_q = work_item("local-linked-q", "Atlas", 100, "t3:west:atlas", "Linked decision")
+        linked_q.linked = "t3:west:orch"
+        linked_q.orchestrated = true
+        record(mut linked_q, "waiting", "Confirm WAL?", "agent", 200, true)
+
+        let derived_q = work_item("local-derived-q", "Atlas", 100, "t3:west:atlas", "Derived decision")
+        record(mut derived_q, "waiting", "Confirm retention?", "agent", 210, true)
+
+        let e = Engine {
+            demo: true, port: 1,
+            t3: Session { primary: "west", tools: ["t3_thread_read", "t3_thread_send"] },
+            data: Snapshot { connection: "connected", cards: [orch] }
+        }
+        e.ledger.tasks = [linked_q, derived_q]
+
+        let snap = snapshot(e, 300)
+        let .Some(c_linked) = card_by_id(snap, "local-linked-q") else { assert false; return }
+        let .Some(c_derived) = card_by_id(snap, "local-derived-q") else { assert false; return }
+
+        // open_blocker on linked local task opens task onto "messages" of asking thread.
+        let v1 = View {}
+        open_blocker(mut v1, snap, c_linked.id)
+        assert v1.reader.id == "local-linked-q" && v1.reader.view == "messages"
+        assert recipient(snap, v1.reader) is .Some(r1) && r1.id == "t3:west:orch"
+
+        // open_blocker on derived (unlinked) decision task opens the asking thread directly.
+        let v2 = View {}
+        open_blocker(mut v2, snap, c_derived.id)
+        assert v2.reader.id == "t3:west:orch" && v2.reader.view == "messages"
+
+        // Opening the derived task card directly opens onto "messages", resolves asking recipient, and supports 'l' toggle.
+        let v3 = View {}
+        open_card(mut v3, c_derived)
+        assert v3.reader.id == "local-derived-q" && v3.reader.view == "messages"
+        assert recipient(snap, v3.reader) is .Some(r3) && r3.id == "t3:west:orch"
+        reader_key(mut v3, snap, 'l')
+        assert v3.reader.view == "board"
+        assert recipient(snap, v3.reader) is .Some(r3_log) && r3_log.id == "local-derived-q"
+        reader_key(mut v3, snap, 'l')
+        assert v3.reader.view == "messages"
+
+        // Demo conversation() reads asking thread history for messages view, and task log for board view.
+        let read_msgs = std.json.Value.parse("{\"type\":\"thread\",\"id\":\"local-derived-q\",\"view\":\"messages\"}") ?? .Null
+        let res_msgs = conversation(mut e, read_msgs, 310)
+        assert res_msgs.status == 200
+        let body_msgs = std.text.from_utf8_slice(res_msgs.body.as_bytes()) ?? ""
+        assert body_msgs.contains("Should we enable WAL?")
+
+        let read_board = std.json.Value.parse("{\"type\":\"thread\",\"id\":\"local-derived-q\",\"view\":\"board\"}") ?? .Null
+        let res_board = conversation(mut e, read_board, 320)
+        assert res_board.status == 200
+        let body_board = std.text.from_utf8_slice(res_board.body.as_bytes()) ?? ""
+        assert body_board.contains("Confirm retention?")
+
+        // Live mode conversation() reads from asking thread's machine & threadId.
+        e.demo = false
+        let live_read = std.json.Value.parse("{\"type\":\"thread\",\"id\":\"local-derived-q\",\"view\":\"messages\"}") ?? .Null
+        assert conversation(mut e, live_read, 330).status == 200
+        assert e.conversations.len() == 1
+        assert e.conversations[0].id == "local-derived-q"
+        assert e.conversations[0].machine == "west" && e.conversations[0].threadId == "orch"
+
+        // Replying in the asking thread with taskId resolves Question on the unlinked local task too!
+        e.demo = true
+        start_reply(mut v3, snap)
+        v3.draft = "Keep 30 days"
+        submit(mut v3, snap)
+        assert v3.reader.query is .Some(q) && q.id == "t3:west:orch" && q.taskId == "local-derived-q"
+        let send_cmd = std.json.Value.parse(
+            "{\"type\":\"message\",\"id\":\"t3:west:orch\",\"version\":\"v-orch\",\"text\":\"Keep 30 days\",\"taskId\":\"local-derived-q\"}"
+        ) ?? .Null
+        assert conversation(mut e, send_cmd, 340).status == 200
+        let snap2 = snapshot(e, 350)
+        let .Some(c_after) = card_by_id(snap2, "local-derived-q") else { assert false; return }
+        assert c_after.status == "doing" && c_after.lane == "Running" && c_after.reason.is_empty()
+        // Linked task untouched because taskId was local-derived-q.
+        let .Some(c_still_q) = card_by_id(snap2, "local-linked-q") else { assert false; return }
+        assert c_still_q.reason == "Question"
+    }
+}
+
+test "TUI reader draws asking thread banner and jumps via W" {
+    provide { std.sys.Host } {
+        let orch = test_card("t3:west:orch", "Running", "t3:west:atlas")
+        orch.group = "Atlas"
+        orch.threadId = "orch"
+        orch.machine = "west"
+        orch.orchestrator = true
+        orch.title = "Atlas coordinator"
+        orch.link = "t3-thread://west/orch"
+
+        let task = work_item("local-ask", "Atlas", 100, "t3:west:atlas", "Release question")
+        record(mut task, "waiting", "Approve deploy?", "agent", 200, true)
+
+        let e = Engine { demo: true, port: 1, data: Snapshot { connection: "connected", cards: [orch] } }
+        e.ledger.tasks.push(move task)
+        let snap = snapshot(e, 300)
+        let .Some(c) = card_by_id(snap, "local-ask") else { assert false; return }
+
+        let v = View {}
+        open_card(mut v, c)
+        let g = terminal.new_grid(110, 24)
+        let hits: Vec<Hit> = []
+        draw_reader(mut g, snap, mut v, false, mut hits)
+        let banner_row = ""
+        for col in 0..g.cols { banner_row.push(terminal.cell_text(g, col, 4)) }
+        assert banner_row.contains("Asking thread: Atlas coordinator")
+        assert banner_row.contains("W Go to thread")
+        assert banner_row.contains("o Open in T3")
+        assert v.reader.firstRow == 5
+
+        // Pressing W jumps to the asking thread card.
+        input(mut v, snap, visible(snap, v), 'W')
+        assert v.reader.id == "t3:west:orch"
+    }
+}

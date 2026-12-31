@@ -107,7 +107,14 @@ priv fn sending(r: Reader) -> bool {
 // reordered inbox must never redirect an operator message to the next card.
 priv fn recipient(s: Snapshot, r: Reader) -> Option<Card> {
     let .Some(t) = card_by_id(s, r.id) else { return .None }
-    if r.view != "board" && !t.linked.is_empty() { return card_by_id(s, t.linked) }
+    if r.view != "board" {
+        if !t.linked.is_empty() { return card_by_id(s, t.linked) }
+        if has_decision_thread_target(t) {
+            if card_by_id(s, t.waitTarget) is .Some(asking) && asking.kind == "thread" {
+                return .Some(asking)
+            }
+        }
+    }
     .Some(t.clone())
 }
 
@@ -147,7 +154,7 @@ priv fn refresh_reader(mut v: View, s: Snapshot, t: Card, submitted: bool, now: 
 
 priv fn open_card(mut v: View, t: Card) {
     if v.editing != .None || !v.request.is_empty() { return }
-    let view = if t.kind == "thread" || !t.linked.is_empty() { "messages" } else { "board" }
+    let view = if t.kind == "thread" || !t.linked.is_empty() || has_decision_thread_target(t) { "messages" } else { "board" }
     v.message = ""
     v.reader = Reader { id: t.id.clone(), view, revision: reader_revision(t, t) }
     if t.kind == "thread" && t.reason == "Done" && t.inbox == "Open" {
@@ -310,7 +317,7 @@ priv fn reader_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process 
     if code == 'm' || code == '>' || code == '<' { choose_media(mut v, code); return }
     if code == 'e' || code == 'p' || code == terminal.KEY_ENTER {
         if recipient(s, v.reader) is .Some(t) && (requires_t3(t) || secret_pending(v.reader)) {
-            v.message = open_link(t.link)
+            v.message = open_link(card_link(s, t))
             return
         }
     }
@@ -362,13 +369,15 @@ priv fn reader_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process 
     else if code == 'N' { start_rename(mut v, s) }
     else if code == 'e' || code == terminal.KEY_ENTER { start_reply(mut v, s) }
     else if card_by_id(s, v.reader.id) is .Some(t) {
+        let has_thread = !t.linked.is_empty() || (has_decision_thread_target(t) &&
+            card_by_id(s, t.waitTarget) is .Some(asking) && asking.kind == "thread")
         if code == 'X' || code == terminal.KEY_DELETE { start_remove(mut v, s, t) }
         else if code == 'u' && !t.parent.is_empty() {
             if card_by_id(s, t.parent) is .Some(parent) {
                 clear_picture(mut v)
                 open_card(mut v, parent)
             } else { v.message = "Parent thread is outside this workspace." }
-        } else if (code == 'a' && (v.reader.view != "board" || !t.linked.is_empty())) || (code == 'l' && !t.linked.is_empty()) {
+        } else if (code == 'a' && (v.reader.view != "board" || has_thread)) || (code == 'l' && has_thread) {
             v.reader.view = if code == 'l' && v.reader.view != "board" { "board" }
                 else if code == 'a' && v.reader.view != "activity" { "activity" } else { "messages" }
             v.reader.positions.clear()
@@ -376,7 +385,7 @@ priv fn reader_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process 
             reset_page(mut v)
         } else if code == 'd' { finish_inbox(mut v, t) }
         else if code == 'Z' { archive_thread(mut v, t) }
-        else if code == 'o' { v.message = open_link(t.link) }
+        else if code == 'o' { v.message = open_link(card_link(s, t)) }
         else if code == 'v' { start_stage(mut v, t) }
         else if code == 't' && t.dispatch {
             v.selected = t.id.clone()

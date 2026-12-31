@@ -1,0 +1,275 @@
+namespace tuneiform
+
+priv fn dl_scene(width: f32 = 1200.0, height: f32 = 820.0) -> ui.Scene<Event> {
+    let scene = ui.Scene.open<Event>(2048, width, height)
+    scene.prefer(.Instant)
+    scene
+}
+
+priv fn dl_frame(mut scene: ui.Scene<Event>, s: Desktop) {
+    let shell = ui.FakeShell {}
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, { s, mut v => paint(1, s, mut v) })
+}
+
+priv fn dl_click(mut scene: ui.Scene<Event>, mut s: Desktop, id: ui.Id) {
+    let .Some(rect) = scene.rect_of(id) else { assert false; return }
+    let x = rect.x + rect.w * 0.5
+    let y = rect.y + rect.h * 0.5
+    for input in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] {
+        scene.input_with(mut s, input, { s, mut v => paint(1, s, mut v) }, { mut s, move event, move cmds =>
+            apply_event(mut s, move event, mut cmds)
+            cmds
+        })
+    }
+}
+
+priv fn dl_fixture() -> Snapshot {
+    let orch = test_card("t3:west:orch", "Running", "t3:west:atlas")
+    orch.group = "Atlas"
+    orch.threadId = "orch"
+    orch.machine = "west"
+    orch.orchestrator = true
+    orch.title = "Atlas Lead Thread"
+    orch.link = "t3-thread://west/orch"
+    orch.reply = true
+
+    let parent = test_card("t3:west:parent", "Running", "t3:west:atlas")
+    parent.group = "Atlas"
+    parent.threadId = "parent"
+    parent.machine = "west"
+    parent.title = "Feature Parent"
+    parent.link = "t3-thread://west/parent"
+    parent.reply = true
+
+    let sub_ask = test_card("t3:west:sub-ask", "Waiting", "t3:west:atlas")
+    sub_ask.group = "Atlas"
+    sub_ask.threadId = "sub-ask"
+    sub_ask.machine = "west"
+    sub_ask.parent = "t3:west:parent"
+    sub_ask.parentTitle = "Feature Parent"
+    sub_ask.title = "DB Migration Subagent"
+    sub_ask.reason = "Question"
+    sub_ask.inbox = "Open"
+    sub_ask.link = "t3-thread://west/sub-ask"
+    sub_ask.reply = true
+    sub_ask.touched = 500
+
+    let linked_task = work_item("local-linked", "Atlas", 100, "t3:west:atlas", "Linked Decision Task")
+    linked_task.linked = "t3:west:orch"
+    linked_task.orchestrated = true
+    record(mut linked_task, "waiting", "Approve index change?", "agent", 200, true)
+
+    let derived_task = work_item("local-derived", "Atlas", 100, "t3:west:atlas", "Unlinked Decision Task")
+    record(mut derived_task, "waiting", "Choose storage backend?", "agent", 220, true)
+
+    let linked_quiet = work_item("local-quiet", "Atlas", 100, "t3:west:atlas", "Linked Quiet Task")
+    linked_quiet.linked = "t3:west:orch"
+    linked_quiet.orchestrated = true
+    record(mut linked_quiet, "doing", "Indexing files", "agent", 230)
+
+    let e = Engine {
+        demo: true, port: 1,
+        data: Snapshot {
+            demo: true,
+            connection: "connected",
+            projects: [Project { name: "t3:west:atlas", title: "Atlas", group: "Atlas", active: true }],
+            cards: [orch, parent, sub_ask]
+        }
+    }
+    e.ledger.tasks = [linked_task, derived_task, linked_quiet]
+    let snap = snapshot(e, 600)
+    link_children(mut snap)
+    snap
+}
+
+test "native thread header shows Open in T3 on linked local task and decision banner navigates to asking thread" {
+    let s = Desktop { data: dl_fixture() }
+    let scene = dl_scene()
+
+    // 1. Linked local task without a decision still shows Open in T3 ↗ (via card_link / snapshot link propagation).
+    let .Some(quiet) = card_by_id(s.data, "local-quiet") else { assert false; return }
+    assert quiet.link == "t3-thread://west/orch"
+    open_card(mut s.view, quiet)
+    dl_frame(mut scene, s)
+    let nav = thread_root().child("navigation")
+    assert scene.rect_of(nav.child("source")).is_some()
+    assert fleet_text(scene.slab.v.decl, nav.child("source")) == "Open in T3 ↗"
+    assert scene.rect_of(thread_root().child("decision-thread")).is_none()
+
+    // 2. Unlinked local decision task (resolved via unique project orchestrator) shows:
+    //    - Open in T3 ↗ in header
+    //    - reader_view_switch with Messages, Activity, Task log (even when switched to Task log!)
+    //    - Decision Thread Banner with label, Go to thread →, and Open in T3 ↗
+    let .Some(derived) = card_by_id(s.data, "local-derived") else { assert false; return }
+    open_card(mut s.view, derived)
+    assert s.view.reader.view == "messages"
+    dl_frame(mut scene, s)
+
+    let tools = thread_root().child("tools")
+    assert scene.rect_of(tools.child("view-switch").child("messages")).is_some()
+    assert scene.rect_of(tools.child("view-switch").child("activity")).is_some()
+    assert scene.rect_of(tools.child("view-switch").child("board")).is_some()
+
+    let banner = thread_root().child("decision-thread")
+    assert scene.rect_of(banner).is_some()
+    assert fleet_text(scene.slab.v.decl, banner.child("label").child("text")) == "Decision requested in: Atlas Lead Thread"
+    assert fleet_text(scene.slab.v.decl, banner.child("go-thread")) == "Go to thread →"
+    assert fleet_text(scene.slab.v.decl, banner.child("open-t3")) == "Open in T3 ↗"
+
+    // Switch to Task log view -> reader_view_switch and decision banner both remain visible.
+    s.view.reader.view = "board"
+    dl_frame(mut scene, s)
+    assert scene.rect_of(tools.child("view-switch").child("messages")).is_some()
+    assert scene.rect_of(banner.child("go-thread")).is_some()
+
+    // Clicking Open in T3 ↗ in banner sets pendingTarget to asking thread's link.
+    assert s.pendingTarget.is_empty()
+    dl_click(mut scene, mut s, banner.child("open-t3"))
+    assert s.pendingTarget == "t3-thread://west/orch"
+
+    // Clicking Go to thread → opens the asking thread directly.
+    dl_click(mut scene, mut s, banner.child("go-thread"))
+    assert s.view.reader.id == "t3:west:orch" && s.view.reader.view == "messages"
+
+    // 3. On a thread card needing a decision itself, banner has label + Open in T3 ↗, no redundant Go to thread →.
+    let .Some(sub) = card_by_id(s.data, "t3:west:sub-ask") else { assert false; return }
+    open_card(mut s.view, sub)
+    dl_frame(mut scene, s)
+    assert scene.rect_of(banner).is_some()
+    assert fleet_text(scene.slab.v.decl, banner.child("label").child("text")) == "Decision requested in: DB Migration Subagent"
+    assert scene.rect_of(banner.child("go-thread")).is_none()
+    assert scene.rect_of(banner.child("open-t3")).is_some()
+}
+
+test "native Kanban decision button names asking thread and clicking navigates straight to it" {
+    let s = Desktop { data: dl_fixture() }
+    let scene = dl_scene()
+    dl_frame(mut scene, s)
+
+    let board = ui.key("root").child("body").child("content").child("board")
+    // Both local-linked and local-derived are in Waiting; find their tile button rects.
+    let linked_btn = board.child("Waiting-0").child("local-linked").child("waiting")
+    let derived_btn = board.child("Waiting-0").child("local-derived").child("waiting")
+    assert scene.rect_of(linked_btn).is_some()
+    assert scene.rect_of(derived_btn).is_some()
+    assert fleet_text(scene.slab.v.decl, linked_btn) == "› Decision · Atlas Lead Thread →"
+    assert fleet_text(scene.slab.v.decl, derived_btn) == "› Decision · Atlas Lead Thread →"
+
+    // Clicking derived decision button jumps straight to the asking thread card.
+    dl_click(mut scene, mut s, derived_btn)
+    assert s.view.reader.id == "t3:west:orch" && s.view.reader.view == "messages"
+
+    // Go back and click linked decision button -> opens linked task on "messages" of asking thread.
+    s.view.reader = Reader {}
+    dl_frame(mut scene, s)
+    dl_click(mut scene, mut s, linked_btn)
+    assert s.view.reader.id == "local-linked" && s.view.reader.view == "messages"
+    assert recipient(s.data, s.view.reader) is .Some(r) && r.id == "t3:west:orch"
+}
+
+test "native parent thread renders subagent decision chip and clicking opens the subagent" {
+    let s = Desktop { data: dl_fixture() }
+    let scene = dl_scene()
+    let .Some(parent) = card_by_id(s.data, "t3:west:parent") else { assert false; return }
+    open_card(mut s.view, parent)
+    dl_frame(mut scene, s)
+
+    let chip = thread_root().child("tools").child("decision-subagent")
+    assert scene.rect_of(chip).is_some()
+    assert fleet_text(scene.slab.v.decl, chip) == "Needs decision · DB Migration Subagent →"
+
+    dl_click(mut scene, mut s, chip)
+    assert s.view.reader.id == "t3:west:sub-ask" && s.view.reader.view == "messages"
+}
+
+test "native context menu exposes Open asking thread and Open in T3 via card_link" {
+    let s = Desktop { data: dl_fixture() }
+    // Even if local-derived has empty link, card_link resolves the asking thread's link.
+    for c in mut s.data.cards {
+        if c.id == "local-derived" { c.link = "" }
+    }
+    let .Some(derived) = card_by_id(s.data, "local-derived") else { assert false; return }
+    let items = card_menu_items(derived, s.data)
+    assert items.any({ item => item.command == .AskingThread && item.title == "Open asking thread" })
+    assert items.any({ item => item.command == .Link && item.title == "Open in T3 ↗" })
+
+    // Render the context menu in ui.Scene and click Open asking thread.
+    let scene = dl_scene()
+    let board = ui.key("root").child("body").child("content").child("board")
+    let anchor = board.child("Waiting-0").child("local-derived")
+    dl_frame(mut scene, s)
+    open_card_menu(mut s, "local-derived", anchor)
+    s.cardMenu.rect = card_menu_rect(scene, s)
+    assert s.cardMenu.rect.is_some()
+    dl_frame(mut scene, s)
+
+    let choices = ui.key("root").child("body").child("card-menu").child("anchor").child("choices")
+    assert fleet_text(scene.slab.v.decl, choices.child("asking-thread")) == "Open asking thread"
+    assert fleet_text(scene.slab.v.decl, choices.child("link")) == "Open in T3 ↗"
+
+    // Click Open in T3 ↗ first.
+    dl_click(mut scene, mut s, choices.child("link"))
+    assert !s.cardMenu.open && s.pendingTarget == "t3-thread://west/orch"
+
+    // Reopen menu and click Open asking thread.
+    s.pendingTarget = ""
+    open_card_menu(mut s, "local-derived", anchor)
+    s.cardMenu.rect = card_menu_rect(scene, s)
+    dl_frame(mut scene, s)
+    dl_click(mut scene, mut s, choices.child("asking-thread"))
+    assert !s.cardMenu.open && s.view.reader.id == "t3:west:orch"
+}
+
+priv fn dl_inbox_paint(s: Desktop, mut v: ui.View<Event>) {
+    let p = active_palette(s)
+    v.col("root", ui.Box { pad: ui.Insets.all(12.0) }) { mut v =>
+        if card_by_id(s.data, "local-derived") is .Some(derived) {
+            inbox_decision_link(mut v, p, s, derived)
+        }
+    }
+}
+
+test "native inbox_decision_link renders asking thread chip and Open in T3 link and handles clicks" {
+    let s = Desktop { data: dl_fixture() }
+    let scene = dl_scene(800.0, 200.0)
+    let shell = ui.FakeShell {}
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, { s, mut v => dl_inbox_paint(s, mut v) })
+
+    let row = ui.key("root").child("decision-links")
+    let thread_chip = row.child("decision-thread")
+    let open_t3 = row.child("open-t3")
+    assert scene.rect_of(thread_chip).is_some()
+    assert scene.rect_of(open_t3).is_some()
+    assert fleet_text(scene.slab.v.decl, thread_chip) == "Thread: Atlas Lead Thread →"
+    assert fleet_text(scene.slab.v.decl, open_t3) == "Open in T3 ↗"
+
+    // Click Open in T3 ↗
+    let .Some(t3_rect) = scene.rect_of(open_t3) else { assert false; return }
+    for input in [
+        ui.Input.Move { x: t3_rect.x + t3_rect.w * 0.5, y: t3_rect.y + t3_rect.h * 0.5 },
+        .Down { x: t3_rect.x + t3_rect.w * 0.5, y: t3_rect.y + t3_rect.h * 0.5 },
+        .Up { x: t3_rect.x + t3_rect.w * 0.5, y: t3_rect.y + t3_rect.h * 0.5 }
+    ] {
+        scene.input_with(mut s, input, { s, mut v => dl_inbox_paint(s, mut v) }, { mut s, move event, move cmds =>
+            apply_event(mut s, move event, mut cmds)
+            cmds
+        })
+    }
+    assert s.pendingTarget == "t3-thread://west/orch"
+
+    // Click Thread chip -> navigates to asking thread via .Blocker
+    let .Some(chip_rect) = scene.rect_of(thread_chip) else { assert false; return }
+    for input in [
+        ui.Input.Move { x: chip_rect.x + chip_rect.w * 0.5, y: chip_rect.y + chip_rect.h * 0.5 },
+        .Down { x: chip_rect.x + chip_rect.w * 0.5, y: chip_rect.y + chip_rect.h * 0.5 },
+        .Up { x: chip_rect.x + chip_rect.w * 0.5, y: chip_rect.y + chip_rect.h * 0.5 }
+    ] {
+        scene.input_with(mut s, input, { s, mut v => dl_inbox_paint(s, mut v) }, { mut s, move event, move cmds =>
+            apply_event(mut s, move event, mut cmds)
+            cmds
+        })
+    }
+    assert s.view.reader.id == "t3:west:orch" && s.view.reader.view == "messages"
+}

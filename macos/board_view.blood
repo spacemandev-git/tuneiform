@@ -89,6 +89,16 @@ priv fn kanban_container_style(mut v: ui.View<Event>, p: AppPalette, selected: b
     }, selected)
 }
 
+priv fn kanban_wait_label(s: Snapshot, c: Card) -> str {
+    if needs_decision(c) && decision_thread(s, c) is .Some(asking) {
+        if asking.id != c.id {
+            return "› Decision · ${shortened(decision_target_label(asking), 22)} →"
+        }
+        return "› Needs a decision"
+    }
+    "› ${c.waitReason}"
+}
+
 priv fn kanban_subagent_card(mut v: ui.View<Event>, p: AppPalette, s: Desktop, rows: Vec<u64>,
         child_row: u64, sub_inner: f32, sub_chars: u64) {
     let child = s.data.cards[rows[child_row]]
@@ -134,7 +144,7 @@ priv fn kanban_subagent_card(mut v: ui.View<Event>, p: AppPalette, s: Desktop, r
             worker_row(mut v, p, s, child, host, sub_inner, true)
         }
         if waiting {
-            board_action(mut v, p, "waiting", "› ${child.waitReason}", true, .Blocker { id: child.id.clone() })
+            board_action(mut v, p, "waiting", kanban_wait_label(s.data, child), true, .Blocker { id: child.id.clone() })
         }
     }
 }
@@ -235,7 +245,7 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
                                     worker_row(mut v, p, s, c, host, inner)
                                 }
                                 if waiting {
-                                    board_action(mut v, p, "waiting", "› ${c.waitReason}", true, .Blocker { id: c.id.clone() })
+                                    board_action(mut v, p, "waiting", kanban_wait_label(s.data, c), true, .Blocker { id: c.id.clone() })
                                 }
                                 if family.total > 0 {
                                     board_action(mut v, p, "family", family_label(family, chars < 34), family.decisions > 0,
@@ -269,7 +279,7 @@ priv fn kanban(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, groups: Vec<St
                                     worker_row(mut v, p, s, c, host, inner)
                                 }
                                 if waiting {
-                                    board_action(mut v, p, "waiting", "› ${c.waitReason}", true, .Blocker { id: c.id.clone() })
+                                    board_action(mut v, p, "waiting", kanban_wait_label(s.data, c), true, .Blocker { id: c.id.clone() })
                                 }
                                 if family.total > 0 {
                                     board_action(mut v, p, "family", family_label(family, chars < 34), family.decisions > 0,

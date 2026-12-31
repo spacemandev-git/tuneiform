@@ -110,6 +110,18 @@ priv fn blocker_chip(mut v: ui.View<Event>, p: AppPalette, label: str, move id: 
     v.describe(0u8, label)
 }
 
+priv fn decision_subagent_chip(mut v: ui.View<Event>, p: AppPalette, sub: Card) {
+    let style = v.style(ui.Style {
+        bg: .Some(badge_bg(p, p.caution)), color: rgb(p.caution), hover_bg: .Some(badge_hover(p, p.caution)),
+        radius: CONTROL_RADIUS, pad: ui.Insets.xy(if v.width() < 750.0 { 6.0 } else { 9.0 }, 7.0),
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }, animate: true
+    })
+    let title = board_title(sub)
+    let label = "Needs decision · ${shortened(title, 24)} →"
+    v.button_styled("decision-subagent", label, style, .Blocker { id: sub.id.clone() })
+    v.describe(0u8, "Open subagent needing a decision: $title")
+}
+
 priv fn thread_context_chips(mut v: ui.View<Event>, s: Desktop, task: Card, target: Card) {
     let p = active_palette(s)
     let family = target.children > 0 || subagent(target)
@@ -127,5 +139,8 @@ priv fn thread_context_chips(mut v: ui.View<Event>, s: Desktop, task: Card, targ
     if dependencies { control(mut v, p, "depends", "Prerequisites ${task.dependsOn.len()}", 'D', false) }
     if !task.waitReason.is_empty() && !needs_decision(task) && (!compact || (!family && !review)) {
         blocker_chip(mut v, p, task.waitReason, task.id.clone())
+    }
+    if !needs_decision(task) && decision_subagent(s.data, task) is .Some(sub) {
+        decision_subagent_chip(mut v, p, sub)
     }
 }

@@ -161,6 +161,39 @@ priv fn reader_view_switch(mut v: ui.View<Event>, p: AppPalette, r: Reader, has_
     }
 }
 
+priv fn decision_thread_banner(mut v: ui.View<Event>, p: AppPalette, s: Desktop, t: Card, asking: Card) {
+    let banner = v.style(ui.Style {
+        bg: .Some(badge_bg(p, p.caution)),
+        border: .Some(border_subtle(p)), border_w: 1.0,
+        radius: CONTROL_RADIUS, pad: ui.Insets.xy(12.0, 7.0)
+    })
+    let dot = strong(mut v, p.caution, 12.0)
+    let label = strong(mut v, p.caution, 13.0)
+    let go_style = v.style(ui.Style {
+        color: rgb(0xffffff), bg: rgb(p.primary), hover_bg: .Some(primary_hover(p)),
+        radius: SUBTLE_RADIUS, pad: ui.Insets.xy(10.0, 5.0),
+        font: ui.Font { size_pt: 12.5, face: ui.FACE_SEMIBOLD }, animate: true
+    })
+    let link_style = v.style(ui.Style {
+        color: rgb(p.caution), bg: rgb(p.raised), hover_bg: .Some(control_hover(p)),
+        radius: SUBTLE_RADIUS, pad: ui.Insets.xy(10.0, 5.0),
+        font: ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM }, animate: true
+    })
+    let target_label = decision_target_label(asking)
+    v.row("decision-thread", ui.Box { style: banner, gap: 8.0, align: .Center }) { mut v =>
+        v.text("dot", "●", dot)
+        selectable_text(mut v, p, s.selection, "label", "Decision requested in: $target_label", label)
+        if asking.id != t.id {
+            v.button_styled("go-thread", "Go to thread →", go_style, .OpenCard { id: asking.id.clone() })
+            v.describe(0u8, "Go to asking thread $target_label")
+        }
+        if !asking.link.is_empty() {
+            v.button_styled("open-t3", "Open in T3 ↗", link_style, .OpenTarget { target: asking.link.clone() })
+            v.describe(0u8, "Open asking thread in T3")
+        }
+    }
+}
+
 priv fn thread_actions(mut v: ui.View<Event>, p: AppPalette, t: Card, target: Card, s: Desktop, thinking: bool) {
     let r = s.view.reader
     let dim = type_style(mut v, p.subtle, 13.0)
@@ -183,7 +216,8 @@ priv fn thread_actions(mut v: ui.View<Event>, p: AppPalette, t: Card, target: Ca
             control(mut v, p, "remove", "Remove", 'X', false)
             v.describe(0u8, "Remove task from board")
         }
-        if !t.link.is_empty() { control(mut v, p, "source", if t.kind == "external" { "Source ↗" } else { "Open in T3 ↗" }, 'o', false) }
+        let link = card_link(s.data, t)
+        if !link.is_empty() { control(mut v, p, "source", if t.kind == "external" { "Source ↗" } else { "Open in T3 ↗" }, 'o', false) }
         if t.kind == "local" {
             let open = s.view.editing == .Update
             let arrow = if open { "▴" } else { "▾" }
@@ -209,8 +243,8 @@ priv fn thread_actions(mut v: ui.View<Event>, p: AppPalette, t: Card, target: Ca
     }
     if !t.parentTitle.is_empty() { selectable_text(mut v, p, s.selection, "parent-title", "Delegated by    ${t.parentTitle}", dim) }
     v.row("tools", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-        if t.kind == "thread" || !t.linked.is_empty() {
-            reader_view_switch(mut v, p, r, !t.linked.is_empty())
+        if t.kind == "thread" || !t.linked.is_empty() || target.id != t.id || !decision_thread_id(s.data, t).is_empty() {
+            reader_view_switch(mut v, p, r, t.kind == "local")
         }
         control(mut v, p, "summary", "Catch up", 'c', r.summary)
         if s.view.editing == .None || stage_menu_open(s.view) { thread_context_chips(mut v, s, t, target) }
@@ -218,6 +252,12 @@ priv fn thread_actions(mut v: ui.View<Event>, p: AppPalette, t: Card, target: Ca
         if has_continuation(r) { control(mut v, p, "more", "More text", '+', false) }
         control(mut v, p, "refresh", if v.width() < 900.0 { "↻" } else { "↻  Refresh" }, 'r', false)
         v.describe(0u8, "Refresh")
+    }
+    if needs_decision(t) || needs_decision(target) {
+        let asking_opt = if needs_decision(t) { decision_thread(s.data, t) } else { decision_thread(s.data, target) }
+        if asking_opt is .Some(asking) {
+            decision_thread_banner(mut v, p, s, t, asking)
+        }
     }
 }
 
