@@ -1,0 +1,295 @@
+namespace tuneiform
+
+// Show attached images in the composer and in messages. A worker reads and
+// decodes each file, so a slow disk or server never blocks the window.
+priv const MAX_MEDIA_CACHE: u64 = 24
+
+// The decoder limits an image to 1200 pixels. Keep the size of the original.
+priv struct DecodedMedia { source: str, image: Option<image.Image>, w: u32 = 0, h: u32 = 0 }
+
+@derive(Copy)
+priv struct UploadedMedia { id: ui.ImageId, w: u32, h: u32 }
+
+// Pending includes the queued sources that the worker has not received yet.
+priv struct MediaCache {
+    pending: Set<str> = Set.new(), failed: Set<str> = Set.new(),
+    loaded: Map<str, UploadedMedia> = Map.new(), order: Vec<str> = [], queued: Vec<str> = []
+}
+
+@derive(Copy)
+priv struct MediaLink {
+    requests: view std.sync.Channel<str>,
+    replies: view std.sync.Channel<DecodedMedia>
+}
+
+// The thread and attachment that the cache last served.
+priv struct MediaSeen { thread: str = "", attachment: str = "" }
+
+priv fn decode_media(source: str) -> DecodedMedia needs { std.sys.Fs, http.Client } {
+    let .Some(img) = picture(source) else { return DecodedMedia { source: source.clone(), image: .None } }
+    let w = img.w
+    let h = img.h
+    // Only a local file is cheap to read again for its original size.
+    if std.num.max(w, h) >= 1200 && !source.contains("://") && picture_bytes(source) is .Some(bytes) {
+        if image.probe(bytes.view_of(), image.Caps { max_pixels: 24_000_000 }) is .Some(header) {
+            w = header.w
+            h = header.h
+        }
+    }
+    DecodedMedia { source: source.clone(), image: .Some(move img), w, h }
+}
+
+priv fn media_worker(requests: std.sync.Channel<str>, replies: std.sync.Channel<DecodedMedia>) needs { std.sys.Fs, http.Client } {
+    while !std.tasks.scope_cancelled() {
+        let .Ok(source) = try requests.recv() else { break }
+        if replies.send(decode_media(source)).is_err() { break }
+    }
+}
+
+priv fn fit_media_size(w: u32, h: u32, max_w: f32, max_h: f32) -> ui.Size {
+    if w == 0 || h == 0 || max_w <= 0.0 || max_h <= 0.0 { return ui.Size { w: 0.0, h: 0.0 } }
+    let width = w.to_f32()
+    let height = h.to_f32()
+    let scale = std.num.min(1.0, std.num.min(max_w / width, max_h / height))
+    ui.Size { w: width * scale, h: height * scale }
+}
+
+// Newest messages come first. Stop at the cache limit, so that a page with
+// more images than fit never evicts and reloads the same images in a loop.
+priv fn wanted_media(v: View) -> Vec<str> {
+    let wanted: Vec<str> = []
+    if media_type(v.attachment).starts_with("image/") { wanted.push(v.attachment.clone()) }
+    for m in v.reader.page.items {
+        for item in m.media {
+            if wanted.len() >= MAX_MEDIA_CACHE { return wanted }
+            if item.source.is_empty() || !item.mime.starts_with("image/") || wanted.contains(item.source) { continue }
+            wanted.push(item.source.clone())
+        }
+    }
+    wanted
+}
+
+priv fn collect_needed_media(mut cache: MediaCache, s: Desktop) -> Vec<str> {
+    let needed: Vec<str> = []
+    for source in wanted_media(s.view) {
+        if cache.loaded.contains(source) || cache.pending.contains(source) || cache.failed.contains(source) { continue }
+        let _ = cache.pending.insert(source.clone())
+        needed.push(source.clone())
+    }
+    needed
+}
+
+priv fn loaded_media(cache: MediaCache, source: str) -> Option<UploadedMedia> { (try cache.loaded.get(source)).ok() }
+
+priv fn drop_media(mut cache: MediaCache, source: str) -> Option<ui.ImageId> {
+    cache.order = cache.order.filter { item => item != source }
+    let .Some(old) = cache.loaded.remove(source) else { return .None }
+    .Some(old.id)
+}
+
+priv fn fail_media(mut cache: MediaCache, source: str) {
+    let _ = cache.pending.remove(source)
+    let _ = cache.failed.insert(source.clone())
+}
+
+// Return the textures that the caller must release. Evict the oldest image
+// that is no longer on the page before one that is.
+priv fn store_media(mut cache: MediaCache, source: str, media: UploadedMedia, wanted: Vec<str>) -> Vec<ui.ImageId> {
+    let released: Vec<ui.ImageId> = []
+    let _ = cache.pending.remove(source)
+    if drop_media(mut cache, source) is .Some(old) { released.push(old) }
+    cache.loaded.insert(source.clone(), media)
+    cache.order.push(source.clone())
+    while cache.order.len() > MAX_MEDIA_CACHE {
+        let oldest = cache.order[cache.order.find_index({ item => !wanted.contains(item) }) ?? 0].clone()
+        if drop_media(mut cache, oldest) is .Some(old) { released.push(old) }
+    }
+    released
+}
+
+// Forget failures too, so that opening the thread again retries them.
+priv fn leave_media_thread(mut cache: MediaCache, keep: str) -> Vec<ui.ImageId> {
+    let released: Vec<ui.ImageId> = []
+    for source in cache.order.clone() {
+        if source == keep { continue }
+        if drop_media(mut cache, source) is .Some(old) { released.push(old) }
+    }
+    cache.failed = Set.new()
+    released
+}
+
+// Decoded images to upload and textures to release, which need the window.
+priv struct MediaWork { uploads: Vec<DecodedMedia> = [], released: Vec<ui.ImageId> = [], changed: bool = false }
+
+// Collect finished images and request the next ones without waiting.
+priv fn poll_media(mut s: Desktop, mut seen: MediaSeen, link: MediaLink) -> MediaWork {
+    let work = MediaWork {}
+    let wanted = wanted_media(s.view)
+    if seen.thread != s.view.reader.id {
+        seen.thread = s.view.reader.id.clone()
+        work.released = leave_media_thread(mut s.mediaCache, s.view.attachment)
+    }
+    if seen.attachment != s.view.attachment {
+        // The file can change before it is attached again, so read it anew.
+        if !wanted.contains(seen.attachment) && drop_media(mut s.mediaCache, seen.attachment) is .Some(old) { work.released.push(old) }
+        let _ = s.mediaCache.failed.remove(s.view.attachment)
+        seen.attachment = s.view.attachment.clone()
+    }
+    while true {
+        let .Ok(reply) = link.replies.try_recv() else { break }
+        // The thread or attachment can change while the worker decodes.
+        if !wanted.contains(reply.source) { let _ = s.mediaCache.pending.remove(reply.source) }
+        else if reply.image.is_none() { fail_media(mut s.mediaCache, reply.source); work.changed = true }
+        else { work.uploads.push(move reply) }
+    }
+    let cache = std.mem.replace(mut s.mediaCache, MediaCache {})
+    // Load what is on screen now before what an earlier page asked for.
+    let queue = collect_needed_media(mut cache, s)
+    if !queue.is_empty() { work.changed = true }
+    for source in cache.queued {
+        if wanted.contains(source) { queue.push(source.clone()) }
+        else { let _ = cache.pending.remove(source) }
+    }
+    let sent: u64 = 0
+    while sent < queue.len() && link.requests.try_send(queue[sent].clone()).is_ok() { sent += 1 }
+    cache.queued = queue[sent..queue.len()].to_vec()
+    s.mediaCache = move cache
+    if !work.uploads.is_empty() || !work.released.is_empty() { work.changed = true }
+    work
+}
+
+// Return true if the window needs a redraw.
+priv fn sync_media(mut r: ui.app.Runner<u64, Event>, mut s: Desktop, mut seen: MediaSeen, link: MediaLink) -> bool needs { ui.WindowHost } {
+    let work = poll_media(mut s, mut seen, link)
+    if work.uploads.is_empty() && work.released.is_empty() { return work.changed }
+    let wanted = wanted_media(s.view)
+    let _ = r.with_window(1, { mut win =>
+        for reply in work.uploads {
+            let id = ui.ImageId.none()
+            if reply.image is .Some(img) { id = win.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64()) }
+            if id.is_none() { fail_media(mut s.mediaCache, reply.source); continue }
+            for old in store_media(mut s.mediaCache, reply.source, UploadedMedia { id, w: reply.w, h: reply.h }, wanted) { win.release_image(old) }
+        }
+        for id in work.released { win.release_image(id) }
+    })
+    true
+}
+
+// An unsent image must stay attached while its upload is in progress.
+priv fn remove_attachment(mut v: View) {
+    if v.attachment.is_empty() || !v.request.is_empty() || sending(v.reader) { return }
+    if v.editing == .Message && v.draft.is_empty() { finish_edit(mut v); return }
+    // A thread reply also uses the Message state, which pins its destination.
+    v.attachment = ""
+}
+
+// Select the same file in the media bar, so that its controls and label
+// refer to the open image. A second click closes the preview.
+priv fn open_media(mut s: Desktop, source: str, mime: str) {
+    if source.is_empty() { return }
+    if !mime.starts_with("image/") { s.pendingTarget = source.clone(); return }
+    let list = available_media(s.view.reader)
+    let open = s.view.preview.is_some() || !s.view.picture.is_empty()
+    let same = open && !list.is_empty() && list[s.view.reader.mediaIndex % list.len()].source == source
+    clear_picture(mut s.view)
+    if same { return }
+    if list.find_index({ item => item.source == source }) is .Some(i) { s.view.reader.mediaIndex = i }
+    s.view.picture = source.clone()
+    s.view.message = "Loading image…"
+}
+
+// Links only open documents. Play an attached local video in its player.
+priv fn open_media_target(target: str) -> str needs { std.sys.Process } {
+    if target.contains("://") || !media_path(target) || !media_type(target).starts_with("video/") { return open_target(target) }
+    let cmd = std.sys.command(if std.os.target() is .MacOs { "open" } else if std.os.target() is .Windows { "explorer.exe" } else { "xdg-open" })
+    cmd.args.push(target.clone())
+    cmd.timeout_ns = 3_000_000_000
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if result is .Some(out) && out.status is .Code { code: 0 } { "Opened video in system player" } else { "Cannot open video on this machine." }
+}
+
+priv fn media_chip(mut v: ui.View<Event>, p: AppPalette, key: str, label: str, width: f32, move open: Option<Event>) {
+    let font = ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM }
+    let caption = fit_caption(mut v, label, std.num.max(40.0, width - 24.0), font)
+    let clickable = open.is_some()
+    let style = v.style(ui.Style {
+        bg: rgb(p.raised), hover_bg: if clickable { .Some(control_hover(p)) } else { .None },
+        color: rgb(if clickable { p.secondary } else { p.subtle }), font,
+        radius: SUBTLE_RADIUS, pad: ui.Insets.xy(10.0, 5.0)
+    })
+    if move open is .Some(event) {
+        v.button_styled(key, caption, style, move event)
+        v.describe(0u8, label)
+    } else { v.text(key, caption, style) }
+}
+
+priv fn message_attachments(mut v: ui.View<Event>, p: AppPalette, s: Desktop, m: Message, width: f32) {
+    if m.media.is_empty() { return }
+    v.col("attachments", ui.Box { gap: 8.0 }) { mut v =>
+        for j in 0..m.media.len() {
+            let item = m.media[j]
+            let key = "att-$j"
+            let open = Event.OpenMedia { source: item.source.clone(), mime: item.mime.clone() }
+            if item.source.is_empty() {
+                if !item.name.is_empty() { media_chip(mut v, p, key, "Attachment · ${item.name}", width, .None) }
+            } else if item.mime.starts_with("video/") {
+                media_chip(mut v, p, key, "▶  ${item.name}  ·  Play video", width, .Some(move open))
+            } else if !item.mime.starts_with("image/") {
+                media_chip(mut v, p, key, "Attachment · ${item.name}", width, .None)
+            } else if loaded_media(s.mediaCache, item.source) is .Some(u) {
+                let font = ui.Font { size_pt: 12.0 }
+                let size = fit_media_size(u.w, u.h, std.num.min(width - 14.0, 440.0), 300.0)
+                let name = fit_caption(mut v, item.name, std.num.max(size.w, std.num.min(width - 14.0, 180.0)), font)
+                let caption = v.style(ui.Style { color: rgb(p.subtle), font })
+                let frame = v.style(ui.Style {
+                    bg: rgb(p.raised), hover_bg: .Some(control_hover(p)),
+                    border: .Some(border_subtle(p)), border_w: 1.0,
+                    radius: CONTROL_RADIUS, pad: ui.Insets.all(6.0)
+                })
+                v.col(key, ui.Box { w: .Hug, gap: 5.0, style: frame }) { mut v =>
+                    v.on_click(move open)
+                    v.describe(0u8, "Open image ${item.name}")
+                    v.image("img", size, u.id)
+                    v.text("name", name, caption)
+                }
+            } else if s.mediaCache.pending.contains(item.source) {
+                media_chip(mut v, p, key, "Loading image · ${item.name}…", width, .None)
+            } else { media_chip(mut v, p, key, "Image · ${item.name}", width, .Some(move open)) }
+        }
+    }
+}
+
+priv fn composer_attachment_preview(mut v: ui.View<Event>, p: AppPalette, s: Desktop, width: f32) {
+    let path = s.view.attachment
+    if path.is_empty() { return }
+    let font = ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
+    let title = v.style(ui.Style { color: rgb(p.text), font })
+    let dim = type_style(mut v, p.subtle, 12.0)
+    let card = v.style(ui.Style {
+        bg: rgb(p.tile), border: .Some(border_subtle(p)), border_w: 1.0,
+        radius: CONTROL_RADIUS, pad: ui.Insets.all(8.0)
+    })
+    let name = file_name(path)
+    let loaded = loaded_media(s.mediaCache, path)
+    let label = if media_type(path).starts_with("video/") { "▶  $name" }
+        else if loaded.is_none() && s.mediaCache.pending.contains(path) { "Loading $name…" }
+        else { name.clone() }
+    v.row("attachment", ui.Box { w: .Hug, align: .Center, gap: 12.0, style: card }) { mut v =>
+        let room = width - 120.0
+        if loaded is .Some(u) {
+            let size = fit_media_size(u.w, u.h, 180.0, 96.0)
+            v.image("thumb", size, u.id)
+            v.describe_image(name)
+            room -= size.w + 12.0
+        }
+        let caption = fit_caption(mut v, label, std.num.max(40.0, room), font)
+        v.col("info", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+            v.text("name", caption, title)
+            if loaded is .Some(u) { v.text("size", "${u.w} × ${u.h}", dim) }
+        }
+        if s.view.request.is_empty() && !sending(s.view.reader) {
+            panel_button(mut v, p, "remove", "Remove", .RemoveAttachment)
+            v.describe(0u8, "Remove attachment $name")
+        }
+    }
+}

@@ -55,6 +55,7 @@ priv fn message_panel(mut v: ui.View<Event>, p: AppPalette, s: Desktop, i: u64, 
                 else { message_badge(mut v, p, edge, latest) }
             }
             rich_body(mut v, p, r.lines[i], width, 15.0, s.selection)
+            message_attachments(mut v, p, s, m, width)
             if m.nextTextOffset.is_some() { v.text("long", "More text available above", dim) }
         }
         if latest && thinking && !s.view.newestFirst { thinking_live(mut v, p, s.view.pulse) }
@@ -259,6 +260,7 @@ priv fn composer(mut v: ui.View<Event>, s: Desktop, p: AppPalette) {
                 v.text("newline", "⇧ Return for a new line", dim)
             }
         }
+        if attached { composer_attachment_preview(mut v, p, s, max_card_width(v.width())) }
         v.row("composer", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
             if (edit == .None || stage_open) && target.attachments { control(mut v, p, "attach", "+ Attach", 'p', false) }
             growing_input(mut v, s, "message", if attached { "Optional caption" } else { "Write a reply…" })

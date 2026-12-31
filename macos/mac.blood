@@ -16,7 +16,8 @@ priv enum Event {
     Models { action: ModelAction }, Folders { action: NativeFolderAction },
     Remote { action: RemoteAction },
     JumpHistory { edge: HistoryEdge }, OpenTarget { target: str }, CopyServiceUrl { id: str, url: str },
-    SelectText { body: ui.Id, drag: ui.DragEvent, action: ClickAction }, CopySelection, ClearSelection
+    SelectText { body: ui.Id, drag: ui.DragEvent, action: ClickAction }, CopySelection, ClearSelection,
+    RemoveAttachment, OpenMedia { source: str, mime: str }
 }
 
 priv struct Desktop {
@@ -46,6 +47,7 @@ priv struct Desktop {
     liveStages: Map<str, u64> = Map.new(), moving: Set<str> = Set.new(),
     mark: Option<ui.ImageId> = .None,
     image: Option<ui.ImageId> = .None,
+    mediaCache: MediaCache = MediaCache {},
     actions: Vec<u32> = []
 }
 
@@ -157,6 +159,8 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
         .ZoomReset => state.zoom = 1000,
         .JumpHistory { edge } => state.history.jump = .Some(edge),
         .OpenTarget { target } => state.pendingTarget = move target,
+        .OpenMedia { source, mime } => open_media(mut state, source, mime),
+        .RemoveAttachment => remove_attachment(mut state.view),
         .CopyServiceUrl { id, url } => copy_service_url(mut state, id, url),
         .SelectText { body, drag, action } => drag_text(mut state, body, drag, action),
         .ClearSelection => {},
@@ -938,7 +942,7 @@ priv fn desktop_frame(mut r: ui.app.Runner<u64, Event>, mut s: Desktop) -> bool 
     true
 }
 
-priv fn desktop(launch_state: LaunchState, updates: std.sync.Channel<str>, sounds: std.sync.Channel<str>, link: Link, capture: str, move owned: Option<std.sys.IoChild>) -> u8
+priv fn desktop(launch_state: LaunchState, updates: std.sync.Channel<str>, sounds: std.sync.Channel<str>, media: MediaLink, link: Link, capture: str, move owned: Option<std.sys.IoChild>) -> u8
 needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     defer close_owned(move owned)
     let r = if capture.is_empty() { ui.app.Runner.open<u64, Event>() } else { ui.app.Runner.open_headless<u64, Event>() }
@@ -997,6 +1001,7 @@ needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sy
     let inbox_alert = InboxAlert {}
     let _ = track_inbox(mut inbox_alert, s.data, s.offline)
     let last_pulse = std.perf.now_ns()
+    let media_seen = MediaSeen {}
     while true {
         if updates.try_recv() is .Ok(message) { s.view.updateStatus = move message; r.invalidate_all() }
         if apply_target_switch(mut s.view, mut poll, mut s.data, mut owned, launch_state.initial.demo, std.perf.now_ns()) {
@@ -1038,7 +1043,9 @@ needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sy
             rendered = s.view.pictureRev
             r.invalidate_all()
         }
-        let wait: u64 = if poll.pending || s.view.panelBusy || loading_fleet(s.data) || s.view.reader.query.is_some() { 40 } else { 200 }
+        // Headless screenshots never read or download inline media.
+        if capture.is_empty() && sync_media(mut r, mut s, mut media_seen, media) { r.invalidate_all() }
+        let wait: u64 = if poll.pending || s.mediaCache.pending.len() > 0 || s.view.panelBusy || loading_fleet(s.data) || s.view.reader.query.is_some() { 40 } else { 200 }
         // Headless screenshots always keep a solid caret.
         if capture.is_empty() {
             let now = std.perf.now_ns()
@@ -1079,7 +1086,7 @@ needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sy
             }
         }
         if !s.pendingTarget.is_empty() {
-            s.view.message = open_target(std.mem.take(mut s.pendingTarget))
+            s.view.message = open_media_target(std.mem.take(mut s.pendingTarget))
             r.invalidate_all()
         }
         for code in s.actions {
@@ -1125,17 +1132,23 @@ needs { ui.WindowHost, AppKit, std.sys.Env, std.sys.Process, std.sys.Stdio, http
     defer std.sync.Channel.release(move panelReplies)
     let sounds = std.sync.Channel.new<str>(1)
     defer std.sync.Channel.release(move sounds)
+    let mediaRequests = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move mediaRequests)
+    let mediaReplies = std.sync.Channel.new<DecodedMedia>(1)
+    defer std.sync.Channel.release(move mediaReplies)
     let status: u8 = 0
     scope {
         let update = fork { update_monitor(updatePath, updates) }
         let panel = fork { panel_exchange(panelRequests, panelReplies) }
         let worker = fork { exchange(requests, replies) }
         let sound = fork { sound_worker(sounds) }
-        status = desktop(launch_state, updates, sounds, Link { requests, replies, panelRequests, panelReplies }, std.sys.Env.var("TUNEIFORM_DEMO_SCREENSHOT") ?? "", move owned)
+        let media = fork { media_worker(mediaRequests, mediaReplies) }
+        status = desktop(launch_state, updates, sounds, MediaLink { requests: mediaRequests, replies: mediaReplies }, Link { requests, replies, panelRequests, panelReplies }, std.sys.Env.var("TUNEIFORM_DEMO_SCREENSHOT") ?? "", move owned)
         std.tasks.Task.cancel(move update)
         std.tasks.Task.cancel(move panel)
         std.tasks.Task.cancel(move worker)
         std.tasks.Task.cancel(move sound)
+        std.tasks.Task.cancel(move media)
     }
     status
 }
