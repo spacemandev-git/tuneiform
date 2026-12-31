@@ -61,6 +61,7 @@ priv fn dl_fixture() -> Snapshot {
     record(mut linked_task, "waiting", "Approve index change?", "agent", 200, true)
 
     let derived_task = work_item("local-derived", "Atlas", 100, "t3:west:atlas", "Unlinked Decision Task")
+    derived_task.orchestrated = true
     record(mut derived_task, "waiting", "Choose storage backend?", "agent", 220, true)
 
     let linked_quiet = work_item("local-quiet", "Atlas", 100, "t3:west:atlas", "Linked Quiet Task")
@@ -273,4 +274,56 @@ test "native inbox_decision_link renders asking thread chip and Open in T3 link 
         })
     }
     assert s.view.reader.id == "t3:west:orch" && s.view.reader.view == "messages"
+}
+
+test "native unlinked non-orchestrated Board MCP Question card stays on itself and never hijacks project orchestrator" {
+    let orch = test_card("t3:west:orch", "Running", "t3:west:atlas")
+    orch.group = "Atlas"
+    orch.threadId = "orch"
+    orch.machine = "west"
+    orch.orchestrator = true
+    orch.title = "Atlas Lead Thread"
+    orch.link = "t3-thread://west/orch"
+    orch.reply = true
+
+    let mcp_q = work_item("local-mcp-q", "Atlas", 100, "t3:west:atlas", "Board MCP Question")
+    record(mut mcp_q, "waiting", "Should we enable feature flag?", "agent", 220, true)
+
+    let e = Engine {
+        demo: true, port: 1,
+        data: Snapshot {
+            demo: true,
+            connection: "connected",
+            projects: [Project { name: "t3:west:atlas", title: "Atlas", group: "Atlas", active: true }],
+            cards: [orch]
+        }
+    }
+    e.ledger.tasks = [mcp_q]
+    let snap = snapshot(e, 600)
+    link_children(mut snap)
+
+    let .Some(c_mcp) = card_by_id(snap, "local-mcp-q") else { assert false; return }
+    assert !c_mcp.orchestrated
+    assert decision_thread(snap, c_mcp).is_none()
+    assert c_mcp.waitTarget.is_empty()
+    assert c_mcp.link.is_empty()
+    assert card_link(snap, c_mcp).is_empty()
+    assert kanban_wait_label(snap, c_mcp) == "› Needs a decision"
+
+    let items = card_menu_items(c_mcp, snap)
+    assert !items.any({ item => item.command == .AskingThread })
+    assert !items.any({ item => item.command == .Link })
+
+    let s = Desktop { data: snap }
+    let scene = dl_scene()
+    open_card(mut s.view, c_mcp)
+    assert s.view.reader.id == "local-mcp-q" && s.view.reader.view == "board"
+    dl_frame(mut scene, s)
+    assert scene.rect_of(thread_root().child("decision-thread")).is_none()
+    assert scene.rect_of(thread_root().child("navigation").child("source")).is_none()
+
+    // Triggering .Blocker opens the task card itself in board view, not the unrelated orchestrator.
+    s.view.reader = Reader {}
+    open_blocker(mut s.view, s.data, "local-mcp-q")
+    assert s.view.reader.id == "local-mcp-q" && s.view.reader.view == "board"
 }

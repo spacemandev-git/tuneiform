@@ -29,7 +29,7 @@ priv fn decision_thread(s: Snapshot, t: Card) -> Option<Card> {
         }
         if fallback.is_some() { return fallback }
     }
-    if t.kind == "local" && needs_decision(t) {
+    if t.kind == "local" && t.orchestrated && needs_decision(t) {
         let matched: Option<Card> = .None
         let count: u64 = 0
         for c in s.cards {
