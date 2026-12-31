@@ -480,6 +480,8 @@ test "only the live private request needs T3 and no private contents enter the t
 test "oldest first follows the bottom and scrolling up keeps earlier messages in view" {
     provide { std.sys.Host } {
         let s = sample_board()
+        // Idle, so only messages take rows in the timeline.
+        s.cards[1].status = "waiting"
         let v = View {}
         open_card(mut v, s.cards[1])
         accept_page(mut v, Transcript { items: [

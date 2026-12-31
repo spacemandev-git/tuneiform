@@ -1,0 +1,60 @@
+namespace tuneiform
+
+// How long one frame of the indicator stays on screen.
+priv const PULSE_NS: u64 = 200_000_000
+
+// The terminal and Mac clients share these rules. A thread is thinking only
+// while its own run makes progress, never while it waits on the operator, on
+// delegated subagents or on background tasks.
+priv fn thread_card_thinking(c: Card) -> bool {
+    if c.kind != "thread" || c.settled || c.lane != "Running" || needs_decision(c) || requires_t3(c) ||
+        !c.questions.is_empty() { return false }
+    if c.status == "running" || c.status == "starting" || c.status == "preparing" { return true }
+    // Demo threads have a lane but no T3 status.
+    if c.status.is_empty() && c.reason.is_empty() && !c.pendingChildren && c.activeChildren == 0 { return true }
+    !c.activeRunId.is_empty() && c.status != "waiting" && c.status != "completed" && c.status != "failed" &&
+        c.status != "interrupted" && c.status != "cancelled" && c.status != "rolled_back"
+}
+
+// A task borrows the state of its linked thread. A shared orchestrator can be
+// running another task, so also match the run for orchestrated work.
+priv fn card_thinking(s: Snapshot, c: Card) -> bool {
+    if c.kind == "thread" { return thread_card_thinking(c) }
+    if c.kind != "local" || c.reserved || c.lane != "Running" || !c.reason.is_empty() || c.linked.is_empty() { return false }
+    let .Some(source) = card_by_id(s, c.linked) else { return false }
+    if !thread_card_thinking(source) { return false }
+    if !c.orchestrated { return true }
+    !c.runId.is_empty() && (c.runId == source.activeRunId || (source.activeRunId.is_empty() && c.runId == source.runId))
+}
+
+// An open thread refreshes faster than the board, so trust the active run on
+// its latest page before the card. Task is the opened card, target its thread.
+priv fn reader_thinking(s: Snapshot, r: Reader, task: Card, target: Card) -> bool {
+    if r.view == "board" || sending(r) || requires_t3(target) || secret_pending(r) || !target.questions.is_empty() ||
+        needs_decision(target) || target.kind != "thread" { return false }
+    if r.positions.is_empty() && !r.page.activeRunId.is_empty() && target.status != "waiting" && !target.settled { return true }
+    if task.kind == "local" && !task.orchestrated { return card_thinking(s, task) }
+    thread_card_thinking(target)
+}
+
+priv fn thinking_glyph(pulse: u64) -> str {
+    let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    frames[pulse % 10].clone()
+}
+
+priv fn thinking_badge(pulse: u64, compact: bool = false) -> str {
+    if compact { thinking_glyph(pulse) } else { "${thinking_glyph(pulse)} Thinking" }
+}
+
+// Only animate when the current page can show an indicator.
+priv fn has_thinking_visible(s: Snapshot, v: View) -> bool {
+    if panel_open(v) || v.theme.open { return false }
+    if !v.reader.id.is_empty() {
+        let .Some(t) = card_by_id(s, v.reader.id) else { return false }
+        let target = recipient(s, v.reader) ?? t.clone()
+        return reader_thinking(s, v.reader, t, target)
+    }
+    if v.page != .Board && v.page != .Inbox { return false }
+    for i in visible(s, v) { if card_thinking(s, s.cards[i]) { return true } }
+    false
+}

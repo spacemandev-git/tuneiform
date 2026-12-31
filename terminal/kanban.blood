@@ -115,7 +115,10 @@ priv fn tile_info(mut g: terminal.Grid, c: Card, x: u64, y: u64, room: u64, fami
     hit
 }
 
-priv fn task_tile(mut g: terminal.Grid, c: Card, x: u64, y: u64, w: u64, selected: bool, family: FamilyCounts) -> u64 {
+// A second title line or a parent takes the row of the Thinking badge. The
+// glyph then moves before the role, so a running thread always shows it.
+priv fn task_tile(mut g: terminal.Grid, c: Card, x: u64, y: u64, w: u64, selected: bool, family: FamilyCounts,
+        thinking: bool = false, pulse: u64 = 0) -> u64 {
     let edge = if selected { blue() } else { tone(c.lane) }
     shade(mut g, x, y, w, 3, card_surface(c, selected, panel()))
     for j in 0..3 { label(mut g, x, y + j, 1, if selected { "▌" } else { "│" }, edge) }
@@ -123,13 +126,19 @@ priv fn task_tile(mut g: terminal.Grid, c: Card, x: u64, y: u64, w: u64, selecte
     let pos: u64 = 0
     let row = ui.tokens.next_wrapped_line(title, w - 3, mut pos)
     label(mut g, x + 2, y, w - 3, title[row.start..row.end], if c.urgent { amber() } else { ink() }, selected)
+    let badge = false
     if !c.waitReason.is_empty() { label(mut g, x + 2, y + 1, w - 3, "› ${c.waitReason}", amber()) }
     else if needs_decision(c) { label(mut g, x + 2, y + 1, w - 3, "? Needs you", amber(), true) }
     else if pos < title.len() { label(mut g, x + 2, y + 1, w - 3, title[pos..title.len()], ink(), selected) }
     else if !c.reason.is_empty() { label(mut g, x + 2, y + 1, w - 3, c.reason, edge) }
     else if subagent(c) && !c.parentTitle.is_empty() { label(mut g, x + 2, y + 1, w - 3, parent_caption(c), muted()) }
+    else if thinking { label(mut g, x + 2, y + 1, w - 3, thinking_badge(pulse), blue(), true); badge = true }
     let mark: u64 = if main_agent(c) { 4 } else { 0 }
     if mark > 0 { label(mut g, x + 2, y + 2, 3, avatar_glyph(c.id), live_ink(c.id)) }
+    if thinking && !badge {
+        label(mut g, x + 2 + mark, y + 2, 1, thinking_glyph(pulse), blue(), true)
+        mark += 2
+    }
     tile_info(mut g, c, x + 2 + mark, y + 2, w - 3 - mark, family, true)
 }
 
@@ -188,7 +197,7 @@ priv fn bands(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u
             let index = band.first + k
             let card = s.cards[rows[index]]
             let family = families.get_cloned(family_owner(card)) ?? FamilyCounts {}
-            let family_w = task_tile(mut g, card, x, cy, w, v.cursor == index, family)
+            let family_w = task_tile(mut g, card, x, cy, w, v.cursor == index, family, card_thinking(s, card), v.pulse)
             if !card.waitReason.is_empty() { hits.push(Hit { x, y: cy + 1, w, index, code: 'W' }) }
             if family_w > 0 { hits.push(Hit { x: x + w - 1 - family_w, y: cy + 2, w: family_w, index, code: 'F' }) }
             hits.push(Hit { x, y: cy, w, h: 3, index })

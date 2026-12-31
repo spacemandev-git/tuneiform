@@ -27,6 +27,7 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
         misses: if launch_state.initialOffline { 2 } else { 0 }
     }
     let rev: u64 = 0
+    let last_pulse: u64 = host.now()
     let hits: Vec<Hit> = []
     while true {
         if updates.try_recv() is .Ok(message) { v.updateStatus = move message }
@@ -39,12 +40,23 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
                 v.message = "Sent to terminal clipboard"
             } else { v.message = "Unable to copy. Check clipboard support." }
         }
+        // Wake early only while an indicator is on screen. An idle board keeps
+        // the poll interval.
+        let deadline = poll.next
+        if has_thinking_visible(data, v) {
+            let now = host.now()
+            if now >= last_pulse + PULSE_NS {
+                v.pulse += 1
+                last_pulse = now
+            }
+            deadline = std.num.min(poll.next, last_pulse + PULSE_NS)
+        }
         let rows = visible(data, v)
         let area = draw_terminal(mut screen.grid, mut body, data, mut v, rows, v.target.base, poll.misses >= 2, mut hits)
         rev += 1
         let bytes = screen.present(rev)
         if !host.show(mut screen, bytes) { break }
-        let n = host.read(screen.wait_deadline(poll.next), mut buf)
+        let n = host.read(screen.wait_deadline(deadline), mut buf)
         if n < 0 { break }
         screen.keys_from_host(host)
         while true {
