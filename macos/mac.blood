@@ -313,7 +313,7 @@ priv fn list_page(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
             v.col(row_id(s.data, s.view.page, index), ui.Box { gap: 7.0, style }) { mut v =>
                 selectable_box(mut v, p, s.selection, .Pick { index: i })
                 if s.view.page == .Fleet {
-                    fleet_machine(mut v, p, s.selection, s.data.hosts[index], s.view.detail && s.view.cursor == i)
+                    fleet_machine(mut v, p, s.data, s.selection, s.data.hosts[index], s.view.detail && s.view.cursor == i)
                 } else if s.view.page == .Workspace {
                     let note = s.data.notes[index]
                     v.text("scope", note.label, heading)

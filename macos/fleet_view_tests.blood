@@ -32,8 +32,8 @@ test "native fleet shows four columns and wraps cleanly to 2x2 at compact and ma
             assert d.find(pool.child("probe-summary")).is_none()
             assert d.find(host.child("gpu")).is_none()
             assert d.find(host.child("disks")).is_none()
-            assert fleet_text(d, pool.child("heading").child("slots")) == "44 open slots"
-            assert fleet_text(d, host.child("name").child("slots")) == "7 open slots"
+            assert fleet_text(d, pool.child("heading").child("slots")) == "7/51 slots"
+            assert fleet_text(d, host.child("name").child("slots")) == "1/8 slots"
             for card in [pool, host] {
                 let capacity = card.child("capacity")
                 let .Some(rect) = scene.rect_of(capacity) else { assert false; return }

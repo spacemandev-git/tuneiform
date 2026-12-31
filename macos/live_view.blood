@@ -306,14 +306,14 @@ priv fn live_fleet(mut v: ui.View<Event>, p: AppPalette, s: Desktop) {
     let dim = live_type(mut v, p.subtle, 11.0)
     let title = strong(mut v, p.text, 13.0)
     let style = v.style(ui.Style { hover_bg: .Some(surface_hover(p)), radius: SUBTLE_RADIUS, pad: ui.Insets.xy(4.0, 4.0) })
-    live_section(mut v, p, "pool", "Fleet", "${pool.slots} open slots", p.positive)
+    live_section(mut v, p, "pool", "Fleet", pool_slots_label(pool), p.positive)
     for h in s.data.hosts {
         v.col("host-${h.id}", ui.Box { gap: 4.0, style }) { mut v =>
             selectable_box(mut v, p, s.selection, .Key { code: 'f' })
             v.row("info", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
                 paint_selection(mut v, p, s.selection)
                 v.text_box("host", h.name, .Fill, .Hug, title)
-                v.text("status", if h.status == "live" { "${h.slots} slots" } else { h.status.clone() }, dim)
+                v.text("status", host_slots_label(s.data, h), dim)
             }
             free_percentages(mut v, p, s.selection, h)
         }

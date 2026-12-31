@@ -15,7 +15,7 @@ priv struct Capacity {
 
 priv struct FleetTotals {
     capacity: Capacity = Capacity {},
-    online: u64 = 0, hosts: u64, slots: u64 = 0, running: u64 = 0,
+    online: u64 = 0, hosts: u64, slots: u64 = 0, usedSlots: u64 = 0, totalSlots: u64 = 0, running: u64 = 0,
     offline: u64 = 0, highLoad: u64 = 0,
     gpuOnline: u64 = 0, gpuBusy: u64 = 0, gpuStale: u64 = 0,
     gpuFree: str = "—",
@@ -142,6 +142,32 @@ priv fn host_high_load(h: Node) -> bool {
     cpu || ram
 }
 
+priv fn host_used_slots(s: Snapshot, host_id: str) -> u64 {
+    if host_id.is_empty() { return 0 }
+    let used: u64 = 0
+    for t in s.cards {
+        if !t.covered && t.machine == host_id && (t.lane == "Running" || t.status == "queued") {
+            used += 1
+        }
+    }
+    used
+}
+
+priv fn host_total_slots(s: Snapshot, h: Node) -> u64 {
+    if h.status == "live" { host_used_slots(s, h.id) + h.slots } else { 0 }
+}
+
+priv fn host_slots_label(s: Snapshot, h: Node) -> str {
+    if h.status != "live" { return h.status.clone() }
+    let used = host_used_slots(s, h.id)
+    let total = used + h.slots
+    "$used/$total slots"
+}
+
+priv fn pool_slots_label(pool: FleetTotals) -> str {
+    "${pool.usedSlots}/${pool.totalSlots} slots"
+}
+
 priv fn fleet_totals(s: Snapshot) -> FleetTotals {
     let pool = FleetTotals { hosts: s.hosts.len() }
     let resources = ResourcePool {}
@@ -153,7 +179,10 @@ priv fn fleet_totals(s: Snapshot) -> FleetTotals {
             continue
         }
         pool.online += 1
+        let used = host_used_slots(s, h.id)
         pool.slots += h.slots
+        pool.usedSlots += used
+        pool.totalSlots += used + h.slots
         if host_high_load(h) { pool.highLoad += 1 }
         if h.gpu is .Some(g) {
             if g.stale {
@@ -188,7 +217,7 @@ priv fn fleet_totals(s: Snapshot) -> FleetTotals {
 test "live pool weights free CPU, RAM and disk by host capacity" {
     let s = demo_snapshot(2_000_000_000)
     let pool = fleet_totals(s)
-    assert pool.online == 4 && pool.hosts == 4 && pool.slots == 44
+    assert pool.online == 4 && pool.hosts == 4 && pool.slots == 44 && pool.usedSlots == 7 && pool.totalSlots == 51
     let all = pool.capacity
     assert all.cores == "46.6/68" && all.cpuFree == "69%"
     assert all.ram == "138.6/240 GB" && all.ramFree == "58%"
@@ -257,7 +286,7 @@ test "missing telemetry is unknown and offline hosts leave the pool" {
     assert live.online == 4 && live.hosts == 5 && live.capacity.cores == "46.6/68"
     for h in mut s.hosts { h.status = "down" }
     let empty = fleet_totals(s)
-    assert empty.online == 0 && empty.slots == 0
+    assert empty.online == 0 && empty.slots == 0 && empty.usedSlots == 0 && empty.totalSlots == 0
     assert empty.capacity.cores == "—" && empty.capacity.ram == "—" && empty.capacity.disk == "—"
     let offline = host_capacity(s.hosts[0])
     assert offline.cores == "—" && offline.ram == "—" && offline.disk == "—"

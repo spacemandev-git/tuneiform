@@ -47,10 +47,10 @@ priv fn age(minutes: u64) -> str {
 }
 
 // Separate current CPU capacity from the number of schedulable slots.
-priv fn available_summary(c: Capacity, slots: u64, width: u64) -> str {
-    let full = "Free  CPU ${c.cpuFree}   RAM ${c.ramFree}   Disk ${compact_disk(c)}    $slots slots"
+priv fn available_summary(c: Capacity, slots: str, width: u64) -> str {
+    let full = "Free  CPU ${c.cpuFree}   RAM ${c.ramFree}   Disk ${compact_disk(c)}    $slots"
     if std.text.str_width(full) <= width { return full }
-    "Free CPU ${c.cpuFree} RAM ${c.ramFree}  $slots slots"
+    "Free CPU ${c.cpuFree} RAM ${c.ramFree}  $slots"
 }
 
 priv fn fleet_status_badge(pool: FleetTotals, compact: bool) -> str {
@@ -69,13 +69,14 @@ priv fn board_fleet(mut g: terminal.Grid, s: Snapshot, y: u64, hosts: u64) {
     let alert = pool.offline > 0 || pool.highLoad > 0
     let arrow = if hosts > 0 { "▾" } else { "▸" }
     let disk = if c.diskFree == "—" { compact_disk(c) } else { "${c.diskFree}  ${c.disk}" }
-    let title = "Free   CPU ${c.cpuFree}  ${c.cores} cores    RAM ${c.ramFree}  ${c.ram}    Disk $disk    ${pool.slots} open slots"
+    let pool_slots = pool_slots_label(pool)
+    let title = "Free   CPU ${c.cpuFree}  ${c.cores} cores    RAM ${c.ramFree}  ${c.ram}    Disk $disk    $pool_slots"
     let full_badge = fleet_status_badge(pool, false)
     let short_badge = fleet_status_badge(pool, true)
     let avail = std.u64.saturating_sub(g.cols, 4)
     let summary = if std.text.str_width(title) <= avail &&
-        (!alert || std.text.str_width(title) + 3 + std.text.str_width(short_badge) <= avail) { title }
-        else { available_summary(c, pool.slots, avail) }
+        (!alert || std.text.str_width(title) + 3 + std.text.str_width(full_badge) <= avail) { title }
+        else { available_summary(c, pool_slots, avail) }
     label(mut g, 1, y, 1, arrow, if alert { amber() } else { mint() }, true)
     label(mut g, 3, y, avail, summary, mint(), true)
     let x = 3 + std.text.str_width(summary) + 3
@@ -98,14 +99,15 @@ priv fn board_fleet(mut g: terminal.Grid, s: Snapshot, y: u64, hosts: u64) {
         let data = host_capacity(h)
         let compact = "CPU ${data.cpuFree} RAM ${data.ramFree}"
         let full = "CPU ${data.cpuFree}   RAM ${data.ramFree}   Disk ${compact_disk(data)}"
-        let tail = "${h.slots} slots"
+        let tail = host_slots_label(s, h)
         let room = std.u64.saturating_sub(g.cols - pos, tail.len() + 3)
         let line = if std.text.str_width(full) <= room { full.clone() }
             else if std.text.str_width(compact) <= room { compact.clone() } else { "C${data.cpuFree} R${data.ramFree}" }
         label(mut g, pos, row, room, line, if host_high_load(h) { amber() } else { blue() })
         let end = pos + std.num.min(room, std.num.max(std.text.str_width(line), 36)) + 2
         label(mut g, end, row, tail.len(), tail, mint())
-        if end + 20 < g.cols { label(mut g, end + 12, row, g.cols, h.model, muted()) }
+        let model_x = end + std.num.max(12, tail.len() + 2)
+        if model_x + 8 < g.cols { label(mut g, model_x, row, g.cols - model_x, h.model, muted()) }
     }
 }
 
@@ -187,7 +189,7 @@ priv fn capacity_grid(mut g: terminal.Grid, cols: Vec<CapacityColumn>, top: u64,
 }
 
 priv fn fleet_header(mut g: terminal.Grid, pool: FleetTotals, cols: Vec<CapacityColumn>, top: u64, two_by_two: bool, show_notes: bool) {
-    let slots = if g.cols < 52 { "${pool.slots} slots" } else { "${pool.slots} open slots" }
+    let slots = pool_slots_label(pool)
     let online = "${pool.online}/${pool.hosts} online"
     let title = "Fleet capacity  $online  $slots"
     let more = "   ${pool.running} running"
@@ -296,7 +298,7 @@ priv fn fleet_machines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64
     if v.detail {
         let host = s.hosts[rows[v.cursor]]
         shade(mut g, 0, top, g.cols, 2, panel())
-        let slots = "${host.slots} open slots"
+        let slots = host_slots_label(s, host)
         let end = g.cols - 2 - std.num.min(g.cols / 2, slots.len())
         label(mut g, 2, top, end - 3, host.name, ink(), true)
         if host.status == "live" { label(mut g, end, top, slots.len(), slots, mint(), true) }
@@ -329,7 +331,7 @@ priv fn fleet_machines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64
         let host = s.hosts[rows[i]]
         let y = top + (i - start) * (height + gap)
         let live = host.status == "live"
-        let info = if live { "${host.slots} slots" } else { host.status.clone() }
+        let info = host_slots_label(s, host)
         let status = std.num.min(g.cols / 2, std.text.str_width(info))
         let end = g.cols - 2 - status
         if i == v.cursor { shade(mut g, 0, y, g.cols, height, focus()) }
