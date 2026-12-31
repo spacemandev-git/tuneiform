@@ -112,6 +112,14 @@ priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.s
         v.draft = v.query.clone()
         v.editing = .Search
     } else if code == 'd' && v.page == .Workspace { v.editing = .Decision }
+    else if (code == 'x' || code == terminal.KEY_DELETE) && v.page == .Workspace && v.cursor < rows.len() {
+        let note = s.notes[rows[v.cursor]]
+        if note.id == "guide" {
+            v.message = "Agent instructions cannot be removed. Press g to edit."
+        } else {
+            delete_decision(mut v, s, note.id)
+        }
+    }
     else if !rows.is_empty() && (v.page == .Board || v.page == .Inbox) {
         let c = s.cards[rows[v.cursor]]
         if code == 'X' || code == terminal.KEY_DELETE { start_remove(mut v, s, c); return }

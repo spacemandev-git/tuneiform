@@ -19,7 +19,8 @@ priv enum Event {
     Remote { action: RemoteAction },
     JumpHistory { edge: HistoryEdge }, OpenTarget { target: str }, CopyServiceUrl { id: str, url: str }, CopyTailscaleUrl { id: str, url: str }, OpenTailscaleUrl { id: str, url: str },
     SelectText { body: ui.Id, drag: ui.DragEvent, action: ClickAction }, CopySelection, ClearSelection,
-    RemoveAttachment, OpenMedia { source: str, mime: str }
+    RemoveAttachment, OpenMedia { source: str, mime: str },
+    DeleteDecision { id: str }
 }
 
 priv struct Desktop {
@@ -167,6 +168,7 @@ priv fn apply_event(mut state: Desktop, move event: Event, mut cmds: ui.Cmds<Eve
         .OpenTarget { target } => state.pendingTarget = move target,
         .OpenMedia { source, mime } => open_media(mut state, source, mime),
         .RemoveAttachment => remove_attachment(mut state.view),
+        .DeleteDecision { id } => delete_decision(mut state.view, state.data, id),
         .CopyServiceUrl { id, url } => copy_service_url(mut state, id, url),
         .CopyTailscaleUrl { id, url } => copy_tailscale_url(mut state, id, url),
         .OpenTailscaleUrl { id, url } => open_tailscale_url(mut state, id, url),
@@ -323,7 +325,14 @@ priv fn list_page(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>) {
                     fleet_machine(mut v, p, s, s.data.hosts[index], s.view.detail && s.view.cursor == i)
                 } else if s.view.page == .Workspace {
                     let note = s.data.notes[index]
-                    v.text("scope", note.label, heading)
+                    v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        v.text("scope", note.label, heading)
+                        v.spacer("gap", .Fill, .Hug)
+                        if note.id != "guide" && s.view.request.is_empty() {
+                            panel_button(mut v, p, "remove", "Remove", .DeleteDecision { id: note.id.clone() })
+                            v.describe(0u8, "Remove decision")
+                        }
+                    }
                     lines_of(mut v, note.text, cols, 1000, body)
                 }
             }
@@ -671,6 +680,10 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
                 v.key(.Char { ch: 'x' }, ui.Mods { shift: true }, .Key { code: 'X' })
                 v.key(.Delete, ui.Mods {}, .Key { code: 'X' })
                 v.key(.Backspace, ui.Mods { cmd: true }, .Key { code: 'X' })
+            } else if s.view.page == .Workspace {
+                v.key(.Char { ch: 'x' }, ui.Mods {}, .Key { code: 'x' })
+                v.key(.Delete, ui.Mods {}, .Key { code: terminal.KEY_DELETE })
+                v.key(.Backspace, ui.Mods { cmd: true }, .Key { code: terminal.KEY_DELETE })
             }
             let swarm = s.view.page == .Board && s.view.mode == .Swarm
             if !swarm {

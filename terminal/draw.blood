@@ -408,12 +408,16 @@ priv fn lines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u
             shade(mut g, 0, y, w, 1, card_surface(s.cards[index], active, canvas()))
         } else if active { shade(mut g, 0, y, w, 1, focus()) }
         let clear = v.page == .Inbox && can_clear_inbox(s.cards[index])
+        let remove_note = v.page == .Workspace && active && s.notes[index].id != "guide" && v.editing == .None && v.request.is_empty() && w >= 48
         if clear { hits.push(Hit { x: w - 5, y, w: 5, index: i, code: 'x' }) }
+        if remove_note { hits.push(Hit { x: w - 10, y, w: 9, index: i, code: 'x' }) }
         hits.push(Hit { x: 0, y, w, index: i })
         if v.page == .Workspace {
             let note = s.notes[index]
             label(mut g, 1, y, 20, note.label, if index == 0 { mint() } else { blue() })
-            label(mut g, 23, y, w - 24, note.text, ink())
+            let text_w = if remove_note { std.u64.saturating_sub(w, 34) } else { std.u64.saturating_sub(w, 24) }
+            label(mut g, 23, y, text_w, note.text, ink())
+            if remove_note { label(mut g, w - 10, y, 9, "x Remove", muted()) }
         } else if v.page == .Services {
             service_row(mut g, s.services[index], y)
         } else {
@@ -455,7 +459,13 @@ priv fn details(mut g: terminal.Grid, s: Snapshot, v: View, index: u64, top: u64
     shade(mut g, 0, top, w, bottom - top, panel())
     if v.page == .Workspace {
         let note = s.notes[index]
-        label(mut g, 2, top, w - 4, note.label, mint())
+        let removable = note.id != "guide" && v.editing == .None && v.request.is_empty()
+        let label_w = if removable { std.u64.saturating_sub(w, 16) } else { w - 4 }
+        label(mut g, 2, top, label_w, note.label, mint())
+        if removable && w >= 24 {
+            let rx = w - 12
+            action(mut g, mut hits, mut rx, top, 'x', "x Remove", false)
+        }
         wrap(mut g, top + 1, bottom, note.text, .Some(prose))
     } else if v.page == .Services {
         service_details(mut g, s.services[index], top, bottom, v.editing == .None && v.request.is_empty(), mut hits)
@@ -837,6 +847,7 @@ priv fn footer_actions(s: Snapshot, v: View, rows: Vec<u64>, room: u64, method: 
         .Workspace => {
             parts.push("g instructions")
             parts.push("d decision")
+            if selected && s.notes[rows[v.cursor]].id != "guide" { parts.push("x remove") }
             parts.push("y swarm")
             parts.push("p project")
             parts.push("n new")

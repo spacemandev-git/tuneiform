@@ -1,0 +1,50 @@
+namespace tuneiform
+
+test "native Workspace shows Remove only on standing decisions and sends deleteDecision" {
+    provide { std.sys.Host } {
+        let scene = media_scene()
+        let s = Desktop { data: sample_board(), view: View { page: .Workspace } }
+        s.data.notes.push(Note { id: "dec-1", project: "one", label: "One", text: "Keep migrations idempotent." })
+        s.data.notes.push(Note { id: "dec-2", project: "", label: "Workspace", text: "Prefer small PRs." })
+
+        media_frame(mut scene, s)
+        let items = ui.key("root").child("body").child("content").child("items")
+        let guide_remove = items.child("guide").child("heading").child("remove")
+        let dec1_remove = items.child("dec-1").child("heading").child("remove")
+        let dec2_remove = items.child("dec-2").child("heading").child("remove")
+
+        assert scene.rect_of(guide_remove).is_none()
+        assert scene.rect_of(dec1_remove).is_some()
+        assert scene.rect_of(dec2_remove).is_some()
+        assert media_text(scene, dec1_remove) == "Remove"
+
+        // Clicking Remove on dec-1 emits deleteDecision and hides Remove while in flight.
+        media_click(mut scene, mut s, dec1_remove)
+        assert s.view.request == r#"{"type":"deleteDecision","id":"dec-1"}"#
+        assert s.view.message == "Removing decision…"
+        media_frame(mut scene, s)
+        assert scene.rect_of(dec1_remove).is_none()
+        assert scene.rect_of(dec2_remove).is_none()
+
+        // Keyboard 'x' on Workspace routes through actions -> desktop_input.
+        s.view.request = ""
+        s.view.message = ""
+        s.view.cursor = 0
+        media_frame(mut scene, s)
+        media_input(mut scene, mut s, .Key { key: .Char { ch: 'x' }, mods: ui.Mods {} })
+        assert s.actions == ['x']
+        desktop_input(mut s.view, s.data, s.actions[0])
+        s.actions.clear()
+        assert s.view.request.is_empty() && s.view.message.contains("cannot be removed")
+
+        s.view.message = ""
+        s.view.cursor = 2
+        media_frame(mut scene, s)
+        media_input(mut scene, mut s, .Key { key: .Delete, mods: ui.Mods {} })
+        assert s.actions == [terminal.KEY_DELETE]
+        desktop_input(mut s.view, s.data, s.actions[0])
+        s.actions.clear()
+        assert s.view.request == r#"{"type":"deleteDecision","id":"dec-2"}"#
+        assert s.view.message == "Removing decision…"
+    }
+}
