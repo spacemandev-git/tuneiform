@@ -109,6 +109,24 @@ priv fn selection_piece(mut layout: SelectionLayout, host: u64, piece: TextPiece
     }
 }
 
+priv fn is_transient_selection_node(d: ui.engine.Decl, i: u64) -> bool {
+    let parent = d.parent[i]
+    if parent == ui.NO_NODE { return false }
+    let pid = d.id[parent.to_u64()]
+    let id = d.id[i]
+    id == pid.child("thinking") || id == pid.child("thinking-live") || id == pid.child("age")
+}
+
+// Thinking spinners rotate every 100 ms with fixed-width braille glyphs.
+// Normalize them so live card animations never cancel an active selection.
+priv fn stable_selection_text(text: str) -> str {
+    let out = text.clone()
+    for glyph in ["⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] {
+        if out.contains(glyph) { out = out.replace(glyph, "⠋") }
+    }
+    out
+}
+
 // Markdown's direct children are logical lines, including blank spacers.
 // Elsewhere use actual line positions, even across nested rows and columns.
 priv fn selection_layout(d: ui.engine.Decl, shown: ui.engine.Shown, host: u64, at: u64, stamp: ui.Id,
@@ -120,6 +138,7 @@ priv fn selection_layout(d: ui.engine.Decl, shown: ui.engine.Shown, host: u64, a
         let parent = d.parent[i].to_u64()
         if markdown && parent == at && i > at + 1 { layout.text.push("\n") }
         if !(d.kind[i] is .Text) || d.text_len[i] == 0 { continue }
+        if !markdown && is_transient_selection_node(d, i) { continue }
         let box = shown.presented[i].offset(-body.x, -body.y)
         if !markdown && previous is .Some(last) {
             if box.y >= last.bottom() || last.y >= box.bottom() { layout.text.push("\n") }
@@ -184,12 +203,15 @@ priv fn highlight_range(mut s: NativeSelection, host: u64) needs { ui.WindowHost
 
 // A newly received message can reuse a previous post's position and size.
 // Recheck the rendered text before reusing its caret map or copying.
-priv fn selection_stamp(d: ui.engine.Decl, at: u64) -> ui.Id {
+priv fn selection_stamp(d: ui.engine.Decl, at: u64, markdown: bool = false) -> ui.Id {
     let stamp = d.id[at]
     for i in at..d.end[at].to_u64() {
         if !(d.kind[i] is .Text) { continue }
+        if !markdown && is_transient_selection_node(d, i) { continue }
         let from = d.text_at[i].to_u64()
-        stamp = stamp.index(d.font[i].hash()).child_bytes(d.bytes.view_of()[from..from + d.text_len[i].to_u64()])
+        let raw = std.text.from_utf8_slice(d.bytes.view_of()[from..from + d.text_len[i].to_u64()]) ?? ""
+        let text = if markdown { raw } else { stable_selection_text(raw) }
+        stamp = stamp.index(d.font[i].hash()).child(text)
     }
     stamp
 }
@@ -214,12 +236,13 @@ priv fn sync_selection(mut runner: ui.app.Runner<u64, Event>, mut s: NativeSelec
     }
     let at = (found ?? 0u32).to_u64()
     let body = slot.session.scene.slab.shown.presented[at]
-    let stamp = selection_stamp(slot.session.scene.slab.v.decl, at)
+    let markdown = s.action is .Markdown
+    let stamp = selection_stamp(slot.session.scene.slab.v.decl, at, markdown)
     let changed = s.layout.width != body.w || s.layout.height != body.h || s.layout.stamp != stamp
     if s.drag.is_none() && !changed { return }
     if changed {
-        let next = selection_layout(slot.session.scene.slab.v.decl, slot.session.scene.slab.shown, host, at, stamp, s.action is .Markdown)
-        if s.anchor.is_some() && next.text != s.layout.text {
+        let next = selection_layout(slot.session.scene.slab.v.decl, slot.session.scene.slab.shown, host, at, stamp, markdown)
+        if s.anchor.is_some() && stable_selection_text(next.text) != stable_selection_text(s.layout.text) {
             s = NativeSelection {}
             slot.session.invalidate()
             return

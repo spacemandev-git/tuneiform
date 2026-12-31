@@ -28,9 +28,9 @@ priv fn cycle_triage(mut v: View) {
     }
 }
 
-// History belongs only to the Done tab. A closed card is never a receipt.
+// History belongs only to the Done tab. A closed or covered card is never a receipt.
 priv fn recent_done(c: Card, days: u64) -> bool {
-    c.lane == "Done" && c.inbox.is_empty() && c.status != "dropped" && (days == 0 || c.age <= days * 1440)
+    !c.covered && c.lane == "Done" && c.inbox.is_empty() && c.status != "dropped" && (days == 0 || c.age <= days * 1440)
 }
 
 priv fn acknowledgeable(c: Card) -> bool {

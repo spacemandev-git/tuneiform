@@ -177,7 +177,7 @@ test "archive requires a writable thread with no running or delegated work" {
     t.canSettle = true
     t.settled = true
     assert can_archive(t)
-    for change in ["local", "readonly", "missing", "reserved", "running", "pending", "children"] {
+    for change in ["local", "readonly", "missing", "reserved", "running", "queued", "question", "pending", "children"] {
         let blocked = t.clone()
         match change {
             "local" => blocked.kind = "local",
@@ -185,6 +185,8 @@ test "archive requires a writable thread with no running or delegated work" {
             "missing" => blocked.threadId = "",
             "reserved" => blocked.reserved = true,
             "running" => blocked.lane = "Running",
+            "queued" => blocked.status = "queued",
+            "question" => { blocked.settled = false; blocked.reason = "Question" },
             "pending" => blocked.pendingChildren = true,
             _ => blocked.activeChildren = 1
         }
@@ -193,6 +195,9 @@ test "archive requires a writable thread with no running or delegated work" {
         archive_thread(mut v, blocked)
         assert v.request.is_empty()
     }
+    let covered = test_card("cov", "Done", "one")
+    covered.covered = true
+    assert !recent_done(covered, 30)
     let busy = View { editing: .Message }
     archive_thread(mut busy, t)
     assert busy.request.is_empty()

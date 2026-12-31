@@ -233,13 +233,14 @@ needs { ui.WindowHost, std.sys.Process, std.sys.Fs, std.sys.Env } {
         s.compose.edit.cut = false
     }
     if s.compose.edit.paste {
-        if !s.view.reader.id.is_empty() && s.compose.kind == .Message && paste_clipboard_image() is .Some(path) &&
-            attach_pasted_image(mut s.view, s.data, path) {
+        let text = ui.engine.host_clipboard_read(host)
+        if !s.view.reader.id.is_empty() && s.compose.kind == .Message && clipboard_may_be_image(text) &&
+            paste_clipboard_image() is .Some(path) && attach_pasted_image(mut s.view, s.data, path) {
             s.compose.edit.paste = false
             composer_changed(mut s)
             return true
         }
-        if ui.engine.host_clipboard_read(host) is .Some(value) {
+        if text is .Some(value) {
             draft_paste(mut s.compose.edit, mut s.view.draft, value)
         } else { s.view.message = "Clipboard unavailable" }
         s.compose.edit.paste = false

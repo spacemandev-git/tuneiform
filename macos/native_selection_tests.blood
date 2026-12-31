@@ -255,3 +255,41 @@ test "native card drag threshold keeps small pointer drift clickable" {
         assert s.view.reader.id == "C" && s.selection.body.is_none()
     }
 }
+
+test "native card selection survives thinking spinner pulses on Kanban and Inbox" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<u64, Event>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = Desktop { data: native_thinking_board(), view: View { pulse: 0, collapsed: [] } }
+        assert desktop_frame(mut r, mut s)
+        let card = ui.key("root").child("body").child("content").child("board").child("Running-0").child("source").child("open")
+        let title = card.child("subject").child("line-0")
+        let rect = selection_rect(mut r, title)
+        select_by_mouse(mut r, mut s, rect.x + 2.0, rect.y + 5.0, rect.right() - 2.0, rect.y + 5.0)
+        let picked = s.selection.text.clone()
+        assert !picked.is_empty() && s.view.reader.id.is_empty()
+        for step in 1..4 {
+            s.view.pulse = step
+            r.invalidate_all()
+            assert desktop_frame(mut r, mut s)
+            sync_selection(mut r, mut s.selection)
+            assert s.selection.text == picked
+        }
+        s.selection = NativeSelection {}
+        s.view.page = .Inbox
+        for c in mut s.data.cards { c.inbox = "Open" }
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        let row = ui.key("root").child("body").child("content").child("items").child("source").child("open")
+        let row_rect = selection_rect(mut r, row.child("title"))
+        select_by_mouse(mut r, mut s, row_rect.x + 2.0, row_rect.y + 5.0, row_rect.right() - 2.0, row_rect.y + 5.0)
+        let row_picked = s.selection.text.clone()
+        assert !row_picked.is_empty()
+        s.view.pulse += 1
+        r.invalidate_all()
+        assert desktop_frame(mut r, mut s)
+        sync_selection(mut r, mut s.selection)
+        assert s.selection.text == row_picked
+    }
+}

@@ -17,7 +17,8 @@ priv fn finish_inbox(mut v: View, t: Card) {
 
 priv fn can_archive(t: Card) -> bool {
     t.kind == "thread" && t.canSettle && !t.threadId.is_empty() && !t.reserved &&
-        t.lane != "Running" && !t.pendingChildren && t.activeChildren == 0
+        t.lane != "Running" && t.status != "queued" && t.questions.is_empty() &&
+        !needs_decision(t) && !t.pendingChildren && t.activeChildren == 0
 }
 
 priv fn archive_thread(mut v: View, t: Card) {

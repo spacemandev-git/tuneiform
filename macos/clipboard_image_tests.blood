@@ -120,6 +120,18 @@ test "clipboard image path accepts only an existing absolute path" {
     }
 }
 
+test "clipboard image pre-check skips osascript for ordinary and multi-line text" {
+    assert clipboard_may_be_image(.None)
+    assert clipboard_may_be_image(.Some(""))
+    assert clipboard_may_be_image(.Some("   "))
+    assert clipboard_may_be_image(.Some("screenshot.png"))
+    assert clipboard_may_be_image(.Some("photo.JPEG"))
+    assert !clipboard_may_be_image(.Some("hello world"))
+    assert !clipboard_may_be_image(.Some("col1\tcol2\nrow1\trow2"))
+    assert !clipboard_may_be_image(.Some("notes.txt"))
+    assert !clipboard_may_be_image(.Some("a.png\nb.png"))
+}
+
 // Leave the real pasteboard alone when the tests run on a Mac. Host 0 has no
 // clipboard, so the text paste after the image check reports it unavailable.
 @target(os: "linux")

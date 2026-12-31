@@ -402,9 +402,14 @@ priv fn toolbar(mut v: ui.View<Event>, s: Desktop) {
                     else { fit_caption(mut v, s.view.query, width * 0.1, ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }) }
                 control(mut v, p, "search", search, '/', false)
                 if page == .Inbox { control(mut v, p, "filter", "${s.view.box}   ›", 'a', false) }
-                else if s.view.mode != .Swarm {
+                else {
                     let scope = if tight && s.view.scope == .All { "All" } else { scope_name(s.view.scope) }
-                    control(mut v, p, "scope", "$scope  ›", 'g', s.view.scope != .All)
+                    if s.view.mode != .Swarm {
+                        control(mut v, p, "scope", "$scope  ›", 'g', s.view.scope != .All)
+                    } else {
+                        let scope_w = v.measure_text("$scope  ›", ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }) + control_padding(width) * 2.0
+                        v.spacer("scope-pad", .Fixed { pt: scope_w }, .Hug)
+                    }
                 }
             }
             v.spacer("left-gap", .Fill, .Hug)

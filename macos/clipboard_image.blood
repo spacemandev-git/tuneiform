@@ -2,23 +2,25 @@ namespace tuneiform
 
 // Print the path of the image on the pasteboard, or an empty line. Check for
 // a copied file first: Finder also offers the file's icon as image data.
-// Text copied next to a file URL wins, unless it only names that file.
+// Non-empty plain text wins unless it only names the copied image file.
 priv const CLIPBOARD_IMAGE_SCRIPT: str = r#"
 ObjC.import("AppKit");
 ObjC.import("Foundation");
 function run(argv) {
     const board = $.NSPasteboard.generalPasteboard;
+    const rawText = ObjC.unwrap(board.stringForType("public.utf8-plain-text")) || "";
     const first = type => (ObjC.unwrap(board.stringForType(type)) || "").split("\n")[0];
     const link = first("public.file-url");
     if (link) {
         const file = ObjC.unwrap($.NSURL.URLWithString(link).filePathURL.path) || "";
         const name = file.split("/").pop();
-        const text = first("public.utf8-plain-text").normalize();
+        const text = rawText.split("\n")[0].normalize();
         const names = [file, name, name.replace(/\.[^.]*$/, "")].map(value => value.normalize());
         if (text.length <= 1 || names.includes(text)) {
             return /\.(png|jpe?g|webp|gif)$/i.test(file) ? file : "";
         }
     }
+    if (rawText.trim().length > 0) { return ""; }
     let png = board.dataForType("public.png");
     if (png.isNil()) {
         const tiff = board.dataForType("public.tiff");
@@ -27,7 +29,14 @@ function run(argv) {
         png = $.NSBitmapImageRep.imageRepWithData(tiff).representationUsingTypeProperties(4, $());
     }
     if (png.isNil()) { return ""; }
-    $.NSFileManager.defaultManager.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(argv[0], true, $(), null);
+    const fm = $.NSFileManager.defaultManager;
+    fm.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(argv[0], true, $(), null);
+    // Keep only the 20 most recent pasted screenshots so the temp folder stays small.
+    const list = ObjC.unwrap(fm.contentsOfDirectoryAtPathError(argv[0], null)) || [];
+    const old = list.map(n => ObjC.unwrap(n)).filter(n => /^paste-\d+\.png$/.test(n)).sort();
+    while (old.length >= 20) {
+        fm.removeItemAtPathError(argv[0] + "/" + old.shift(), null);
+    }
     const path = argv[0] + "/paste-" + Date.now() + ".png";
     return png.writeToFileAtomically(path, true) ? path : "";
 }
@@ -42,6 +51,16 @@ priv fn clipboard_image_path(output: str) -> Option<str> needs { std.sys.Fs } {
     let path = output.trim()
     if !path.starts_with("/") || !(std.sys.Fs.exists(path) ?? false) { return .None }
     .Some(path)
+}
+
+// Fast native pre-check so ordinary text pastes (including rich text + TIFF
+// from spreadsheets) never spawn osascript or stall the UI loop.
+priv fn clipboard_may_be_image(text: Option<str>) -> bool {
+    let .Some(raw) = text else { return true }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return true }
+    if trimmed.contains("\n") || trimmed.contains("\r") { return false }
+    media_type(trimmed).starts_with("image/")
 }
 
 priv fn paste_clipboard_image() -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
