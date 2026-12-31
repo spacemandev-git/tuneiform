@@ -127,7 +127,7 @@ test "the composer shows the attached image and Remove keeps the caption" {
         let scene = media_scene()
         let s = media_desktop([])
         let path = "/tmp/Screenshot.png"
-        let card = thread_root().child("attachment")
+        let card = thread_root().child("attachment-row").child("attachment")
         for caption in ["Look at this", ""] {
             s.view.draft = caption.clone()
             if !caption.is_empty() { start_reply(mut s.view, s.data) }
@@ -174,7 +174,7 @@ test "the composer names videos and images that cannot be decoded" {
     let s = media_desktop([])
     s.view.editing = .Message
     let _ = s.mediaCache.failed.insert("/tmp/broken.png")
-    let name = thread_root().child("attachment").child("info").child("name")
+    let name = thread_root().child("attachment-row").child("attachment").child("info").child("name")
     for sample in [("/tmp/demo.mp4", "▶  demo.mp4"), ("/tmp/broken.png", "broken.png")] {
         s.view.attachment = sample.0.clone()
         media_frame(mut scene, s)

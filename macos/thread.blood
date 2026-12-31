@@ -220,6 +220,10 @@ priv fn thread_actions(mut v: ui.View<Event>, p: AppPalette, t: Card, target: Ca
     }
 }
 
+priv fn composer_width(width: f32) -> f32 {
+    std.num.min(content_width(width), std.num.max(width * 0.5, 420.0))
+}
+
 priv fn composer(mut v: ui.View<Event>, s: Desktop, p: AppPalette) {
     let edit = s.view.editing
     let stage_open = stage_menu_open(s.view)
@@ -244,6 +248,9 @@ priv fn composer(mut v: ui.View<Event>, s: Desktop, p: AppPalette) {
         inspector(mut v, s)
         return
     }
+    let compose_w = composer_width(v.width())
+    let compose_side = std.num.max(0.0, (content_width(v.width()) - compose_w) * 0.5)
+    let compose_pad = ui.Insets.xy(compose_side, 0.0)
     if target.reply {
         let attached = !s.view.attachment.is_empty()
         let hint = if attached { prompt(s.data, s.view) }
@@ -253,15 +260,19 @@ priv fn composer(mut v: ui.View<Event>, s: Desktop, p: AppPalette) {
             else if target.kind == "external" { "Post to the external board" }
             else if target.reason == "Question" { "Record decision on the board" }
             else { "Post to the task log" }
-        v.row("reply-hint", ui.Box { gap: 10.0 }) { mut v =>
+        v.row("reply-hint", ui.Box { gap: 10.0, pad: compose_pad }) { mut v =>
             v.text_box("destination", hint, .Fill, .Hug, style)
             if v.width() >= 800.0 && s.compose.focused {
                 let dim = type_style(mut v, p.subtle, 12.0)
                 v.text("newline", "⇧ Return for a new line", dim)
             }
         }
-        if attached { composer_attachment_preview(mut v, p, s, max_card_width(v.width())) }
-        v.row("composer", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+        if attached {
+            v.row("attachment-row", ui.Box { pad: compose_pad }) { mut v =>
+                composer_attachment_preview(mut v, p, s, compose_w)
+            }
+        }
+        v.row("composer", ui.Box { align: .Center, gap: 9.0, pad: compose_pad }) { mut v =>
             if (edit == .None || stage_open) && target.attachments { control(mut v, p, "attach", "+ Attach", 'p', false) }
             growing_input(mut v, s, "message", if attached { "Optional caption" } else { "Write a reply…" })
             if edit != .None && !stage_open { control(mut v, p, "cancel", "Cancel", terminal.KEY_ESCAPE, false) }

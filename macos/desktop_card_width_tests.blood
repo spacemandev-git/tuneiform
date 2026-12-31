@@ -138,6 +138,7 @@ test "native history puts your messages at the right edge and all other content 
         defer r.close()
         r.set_idle_wait_ms(0)
         let s = Desktop { data: Snapshot { cards: [thinking_card("t")] }, view: thinking_reader(true) }
+        s.data.cards[0].reply = true
         s.view.reader.summary = true
         for author in ["You", "Subagent", "operator"] {
             s.view.reader.page.items.push(Message { author: author.clone(), text: std.text.repeat("A long message that wraps. ", 40) })
@@ -173,6 +174,11 @@ test "native history puts your messages at the right edge and all other content 
                 if is_mine(s.view.reader.page.items[i]) {
                     assert std.f32.abs(panel.right() - port.right()) <= 1.0 && panel.x > port.x + 16.0
                 } else { assert std.f32.abs(panel.x - port.x) <= 1.0 && panel.right() < port.right() - 16.0 }
+            }
+            if w >= 900 {
+                let .Some(input) = scene.rect_of(thread_root().child("composer").child("message")) else { assert false; return }
+                let .Some(send) = scene.rect_of(thread_root().child("composer").child("send")) else { assert false; return }
+                assert std.f32.abs((send.right() - input.x) - composer_width(width)) <= 1.5
             }
         }
     }

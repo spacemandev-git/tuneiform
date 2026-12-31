@@ -1,6 +1,6 @@
 namespace tuneiform
 
-priv const VERSION: str = "0.17"
+priv const VERSION: str = "0.18"
 
 priv fn bytes_of(text: str) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(text.len())
