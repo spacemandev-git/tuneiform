@@ -378,7 +378,7 @@ priv fn lines(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>, top: u
             service_row(mut g, s.services[index], y)
         } else {
             let c = s.cards[index]
-            let state = if v.page == .Inbox { c.reason.clone() } else { c.lane.clone() }
+            let state = if v.page == .Inbox && !c.reason.is_empty() { c.reason.clone() } else { c.lane.clone() }
             let badge = if active { "▌" } else if c.urgent || c.inbox == "Open" { "!" } else { " " }
             label(mut g, 1, y, 1, badge, if active { mint() } else { amber() })
             let thinking = card_thinking(s, c)
@@ -763,10 +763,10 @@ priv fn footer_actions(s: Snapshot, v: View, rows: Vec<u64>, room: u64, method: 
                 if can_finish(c) { parts.push("d done") }
                 if !c.questions.is_empty() || c.reason == "Question" { parts.push("e answer") }
                 else { parts.push("e reply") }
-                if v.box == "Open" {
+                if c.inbox == "Open" {
                     parts.push("x handle")
                     parts.push("z snooze")
-                } else {
+                } else if !c.inbox.is_empty() {
                     parts.push("r reopen")
                 }
                 if can_remove(c) { parts.push("X remove") }

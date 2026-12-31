@@ -97,7 +97,7 @@ test "a compact Live card shows the small avatar and leaves room for the title" 
     assert role_row(g, 1).contains(avatar_glyph("t")) && role_row(g, 1).contains(role_label(t))
 }
 
-test "reader messages stay within the cap, with links, selection and scrollbar on the same cells" {
+test "reader aligns agents left and users right within the cap and preserves links and selection" {
     let s = Snapshot { cards: [thinking_card("t", "waiting")] }
     for full in card_windows() {
         let screen = terminal.new_grid(full, 34)
@@ -114,20 +114,24 @@ test "reader messages stay within the cap, with links, selection and scrollbar o
         let w = body.cols
         let cap = full * 70 / 100
         assert cap == card_max_cols(w, area.x.to_u64())
-        // Measure all painted cells between the header and the scrollbar.
-        let left = w
-        let right: u64 = 0
+        // Both cards use the same cap. Check each speaker independently
+        // because their combined extent now spans the grid.
+        let card = std.num.min(cap, 118)
+        let left: u64 = 2
+        let right = left + card
+        let mine = w - 2 - card
+        let user = row_of(body, "You")
+        let agent = row_of(body, "Agent")
+        assert user < agent && terminal.cell_text(body, w - 3, user) == "▐"
+        assert terminal.cell_text(body, mine + 2, user + 1) == "w"
+        assert terminal.cell_text(body, left, agent) == "▌"
+        assert terminal.cell_text(body, left + 2, agent + 1) == "G"
         for y in v.reader.firstRow..body.rows - 2 {
+            let start = if y >= user && y < agent { mine } else { left }
             for x in 0..w - 2 {
-                if terminal.cell_text(body, x, y) == " " { continue }
-                left = std.num.min(left, x)
-                right = std.num.max(right, x + 1)
+                if terminal.cell_text(body, x, y) != " " { assert x >= start && x < start + card }
             }
         }
-        assert left < right && right - left <= cap && right - left <= 118
-        // The speaker rails mark both edges of the card.
-        assert right - left == std.num.min(cap, 118)
-        if w >= 64 { assert centered(left, w - right) } else { assert left == 2 }
         assert terminal.cell_text(body, w - 2, v.reader.firstRow) == "│"
         assert v.reader.links.len() == 1
         let link = v.reader.links[0].clone()

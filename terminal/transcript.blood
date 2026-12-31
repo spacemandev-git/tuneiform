@@ -9,14 +9,11 @@ priv fn text_rows(mut layout: TranscriptLayout, msg: Message, body: Vec<MdLine>,
     let title = if msg.localTime.is_empty() { name.clone() }
         else if mine { "${msg.localTime}   ·   $name" } else { "$name   ·   ${msg.localTime}" }
     let start = layout.rows.len()
-    let inset = if mine { std.num.clamp(layout.width / 14, 2, 6) } else { 0 }
-    layout.width -= inset
     layout.rows.push(TextRow { text: title, color: accent, heading: true, edge: edge.clone() })
     for line in body { layout_line(mut layout, line) }
     if msg.nextTextOffset.is_some() { layout.rows.push(TextRow { text: "+  Continue message", color: amber() }) }
     if mine {
-        layout.width += inset
-        for i in start..layout.rows.len() { layout.rows[i].inset = inset }
+        for i in start..layout.rows.len() { layout.rows[i].mine = true }
     }
     layout.rows.push(TextRow { kind: .Gap })
 }
@@ -96,6 +93,7 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
     else if target.reply { action(mut g, mut hits, mut x, 3, 'e', "e Reply", true) }
     action(mut g, mut hits, mut x, 3, 'c', "c Catch up", r.summary)
     if can_finish(t) { action(mut g, mut hits, mut x, 3, 'd', "✓ d Done", true) }
+    if can_archive(t) { action(mut g, mut hits, mut x, 3, 'Z', "Z Archive") }
     if t.kind == "local" { action(mut g, mut hits, mut x, 3, 'v', "v Stage", v.editing == .Update) }
     if target.children > 0 || subagent(target) { action(mut g, mut hits, mut x, 3, 'F', "F Family") }
     if can_message_parent(s, target) { action(mut g, mut hits, mut x, 3, 'P', "P Message parent") }
@@ -121,8 +119,6 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
     let media = available_media(r)
     // The card includes both speaker rails, three cells beyond its text.
     let card = std.num.min(118, card_max_cols(w, outer))
-    // Compact screens keep the text on the header's left edge.
-    let margin = if w < 64 { 2 } else { (w - card) / 2 }
     let width = card - 3
     let layout = TranscriptLayout { width, method: g.width_method }
     if r.summary {
@@ -181,7 +177,10 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
     let end = std.num.min(layout.rows.len(), start + room)
     let pad = if bottom && !r.page.items.is_empty() { room - (end - start) } else { 0 }
     let links: Vec<TextLink> = []
-    for i in start..end { draw_linked_row(mut g, layout, i, margin, top + pad + i - start, mut links) }
+    for i in start..end {
+        let margin = if layout.rows[i].mine { w - 2 - card } else { 2 }
+        draw_linked_row(mut g, layout, i, margin, top + pad + i - start, mut links)
+    }
     if max_scroll > 0 {
         for i in 0..room { label(mut g, w - 2, top + i, 1, "│", border()) }
         label(mut g, w - 2, top + start * (room - 1) / max_scroll, 1, "▌", blue())

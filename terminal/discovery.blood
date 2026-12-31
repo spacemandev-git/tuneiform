@@ -116,7 +116,7 @@ priv fn thread_attention(mut s: Session, mut t: Card, raw: std.json.Value, locke
         t.detail = if t.pendingChildren { "Waiting for delegated work." }
             else if background { "Waiting for background work in T3." }
             else { "Waiting in T3." }
-    } else if (t.lane == "Done" || t.status == "idle") && uint_field(raw, "openPullRequestCount") > 0 {
+    } else if !t.settled && (t.lane == "Done" || t.status == "idle") && uint_field(raw, "openPullRequestCount") > 0 {
         t.lane = "Review"
         t.reason = "Review"
     }
@@ -145,6 +145,7 @@ priv fn from_thread(mut s: Session, data: Snapshot, h: Node, raw: std.json.Value
     t.itemCount = uint_field(raw, "itemCount")
     t.lane = stage(t.status)
     if t.lane.is_empty() { t.lane = "Queued" }
+    if t.settled && t.lane != "Running" { t.lane = "Done" }
     t.link = thread_link(str_field(raw, "link"))
     if t.link.is_empty() { t.link = "https://app.t3.codes/threads/${encoded(h.id)}/${encoded(id)}" }
     let parent = str_field(raw, "parentThreadId")

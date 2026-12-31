@@ -28,6 +28,11 @@ priv fn cycle_triage(mut v: View) {
     }
 }
 
+// History belongs only to the Done tab. A closed card is never a receipt.
+priv fn recent_done(c: Card, days: u64) -> bool {
+    c.lane == "Done" && c.inbox.is_empty() && c.status != "dropped" && (days == 0 || c.age <= days * 1440)
+}
+
 priv fn acknowledgeable(c: Card) -> bool {
     c.kind == "thread" && c.inbox == "Open" && c.reason == "Done" && c.lane == "Done" &&
         c.status == "completed" && !c.settled && !c.pendingChildren && c.activeChildren == 0 && !needs_decision(c)

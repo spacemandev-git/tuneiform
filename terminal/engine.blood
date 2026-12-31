@@ -74,8 +74,8 @@ needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
         if (!remote && origin.is_empty()) || (req.header("content-type") ?? "") != "application/json" ||
             (req.header("x-tuneiform") ?? "") != "1" || req.body_bytes().len() > 64000 { return json_reply(403, "{}") }
         let .Ok(cmd) = try std.json.Value.parse_bytes(req.body_bytes()) else { return error_reply("Invalid JSON", 400) }
-        if str_field(cmd, "type") == "settle" { return settle(store, cmd) }
         let kind = str_field(cmd, "type")
+        if kind == "settle" || kind == "archive" { return organize_thread(store, cmd, kind == "archive") }
         if kind == "settings" { return store.with { mut e => settings_response(e) } }
         if kind == "boardConfig" { return store.with { mut e => board_config(e) } }
         if kind == "queue" || kind == "review" || kind == "rename" || kind == "models" ||

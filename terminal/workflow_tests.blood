@@ -129,3 +129,111 @@ test "a matching direct run alone can advance a dispatched card when T3 supplies
         assert e.ledger.tasks[0].lane == "Review"
     }
 }
+
+test "Done triage lists open completions before recent history and only acknowledges open runs" {
+    let now: u64 = 100 * 86_400_000
+    let e = Engine { demo: true, port: 1 }
+    e.ledger.doneDays = 7
+    for id in ["settled", "first", "second", "handled", "snoozed"] {
+        let t = test_card(id, "Done", "one")
+        t.status = "completed"
+        t.settled = id == "settled"
+        t.touched = if id == "first" { now - 3000 } else if id == "second" { now - 2000 } else { now - 1000 }
+        e.data.cards.push(move t)
+    }
+    e.ledger.marks = [
+        InboxMark { id: "handled", version: "1", state: "Handled", until: 0 },
+        InboxMark { id: "snoozed", version: "1", state: "Snoozed", until: now + 1000 }
+    ]
+    for id in ["local", "boundary", "older", "dropped", "other"] {
+        let task = work_item(id, "P", 1, if id == "other" { "two" } else { "one" }, "Work $id")
+        let at = match id { "boundary" => now - 7 * 86_400_000, "older" => now - 7 * 86_400_000 - 60000, _ => now }
+        record(mut task, if id == "dropped" { "dropped" } else { "done" }, "Finished", "operator", at)
+        e.ledger.tasks.push(move task)
+    }
+    let s = snapshot(e, now)
+    let v = View { page: .Inbox, project: "one" }
+    assert visible(s, v) == [1, 2]
+    choose_triage(mut v, "Done")
+    let rows = visible(s, v)
+    assert rows == [2, 1, 5, 0, 6]
+    assert !acknowledgeable(s.cards[0]) && !acknowledgeable(s.cards[5])
+    prepare_batch(mut v, s, rows)
+    assert v.batch.len() == 2 && v.batch[0].id == "second" && v.batch[1].id == "first"
+    v.query = "work local"
+    assert visible(s, v) == [5]
+    v.query = ""
+    s.doneDays = 0
+    assert visible(s, v) == [2, 1, 5, 0, 6, 7]
+    v.box = "Handled"
+    assert visible(s, v) == [3]
+    v.box = "Snoozed"
+    assert visible(s, v) == [4]
+}
+
+test "archive requires a writable thread with no running or delegated work" {
+    let t = test_card("t", "Done", "one")
+    t.threadId = "thread"
+    t.canSettle = true
+    t.settled = true
+    assert can_archive(t)
+    for change in ["local", "readonly", "missing", "reserved", "running", "pending", "children"] {
+        let blocked = t.clone()
+        match change {
+            "local" => blocked.kind = "local",
+            "readonly" => blocked.canSettle = false,
+            "missing" => blocked.threadId = "",
+            "reserved" => blocked.reserved = true,
+            "running" => blocked.lane = "Running",
+            "pending" => blocked.pendingChildren = true,
+            _ => blocked.activeChildren = 1
+        }
+        assert !can_archive(blocked)
+        let v = View {}
+        archive_thread(mut v, blocked)
+        assert v.request.is_empty()
+    }
+    let busy = View { editing: .Message }
+    archive_thread(mut busy, t)
+    assert busy.request.is_empty()
+    busy.editing = .None
+    busy.reader.query = .Some(ThreadQuery { type: "message", id: "t" })
+    archive_thread(mut busy, t)
+    assert busy.request.is_empty()
+    busy.reader.query = .None
+    busy.request = "pending"
+    archive_thread(mut busy, t)
+    assert busy.request == "pending"
+}
+
+test "archive closes only its own reader after confirmation and removes just that demo card" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let t = test_card("t", "Review", "one")
+        t.threadId = "thread"
+        t.canSettle = true
+        let s = Snapshot { cards: [t.clone(), test_card("other", "Running", "one")] }
+        let v = View { reader: Reader { id: "t" } }
+        input(mut v, s, [], 'Z')
+        assert v.message == "Archiving thread…"
+        assert v.request == std.json.encode(Mark { type: "archive", id: "t", version: "1", action: "archive" })
+        let cmd = std.json.Value.parse(v.request) ?? .Null
+        submitted(mut v, "Conflict")
+        assert v.reader.id == "t" && v.message == "Conflict" && v.request.is_empty()
+        archive_thread(mut v, t)
+        v.reader.id = "other"
+        submitted(mut v, "Saved")
+        assert v.reader.id == "other"
+        v.reader.id = "t"
+        archive_thread(mut v, t)
+        let store = std.sync.Mutex.new<Engine>(Engine { demo: true, port: 1, data: s })
+        defer { let _ = store.into_inner() }
+        let stale = std.json.Value.parse(r#"{"type":"archive","id":"t","version":"old"}"#) ?? .Null
+        assert organize_thread(store, stale, true).status == 409
+        assert organize_thread(store, cmd, true).status == 200
+        assert organize_thread(store, cmd, true).status == 409
+        assert store.with({ mut e => e.data.cards.len() == 1 && e.data.cards[0].id == "other" })
+        assert http.ClientStubCtrl.requests().is_empty()
+        submitted(mut v, "Saved")
+        assert v.reader.id.is_empty() && v.message == "Archived in T3" && v.request.is_empty()
+    }
+}

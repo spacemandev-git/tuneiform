@@ -181,7 +181,8 @@ test "an open task follows its linked thread but not its own log" {
     assert reader_thinking(s, r, task, source)
 }
 
-test "the glyph cycles through ten frames of one cell" {
+test "the glyph cycles through ten single-cell frames per second" {
+    assert PULSE_NS == 100_000_000
     let seen: Set<str> = Set.new()
     for pulse in 0..10 {
         let glyph = thinking_glyph(pulse)
