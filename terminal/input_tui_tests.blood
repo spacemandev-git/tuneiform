@@ -4,17 +4,17 @@ test "draft layout counts terminal cells, explicit newlines, blank lines and the
     let g = terminal.new_grid(40, 12)
     let v = View { editing: .Message }
     let empty = draft_layout(g, v)
-    assert empty.height == 1 && empty.lines == ["▏"]
+    assert empty.height == 3 && empty.lines == ["▏"]
     v.draft = "One\n\n  indented\n"
     let lines = draft_layout(g, v)
     assert lines.height == 3 && lines.lines == ["One", "", "  indented", "▏"]
     v.draft = "${std.text.repeat("界", 17)}é"
     let exact = draft_layout(g, v)
-    assert exact.height == 2 && exact.lines.len() == 2
+    assert exact.height == 3 && exact.lines.len() == 2
     assert "${exact.lines[0]}${exact.lines[1]}" == "${v.draft}▏"
     assert !exact.lines[1].starts_with("́")
     let large = terminal.new_grid(80, 24)
-    assert draft_layout(large, v).height == 1
+    assert draft_layout(large, v).height == 3
     v.draft = std.text.repeat("test ", 120)
     for kind in [Editing.Message, .Title, .Brief, .Decision, .Reply, .Guide] {
         v.editing = kind
@@ -22,8 +22,50 @@ test "draft layout counts terminal cells, explicit newlines, blank lines and the
     }
     for kind in [Editing.Update, .Rename, .Attach, .Connect, .Search] {
         v.editing = kind
-        assert draft_layout(large, v).height == 1
+        let single = draft_layout(large, v)
+        assert single.height == 1 && single.lines.is_empty()
     }
+}
+
+test "every multiline draft opens at three rows, grows to six, then shows a scrollbar" {
+    let s = sample_board()
+    let hits: Vec<Hit> = []
+    let g = terminal.new_grid(80, 24)
+    for kind in [Editing.Message, .Title, .Brief, .Decision, .Reply, .Guide] {
+        for n in 0u64..9 {
+            let v = View { editing: kind, selected: "B" }
+            for i in 0..n { v.draft.push(if i == 0 { "Row 0" } else { "\nRow $i" }) }
+            let layout = draft_layout(g, v)
+            let height = std.num.clamp(n, 3, 6)
+            assert layout.lines.len() == std.num.max(1, n) && layout.height == height
+            render(mut g, s, mut v, visible(s, v), "", false, mut hits)
+            let top = 24 - height
+            let bar = 79 - layout.inset
+            let thumbs: u64 = 0
+            for i in 0..height {
+                assert terminal.cell_style(g, layout.inset, top + i).bg == focus()
+                let mark = terminal.cell_text(g, bar, top + i)
+                assert (mark == "▌" || mark == "│") == (n > 6)
+                if mark == "▌" { thumbs += 1 }
+                // Blank rows below a short draft stay empty inside the box.
+                let first = std.u64.saturating_sub(n, height)
+                if first + i < n { assert role_row(g, top + i).contains("Row ${first + i}") }
+                else { assert !role_row(g, top + i).contains("Row") }
+            }
+            assert terminal.cell_style(g, layout.inset, top - 1).bg != focus()
+            assert (thumbs > 0) == (n > 6) && thumbs < height
+        }
+    }
+}
+
+test "a reply reaches six rows on a normal screen and stays at three on the shortest one" {
+    let v = View { editing: .Message, draft: std.text.repeat("Line\n", 8) }
+    for size in [(12u64, 3u64), (13, 4), (14, 5), (15, 6), (24, 6), (60, 6)] {
+        let (rows, height) = size
+        assert draft_layout(terminal.new_grid(40, rows), v).height == height
+    }
+    v.draft = ""
+    for rows in [12u64, 15, 24] { assert draft_layout(terminal.new_grid(40, rows), v).height == 3 }
 }
 
 test "new task title and brief wrap to six rows with fifteen percent margins before scrolling" {
@@ -40,10 +82,11 @@ test "new task title and brief wrap to six rows with fifteen percent margins bef
         for i in 1..=6 {
             paste_input(mut v, std.text.repeat("x", 25))
             let layout = draft_layout(g, v)
-            assert layout.height == i && layout.lines.len() == i
+            let height = std.num.max(3, i)
+            assert layout.height == height && layout.lines.len() == i
             render(mut g, s, mut v, rows, "", false, mut hits)
-            assert terminal.cell_text(g, 32, 11) == "▏"
-            for y in 12 - i..12 {
+            assert terminal.cell_text(g, 32, 11 - height + i) == "▏"
+            for y in 12 - height..12 {
                 assert terminal.cell_style(g, 5, y).bg == canvas() && terminal.cell_style(g, 34, y).bg == canvas()
                 assert terminal.cell_style(g, 6, y).bg == focus() && terminal.cell_style(g, 33, y).bg == focus()
                 assert terminal.cell_text(g, 33, y) != "▌" && terminal.cell_text(g, 33, y) != "│"
@@ -58,6 +101,7 @@ test "new task title and brief wrap to six rows with fifteen percent margins bef
         assert v.draftScroll == 1 && !role_row(g, 11).contains("!▏")
         assert terminal.cell_text(g, 33, 6) == "▌" && terminal.cell_text(g, 33, 11) == "│"
         render(mut wider, s, mut v, rows, "", false, mut hits)
+        // The wider field holds the text in three rows without a scrollbar.
         assert v.draftScroll == 0 && role_row(wider, 15).contains("!▏")
         assert terminal.cell_style(wider, 15, 13).bg == focus() && terminal.cell_style(wider, 84, 13).bg == focus()
         assert terminal.cell_text(wider, 84, 15) != "▌"
@@ -105,7 +149,9 @@ test "thread draft grows, scrolls independently, and follows edits at the minimu
     let hits: Vec<Hit> = []
     v.draft = "First"
     render(mut g, s, mut v, [], "", false, mut hits)
-    assert role_row(g, 9).contains("Demo message") && role_row(g, 10).contains("First▏")
+    assert role_row(g, 7).contains("Demo message") && role_row(g, 8).contains("First▏")
+    assert terminal.cell_style(g, 1, 10).bg == focus() && terminal.cell_text(g, 38, 10) != "▌"
+    assert role_row(g, 11).contains("Enter send") && !role_row(g, 11).contains("scroll")
     v.draft = "First\nSecond\nThird\nFourth\nLast"
     render(mut g, s, mut v, [], "", false, mut hits)
     assert role_row(g, 7).contains("Demo message") && role_row(g, 8).contains("Third")
@@ -212,8 +258,8 @@ test "board-only TUI new task hides provider and route controls and uses compact
         render(mut g, s, mut v, [], "", false, mut hits)
         let rows = editor_rows(g, .Brief)
         assert rows == (if w < 90 { 3 } else { 2 })
-        let help = g.rows - 2
-        let top = g.rows - 1 - rows
+        let help = g.rows - 4
+        let top = g.rows - 3 - rows
         assert role_row(g, help).contains("Enter submit") && role_row(g, help).contains("Board only")
         for y in top..help {
             assert !role_row(g, y).contains("for providers") && !role_row(g, y).contains("Board only")

@@ -163,7 +163,10 @@ priv fn finish_edit(mut v: View) {
     reset_choices(mut v)
 }
 
-priv const TASK_INPUT_LINES: u64 = 6
+// Every multiline draft opens at three rows, grows to six, then scrolls.
+priv const INPUT_MIN_LINES: u64 = 3
+priv const INPUT_MAX_LINES: u64 = 6
+priv const TASK_INPUT_LINES: u64 = INPUT_MAX_LINES
 priv const TASK_INSET_PERCENT: u64 = 15
 priv const TASK_TITLE_BYTES: u64 = 160
 priv const TASK_BRIEF_BYTES: u64 = 8000

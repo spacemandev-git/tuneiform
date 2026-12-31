@@ -12,9 +12,9 @@ test "New task keeps No project direct and its provider picker clickable at ever
         let g = terminal.new_grid(w, 12)
         let hits: Vec<Hit> = []
         render(mut g, s, mut v, [], "", false, mut hits)
-        let controls = if w < 90 { 8 } else { 9 }
-        assert role_row(g, controls).contains("^P") && role_row(g, 9).contains("Direct")
-        assert !role_row(g, 9).contains("^O")
+        let controls = if w < 90 { 6 } else { 7 }
+        assert role_row(g, controls).contains("^P") && role_row(g, 7).contains("Direct")
+        assert !role_row(g, 7).contains("^O")
         if (w >= 56 && w < 90) || w >= 120 {
             assert role_row(g, controls).contains("No project") && role_row(g, controls).contains("T3 default")
         }
@@ -37,7 +37,7 @@ test "a project agent can keep Current agent or start a direct thread in one ste
     let hits: Vec<Hit> = []
     let g = terminal.new_grid(56, 12)
     render(mut g, s, mut v, [], "", false, mut hits)
-    assert role_row(g, 8).contains("^B") && role_row(g, 8).contains("Current agent")
+    assert role_row(g, 6).contains("^B") && role_row(g, 6).contains("Current agent")
     edit(mut v, s, 2)
     v.panelBusy = false
     v.models.base.models = [
@@ -79,7 +79,7 @@ test "a project agent can keep Current agent or start a direct thread in one ste
     assert v.modelSelection is .Some(pick) && pick.instanceId == "codex-personal" && pick.model == "gpt-5.4"
     assert model_label(v).contains("codex-personal")
     render(mut g, s, mut v, [], "", false, mut hits)
-    assert role_row(g, 9).contains("Direct") && role_row(g, 8).contains("Codex")
+    assert role_row(g, 7).contains("Direct") && role_row(g, 6).contains("Codex")
     // Re-open, search by model name ("opus") to hide empty groups, and select in one step.
     edit(mut v, s, 2)
     v.panelBusy = false
@@ -154,7 +154,7 @@ test "board only and unsupported destinations explain how to access providers" {
         for hit in hits { assert hit.code != 2 }
         assert choose_destination(mut v, s, "scratch:studio")
         render(mut g, s, mut v, [], "", false, mut hits)
-        let row = if w < 90 { 8 } else { 9 }
+        let row = if w < 90 { 6 } else { 7 }
         assert role_row(g, row).contains("providers") && hits[0].code == 16
         for hit in hits { assert hit.code != 2 }
     }

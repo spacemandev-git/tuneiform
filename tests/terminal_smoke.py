@@ -384,7 +384,7 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
                 # Project search and paste apply only to the dropdown.
                 send("n")
                 expect(b"Ctrl+P project")
-                send("\x1b[<0;24;30M\x1b[<0;24;30m")
+                send("\x1b[<0;24;28M\x1b[<0;24;28m")
                 expect(b"Search projects")
                 send("missing-project")
                 expect(b"No matching projects")
