@@ -338,7 +338,7 @@ priv fn toolbar(mut v: ui.View<Event>, s: Desktop) {
         if width >= 720.0 {
             panel_button(mut v, p, "jump", if width < 900.0 { "Jump" } else { "Jump  ⌘K" }, .Navigate { action: .Jump })
         }
-        if s.view.editing == .None {
+        if s.view.editing == .None || stage_menu_open(s.view) {
             panel_button(mut v, p, "settings", if width < 900.0 { "⚙" } else { "⚙  Settings" }, .Key { code: ',' })
             v.describe(0u8, "Settings  ⌘,")
         }
@@ -415,6 +415,8 @@ priv fn toolbar(mut v: ui.View<Event>, s: Desktop) {
 }
 
 priv fn thread_root() -> ui.Id { ui.key("root").child("thread") }
+
+priv fn stage_menu_open(v: View) -> bool { v.editing == .Update && v.request.is_empty() }
 
 priv fn stage_menu(mut v: ui.View<Event>, s: Desktop) {
     let p = active_palette(s)
@@ -647,7 +649,7 @@ priv fn paint(_id: u64, s: Desktop, mut v: ui.View<Event>) {
     let compact_setup = s.view.editing == .BoardTools && height < 470.0
     let overlay_modal = !s.view.theme.open && (s.view.mcp.open || s.view.settings.open ||
         (!compact_setup && !s.view.folders.open && (s.view.models.open || s.view.nav.open)))
-    let stage_open = s.view.editing == .Update && s.view.request.is_empty()
+    let stage_open = stage_menu_open(s.view)
     if overlay_modal {
         v.stack("root", ui.Box { style: root, h: .Fill }) { mut v =>
             if s.view.mcp.open {
@@ -747,7 +749,7 @@ priv fn content(mut v: ui.View<Event>, s: Desktop, width: f32, height: f32) {
         v.text("sync", "Syncing T3    ·    ${sync_count(s.data)}", progress)
     }
     let live = s.view.page == .Board && s.view.mode == .Live
-    if !graph && !live && s.view.page == .Board && !s.data.hosts.is_empty() && s.view.editing == .None {
+    if !graph && !live && s.view.page == .Board && !s.data.hosts.is_empty() && (s.view.editing == .None || stage_menu_open(s.view)) {
         overview_strip(mut v, s, width, height)
     }
     if s.view.page == .Fleet && !s.data.hosts.is_empty() { pool_summary(mut v, p, s.data, width) }
