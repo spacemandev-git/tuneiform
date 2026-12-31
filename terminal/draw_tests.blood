@@ -14,13 +14,13 @@ test "fleet header and cards render four columns, wrap 2x2 on narrow screens, an
                 render(mut g, s, mut v, rows, "", false, mut hits)
                 let body = ""
                 for y in 2..h - 1 { body.push(role_row(g, y)) }
-                assert body.contains("Fleet capacity") && body.contains("4/4 online") && body.contains("44")
+                assert body.contains("Fleet capacity") && body.contains("4/4 online") && body.contains("7/51 slots")
                 assert body.contains("CPU free 69%") && body.contains("46.6/68 cores")
                 assert body.contains("RAM free 58%") && body.contains("138.6/240 GB")
                 assert body.contains("Disk free 46%") && body.contains("2080/4500 GB")
                 assert body.contains("GPU free 58%") && body.contains("4 online · 2 busy")
                 assert body.contains("7.4/12 cores") && body.contains("21.4/32 GB") && body.contains("670/1000 GB") && body.contains("12 GB in use")
-                assert body.contains("7 slots") && !body.contains("history") && !body.contains("Disks")
+                assert body.contains("1/8 slots") && !body.contains("history") && !body.contains("Disks")
                 // Verify 4-column single row on wide terminals and 2x2 wrap on narrow terminals.
                 if w >= 102 {
                     let row = role_row(g, 3)
@@ -59,12 +59,13 @@ test "Board and Live show free resources when T3 only reports free disk space" {
         board_fleet(mut g, s, 2, 4)
         let title = role_row(g, 2)
         let machine = role_row(g, 3)
-        assert title.contains("Free") && title.contains("slots")
-        assert machine.contains("CPU 62%") && machine.contains("RAM 67%") && machine.contains("7 slots")
+        assert title.contains("Free") && title.contains("4/31 slots")
+        assert machine.contains("CPU 62%") && machine.contains("RAM 67%") && machine.contains("1/8 slots")
         assert role_row(g, 4).contains("offline") && !role_row(g, 4).contains("slots")
         if w >= 64 { assert title.contains("1510 GB") && machine.contains("670 GB") }
         live_usage(mut g, s, 38, 2, 28, mut hits)
+        assert role_row(g, 3).contains("4/31 slots")
         assert role_row(g, 6).contains("1510 GB free")
-        assert role_row(g, 8).contains("7 slots") && role_row(g, 9).contains("Free  CPU 62%")
+        assert role_row(g, 8).contains("1/8 slots") && role_row(g, 9).contains("Free  CPU 62%")
     }
 }

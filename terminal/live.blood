@@ -268,7 +268,7 @@ priv fn live_usage(mut g: terminal.Grid, s: Snapshot, width: u64, top: u64,
     let c = totals.capacity
     shade(mut g, x - 1, top, width, bottom - top, panel())
     label(mut g, x, top, room, "COMPUTE   ${totals.online}/${totals.hosts} online", mint(), true)
-    label(mut g, x, top + 1, room, "${totals.slots} open slots", ink())
+    label(mut g, x, top + 1, room, pool_slots_label(totals), ink())
     label(mut g, x, top + 2, room, "CPU   ${c.cpuFree} free", blue())
     label(mut g, x, top + 3, room, "RAM   ${c.ramFree} free", blue())
     label(mut g, x, top + 4, room, "Disk  ${compact_disk(c)} free", blue())
@@ -277,7 +277,7 @@ priv fn live_usage(mut g: terminal.Grid, s: Snapshot, width: u64, top: u64,
     for h in s.hosts {
         if y + 2 >= bottom { break }
         let active = h.status == "live"
-        let status = if active { "${h.slots} slots" } else { h.status.clone() }
+        let status = host_slots_label(s, h)
         let span = std.num.min(room / 2, std.text.str_width(status))
         label(mut g, x, y, room - span - 1, h.name, if active { ink() } else { amber() }, true)
         label(mut g, x + room - span, y, span, status, if active { mint() } else { amber() })

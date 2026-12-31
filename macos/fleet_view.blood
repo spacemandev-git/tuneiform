@@ -35,7 +35,7 @@ priv fn overview_strip(mut v: ui.View<Event>, s: Desktop, width: f32, height: f3
         })
         v.row("compute", ui.Box { gap: 8.0, align: .Center, style: bar }) { mut v =>
             selectable_box(mut v, p, s.selection, .Key { code: 'H' })
-            v.describe(0u8, "Compute, ${pool.online}/${pool.hosts} online, ${pool.slots} open slots")
+            v.describe(0u8, "Compute, ${pool.online}/${pool.hosts} online, ${pool_slots_label(pool)}")
             v.text("dot", "●", if alert { failed } else { live })
             v.text("online", "${pool.online}/${pool.hosts} online", if pool.offline > 0 { failed } else { bright })
             if pool.offline > 0 {
@@ -56,7 +56,7 @@ priv fn overview_strip(mut v: ui.View<Event>, s: Desktop, width: f32, height: f3
             }
             if available >= 380.0 {
                 v.text("sep-slots", "·", dim)
-                v.text("slots", "${pool.slots} open slots", live)
+                v.text("slots", pool_slots_label(pool), live)
             }
             v.spacer("gap", .Fill, .Hug)
             v.text("toggle", "▸ Machines", dim)
@@ -75,7 +75,7 @@ priv fn overview_strip(mut v: ui.View<Event>, s: Desktop, width: f32, height: f3
         if pool.offline > 0 { v.text("offline", "·   ${pool.offline} offline", failed) }
         if pool.highLoad > 0 { v.text("high-load", "·   ${pool.highLoad} high load", failed) }
         v.spacer("gap", .Fill, .Hug)
-        v.text("slots", "${pool.slots} open slots", live)
+        v.text("slots", pool_slots_label(pool), live)
     }
     // Keep all machines reachable in a separate scroll area at high zoom.
     let across = std.num.min(s.data.hosts.len(), std.num.max(1, ((available + 8.0) / 250.0).to_u64()))
@@ -94,7 +94,7 @@ priv fn overview_strip(mut v: ui.View<Event>, s: Desktop, width: f32, height: f3
             for h in s.data.hosts {
                 v.col(h.id, ui.Box { h: .Fixed { pt: if compact { 52.0 } else { 62.0 } }, gap: if compact { 3.0 } else { 5.0 }, style }) { mut v =>
                     selectable_box(mut v, p, s.selection, .Key { code: 'f' })
-                    let status = if h.status == "live" { "${h.slots} slots" } else { h.status.clone() }
+                    let status = host_slots_label(s.data, h)
                     let color = if h.status == "live" { live } else { failed }
                     v.describe(0u8, "${h.name}, ${h.status}, $status")
                     v.row("name", ui.Box { gap: 5.0, align: .Center }) { mut v =>
@@ -323,13 +323,13 @@ priv fn pool_summary(mut v: ui.View<Event>, p: AppPalette, data: Snapshot, selec
             v.spacer("gap", .Fill, .Hug)
             v.text("online", "${pool.online}/${pool.hosts} online", dim)
             v.text("running", "${pool.running} running", dim)
-            v.text("slots", "${pool.slots} open slots", slots)
+            v.text("slots", pool_slots_label(pool), slots)
         }
         native_capacity(mut v, p, selection, pool_capacity_columns(pool), true)
     }
 }
 
-priv fn fleet_machine(mut v: ui.View<Event>, p: AppPalette, selection: NativeSelection, h: Node, expanded: bool = false) {
+priv fn fleet_machine(mut v: ui.View<Event>, p: AppPalette, data: Snapshot, selection: NativeSelection, h: Node, expanded: bool = false) {
     let live = h.status == "live"
     let title = strong(mut v, p.accent, 15.0)
     let label = type_style(mut v, p.subtle, 13.0)
@@ -344,7 +344,7 @@ priv fn fleet_machine(mut v: ui.View<Event>, p: AppPalette, selection: NativeSel
         } else {
             v.spacer("gap", .Fill, .Hug)
         }
-        v.text("slots", if live { "${h.slots} open slots" } else { h.status.clone() }, status)
+        v.text("slots", host_slots_label(data, h), status)
         if live { v.text("toggle", if expanded { "▾" } else { "▸" }, label) }
     }
     if live {

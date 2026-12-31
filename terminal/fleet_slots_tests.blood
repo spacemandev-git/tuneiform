@@ -1,0 +1,157 @@
+namespace tuneiform
+
+priv fn fleet_slots_fixture() -> Snapshot {
+    let s = Snapshot { demo: true }
+    s.hosts.push(Node {
+        id: "alpha", name: "alpha", model: "Apple M4 Pro", status: "live", error: "",
+        cpu: 25, memory: 30, cores: 16, ram: 64, free: 500, diskTotal: 1000, slots: 10
+    })
+    s.hosts.push(Node {
+        id: "beta", name: "beta", model: "AMD Ryzen 9", status: "live", error: "",
+        cpu: 80, memory: 70, cores: 8, ram: 32, free: 200, diskTotal: 500, slots: 0
+    })
+    s.hosts.push(Node {
+        id: "idle", name: "idle", model: "Apple M3", status: "live", error: "",
+        cpu: 5, memory: 10, cores: 8, ram: 16, free: 400, diskTotal: 500, slots: 5
+    })
+    s.hosts.push(Node {
+        id: "gamma", name: "gamma", model: "Intel Core i7", status: "down",
+        error: "Unreachable", cpu: -1, memory: -1, cores: 8, ram: 16, free: -1, slots: 4
+    })
+
+    // alpha: 2 running + 1 queued = 3 used, 10 open -> 3/13 slots
+    let run1 = test_card("a-run-1", "Running", "Atlas")
+    run1.machine = "alpha"
+    let run2 = test_card("a-run-2", "Running", "Atlas")
+    run2.machine = "alpha"
+    let queued = test_card("a-queued", "Queued", "Atlas")
+    queued.status = "queued"
+    queued.machine = "alpha"
+    // Covered running card must NOT be double-counted.
+    let covered = test_card("a-covered", "Running", "Atlas")
+    covered.machine = "alpha"
+    covered.covered = true
+    // Non-running lanes without queued status must NOT count as used slots.
+    let waiting = test_card("a-waiting", "Waiting", "Atlas")
+    waiting.machine = "alpha"
+    let review = test_card("a-review", "Review", "Atlas")
+    review.machine = "alpha"
+    let done = test_card("a-done", "Done", "Atlas")
+    done.machine = "alpha"
+    let backlog = test_card("a-backlog", "Backlog", "Atlas")
+    backlog.status = "open"
+    backlog.machine = "alpha"
+
+    // beta: 2 running + 0 open -> 2/2 slots (full machine)
+    let b1 = test_card("b-run-1", "Running", "Atlas")
+    b1.machine = "beta"
+    let b2 = test_card("b-run-2", "Running", "Atlas")
+    b2.machine = "beta"
+
+    // gamma (offline): 1 running card must NOT enter pool totals
+    let g1 = test_card("g-run-1", "Running", "Atlas")
+    g1.machine = "gamma"
+
+    // Unassigned running card must NOT count on any host
+    let unassigned = test_card("u-run", "Running", "Atlas")
+
+    s.cards = [
+        move run1, move run2, move queued, move covered,
+        move waiting, move review, move done, move backlog,
+        move b1, move b2, move g1, move unassigned
+    ]
+    s
+}
+
+test "fleet slot helpers count running and queued tasks per host without covered or non-active lanes" {
+    let s = fleet_slots_fixture()
+    let alpha = s.hosts[0]
+    let beta = s.hosts[1]
+    let idle = s.hosts[2]
+    let gamma = s.hosts[3]
+
+    assert host_used_slots(s, "alpha") == 3
+    assert host_total_slots(s, alpha) == 13
+    assert host_slots_label(s, alpha) == "3/13 slots"
+
+    assert host_used_slots(s, "beta") == 2
+    assert host_total_slots(s, beta) == 2
+    assert host_slots_label(s, beta) == "2/2 slots"
+
+    assert host_used_slots(s, "idle") == 0
+    assert host_total_slots(s, idle) == 5
+    assert host_slots_label(s, idle) == "0/5 slots"
+
+    assert host_used_slots(s, "gamma") == 1
+    assert host_total_slots(s, gamma) == 0
+    assert host_slots_label(s, gamma) == "down"
+
+    assert host_used_slots(s, "") == 0
+
+    let pool = fleet_totals(s)
+    assert pool.online == 3 && pool.hosts == 4 && pool.offline == 1
+    assert pool.slots == 15
+    assert pool.usedSlots == 5
+    assert pool.totalSlots == 20
+    assert pool_slots_label(pool) == "5/20 slots"
+}
+
+test "TUI Fleet header, machine cards, detail view, board strip and Live rail render used/total slots" {
+    provide { std.sys.Host } {
+        let s = fleet_slots_fixture()
+
+        // Fleet page list view
+        for w in [64u64, 120] {
+            let v = View { page: .Fleet }
+            let rows = visible(s, v)
+            let g = terminal.new_grid(w, 34)
+            let hits: Vec<Hit> = []
+            render(mut g, s, mut v, rows, "", false, mut hits)
+            let body = ""
+            for y in 2..33 { body.push(role_row(g, y)) }
+            assert body.contains("Fleet capacity") && body.contains("5/20 slots")
+            assert body.contains("3/13 slots")
+            assert body.contains("2/2 slots")
+            assert body.contains("0/5 slots")
+
+            // Scroll to offline host gamma so it is visible even on narrow 2x2 layout
+            v.cursor = 3
+            render(mut g, s, mut v, rows, "", false, mut hits)
+            let scrolled = ""
+            for y in 2..33 { scrolled.push(role_row(g, y)) }
+            assert scrolled.contains("gamma") && scrolled.contains("down")
+
+            // Fleet detail view on live host alpha
+            v.cursor = 0
+            v.detail = true
+            render(mut g, s, mut v, rows, "", false, mut hits)
+            let detail_head = role_row(g, 3)
+            assert detail_head.contains("alpha") && detail_head.contains("3/13 slots")
+
+            // Fleet detail view on offline host gamma
+            v.cursor = 3
+            render(mut g, s, mut v, rows, "", false, mut hits)
+            let offline_head = role_row(g, 3)
+            assert offline_head.contains("gamma") && !offline_head.contains("slots")
+        }
+
+        // Board compute strip (expanded)
+        let bg = terminal.new_grid(140, 24)
+        board_fleet(mut bg, s, 2, 4)
+        assert role_row(bg, 2).contains("5/20 slots")
+        assert role_row(bg, 3).contains("alpha") && role_row(bg, 3).contains("3/13 slots")
+        assert role_row(bg, 4).contains("beta") && role_row(bg, 4).contains("2/2 slots")
+        assert role_row(bg, 5).contains("idle") && role_row(bg, 5).contains("0/5 slots")
+        assert role_row(bg, 6).contains("gamma") && role_row(bg, 6).contains("down") && !role_row(bg, 6).contains("slots")
+
+        // Live Fleet rail
+        let lg = terminal.new_grid(120, 28)
+        let hits: Vec<Hit> = []
+        live_usage(mut lg, s, 38, 2, 26, mut hits)
+        assert role_row(lg, 3).contains("5/20 slots")
+        assert role_row(lg, 8).contains("alpha") && role_row(lg, 8).contains("3/13 slots")
+        assert role_row(lg, 11).contains("beta") && role_row(lg, 11).contains("2/2 slots")
+        assert role_row(lg, 14).contains("idle") && role_row(lg, 14).contains("0/5 slots")
+        assert role_row(lg, 17).contains("gamma") && role_row(lg, 17).contains("down") && !role_row(lg, 17).contains("slots")
+    }
+}
