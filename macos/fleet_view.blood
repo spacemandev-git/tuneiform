@@ -100,8 +100,8 @@ priv fn overview_strip(mut v: ui.View<Event>, s: Desktop, width: f32, height: f3
                     v.row("name", ui.Box { gap: 5.0, align: .Center }) { mut v =>
                         paint_selection(mut v, p, s.selection)
                         v.text("dot", "●", color)
-                        let used = v.measure_text(status, ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD })
-                        let title = fit_caption(mut v, h.name, tile - used - 48.0, ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD })
+                        let used = v.measure_text(status, active_font(s, ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD }))
+                        let title = fit_caption(mut v, h.name, tile - used - 48.0, active_font(s, ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD }))
                         v.text("host", title, label)
                         v.spacer("gap", .Fill, .Hug)
                         v.text("slots", status, color)
@@ -116,7 +116,8 @@ priv fn overview_strip(mut v: ui.View<Event>, s: Desktop, width: f32, height: f3
 // Keep ratios and their percentages together, with four matching columns
 // (CPU, RAM, Disk, GPU) on the pinned pool summary and every machine. Wrap
 // cleanly to 2x2 on narrow or zoomed windows.
-priv fn native_capacity(mut v: ui.View<Event>, p: AppPalette, selection: NativeSelection, cols: Vec<CapacityColumn>, summary: bool) {
+priv fn native_capacity(mut v: ui.View<Event>, p: AppPalette, s: Desktop, cols: Vec<CapacityColumn>, summary: bool) {
+    let selection = s.selection
     let two_by_two = v.width() < 900.0
     let compact = v.width() < 720.0
     let label_size: f32 = if compact { 11.5 } else { 13.0 }
@@ -153,7 +154,7 @@ priv fn native_capacity(mut v: ui.View<Event>, p: AppPalette, selection: NativeS
                 }
                 v.text_box("amount", col.value, .Fill, .Hug, val_style)
                 if !col.note.is_empty() {
-                    let note_font = if col.noteAlert { ui.Font { size_pt: note_size, face: ui.FACE_SEMIBOLD } } else { ui.Font { size_pt: note_size } }
+                    let note_font = active_font(s, if col.noteAlert { ui.Font { size_pt: note_size, face: ui.FACE_SEMIBOLD } } else { ui.Font { size_pt: note_size } })
                     let note_style = if col.noteAlert { strong(mut v, p.caution, note_size) } else { type_style(mut v, p.subtle, note_size) }
                     let fitted = fit_caption(mut v, col.note, col_w - 2.0, note_font)
                     v.text_box("note", fitted, .Fill, .Hug, note_style)
@@ -310,8 +311,9 @@ priv fn fleet_machine_detail(mut v: ui.View<Event>, p: AppPalette, selection: Na
     }
 }
 
-priv fn pool_summary(mut v: ui.View<Event>, p: AppPalette, data: Snapshot, selection: NativeSelection, width: f32) {
-    let pool = fleet_totals(data)
+priv fn pool_summary(mut v: ui.View<Event>, p: AppPalette, s: Desktop, width: f32) {
+    let pool = fleet_totals(s.data)
+    let selection = s.selection
     let title = strong(mut v, p.text, if width < 620.0 { 14.0 } else { 17.0 })
     let dim = type_style(mut v, p.subtle, if width < 620.0 { 12.0 } else { 14.0 })
     let slots = strong(mut v, p.positive, if width < 620.0 { 12.0 } else { 14.0 })
@@ -325,11 +327,13 @@ priv fn pool_summary(mut v: ui.View<Event>, p: AppPalette, data: Snapshot, selec
             v.text("running", "${pool.running} running", dim)
             v.text("slots", pool_slots_label(pool), slots)
         }
-        native_capacity(mut v, p, selection, pool_capacity_columns(pool), true)
+        native_capacity(mut v, p, s, pool_capacity_columns(pool), true)
     }
 }
 
-priv fn fleet_machine(mut v: ui.View<Event>, p: AppPalette, data: Snapshot, selection: NativeSelection, h: Node, expanded: bool = false) {
+priv fn fleet_machine(mut v: ui.View<Event>, p: AppPalette, s: Desktop, h: Node, expanded: bool = false) {
+    let data = s.data
+    let selection = s.selection
     let live = h.status == "live"
     let title = strong(mut v, p.accent, 15.0)
     let label = type_style(mut v, p.subtle, 13.0)
@@ -348,7 +352,7 @@ priv fn fleet_machine(mut v: ui.View<Event>, p: AppPalette, data: Snapshot, sele
         if live { v.text("toggle", if expanded { "▾" } else { "▸" }, label) }
     }
     if live {
-        native_capacity(mut v, p, selection, host_capacity_columns(h), false)
+        native_capacity(mut v, p, s, host_capacity_columns(h), false)
         if expanded { fleet_machine_detail(mut v, p, selection, h) }
         if !h.history.is_empty() {
             let bars = std.num.clamp(((max_card_width(v.width()) - 64.0) / 14.0).to_u64(), 16, 42)

@@ -248,3 +248,71 @@ test "muting suppresses arrivals without deferring them and previews play once" 
     assert pending_sound(mut v, track_inbox(mut alert, s, false)) == "Ping"
     assert pending_sound(mut v, track_inbox(mut alert, s, false)).is_empty()
 }
+
+test "questionsOnly sound preference persists, decodes old notifications.json files, and survives sound selection" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("TUNEIFORM_HOME", "profile")
+        std.sys.Fs.create_dir_mode("profile", 448)?
+        // Legacy notifications.json without questionsOnly decodes cleanly with questionsOnly == false.
+        std.sys.write_text("profile/notifications.json", r#"{"enabled":true,"sound":"Ping"}"#)?
+        let v = View {}
+        load_sound_prefs(mut v, false)
+        assert v.sound.enabled && v.sound.sound == "Ping" && !v.sound.questionsOnly
+
+        toggle_sound_questions_only(mut v, false)
+        assert v.sound.questionsOnly && v.soundSave && v.soundTest.is_empty()
+        choose_sound(mut v, false, "Hero")
+        assert v.sound.enabled && v.sound.sound == "Hero" && v.sound.questionsOnly
+        cycle_sound(mut v, false)
+        assert v.sound.enabled && v.sound.sound == "Submarine" && v.sound.questionsOnly
+        flush_sound_prefs(mut v, false)
+        assert !v.soundSave && v.message.is_empty()
+
+        let reloaded = View {}
+        load_sound_prefs(mut reloaded, false)
+        assert reloaded.sound.enabled && reloaded.sound.sound == "Submarine" && reloaded.sound.questionsOnly
+
+        // Demo toggles stay isolated from disk.
+        let demo = View {}
+        toggle_sound_questions_only(mut demo, true)
+        assert demo.sound.questionsOnly && !demo.soundSave
+    }
+}
+
+test "questionsOnly suppresses non-decision inbox arrivals without replaying them when toggled off" {
+    let alert = InboxAlert {}
+    let s = alert_board([])
+    assert !track_inbox(mut alert, s, false, true) && alert.ready
+
+    // Done, Review, Blocked, and Failed items stay silent under questionsOnly, but are still recorded in seen.
+    let reasons = ["Done", "Review", "Blocked", "Failed"]
+    for i in 0..reasons.len() {
+        let c = alert_card("quiet-$i", "1", "Open")
+        c.reason = reasons[i].clone()
+        s.cards.push(move c)
+        assert !track_inbox(mut alert, s, false, true)
+        assert alert.seen.contains("quiet-$i:1")
+    }
+
+    // New Question and T3 request arrivals DO trigger a sound under questionsOnly.
+    let q = alert_card("ask-1", "1", "Open")
+    q.reason = "Question"
+    s.cards.push(move q)
+    assert track_inbox(mut alert, s, false, true)
+    assert !track_inbox(mut alert, s, false, true)
+
+    let req = alert_card("req-1", "1", "Open")
+    req.reason = "T3 request"
+    s.cards.push(move req)
+    assert track_inbox(mut alert, s, false, true)
+    assert !track_inbox(mut alert, s, false, true)
+
+    // Toggling questionsOnly back to false does NOT replay previously seen Done/Review/Blocked/Failed items.
+    assert !track_inbox(mut alert, s, false, false)
+
+    // A brand-new Done item after toggling questionsOnly off sounds normally.
+    let later = alert_card("done-later", "1", "Open")
+    later.reason = "Done"
+    s.cards.push(move later)
+    assert track_inbox(mut alert, s, false, false)
+}

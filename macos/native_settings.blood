@@ -87,7 +87,7 @@ priv fn settings_shortcuts(mut v: ui.View<Event>, s: Desktop) {
     let remote_tab = s.view.settings.tab == "remote" && !s.data.demo
     if !services && !remote_tab {
         v.key(.Char { ch: 'f' }, ui.Mods { shift: true }, .Key { code: 'F' })
-        for ch in "nbt".chars() { v.key(.Char { ch }, ui.Mods {}, .Key { code: ch }) }
+        for ch in "nbqt".chars() { v.key(.Char { ch }, ui.Mods {}, .Key { code: ch }) }
         for i in 0..10 {
             let ch = '0' + i.to_u32()
             v.key(.Char { ch }, ui.Mods {}, .Key { code: ch })
@@ -252,13 +252,13 @@ priv fn settings_remote(mut v: ui.View<Event>, s: Desktop, p: AppPalette, tile: 
     }
 }
 
-priv fn settings_connection(mut v: ui.View<Event>, s: Desktop, p: AppPalette, tile: ui.StyleId) {
+priv fn settings_connection(mut v: ui.View<Event>, s: Desktop, p: AppPalette, tile: ui.StyleId, tight: bool = false) {
     let label = strong(mut v, p.text, 14.0)
     let dim = type_style(mut v, p.subtle, 13.0)
     let connected = s.data.connection == "connected" && !s.offline
     let status = type_style(mut v, if connected { p.positive } else { p.subtle }, 13.0)
     let url = s.view.settings.url
-    v.col("connection", ui.Box { style: tile, gap: 6.0 }) { mut v =>
+    v.col("connection", ui.Box { style: tile, gap: if tight { 4.0 } else { 6.0 } }) { mut v =>
         v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             v.text("title", "T3 MCP URL", label)
             v.text("status", connection_label(s.data, s.offline, s.view.target.remote, s.view.authError), status)
@@ -345,11 +345,11 @@ priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
     let width = std.num.min(640.0, content_width(v.width()))
     // Keep the connection actions in reach at the minimum window height.
     let tight = !services && !remote_tab && v.height() < 600.0
-    let pad = ui.Insets.xy(16.0, if tight { 10.0 } else { 16.0 })
+    let pad = ui.Insets.xy(16.0, if tight { 8.0 } else { 16.0 })
     let panel = v.style(modal_panel_style(p, pad, active_modal, active_modal, true))
     let tile = v.style(ui.Style {
         bg: rgb(p.base), border: .Some(border_subtle(p)), border_w: 1.0,
-        radius: CARD_RADIUS, pad: ui.Insets.xy(12.0, if tight { 5.0 } else { 11.0 })
+        radius: CARD_RADIUS, pad: ui.Insets.xy(12.0, if tight { 4.0 } else { 11.0 })
     })
     let title = strong(mut v, p.text, 18.0)
     let label = strong(mut v, p.text, 14.0)
@@ -359,7 +359,7 @@ priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
     v.row("settings", ui.Box { justify: .Center, align: .Center, h: .Fill, style: layer }) { mut v =>
         settings_shortcuts(mut v, s)
         v.col("panel", ui.Box { style: panel, w: .Fixed { pt: width }, h: .Fill,
-            max_h, gap: if tight { 8.0 } else { 12.0 } }) { mut v =>
+            max_h, gap: if tight { 6.0 } else { 12.0 } }) { mut v =>
             v.row("heading", ui.Box { gap: 10.0, align: .Center }) { mut v =>
                 v.text("title", "Settings", title)
                 if s.data.demo { v.text("demo", "Demo only", dim) }
@@ -367,13 +367,13 @@ priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
                 panel_button(mut v, p, "close", "Esc   Close", .Key { code: terminal.KEY_ESCAPE })
             }
             settings_tabs(mut v, p, s.view.settings.tab, s.data.services.len(), s.data.demo)
-            v.scroll("details", ui.Box { h: .Fill, gap: if tight { 6.0 } else { 10.0 } }) { mut v =>
+            v.scroll("details", ui.Box { h: .Fill, gap: if tight { 4.0 } else { 10.0 } }) { mut v =>
                 if remote_tab {
                     settings_remote(mut v, s, p, tile)
                 } else if services {
                     settings_services(mut v, s, p, width, tile)
                 } else {
-                    v.col("inbox", ui.Box { style: tile, gap: 6.0 }) { mut v =>
+                    v.col("inbox", ui.Box { style: tile, gap: if tight { 4.0 } else { 6.0 } }) { mut v =>
                         v.row("retention", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                             v.text("title", "Hide Done after", label)
                             v.spacer("gap", .Fill, .Hug)
@@ -387,7 +387,9 @@ priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
                                 v.describe(if active { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, caption)
                             }
                         }
-                        v.text_box("help", "Hide older Done items from Inbox. Board cards and T3 threads stay unchanged.", .Fill, .Hug, dim)
+                        if !tight {
+                            v.text_box("help", "Hide older Done items from Inbox. Board cards and T3 threads stay unchanged.", .Fill, .Hug, dim)
+                        }
                     }
                     v.row("appearance", ui.Box { style: tile, gap: 6.0, align: .Center }) { mut v =>
                         v.text("title", "Theme", label)
@@ -401,41 +403,74 @@ priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
                         }
                         panel_button(mut v, p, "theme", "$name   ▾", .Key { code: 'Y' })
                     }
-                    v.col("font", ui.Box { style: tile, gap: 6.0 }) { mut v =>
-                        v.row("heading", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    let compact_fonts = width < 520.0
+                    if tight && !compact_fonts {
+                        v.row("font", ui.Box { style: tile, gap: 6.0, align: .Center }) { mut v =>
                             v.text("title", "Font", label)
                             v.spacer("gap", .Fill, .Hug)
-                            v.text("current", s.view.font.font, dim)
-                        }
-                        let compact_fonts = width < 520.0
-                        v.row("presets", ui.Box { gap: if compact_fonts { 4.0 } else { 6.0 }, align: .Center }) { mut v =>
-                            for name in font_names() {
-                                let active = s.view.font.font == name
-                                if compact_fonts {
+                            v.row("presets", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                                for name in font_names() {
+                                    let active = s.view.font.font == name
                                     let style = v.style(ui.Style {
                                         bg: if active { .Some(badge_bg(p, p.accent)) } else { rgb(p.raised) },
                                         color: rgb(if active { p.accent } else { p.text }),
                                         hover_bg: if active { .Some(badge_hover(p, p.accent)) } else { .Some(control_hover(p)) },
-                                        radius: CONTROL_RADIUS, pad: ui.Insets.xy(4.0, 6.0),
-                                        font: ui.Font { size_pt: 11.5, face: ui.FACE_MEDIUM }, animate: true
+                                        radius: CONTROL_RADIUS, pad: ui.Insets.xy(7.0, 5.0),
+                                        font: ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM }, animate: true
                                     })
                                     v.button_styled(name, name, style, .ChooseFont { name: name.clone() })
-                                } else {
-                                    panel_button(mut v, p, name, name, .ChooseFont { name: name.clone() }, active)
+                                    v.describe(if active { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, name)
                                 }
-                                v.describe(if active { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, name)
                             }
                         }
-                        let help = if s.data.demo { "Demo only" } else { "Default: System Sans · Saved on this device." }
-                        v.text_box("help", help, .Fill, .Hug, dim)
+                    } else {
+                        v.col("font", ui.Box { style: tile, gap: if tight { 4.0 } else { 6.0 } }) { mut v =>
+                            v.row("heading", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                                v.text("title", "Font", label)
+                                v.spacer("gap", .Fill, .Hug)
+                                v.text("current", s.view.font.font, dim)
+                            }
+                            if compact_fonts {
+                                let tracks = Vec.filled<ui.GridTrack>(3, ui.GridTrack.fr(1.0))
+                                v.grid("presets", ui.Box { gap: 4.0 }, tracks.view_of()) { mut v =>
+                                    for name in font_names() {
+                                        let active = s.view.font.font == name
+                                        let style = v.style(ui.Style {
+                                            bg: if active { .Some(badge_bg(p, p.accent)) } else { rgb(p.raised) },
+                                            color: rgb(if active { p.accent } else { p.text }),
+                                            hover_bg: if active { .Some(badge_hover(p, p.accent)) } else { .Some(control_hover(p)) },
+                                            radius: CONTROL_RADIUS, pad: ui.Insets.xy(6.0, 5.0),
+                                            font: ui.Font { size_pt: 11.5, face: ui.FACE_MEDIUM }, animate: true
+                                        })
+                                        v.button_styled(name, name, style, .ChooseFont { name: name.clone() })
+                                        v.describe(if active { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, name)
+                                    }
+                                }
+                            } else {
+                                v.row("presets", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                                    for name in font_names() {
+                                        let active = s.view.font.font == name
+                                        panel_button(mut v, p, name, name, .ChooseFont { name: name.clone() }, active)
+                                        v.describe(if active { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, name)
+                                    }
+                                }
+                            }
+                            if !tight {
+                                let help = if s.data.demo { "Demo only" } else { "Default: System Sans · Saved on this device." }
+                                v.text_box("help", help, .Fill, .Hug, dim)
+                            }
+                        }
                     }
-                    v.col("notifications", ui.Box { style: tile, gap: 6.0 }) { mut v =>
+                    v.col("notifications", ui.Box { style: tile, gap: if tight { 4.0 } else { 6.0 } }) { mut v =>
                         let enabled = s.view.sound.enabled
+                        let questions_only = enabled && s.view.sound.questionsOnly
                         v.row("heading", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                             v.text("title", "Inbox sound", label)
                             v.spacer("gap", .Fill, .Hug)
                             panel_button(mut v, p, "toggle", if enabled { "On" } else { "Off" }, .Key { code: 'n' }, enabled)
                             v.describe(if enabled { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, "Inbox sound  n")
+                            panel_button(mut v, p, "questions-only", "Questions only", .Key { code: 'q' }, questions_only)
+                            v.describe(if questions_only { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, "Questions only  q")
                             if enabled { panel_button(mut v, p, "test", "Test", .Key { code: 't' }) }
                         }
                         v.row("presets", ui.Box { gap: 6.0, align: .Center }) { mut v =>
@@ -447,10 +482,12 @@ priv fn native_settings(mut v: ui.View<Event>, s: Desktop) {
                                 v.describe(if active { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, name)
                             }
                         }
-                        let help = if s.data.demo { "Demo only" } else { "Plays when a new item arrives in Inbox. Saved on this device." }
-                        v.text_box("help", help, .Fill, .Hug, dim)
+                        if !tight {
+                            let help = if s.data.demo { "Demo only" } else { "Plays when a new item arrives in Inbox. Saved on this device." }
+                            v.text_box("help", help, .Fill, .Hug, dim)
+                        }
                     }
-                    if !s.data.demo { settings_connection(mut v, s, p, tile) }
+                    if !s.data.demo { settings_connection(mut v, s, p, tile, tight) }
                 }
             }
             if !s.view.updateStatus.is_empty() { v.text_box("updates", s.view.updateStatus, .Fill, .Hug, dim) }

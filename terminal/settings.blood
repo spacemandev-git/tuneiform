@@ -82,9 +82,15 @@ priv fn toggle_sound(mut v: View, demo: bool) {
     else { v.soundTest = "" }
 }
 
+priv fn toggle_sound_questions_only(mut v: View, demo: bool) {
+    v.sound.questionsOnly = !v.sound.questionsOnly
+    v.soundSave = !demo
+}
+
 priv fn choose_sound(mut v: View, demo: bool, name: str) {
     if !sound_names().contains(name) { return }
-    v.sound = SoundPrefs { sound: name.clone() }
+    v.sound.enabled = true
+    v.sound.sound = name.clone()
     v.soundSave = !demo
     preview_sound(mut v)
 }
@@ -210,6 +216,7 @@ priv fn settings_key(mut v: View, s: Snapshot, code: u32) {
     }
     if code == 'F' { cycle_font(mut v, s.demo); return }
     if code == 'n' { toggle_sound(mut v, s.demo); return }
+    if code == 'q' { toggle_sound_questions_only(mut v, s.demo); return }
     if code == 'b' { cycle_sound(mut v, s.demo); return }
     if code == 't' { preview_sound(mut v); return }
     if code >= '4' && code <= '9' {

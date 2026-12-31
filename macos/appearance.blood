@@ -37,6 +37,10 @@ priv fn remap_font_face(face: u8, font: str, custom_ready: bool) -> u8 {
     face
 }
 
+priv fn active_font(s: Desktop, font: ui.Font) -> ui.Font {
+    ui.Font { face: remap_font_face(font.face, s.view.font.font, s.customFontReady), ..font }
+}
+
 priv fn style_fonts(mut v: ui.View<Event>, font: str, custom_ready: bool) {
     if font == DEFAULT_FONT || (font != "SF Mono" && (!custom_ready || font_family_spec(font).is_empty())) { return }
     let count = v.decl.style.len()

@@ -29,7 +29,7 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
         misses: if launch_state.initialOffline { 2 } else { 0 }
     }
     let inbox_alert = InboxAlert {}
-    let _ = track_inbox(mut inbox_alert, data, launch_state.initialOffline)
+    let _ = track_inbox(mut inbox_alert, data, launch_state.initialOffline, v.sound.questionsOnly)
     let rev: u64 = 0
     let last_pulse: u64 = host.now()
     let hits: Vec<Hit> = []
@@ -42,7 +42,7 @@ needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.
         let arrived = false
         if poll_board(link, mut poll, mut data, mut v, host.now()) {
             if !self_update.is_empty() && v.request.is_empty() { absorb_card(mut inbox_alert, data, self_update) }
-            arrived = track_inbox(mut inbox_alert, data, poll.misses >= 2)
+            arrived = track_inbox(mut inbox_alert, data, poll.misses >= 2, v.sound.questionsOnly)
         }
         let sound = pending_sound(mut v, arrived)
         if !sound.is_empty() {
