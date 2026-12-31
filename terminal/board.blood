@@ -156,7 +156,13 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
     let threads: Map<str, u64> = Map.new()
     let handoffs: Set<str> = Set.new()
     for i in 0..s.cards.len() {
-        if s.cards[i].kind == "thread" { threads.insert(s.cards[i].id.clone(), i) }
+        if s.cards[i].kind == "thread" {
+            threads.insert(s.cards[i].id.clone(), i)
+            if !e.ledger.dismissed.is_empty() && backlog_request(s.cards[i]) {
+                let sub = submission_id("t3", "${s.cards[i].machine.len()}:${s.cards[i].machine}${s.cards[i].threadId}")
+                if e.ledger.dismissed.contains(sub) { s.cards[i].covered = true }
+            }
+        }
     }
     for i in 0..s.cards.len() {
         if s.cards[i].source is .Some(origin) && !origin.threadId.is_empty() {

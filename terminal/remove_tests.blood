@@ -74,6 +74,8 @@ test "a removed T3 submission stays removed on an otherwise empty board, and leg
         e.ledger = move saved
         assert e.ledger.tasks.is_empty() && e.ledger.dismissed == [first.id, second.id]
         assert !collect_submissions(mut e.ledger, e.data, 4) && e.ledger.tasks.is_empty()
+        let after = snapshot(e, 4)
+        for c in after.cards { assert c.covered }
     }
 }
 
