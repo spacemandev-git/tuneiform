@@ -392,3 +392,21 @@ test "targetRev bump on token rotation clears failed cache, retries and drops st
         assert reqs[0].headers.get("Authorization") == .Some("Bearer tok_new_good")
     }
 }
+
+test "clicking a remote document link dispatches async proxy download instead of blocking local open" {
+    provide { std.sys.Host } {
+        let s = media_desktop([])
+        s.view.target = Target { base: "https://heart.example.ts.net:17402", token: "tok_doc", remote: true }
+        let raw = "/home/heart/docs/concept.md#overview"
+        let proxy = "/api/v1/media?id=remoteDoc_012345"
+        s.view.reader.page.items[0].documents.insert(raw.clone(), proxy.clone())
+        s.pendingTarget = raw.clone()
+        consume_pending_target(mut s)
+        assert s.pendingTarget.is_empty()
+        assert s.view.picture == proxy
+        assert s.view.pictureMime == "text/markdown"
+        assert s.view.pictureName == "concept.md"
+        assert s.view.message == "Downloading concept.md…"
+        assert s.view.pictureRev == 1
+    }
+}

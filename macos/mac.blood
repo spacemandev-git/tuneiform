@@ -1101,7 +1101,7 @@ needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sy
         }
         // Headless screenshots never read or download inline media.
         if capture.is_empty() && sync_media(mut r, mut s, mut media_seen, media) { r.invalidate_all() }
-        let wait: u64 = if poll.pending || s.mediaCache.pending.len() > 0 || s.view.panelBusy || loading_fleet(s.data) || s.view.reader.query.is_some() { 40 } else { 200 }
+        let wait: u64 = if poll.pending || !s.view.picture.is_empty() || s.mediaCache.pending.len() > 0 || s.view.panelBusy || loading_fleet(s.data) || s.view.reader.query.is_some() { 40 } else { 200 }
         // Headless screenshots always keep a solid caret.
         if capture.is_empty() {
             let now = std.perf.now_ns()
@@ -1146,7 +1146,7 @@ needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sy
             }
         }
         if !s.pendingTarget.is_empty() {
-            s.view.message = open_media_target(std.mem.take(mut s.pendingTarget))
+            consume_pending_target(mut s)
             r.invalidate_all()
         }
         for code in s.actions {

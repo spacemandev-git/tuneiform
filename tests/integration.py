@@ -43,6 +43,7 @@ board_fetched = threading.Event()
 sender_fixture = threading.Event()
 media_fixture = threading.Event()
 media_cited_path = ""
+media_doc_path = ""
 secret_fixture = threading.Event()
 fail_organize = threading.Event()
 archive_fixture = threading.Event()
@@ -442,6 +443,8 @@ class T3(BaseHTTPRequestHandler):
                          text=f"Saved screenshot: ![shot]({media_cited_path})"),
                     dict(type="user_message", position=2, itemId="item-upload", messageId="m",
                          createdBy="user", text="Uploaded media without attachments field"),
+                    dict(type="assistant_message", position=3, itemId="item-doc",
+                         text=f"Review the [concept paper]({media_doc_path}) before launch."),
                 ]))
             if sender_fixture.is_set() and args.get("view") == "messages" and args["threadId"] in ("a", "b"):
                 own = dict(type="user_message", position=1, sourceThreadId=args["threadId"], itemId="item-local",
@@ -648,19 +651,24 @@ def fetch_media_raw(path, expected=200, extra_headers=None):
 
 
 def test_media_store(s, *, restarted=False):
-    global media_cited_path
+    global media_cited_path, media_doc_path
     primary = next(t for t in s["cards"] if t["id"] == "t3:west:a")
     png = Path("docs/terminal.png").read_bytes()
+    doc_bytes = b"# Concept Paper\n\nAuthenticated remote document streaming.\n"
     with tempfile.TemporaryDirectory() as media_tmp:
         cited = Path(media_tmp) / "server-shot.png"
         cited.write_bytes(png)
+        doc_file = Path(media_tmp) / "concept.md"
+        doc_file.write_bytes(doc_bytes)
         media_cited_path = str(cited)
+        media_doc_path = str(doc_file)
         media_fixture.set()
         try:
             page = history(primary)
         finally:
             media_fixture.clear()
             media_cited_path = ""
+            media_doc_path = ""
         items = {m["itemId"]: m for m in page["items"]}
         cited_media = items["item-cited"]["media"]
         assert len(cited_media) == 1
@@ -682,6 +690,16 @@ def test_media_store(s, *, restarted=False):
 
         oob_hdrs, _ = fetch_media_raw(cited_src, 416, {"Range": f"bytes={len(png)}-{len(png) + 10}"})
         assert oob_hdrs.get("Content-Range") == f"bytes */{len(png)}"
+
+        doc_map = items["item-doc"].get("documents", {})
+        assert str(doc_file) in doc_map, items["item-doc"]
+        doc_src = doc_map[str(doc_file)]
+        assert doc_src.startswith("/api/v1/media?id=")
+        doc_hdrs, doc_body = fetch_media_raw(doc_src, 200)
+        assert doc_body == doc_bytes
+        assert doc_hdrs.get("Content-Type") == "text/markdown"
+        assert doc_hdrs.get("X-Content-Type-Options") == "nosniff"
+        assert doc_hdrs.get("Cache-Control") == "no-store"
 
         upload_media = items["item-upload"]["media"]
         by_name = {m["name"]: m for m in upload_media}

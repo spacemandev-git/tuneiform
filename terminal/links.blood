@@ -77,6 +77,36 @@ priv fn document_command(path: str) -> std.sys.Command {
     cmd
 }
 
+priv fn cached_document_command(path: str) -> std.sys.Command {
+    if std.os.target() is .MacOs {
+        let cmd = std.sys.command("/usr/bin/open")
+        if !std.text.lower(path).ends_with(".pdf") { cmd.args.push("-t") }
+        cmd.args.push(path.clone())
+        cmd.timeout_ns = 3_000_000_000
+        return cmd
+    }
+    if std.os.target() is .Windows {
+        return document_command(path)
+    }
+    let cmd = std.sys.command("xdg-open")
+    cmd.args.push(path.clone())
+    cmd.timeout_ns = 3_000_000_000
+    cmd
+}
+
+// Open a document cached inside the client's private media-cache directory.
+priv fn open_cached_document(path: str) -> str needs { std.sys.Process } {
+    if has_unsafe_media_chars(path) || !is_absolute_media_path(path) || !is_document_mime(document_mime(path)) {
+        return "Could not open this document on this machine."
+    }
+    let cmd = cached_document_command(path)
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if !(result is .Some(out) && out.status is .Code { code: 0 }) {
+        return "Could not open this document on this machine."
+    }
+    "Opened document"
+}
+
 // Called only for an explicit user gesture. Recheck even a cached span.
 priv fn open_target(target: str) -> str needs { std.sys.Process } {
     let .Some(link) = link_destination(target) else { return "Unsupported or invalid link." }

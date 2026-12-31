@@ -4,7 +4,7 @@ namespace tuneiform
 // step at a time so it never prevents navigation or a fresh board request.
 priv struct Fetch {
     target: Target = Target {}, targetRev: u64 = 0,
-    body: str = "", serial: u64 = 0, file: str = "", pictureRev: u64 = 0, receipt: bool = false
+    body: str = "", serial: u64 = 0, file: str = "", name: str = "", pictureRev: u64 = 0, receipt: bool = false
 }
 priv struct Received {
     targetRev: u64 = 0, unauthorized: bool = false,
@@ -76,8 +76,15 @@ priv fn exchange(requests: std.sync.Channel<Fetch>, replies: std.sync.Channel<Re
             reply.pictureRev = req.pictureRev
             if is_proxy_media(req.file) && req.body.starts_with("video/") {
                 if media_cache.is_empty() { media_cache = worker_media_cache_dir() }
-                let msg = match download_proxy_media_to(req.file, "", req.body, req.target, media_cache) {
+                let msg = match download_proxy_media_to(req.file, req.name, req.body, req.target, media_cache) {
                     .Ok(local_path) => open_local_video(local_path),
+                    .Err(err) => err,
+                }
+                reply.message = .Some(msg)
+            } else if is_proxy_media(req.file) && is_document_mime(req.body) {
+                if media_cache.is_empty() { media_cache = worker_media_cache_dir() }
+                let msg = match download_proxy_media_to(req.file, req.name, req.body, req.target, media_cache) {
+                    .Ok(local_path) => open_cached_document(local_path),
                     .Err(err) => err,
                 }
                 reply.message = .Some(msg)
@@ -239,6 +246,8 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
         if reply.pictureRev != 0 {
             if reply.pictureRev == v.pictureRev {
                 v.picture = ""
+                v.pictureMime = ""
+                v.pictureName = ""
                 if reply.message is .Some(msg) {
                     v.message = msg.clone()
                 } else {
@@ -343,10 +352,11 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
                 target: v.target.clone(), targetRev: v.targetRev, body
             }).is_ok()
         } else if !v.picture.is_empty() {
+            let mime = if !v.pictureMime.is_empty() { v.pictureMime.clone() } else { media_mime_for_source(v.reader, v.picture) }
+            let name = if !v.pictureName.is_empty() { v.pictureName.clone() } else { media_name_for_source(v.reader, v.picture) }
             poll.pending = link.requests.try_send(Fetch {
                 target: v.target.clone(), targetRev: v.targetRev,
-                body: media_mime_for_source(v.reader, v.picture),
-                file: v.picture.clone(), pictureRev: v.pictureRev
+                body: mime, file: v.picture.clone(), name, pictureRev: v.pictureRev
             }).is_ok()
         } else if v.reader.query is .Some(q) {
             poll.next = std.num.min(poll.next, v.reader.due)

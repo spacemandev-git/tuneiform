@@ -17,7 +17,7 @@ priv fn link_under(links: Vec<TextLink>, x: u64, y: u64) -> str {
 
 // Only an unmoved press and release can open a link. All coordinates are
 // terminal cells, so selecting the second half of a wide glyph includes it.
-priv fn select_text(mut v: View, g: terminal.Grid, kind: u8, x: u64, y: u64) -> bool needs { std.sys.Process } {
+priv fn select_text(mut v: View, g: terminal.Grid, kind: u8, x: u64, y: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
     if v.reader.id.is_empty() || v.preview.is_some() || g.cols < 40 || g.rows < 12 || v.editing != .None { return false }
     let pos = std.num.clamp(y, v.reader.firstRow, g.rows - 3) * g.cols + std.num.min(x, g.cols - 1)
     if kind == terminal.MOUSE_PRESS {
@@ -35,7 +35,7 @@ priv fn select_text(mut v: View, g: terminal.Grid, kind: u8, x: u64, y: u64) -> 
         if !v.reader.selection.moved {
             v.reader.selection = TextSelection {}
             let link = link_under(v.reader.links, x, y)
-            if !link.is_empty() { v.message = open_target(link) }
+            if !link.is_empty() { open_view_target(mut v, link) }
         }
     }
     true
