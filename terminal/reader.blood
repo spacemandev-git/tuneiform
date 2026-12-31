@@ -361,7 +361,8 @@ priv fn reader_key(mut v: View, s: Snapshot, code: u32) needs { std.sys.Process 
     else if code == 'N' { start_rename(mut v, s) }
     else if code == 'e' || code == terminal.KEY_ENTER { start_reply(mut v, s) }
     else if card_by_id(s, v.reader.id) is .Some(t) {
-        if code == 'u' && !t.parent.is_empty() {
+        if code == 'X' || code == terminal.KEY_DELETE { start_remove(mut v, s, t) }
+        else if code == 'u' && !t.parent.is_empty() {
             if card_by_id(s, t.parent) is .Some(parent) {
                 clear_picture(mut v)
                 open_card(mut v, parent)

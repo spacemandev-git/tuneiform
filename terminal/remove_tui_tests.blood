@@ -1,0 +1,275 @@
+namespace tuneiform
+
+// One removable local task, one T3 thread and one external card. All are in
+// Running and the inbox. Kanban, List, Live and Inbox can select any of them.
+priv fn removal_board() -> Snapshot {
+    let s = Snapshot { connection: "connected" }
+    for kind in ["local", "thread", "external"] {
+        let t = test_card(kind, "Running", "Atlas")
+        t.kind = kind.clone()
+        t.inbox = "Open"
+        s.cards.push(move t)
+    }
+    s
+}
+
+priv fn removal_views() -> Vec<View> {
+    [View {}, View { list: true }, View { mode: .Live }, View { page: .Inbox }]
+}
+
+priv fn point_at(mut v: View, s: Snapshot, id: str) -> Vec<u64> {
+    let rows = visible(s, v)
+    let found = false
+    for i in 0..rows.len() {
+        if s.cards[rows[i]].id == id { v.cursor = i; found = true }
+    }
+    assert found
+    rows
+}
+
+priv fn asks_removal(v: View) -> bool {
+    v.editing == .Remove && v.selected == "local" && v.revision == "1" && v.request.is_empty()
+}
+
+priv fn removal_command() -> str { r#"{"type":"remove","id":"local","version":"1"}"# }
+
+test "X and Delete confirm before removing a local task from Kanban, List, Live and the inbox" {
+    provide { std.sys.Host } {
+        let s = removal_board()
+        for view in removal_views() {
+            for key in [terminal.KEY_DELETE, 'X'] {
+                for yes in [terminal.KEY_ENTER, 'y'] {
+                    let v = view.clone()
+                    let rows = point_at(mut v, s, "local")
+                    input(mut v, s, rows, key)
+                    assert asks_removal(v)
+                    input(mut v, s, rows, yes)
+                    assert v.request == removal_command() && v.message == "Removing task…"
+                    // A second confirmation cannot replace the queued request.
+                    input(mut v, s, rows, 'y')
+                    assert v.request == removal_command() && v.editing == .Remove
+                    submitted(mut v, "Saved")
+                    assert v.editing == .None && v.request.is_empty() && v.message == "Removed from board"
+                }
+                for no in [terminal.KEY_ESCAPE, 'n'] {
+                    let v = view.clone()
+                    let rows = point_at(mut v, s, "local")
+                    let cursor = v.cursor
+                    input(mut v, s, rows, key)
+                    // Unrelated keys neither confirm nor dismiss the question.
+                    input(mut v, s, rows, 'j')
+                    input(mut v, s, rows, key)
+                    assert asks_removal(v)
+                    input(mut v, s, rows, no)
+                    assert v.editing == .None && v.request.is_empty() && v.message.is_empty() && v.selected.is_empty()
+                    assert v.page == view.page && v.mode == view.mode && v.cursor == cursor
+                }
+            }
+        }
+    }
+}
+
+// The swarm map lists T3 threads only, so it never selects a local task by
+// itself. Its key handler must still pass both keys on to the shared action.
+test "the swarm map passes X and Delete on, and explains that its threads stay in T3" {
+    provide { std.sys.Host } {
+        let s = removal_board()
+        for key in [terminal.KEY_DELETE, 'X'] {
+            let v = View { mode: .Swarm }
+            let rows = visible(s, v)
+            assert rows.len() == 1 && s.cards[rows[0]].id == "thread"
+            assert !swarm_key(mut v, s, rows, key)
+            input(mut v, s, rows, key)
+            assert v.editing == .None && v.request.is_empty() && v.mode == .Swarm
+            assert v.message == "Only local tasks can be removed from the board."
+
+            // Supply the local row directly to cover the shared action.
+            for yes in [terminal.KEY_ENTER, 'y'] {
+                let direct = View { mode: .Swarm }
+                input(mut direct, s, [0], key)
+                assert asks_removal(direct)
+                input(mut direct, s, [0], yes)
+                assert direct.request == removal_command()
+            }
+            for no in [terminal.KEY_ESCAPE, 'n'] {
+                let direct = View { mode: .Swarm }
+                input(mut direct, s, [0], key)
+                input(mut direct, s, [0], no)
+                assert direct.editing == .None && direct.request.is_empty() && direct.mode == .Swarm
+            }
+        }
+    }
+}
+
+test "X and Delete confirm inside the reader, and only a saved removal leaves it" {
+    provide { std.sys.Host } {
+        let s = removal_board()
+        for key in [terminal.KEY_DELETE, 'X'] {
+            for yes in [terminal.KEY_ENTER, 'y'] {
+                let v = View {}
+                open_card(mut v, s.cards[0])
+                let rows = visible(s, v)
+                input(mut v, s, rows, key)
+                assert asks_removal(v) && v.reader.id == "local"
+                input(mut v, s, rows, yes)
+                assert v.request == removal_command() && v.reader.id == "local"
+                submitted(mut v, "Saved")
+                assert v.reader.id.is_empty() && v.editing == .None && v.message == "Removed from board"
+            }
+            for no in [terminal.KEY_ESCAPE, 'n'] {
+                let v = View {}
+                open_card(mut v, s.cards[0])
+                let rows = visible(s, v)
+                input(mut v, s, rows, key)
+                input(mut v, s, rows, no)
+                assert v.editing == .None && v.request.is_empty() && v.message.is_empty() && v.reader.id == "local"
+            }
+        }
+    }
+}
+
+test "remove explains why threads, external cards and reserved launches stay" {
+    provide { std.sys.Host } {
+        let s = removal_board()
+        let held = test_card("held", "Running", "Atlas")
+        held.kind = "local"
+        held.inbox = "Open"
+        held.reserved = true
+        s.cards.push(move held)
+        for id in ["thread", "external", "held"] {
+            let expected = if id == "held" { "T3 launch in progress. Wait for its result." }
+                else { "Only local tasks can be removed from the board." }
+            for key in [terminal.KEY_DELETE, 'X'] {
+                for view in removal_views() {
+                    let v = view.clone()
+                    let rows = point_at(mut v, s, id)
+                    input(mut v, s, rows, key)
+                    assert v.editing == .None && v.request.is_empty() && v.message == expected
+                }
+                let v = View {}
+                let .Some(t) = card_by_id(s, id) else { assert false; return }
+                open_card(mut v, t)
+                let rows = visible(s, v)
+                input(mut v, s, rows, key)
+                assert v.editing == .None && v.request.is_empty() && v.message == expected && v.reader.id == id
+            }
+        }
+    }
+}
+
+test "remove does nothing on an empty board or while another change is saving" {
+    provide { std.sys.Host } {
+        let empty = Snapshot { connection: "connected" }
+        let s = removal_board()
+        for view in removal_views() {
+            let v = view.clone()
+            input(mut v, empty, [], 'X')
+            input(mut v, empty, [], terminal.KEY_DELETE)
+            assert v.editing == .None && v.request.is_empty() && v.message.is_empty()
+            let rows = point_at(mut v, s, "local")
+            v.request = "{}"
+            input(mut v, s, rows, 'X')
+            assert v.editing == .None && v.request == "{}"
+        }
+        let v = View {}
+        open_card(mut v, s.cards[0])
+        let rows = visible(s, v)
+        v.request = "{}"
+        input(mut v, s, rows, terminal.KEY_DELETE)
+        assert v.editing == .None && v.request == "{}"
+    }
+}
+
+test "the removal confirmation fits narrow and wide screens without a text field" {
+    provide { std.sys.Host } {
+        let s = removal_board()
+        for size in [(40u64, 12u64), (120u64, 30u64)] {
+            let (w, h) = size
+            let g = terminal.new_grid(w, h)
+            let views = removal_views()
+            let reading = View {}
+            open_card(mut reading, s.cards[0])
+            views.push(move reading)
+            for view in views {
+                let v = view.clone()
+                let rows = point_at(mut v, s, "local")
+                let hits: Vec<Hit> = []
+                input(mut v, s, rows, 'X')
+                render(mut g, s, mut v, rows, "", false, mut hits)
+                assert role_row(g, h - 3).contains("Remove task from board? · Atlas")
+                assert role_row(g, h - 2).contains("Removes this local task from")
+                assert role_row(g, h - 1).contains("y / Enter remove    Esc cancel")
+                if w == 120 {
+                    assert role_row(g, h - 3).contains("Atlas / Work local")
+                    assert role_row(g, h - 2).contains("Removes this local task from Tuneiform.")
+                }
+                assert !grid_text(g, 0, h).contains("▏")
+                for hit in hits { assert hit.x + hit.w <= w && hit.y + hit.h <= h - 3 }
+                // A click cannot answer the question or move the selection.
+                for y in 0..h { pointer(mut v, s, hits, 2, y) }
+                assert asks_removal(v)
+
+                input(mut v, s, rows, 'y')
+                render(mut g, s, mut v, rows, "", false, mut hits)
+                assert role_row(g, h - 1).contains("Removing task…") && !role_row(g, h - 1).contains("Enter remove")
+                assert !grid_text(g, 0, h).contains("▏")
+
+                // Another client can remove the card while this is open.
+                v.request = ""
+                v.selected = "gone"
+                render(mut g, s, mut v, rows, "", false, mut hits)
+                assert role_row(g, h - 3).contains("Remove task from board?")
+                assert role_row(g, h - 2).contains("Removes this local task from")
+            }
+        }
+    }
+}
+
+test "remove hints, the reader button and help appear only where removal works" {
+    provide { std.sys.Host } {
+        let s = removal_board()
+        let g = terminal.new_grid(160, 30)
+        let hits: Vec<Hit> = []
+        for view in removal_views() {
+            for id in ["local", "thread", "external"] {
+                let v = view.clone()
+                let rows = point_at(mut v, s, id)
+                render(mut g, s, mut v, rows, "", false, mut hits)
+                assert role_row(g, 29).contains("X remove") == (id == "local")
+            }
+        }
+        let map = View { mode: .Swarm }
+        let threads = visible(s, map)
+        render(mut g, s, mut map, threads, "", false, mut hits)
+        assert role_row(g, 29).contains("Enter open") && !role_row(g, 29).contains("X remove")
+        assert footer_actions(s, map, [0], 150, g.width_method).contains("X remove")
+        for t in s.cards {
+            let v = View {}
+            open_card(mut v, t)
+            let rows = visible(s, v)
+            render(mut g, s, mut v, rows, "", false, mut hits)
+            let buttons = hits.filter { hit => hit.code == 'X' }
+            let local = t.id == "local"
+            assert role_row(g, 3).contains("X Remove") == local && role_row(g, 29).contains("X remove") == local
+            assert buttons.len() == (if local { 1 } else { 0 })
+            if local {
+                assert buttons[0].y == 3
+                pointer(mut v, s, hits, buttons[0].x, 3)
+                assert asks_removal(v)
+            }
+        }
+        // A reserved launch keeps its card, so it offers no removal.
+        s.cards[0].reserved = true
+        let held = View {}
+        let held_rows = point_at(mut held, s, "local")
+        render(mut g, s, mut held, held_rows, "", false, mut hits)
+        assert !role_row(g, 29).contains("X remove")
+
+        let v = View {}
+        open_help(mut v)
+        let wide = terminal.new_grid(120, 40)
+        render(mut wide, s, mut v, [], "", false, mut hits)
+        let help = grid_text(wide, 0, 40)
+        assert help.contains("X / Del") && help.contains("Remove local task")
+    }
+}

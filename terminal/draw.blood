@@ -628,6 +628,7 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
             }
             return
         }
+        if v.editing == .Remove { draw_remove(mut g, s, v, footer); return }
         let help = if !v.message.is_empty() { v.message.clone() } else { "$prompt    Enter save    Esc cancel" }
         let hint = if draft.lines.is_empty() { "" } else if draft.lines.len() > draft.height { "Ctrl+N newline   ↑↓ scroll" }
             else { "Ctrl+N newline" }
@@ -641,6 +642,17 @@ priv fn render(mut g: terminal.Grid, s: Snapshot, mut v: View, rows: Vec<u64>, b
         return
     }
     draw_footer(mut g, s, v, rows, footer, offline, mut hits)
+}
+
+// Board and Reader share this three-row confirmation. It takes no text.
+priv fn draw_remove(mut g: terminal.Grid, s: Snapshot, v: View, footer: u64) {
+    let w = g.cols - 2
+    let detail = if card_by_id(s, v.selected) is .Some(c) { remove_detail(s, c) }
+        else { "Removes this local task from Tuneiform." }
+    label(mut g, 1, footer, w, prompt(s, v), amber(), true)
+    label(mut g, 1, footer + 1, w, detail, muted())
+    if v.request.is_empty() { label(mut g, 1, footer + 2, w, "y / Enter remove    Esc cancel", ink()) }
+    else { label(mut g, 1, footer + 2, w, v.message, amber()) }
 }
 
 priv fn fit_hints(parts: Vec<str>, room: u64, method: ui.tokens.WidthMethod) -> str {
@@ -670,6 +682,7 @@ priv fn footer_actions(s: Snapshot, v: View, rows: Vec<u64>, room: u64, method: 
                 parts.push("Enter open")
                 parts.push("←→ branch")
                 if c.children > 0 || subagent(c) { parts.push("F family") }
+                if can_remove(c) { parts.push("X remove") }
             }
             parts.push("V view")
             parts.push("/ search")
@@ -684,6 +697,7 @@ priv fn footer_actions(s: Snapshot, v: View, rows: Vec<u64>, room: u64, method: 
                 if can_finish(c) { parts.push("d done") }
                 if c.children > 0 || subagent(c) { parts.push("F family") }
                 if !c.waitReason.is_empty() { parts.push("W blocker") }
+                if can_remove(c) { parts.push("X remove") }
             } else if s.connection == "disconnected" && !s.demo {
                 parts.push("c connect")
             }
@@ -710,6 +724,7 @@ priv fn footer_actions(s: Snapshot, v: View, rows: Vec<u64>, room: u64, method: 
                 } else {
                     parts.push("r reopen")
                 }
+                if can_remove(c) { parts.push("X remove") }
             }
             parts.push("a inbox")
             parts.push("T triage")

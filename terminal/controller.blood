@@ -114,6 +114,7 @@ priv fn input(mut v: View, s: Snapshot, rows: Vec<u64>, code: u32) needs { std.s
     } else if code == 'd' && v.page == .Workspace { v.editing = .Decision }
     else if !rows.is_empty() && (v.page == .Board || v.page == .Inbox) {
         let c = s.cards[rows[v.cursor]]
+        if code == 'X' || code == terminal.KEY_DELETE { start_remove(mut v, s, c); return }
         if code == 'd' && (v.page == .Inbox || (v.page == .Board && can_finish(c))) { finish_inbox(mut v, c); return }
         if code == 'e' && requires_t3(c) {
             v.message = if c.link.is_empty() { "Complete the pending request in T3." } else { open_target(c.link) }

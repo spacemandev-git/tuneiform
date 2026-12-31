@@ -81,6 +81,7 @@ priv fn help_cards_tasks() -> Vec<HelpRow> {
         HelpRow { key: "F / W", desc: "Family / blocker" },
         HelpRow { key: "D", desc: "Edit prerequisites" },
         HelpRow { key: "o / v / t", desc: "Link, stage, launch" },
+        HelpRow { key: "X / Del", desc: "Remove local task" },
     ]
 }
 

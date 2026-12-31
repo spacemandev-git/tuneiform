@@ -103,6 +103,7 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
     action(mut g, mut hits, mut x, 3, 'r', "r Refresh")
     if !t.link.is_empty() { action(mut g, mut hits, mut x, 3, 'o', "o Source") }
     if can_depend(t) { action(mut g, mut hits, mut x, 3, 'D', "D Prerequisites ${t.dependsOn.len()}") }
+    if can_remove(t) { action(mut g, mut hits, mut x, 3, 'X', "X Remove") }
     if !t.waitTarget.is_empty() { action(mut g, mut hits, mut x, 3, 'W', "W Blocker") }
     if !t.parent.is_empty() { action(mut g, mut hits, mut x, 3, 'u', "u Parent") }
     if has_continuation(r) { action(mut g, mut hits, mut x, 3, '+', "+ More text") }
@@ -176,6 +177,8 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
     shade(mut g, 0, footer, w, g.rows - footer, panel())
     if v.editing == .Answer && question_controls(mut g, s, mut v, mut hits, footer) {
         // The question card owns the footer while choosing an answer.
+    } else if v.editing == .Remove {
+        draw_remove(mut g, s, v, footer)
     } else if v.editing != .None {
         label(mut g, 1, footer, w - 2, prompt(s, v), mint(), true)
         draw_draft(mut g, mut v, draft, footer + 1)
@@ -197,6 +200,7 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
         if !t.inbox.is_empty() { hints.push("x/z inbox") }
         if t.kind == "local" { hints.push("v stage") }
         if t.dispatch { hints.push("t launch") }
+        if can_remove(t) { hints.push("X remove") }
         hints.push("y copy")
         hints.push("Esc back")
         label(mut g, 1, footer + 1, w - 2, std.text.join(hints, " · "), muted())

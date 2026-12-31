@@ -88,7 +88,7 @@ priv fn picker_click(mut v: View, s: Snapshot, hits: Vec<Hit>, x: u64, y: u64) {
 // The editor occupies at most nine rows on the smallest supported screen.
 priv fn editor_rows(g: terminal.Grid, kind: Editing) -> u64 {
     if kind == .BoardTools { return if g.cols < 93 { 5 } else { 2 } }
-    if kind == .Title { 2 } else if kind != .Brief { 1 } else if g.cols < 90 { 3 } else { 2 }
+    if kind == .Title || kind == .Remove { 2 } else if kind != .Brief { 1 } else if g.cols < 90 { 3 } else { 2 }
 }
 
 priv fn task_field(mut g: terminal.Grid, mut hits: Vec<Hit>, x: u64, y: u64, w: u64,
