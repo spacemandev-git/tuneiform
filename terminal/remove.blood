@@ -1,0 +1,83 @@
+namespace tuneiform
+
+@derive(std.Json)
+priv struct Remove { type: str = "remove", id: str, version: str }
+
+priv fn can_remove(t: Card) -> bool { t.kind == "local" && !t.reserved }
+
+// Count only work that can still be held up by the missing prerequisite.
+priv fn dependent_count(s: Snapshot, id: str) -> u64 {
+    let count: u64 = 0
+    for c in s.cards {
+        if c.kind == "local" && c.id != id && c.status != "done" && c.status != "dropped" && c.dependsOn.contains(id) {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn remove_prompt(_s: Snapshot, t: Card) -> str {
+    "Remove task from board? · ${t.group} / ${t.title}"
+}
+
+priv fn remove_detail(s: Snapshot, t: Card) -> str {
+    let text = "Removes this local task from Tuneiform."
+    if !t.linked.is_empty() || !t.threadId.is_empty() { text.push(" The linked T3 thread stays open in T3.") }
+    if t.status != "done" {
+        let deps = dependent_count(s, t.id)
+        if deps == 1 { text.push(" 1 dependent task will stay blocked until its prerequisites are updated.") }
+        else if deps > 1 { text.push(" $deps dependent tasks will stay blocked until their prerequisites are updated.") }
+    }
+    text
+}
+
+priv fn start_remove(mut v: View, _s: Snapshot, t: Card) {
+    if !v.request.is_empty() || v.editing != .None || sending(v.reader) { return }
+    if t.kind != "local" { v.message = "Only local tasks can be removed from the board."; return }
+    if t.reserved { v.message = "T3 launch in progress. Wait for its result."; return }
+    v.message = ""
+    v.selected = t.id.clone()
+    v.revision = t.version.clone()
+    v.title = t.title.clone()
+    v.draft = ""
+    v.editing = .Remove
+}
+
+priv fn remove_key(mut v: View, s: Snapshot, code: u32) {
+    if code == terminal.KEY_ESCAPE || code == 'n' || code == 'N' { finish_edit(mut v); return }
+    if code != 'y' && code != 'Y' && code != terminal.KEY_ENTER { return }
+    if card_by_id(s, v.selected) is .Some(t) && t.version == v.revision && can_remove(t) {
+        v.request = std.json.encode(Remove { id: t.id.clone(), version: t.version.clone() })
+        v.message = "Removing task…"
+        return
+    }
+    finish_edit(mut v)
+    v.message = "This item has changed. Reopen it to see the latest update."
+}
+
+// The caller has checked the version and the launch reservation. Only the
+// board record goes away. T3 threads are never stopped or archived here.
+priv fn remove_task(mut e: Engine, t: Card) -> http.Response needs { std.sys.Fs } {
+    let b = e.ledger.clone()
+    b.tasks = b.tasks.filter { item => item.id != t.id }
+    b.marks = b.marks.filter { m => m.id != t.id }
+    // The marked source thread is still in T3. Remember it so the next scan
+    // does not submit the same task again.
+    let from_thread = if t.source is .Some(origin) { !origin.threadId.is_empty() } else { false }
+    if (from_thread || t.id.starts_with("local-t3-")) && !b.dismissed.contains(t.id) { b.dismissed.push(t.id.clone()) }
+    // Keep the project's persistent thread reachable for later work.
+    if t.orchestrator && !t.target.is_empty() && !t.threadId.is_empty() {
+        for other in mut b.tasks {
+            if other.orchestrated && other.target == t.target && other.machine == t.machine && other.threadId == t.threadId {
+                other.orchestrator = true
+                break
+            }
+        }
+    }
+    // Completed work still satisfies its dependents. An unfinished
+    // prerequisite stays as a missing edge, so its dependents never start.
+    if t.status == "done" {
+        for i in 0..b.tasks.len() { b.tasks[i].dependsOn = b.tasks[i].dependsOn.filter { dep => dep != t.id } }
+    }
+    commit_board(mut e, move b)
+}

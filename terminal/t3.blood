@@ -1,6 +1,6 @@
 namespace tuneiform
 
-priv struct Launch { id: str, args: str, index: u64, tool: str = "t3_thread_launch", destination: str = "" }
+priv struct Launch { id: str, args: str, tool: str = "t3_thread_launch", destination: str = "" }
 
 // The first task retains its original T3 launch request ID. Subsequent work
 // reuses that thread, including after a restart or a period of inactivity.
@@ -65,7 +65,7 @@ priv fn reserve_launch(mut e: Engine, i: u64) -> Result<Launch, http.Response> n
     record(mut b.tasks[i], "doing", update, "operator", clock_ms())
     if !persist(e, b) { return .Err(error_reply("Could not reserve work.", 500)) }
     let tool = if destination.is_empty() { "t3_thread_launch" } else { "t3_thread_send" }
-    let job = Launch { id: item.id.clone(), args, index: i, tool, destination }
+    let job = Launch { id: item.id.clone(), args, tool, destination }
     for h in mut e.data.hosts {
         if h.id == p.machine && h.slots > 0 {
             h.slots -= 1
@@ -79,8 +79,11 @@ priv fn reserve_launch(mut e: Engine, i: u64) -> Result<Launch, http.Response> n
 // Merge the receipt into the current ledger. Operators can edit the board or
 // pause dispatch while T3 is preparing the worktree.
 priv fn finish_launch(mut e: Engine, job: Launch, result: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
-    let i = job.index
-    if i >= e.ledger.tasks.len() || e.ledger.tasks[i].id != job.id || !e.ledger.tasks[i].reserved {
+    // Another task can be removed while this launch is in flight.
+    let found: Option<u64> = for n in 0..e.ledger.tasks.len() {
+        if e.ledger.tasks[n].id == job.id && e.ledger.tasks[n].reserved { break .Some(n) }
+    } else { .None }
+    let .Some(i) = found else {
         return error_reply("Launch reservation changed. Check T3 before retrying.")
     }
     let b = e.ledger.clone()

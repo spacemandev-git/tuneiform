@@ -109,6 +109,7 @@ priv fn editor_title(s: Snapshot, v: View) -> str {
         .Dispatch => "Start a paid T3 thread for this task? Type launch to confirm",
         .Update => "Stage: open / doing / waiting / review / done / dropped",
         .Reply => "Write a reply",
+        .Remove => "Remove task from board",
         .Rename => "Rename thread · Ctrl+U clears",
         .Message => if s.demo { "Demo message · stays in memory" } else { "Message T3 · may start paid work" },
         .Attach => "Image or video · paste a local file path, then Enter to add",
@@ -123,6 +124,10 @@ priv fn prompt(s: Snapshot, v: View) -> str {
     if v.editing == .Message && !v.attachment.is_empty() {
         let dest = if s.demo { "Demo only" } else { "Send to T3 · may start paid work" }
         return "$dest   /   ${file_name(v.attachment)}   /   optional caption"
+    }
+    if v.editing == .Remove {
+        if card_by_id(s, v.selected) is .Some(t) { return remove_prompt(s, t) }
+        return "Remove task from board?"
     }
     if v.editing == .Reply || v.editing == .Dispatch || v.editing == .Answer {
         for c in s.cards {
@@ -397,8 +402,20 @@ priv fn submit(mut v: View, s: Snapshot) {
 
 priv fn submitted(mut v: View, message: str) {
     let settled = message == "Saved" && v.request.contains("\"type\":\"settle\"")
+    let removed = v.request.contains("\"type\":\"remove\"")
     v.request = ""
     v.message = message.clone()
+    if removed {
+        // A conflict closes the confirmation too. Its version is now stale.
+        if message == "Saved" {
+            v.message = "Removed from board"
+            clear_picture(mut v)
+            v.serial += 1
+            v.reader = Reader {}
+        }
+        finish_edit(mut v)
+        return
+    }
     if settled {
         v.message = "Moved to Done"
         clear_picture(mut v)
@@ -438,6 +455,7 @@ priv fn edit(mut v: View, s: Snapshot, code: u32) {
         }
         return
     }
+    if v.editing == .Remove { remove_key(mut v, s, code); return }
     if v.editing == .Title && code == terminal.KEY_ESCAPE { return_to_task(mut v); return }
     if v.editing == .Brief {
         if code == terminal.KEY_ESCAPE {

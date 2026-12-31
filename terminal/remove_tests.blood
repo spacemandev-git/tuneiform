@@ -1,0 +1,258 @@
+namespace tuneiform
+
+priv fn remove_command(t: Card) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(Remove { id: t.id.clone(), version: t.version.clone() })) ?? .Null
+}
+
+test "removing a local task clears its marks, persists and rejects a stale version" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-remove") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let e = Engine { demo: false, port: 1, home: tmp.path().clone() }
+        assert load_ledger(e.home).is_some()
+        for name in ["a", "b"] {
+            e.ledger.tasks.push(work_item(name, "P", 1, "p", name))
+            e.ledger.marks.push(InboxMark { id: name.clone(), version: "1", state: "Handled", until: 0 })
+        }
+        let stale = e.ledger.tasks[0].clone()
+        stale.version = "old"
+        let refused = change(mut e, remove_command(stale))
+        assert refused.status == 409 && (std.text.from_utf8_slice(refused.body.as_bytes()) ?? "").contains("has changed") && e.ledger.tasks.len() == 2
+        let cmd = remove_command(e.ledger.tasks[0])
+        assert change(mut e, cmd).status == 200
+        assert e.ledger.tasks.len() == 1 && e.ledger.tasks[0].id == "b"
+        assert e.ledger.marks.len() == 1 && e.ledger.marks[0].id == "b" && e.ledger.dismissed.is_empty()
+        assert card_by_id(snapshot(e, 2), "a").is_none() && card_by_id(snapshot(e, 2), "b").is_some()
+        let .Some(saved) = load_ledger(e.home) else { assert false; return }
+        assert saved.tasks.len() == 1 && saved.tasks[0].id == "b" && saved.marks.len() == 1
+        assert change(mut e, cmd).status == 409
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "threads, external cards and reserved launches cannot be removed" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let e = Engine { demo: true, port: 1 }
+        for kind in ["thread", "external"] {
+            let t = test_card(kind, "Running", "p")
+            t.kind = kind.clone()
+            assert !can_remove(t)
+            if kind == "thread" { e.data.cards.push(t.clone()) } else { e.external.push(t.clone()) }
+            let reply = change(mut e, remove_command(t))
+            assert reply.status == 409 && (std.text.from_utf8_slice(reply.body.as_bytes()) ?? "").contains("Only local tasks can be removed from the board.")
+        }
+        assert e.data.cards.len() == 1 && e.external.len() == 1
+        let held = work_item("held", "P", 1, "p", "Held")
+        assert can_remove(held)
+        held.reserved = true
+        assert !can_remove(held)
+        e.ledger.tasks.push(held.clone())
+        let reply = change(mut e, remove_command(held))
+        assert reply.status == 409 && (std.text.from_utf8_slice(reply.body.as_bytes()) ?? "").contains("T3 launch in progress") && e.ledger.tasks.len() == 1
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "a removed T3 submission stays removed on an otherwise empty board, and legacy boards decode" {
+    let .Ok(old) = try std.json.decode<Ledger>(r#"{"tasks":[],"enabled":false,"guidance":"Legacy"}"#) else { assert false; return }
+    assert old.dismissed.is_empty() && !old.enabled && old.guidance == "Legacy"
+    let row = r#"{"title":"Tuneiform: Verify a release","threadId":"same","projectId":"p","status":"idle","itemCount":0}"#
+    let data = linked_scan(row, row)
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-dismiss") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let e = Engine { demo: false, port: 1, home: tmp.path().clone(), data }
+        assert load_ledger(e.home).is_some()
+        assert collect_submissions(mut e.ledger, e.data, 2) && e.ledger.tasks.len() == 2
+        let first = e.ledger.tasks[0].clone()
+        assert change(mut e, remove_command(first)).status == 200
+        assert e.ledger.dismissed == [first.id.clone()]
+        assert !collect_submissions(mut e.ledger, e.data, 3) && e.ledger.tasks.len() == 1
+        let second = e.ledger.tasks[0].clone()
+        assert change(mut e, remove_command(second)).status == 200
+        let .Some(saved) = load_ledger(e.home) else { assert false; return }
+        e.ledger = move saved
+        assert e.ledger.tasks.is_empty() && e.ledger.dismissed == [first.id, second.id]
+        assert !collect_submissions(mut e.ledger, e.data, 4) && e.ledger.tasks.is_empty()
+    }
+}
+
+test "removing the orchestrator task hands its thread to one matching sibling" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let e = Engine { demo: true, port: 1 }
+        for name in ["root", "machine", "thread", "target", "direct", "next", "last"] {
+            let t = work_item(name, "P", 1, "p", name)
+            t.target = if name == "target" { "other" } else { "p" }
+            t.machine = if name == "machine" { "east" } else { "west" }
+            t.threadId = if name == "thread" { "T2" } else { "T1" }
+            t.orchestrated = name != "direct"
+            t.orchestrator = name == "root"
+            e.ledger.tasks.push(move t)
+        }
+        let cmd = remove_command(e.ledger.tasks[0])
+        assert change(mut e, cmd).status == 200 && e.ledger.tasks.len() == 6
+        for t in e.ledger.tasks { assert t.orchestrator == (t.id == "next") }
+        let later = work_item("later", "P", 2, "p", "Later")
+        later.target = "p"
+        later.orchestrated = true
+        assert project_thread(e.ledger, later) is .Some(root) && root.id == "next" && root.threadId == "T1"
+    }
+}
+
+test "a removed Done prerequisite unblocks, while an unfinished one blocks until it is unchecked" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let e = Engine { demo: true, port: 1 }
+        for name in ["finished", "pending", "child"] { e.ledger.tasks.push(work_item(name, "P", 1, "p", name)) }
+        record(mut e.ledger.tasks[0], "done", "Verified", "agent", 2)
+        e.ledger.tasks[2].dependsOn = ["finished", "pending"]
+        let finished = remove_command(e.ledger.tasks[0])
+        assert change(mut e, finished).status == 200
+        assert e.ledger.tasks[1].dependsOn == ["pending"]
+        let pending = remove_command(e.ledger.tasks[0])
+        assert change(mut e, pending).status == 200
+        assert e.ledger.tasks.len() == 1 && e.ledger.tasks[0].dependsOn == ["pending"]
+        assert prerequisite(e.ledger, e.ledger.tasks[0]) is .Some(gap) && gap.title == "Missing prerequisite"
+        let s = snapshot(e, 3)
+        assert s.cards[0].lane == "Waiting" && s.cards[0].waitReason == "Waiting for Missing prerequisite"
+        let v = View {}
+        pick_dependencies(mut v, s, "child")
+        assert v.prerequisites.options.len() == 1 && v.prerequisites.options[0].id == "pending"
+        assert v.prerequisites.options[0].group == "Removed"
+        dependency_key(mut v, s, ' ')
+        assert v.prerequisites.selected.is_empty()
+        // The missing task cannot be selected again after it is cleared.
+        dependency_key(mut v, s, ' ')
+        assert v.prerequisites.selected.is_empty()
+        dependency_key(mut v, s, terminal.KEY_ENTER)
+        assert change(mut e, std.json.Value.parse(v.request) ?? .Null).status == 200
+        assert e.ledger.tasks[0].dependsOn.is_empty() && prerequisite(e.ledger, e.ledger.tasks[0]).is_none()
+        assert snapshot(e, 4).cards[0].lane == "Backlog"
+    }
+}
+
+test "a launch receipt finds its reservation after an earlier task is removed" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-remove-launch") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let e = Engine { demo: false, port: 1, home: tmp.path().clone() }
+        assert load_ledger(e.home).is_some()
+        e.data = Snapshot { connection: "connected", slots: 1, projects: [
+            Project { name: "t3:west:p", title: "P", machine: "west", projectId: "p", target: true }
+        ] }
+        for name in ["early", "job", "after"] { e.ledger.tasks.push(work_item(name, "P", 1, "t3:west:p", name)) }
+        e.ledger.tasks[1].target = "t3:west:p"
+        let .Ok(job) = reserve_launch(mut e, 1) else { assert false; return }
+        let early = remove_command(e.ledger.tasks[0])
+        assert change(mut e, early).status == 200 && e.ledger.tasks[0].id == "job" && e.ledger.tasks[0].reserved
+        let receipt = std.json.Value.parse(r#"{"threadId":"T1","runId":"R1","status":"running"}"#) ?? .Null
+        assert finish_launch(mut e, job, receipt).status == 200
+        assert !e.ledger.tasks[0].reserved && e.ledger.tasks[0].threadId == "T1" && e.ledger.tasks[0].linked == "t3:west:T1"
+        assert e.ledger.tasks[1].id == "after" && e.ledger.tasks[1].threadId.is_empty()
+        assert finish_launch(mut e, job, receipt).status == 409
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "the confirmation names the task, its linked thread and only unfinished dependents" {
+    let s = Snapshot {}
+    for name in ["task", "one", "two", "done", "dropped"] {
+        let t = work_item(name, "Atlas", 1, "p", "Work $name")
+        if name != "task" { t.dependsOn = ["task"] }
+        if name == "done" || name == "dropped" { t.status = name.clone() }
+        s.cards.push(move t)
+    }
+    let t = s.cards[0].clone()
+    assert remove_prompt(s, t) == "Remove task from board? · Atlas / Work task"
+    assert dependent_count(s, "task") == 2 && dependent_count(s, "one") == 0
+    let base = "Removes this local task from Tuneiform."
+    assert remove_detail(s, t) == "$base 2 dependent tasks will stay blocked until their prerequisites are updated."
+    s.cards[2].status = "done"
+    assert remove_detail(s, t) == "$base 1 dependent task will stay blocked until its prerequisites are updated."
+    t.status = "done"
+    assert remove_detail(s, t) == base
+    t.threadId = "T1"
+    assert remove_detail(s, t) == "$base The linked T3 thread stays open in T3."
+    t.threadId = ""
+    t.linked = "t3:west:T1"
+    assert remove_detail(s, t) == "$base The linked T3 thread stays open in T3."
+}
+
+test "remove opens only for an idle view and a removable local task" {
+    let s = sample_board()
+    let v = View {}
+    start_remove(mut v, s, s.cards[0])
+    assert v.editing == .None && v.message == "Only local tasks can be removed from the board."
+    let t = work_item("a", "P", 1, "p", "Task A")
+    t.reserved = true
+    start_remove(mut v, s, t)
+    assert v.editing == .None && v.message == "T3 launch in progress. Wait for its result."
+    t.reserved = false
+    v.request = "{}"
+    start_remove(mut v, s, t)
+    assert v.editing == .None
+    v.request = ""
+    v.editing = .Search
+    start_remove(mut v, s, t)
+    assert v.editing == .Search && v.selected.is_empty()
+    v.editing = .None
+    v.reader.query = .Some(ThreadQuery { type: "message", id: "a" })
+    start_remove(mut v, s, t)
+    assert v.editing == .None
+    v.reader.query = .None
+    start_remove(mut v, s, t)
+    assert v.editing == .Remove && v.selected == "a" && v.revision == t.version && v.title == "Task A" && v.message.is_empty()
+    assert prompt(s, v) == "Remove task from board?" && editor_title(s, v) == "Remove task from board"
+    s.cards.push(move t)
+    assert prompt(s, v) == "Remove task from board? · P / Task A"
+}
+
+test "remove confirms by key, cancels safely and closes on success or conflict" {
+    let s = Snapshot { cards: [work_item("a", "P", 1, "p", "Task A")] }
+    let cancel: Vec<u32> = [terminal.KEY_ESCAPE, 'n', 'N']
+    for code in cancel {
+        let v = View {}
+        start_remove(mut v, s, s.cards[0])
+        edit(mut v, s, 'x')
+        assert v.editing == .Remove && v.draft.is_empty() && v.request.is_empty()
+        edit(mut v, s, code)
+        assert v.editing == .None && v.request.is_empty() && v.selected.is_empty() && v.title.is_empty()
+    }
+    let confirm: Vec<u32> = ['y', 'Y', terminal.KEY_ENTER]
+    for code in confirm {
+        for outcome in ["Saved", "This item has changed. Reopen it to see the latest update."] {
+            let v = View { reader: Reader { id: "a" } }
+            start_remove(mut v, s, s.cards[0])
+            edit(mut v, s, code)
+            assert v.request == std.json.encode(Remove { id: "a", version: s.cards[0].version.clone() })
+            assert v.editing == .Remove && v.message == "Removing task…"
+            let serial = v.serial
+            submitted(mut v, outcome)
+            assert v.request.is_empty() && v.editing == .None && v.selected.is_empty()
+            if outcome == "Saved" {
+                assert v.message == "Removed from board" && v.reader.id.is_empty() && v.serial == serial + 1
+            } else { assert v.message == outcome && v.reader.id == "a" && v.serial == serial }
+        }
+    }
+    for change in ["version", "reserved", "missing"] {
+        let v = View {}
+        start_remove(mut v, s, s.cards[0])
+        let after = s.clone()
+        match change {
+            "version" => after.cards[0].version = "2",
+            "reserved" => after.cards[0].reserved = true,
+            _ => after.cards.clear(),
+        }
+        edit(mut v, after, 'y')
+        assert v.request.is_empty() && v.editing == .None && v.message.contains("has changed")
+    }
+}
+
+test "agents have no tool to remove board tasks" {
+    let catalog = std.json.Value.parse(tool_catalog()) ?? .Null
+    let tools = list_field(catalog, "tools")
+    assert tools.len() == 7
+    for tool in tools {
+        let name = str_field(tool, "name")
+        assert !name.is_empty() && !name.contains("remove") && !name.contains("delete")
+    }
+}

@@ -37,11 +37,14 @@ priv fn submitted_task(id: str, group: str, now: u64, project: str, title: str, 
 priv fn collect_submissions(mut board: Ledger, data: Snapshot, now: u64) -> bool {
     if data.demo || data.connection != "connected" { return false }
     let known: Set<str> = Set.new()
+    let seeded = false
     let changed = false
     for t in data.cards {
         if !backlog_request(t) { continue }
-        if known.is_empty() {
+        if !seeded {
             for item in board.tasks { let _ = known.insert(item.id.clone()) }
+            for id in board.dismissed { let _ = known.insert(id.clone()) }
+            seeded = true
         }
         let id = submission_id("t3", "${t.machine.len()}:${t.machine}${t.threadId}")
         if !known.insert(id.clone()) { continue }

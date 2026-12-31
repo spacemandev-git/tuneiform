@@ -91,7 +91,7 @@ priv enum BoardMode { Kanban, Live, Swarm }
 priv enum Scope { All, Agents, Tasks, Top }
 
 @derive(Copy, Eq)
-priv enum Editing { None, Search, Decision, Guide, Connect, BoardTools, Disconnect, Title, Brief, Dispatch, Reply, Answer, Update, Message, Attach, Rename, RemoteUrl, RemoteToken }
+priv enum Editing { None, Search, Decision, Guide, Connect, BoardTools, Disconnect, Title, Brief, Dispatch, Reply, Answer, Update, Message, Attach, Rename, Remove, RemoteUrl, RemoteToken }
 
 priv struct View {
     target: Target = Target {}, localTarget: Target = Target {}, targetRev: u64 = 0,

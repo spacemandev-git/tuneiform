@@ -32,6 +32,8 @@ priv struct InboxMark { id: str, version: str, state: str, until: u64 }
 priv struct Ledger {
     tasks: Vec<Card> = [], decisions: Vec<Note> = [], marks: Vec<InboxMark> = [], enabled: bool = true,
     doneDays: u64 = 30,
+    // T3 intake submissions the operator removed. Never collect them again.
+    dismissed: Vec<str> = [],
     guidance: str = "Keep progress, blockers and handoffs on the task board. Ask for decisions there. Treat recorded operator decisions as authoritative. Include verification and remaining risks when requesting review."
 }
 
@@ -388,10 +390,12 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
             }
             return commit_board(mut e, move b)
         }
+        if kind == "remove" && t.kind != "local" { return error_reply("Only local tasks can be removed from the board.") }
         if t.kind != "local" { return remote_action(mut e, t, cmd) }
         for i in 0..b.tasks.len() {
             if b.tasks[i].id != id { continue }
             if t.reserved { return error_reply("T3 launch in progress. Wait for its result.") }
+            if kind == "remove" { return remove_task(mut e, t) }
             if kind == "dependencies" {
                 if !can_depend(t) || !field(cmd, "dependsOn").is_array() {
                     return error_reply("Edit prerequisites on an unstarted task.")
