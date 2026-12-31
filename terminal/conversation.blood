@@ -21,7 +21,28 @@ priv struct Transcript {
 priv struct ConversationJob {
     generation: u64, ticket: str, id: str, expires: u64, tool: str, args: str,
     started: bool = false, result: Option<Transcript> = .None, upload: Option<Upload> = .None,
-    checkRequests: bool = false, machine: str, threadId: str, activity: str = ""
+    checkRequests: bool = false, machine: str, threadId: str, activity: str = "",
+    taskId: str = "", replyText: str = ""
+}
+
+priv fn resolve_linked_question(mut e: Engine, thread_card_id: str, task_id: str, reply_text: str, now: u64) needs { std.sys.Fs } {
+    if thread_card_id.is_empty() { return }
+    let b = e.ledger.clone()
+    let note = if reply_text.is_empty() { "Replied in thread." } else { reply_text.clone() }
+    let changed = false
+    for i in 0..b.tasks.len() {
+        let matched = if !task_id.is_empty() {
+            b.tasks[i].id == task_id && b.tasks[i].linked == thread_card_id && b.tasks[i].reason == "Question"
+        } else {
+            !b.tasks[i].orchestrated && b.tasks[i].linked == thread_card_id && b.tasks[i].reason == "Question"
+        }
+        if !matched { continue }
+        record(mut b.tasks[i], "doing", note, "operator", now)
+        changed = true
+    }
+    if changed && persist(e, b) {
+        e.ledger = move b
+    }
 }
 
 priv fn board_history(t: Card) -> Transcript {
@@ -94,7 +115,7 @@ priv fn card_by_id(s: Snapshot, id: str) -> Option<Card> {
     .None
 }
 
-priv fn conversation(mut e: Engine, cmd: std.json.Value, now: u64) -> http.Response needs { std.sys.Random } {
+priv fn conversation(mut e: Engine, cmd: std.json.Value, now: u64) -> http.Response needs { std.sys.Random, std.sys.Fs } {
     let id = str_field(cmd, "id")
     let ticket = str_field(cmd, "ticket")
     let sending = str_field(cmd, "type") == "message"
@@ -111,12 +132,17 @@ priv fn conversation(mut e: Engine, cmd: std.json.Value, now: u64) -> http.Respo
     if sending && e.demo && t.kind != "local" && t.reply && t.version == str_field(cmd, "version") {
         let text = str_field(cmd, "text").trim()
         if text.is_empty() || text.len() > 8000 { return error_reply("Enter a message up to 8000 bytes.") }
-        for c in mut e.data.cards {
+        let task_id = str_field(cmd, "taskId")
+        let updated = for c in mut e.data.cards {
             if c.id != id { continue }
             c.log.push(Note { id: "$now", project: c.group.clone(), label: "You", text: text.clone() })
             c.touched = now
             c.version = "$now"
             c.detail = text.clone()
+            break true
+        } else { false }
+        if updated {
+            resolve_linked_question(mut e, id, task_id, text, now)
             return json_reply(200, "{\"delivery\":\"demo\"}")
         }
     }
@@ -133,6 +159,8 @@ priv fn conversation(mut e: Engine, cmd: std.json.Value, now: u64) -> http.Respo
     let key = random_key()
     if key.is_empty() { return error_reply("Could not start a request.") }
     let fields = "\"threadId\":${quote(t.threadId)}"
+    let task_id = ""
+    let reply_text = ""
     if sending {
         let text = str_field(cmd, "text").trim()
         if t.kind != "thread" || !t.reply || !t.questions.is_empty() || t.version != str_field(cmd, "version") {
@@ -140,6 +168,8 @@ priv fn conversation(mut e: Engine, cmd: std.json.Value, now: u64) -> http.Respo
         }
         if text.is_empty() || text.len() > 8000 { return error_reply("Enter a message up to 8000 bytes.") }
         fields.push(",\"message\":${quote(text)},\"mode\":\"auto\",\"clientRequestId\":${quote(key)}")
+        task_id = str_field(cmd, "taskId")
+        reply_text = text.clone()
     } else {
         let mode = if view == "activity" { "activity" } else { "messages" }
         let limit: u64 = if bool_field(cmd, "forReport") { 100 } else { 20 }
@@ -165,7 +195,7 @@ priv fn conversation(mut e: Engine, cmd: std.json.Value, now: u64) -> http.Respo
         scoped(e.t3, t.machine, "\"threadId\":${quote(t.threadId)},\"view\":\"activity\",\"limit\":100,\"maxCharsPerItem\":128")
     } else { "" }
     e.conversations.push(ConversationJob { generation: e.generation, ticket: key.clone(), id, checkRequests,
-        machine: t.machine.clone(), threadId: t.threadId.clone(), activity,
+        machine: t.machine.clone(), threadId: t.threadId.clone(), activity, taskId: task_id, replyText: reply_text,
         expires: now + 90000, tool, args: scoped(e.t3, t.machine, fields) })
     json_reply(200, "{\"ticket\":${quote(key)}}")
 }
@@ -213,11 +243,19 @@ priv fn conversations(store: std.sync.Mutex<Engine>) needs { std.tasks.Tasks, ht
                 else { Transcript { delivery: field(raw, "delivery").as_str() ?? "sent", messageId: str_field(raw, "messageId") } }
             }
             store.with { mut e =>
+                let resolved_thread = ""
+                let resolved_task = ""
+                let resolved_text = ""
                 for job in mut e.conversations {
                     if job.generation != e.generation || job.ticket != call.ticket { continue }
                     e.t3.serial = std.num.max(e.t3.serial, call.session.serial)
                     if sending {
                         remember_send(e.home, mut e.outgoing, job.machine, job.threadId, result.messageId)
+                        if result.error.is_empty() {
+                            resolved_thread = job.id.clone()
+                            resolved_task = job.taskId.clone()
+                            resolved_text = job.replyText.clone()
+                        }
                     } else {
                         identify_senders(mut result, e.data, job.machine, job.threadId, e.outgoing)
                     }
@@ -227,6 +265,9 @@ priv fn conversations(store: std.sync.Mutex<Engine>) needs { std.tasks.Tasks, ht
                     job.args = ""
                     job.result = .Some(result.clone())
                     break
+                }
+                if !resolved_thread.is_empty() {
+                    resolve_linked_question(mut e, resolved_thread, resolved_task, resolved_text, clock_ms())
                 }
             }
         } else if (try std.tasks.sleep(std.time.Duration { ns: 50_000_000 })).is_err() { break }

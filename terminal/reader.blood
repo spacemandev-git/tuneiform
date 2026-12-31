@@ -4,7 +4,8 @@ namespace tuneiform
 priv struct ThreadQuery {
     type: str = "thread", id: str, view: str = "messages", ticket: str = "",
     version: str = "", text: str = "", beforePosition: Option<u64> = .None,
-    itemId: str = "", textOffset: u64 = 0, fileName: str = "", forReport: bool = false
+    itemId: str = "", textOffset: u64 = 0, fileName: str = "", forReport: bool = false,
+    @std.Json(omit_empty) taskId: str = ""
 }
 
 priv struct Reader {

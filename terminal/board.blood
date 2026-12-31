@@ -91,6 +91,19 @@ priv fn record(mut t: Card, state: str, text: str, who: str, now: u64, question:
         else if t.lane == "Review" { "Review" } else { "" }
 }
 
+priv fn record_question_progress(mut t: Card, mut marks: Vec<InboxMark>, text: str, now: u64) {
+    let previous = t.version.clone()
+    t.touched = std.num.max(now, t.touched + 1)
+    let next = "${t.touched}-${t.log.len()}"
+    while next == previous { next.push("1") }
+    t.version = next.clone()
+    t.age = 0
+    t.log.push(Note { label: "agent", id: next.clone(), project: t.project.clone(), text: text.clone() })
+    for mark in mut marks {
+        if mark.id == t.id && mark.version == previous { mark.version = next.clone() }
+    }
+}
+
 priv fn dispatchable(t: Card) -> bool {
     t.kind == "local" && t.status == "open" && !t.target.is_empty() && !t.reserved && t.linked.is_empty() && t.reason.is_empty()
 }
@@ -467,11 +480,16 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
                     return error_reply("The dispatch attempt changed. Check your assignment.")
                 }
                 if !local_stages().contains(status) ||
-                    (agent && (status == "open" || status == "dropped" || t.lane == "Done" || t.reason == "Question")) {
+                    (agent && (status == "open" || status == "dropped" || t.lane == "Done" ||
+                        (t.reason == "Question" && status != "doing"))) {
                     return error_reply("The operator must resolve questions, reopen or drop work.")
                 }
-                if status == "open" && t.linked.is_empty() { b.tasks[i].agent = "" }
-                record(mut b.tasks[i], status, text, if agent { "agent" } else { "operator" }, now, status == "waiting" && bool_field(cmd, "asks"))
+                if agent && t.reason == "Question" && status == "doing" {
+                    record_question_progress(mut b.tasks[i], mut b.marks, text, now)
+                } else {
+                    if status == "open" && t.linked.is_empty() { b.tasks[i].agent = "" }
+                    record(mut b.tasks[i], status, text, if agent { "agent" } else { "operator" }, now, status == "waiting" && bool_field(cmd, "asks"))
+                }
             } else if kind == "reply" {
                 let status = if t.reason == "Question" { "doing" } else { t.status.clone() }
                 record(mut b.tasks[i], status, text, "operator", now)

@@ -346,7 +346,11 @@ priv fn submit(mut v: View, s: Snapshot) {
             return
         }
         let file = if v.attachment.is_empty() { "" } else { file_name(v.attachment) }
-        begin_read(mut v, ThreadQuery { type: "message", id: target.id.clone(), version: target.version.clone(), text: value.clone(), fileName: file })
+        let task_id = if v.reader.id != target.id { v.reader.id.clone() } else { "" }
+        begin_read(mut v, ThreadQuery {
+            type: "message", id: target.id.clone(), version: target.version.clone(),
+            text: value.clone(), fileName: file, taskId: task_id
+        })
         v.message = "Sending…"
         return
     }

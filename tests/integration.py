@@ -2200,9 +2200,48 @@ def test_agent(task_id):
         item = next(t for t in api()["cards"] if t["id"] == task_id)
         assert item["inbox"] == "Open"
         command(type="mark", **ref(item), action="snooze")
-        assert next(t for t in api()["cards"] if t["id"] == task_id)["inbox"] == "Snoozed"
+        snoozed = next(t for t in api()["cards"] if t["id"] == task_id)
+        assert snoozed["inbox"] == "Snoozed"
+        # Agent progress notes succeed while a Question is open without clearing Question, detail or snooze.
+        tool("task_update", id=task_id, kind="progress", text="Checked logs while waiting")
+        after_prog = tool("task_show", id=task_id)["task"]
+        assert after_prog["lane"] == "Waiting" and after_prog["status"] == "waiting"
+        assert after_prog["reason"] == "Question" and after_prog["detail"] == "Ready?"
+        assert after_prog["inbox"] == "Snoozed" and after_prog["version"] != snoozed["version"]
+        assert after_prog["log"][-1]["label"] == "agent" and after_prog["log"][-1]["text"] == "Checked logs while waiting"
+        for blocked_kind in ("review", "done", "blocked", "ask"):
+            assert rpc("tools/call", name="task_update",
+                       arguments=dict(id=task_id, kind=blocked_kind, text="Not allowed"))["isError"]
         test_prerequisites(rpc, tool)
         test_dispatch_attempt(rpc, tool)
+        # Replying via type="message" with taskId clears a linked local task's Question -> Running.
+        east_task = next(c for c in api()["cards"] if c["title"] == "East")
+        tool("task_update", id=east_task["id"], kind="ask", text="Ship east build?", attempt=east_task["attempt"])
+        east_q = tool("task_show", id=east_task["id"])["task"]
+        assert east_q["lane"] == "Waiting" and east_q["reason"] == "Question"
+        tool("task_update", id=east_task["id"], kind="progress", text="Drafted release notes", attempt=east_task["attempt"])
+        east_prog = tool("task_show", id=east_task["id"])["task"]
+        assert east_prog["lane"] == "Waiting" and east_prog["reason"] == "Question"
+        assert east_prog["detail"] == "Ship east build?" and east_prog["log"][-1]["text"] == "Drafted release notes"
+        for denied_kind in ("review", "done"):
+            assert rpc("tools/call", name="task_update",
+                       arguments=dict(id=east_task["id"], kind=denied_kind, text="Skip Q", attempt=east_task["attempt"]))["isError"]
+        east_thread = next(c for c in api()["cards"] if c["id"] == east_task["linked"])
+        receipt = command(type="message", **ref(east_thread), text="Yes, ship east", taskId=east_task["id"])
+        assert history(east_thread, ticket=receipt["ticket"])["delivery"] == "steered"
+        east_resolved = tool("task_show", id=east_task["id"])["task"]
+        assert east_resolved["lane"] == "Running" and east_resolved["status"] == "doing"
+        assert east_resolved["reason"] == "" and east_resolved["detail"] == "Yes, ship east"
+        assert east_resolved["log"][-1]["label"] == "operator"
+        # Replying directly to a non-orchestrated linked thread without taskId also clears its Question.
+        tool("task_update", id=east_task["id"], kind="ask", text="Tag release too?", attempt=east_task["attempt"])
+        assert tool("task_show", id=east_task["id"])["task"]["reason"] == "Question"
+        east_thread = next(c for c in api()["cards"] if c["id"] == east_task["linked"])
+        receipt2 = command(type="message", **ref(east_thread), text="Yes, tag it")
+        assert history(east_thread, ticket=receipt2["ticket"])["delivery"] == "steered"
+        east_resolved2 = tool("task_show", id=east_task["id"])["task"]
+        assert east_resolved2["lane"] == "Running" and east_resolved2["status"] == "doing"
+        assert east_resolved2["reason"] == "" and east_resolved2["detail"] == "Yes, tag it"
         test_agent_submission(rpc, tool)
     finally:
         child.stdin.close()

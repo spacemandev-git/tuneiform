@@ -1,0 +1,234 @@
+namespace tuneiform
+
+test "agent progress succeeds on an open Question card while preserving question state, detail and inbox marks" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let e = Engine { demo: true, port: 1 }
+        let t = work_item("local-q", "Atlas", 100, "atlas", "Migrate storage")
+        t.attempt = 2
+        record(mut t, "waiting", "Which database engine?", "agent", 200, true)
+        e.ledger.tasks.push(move t)
+
+        let s0 = snapshot(e, 300)
+        let .Some(c0) = card_by_id(s0, "local-q") else { assert false; return }
+        assert c0.status == "waiting" && c0.lane == "Waiting" && c0.reason == "Question"
+        assert c0.detail == "Which database engine?" && c0.inbox == "Open"
+
+        // Stale attempt is still rejected even for progress notes.
+        let bad_attempt = std.json.Value.parse(
+            "{\"type\":\"update\",\"id\":\"local-q\",\"version\":${quote(c0.version)},\"state\":\"doing\",\"agent\":true,\"attempt\":1,\"text\":\"Wrong attempt\"}"
+        ) ?? .Null
+        assert change(mut e, bad_attempt).status == 409
+
+        // Matching attempt progress succeeds, appends to log, and preserves Question + detail.
+        let prog1 = std.json.Value.parse(
+            "{\"type\":\"update\",\"id\":\"local-q\",\"version\":${quote(c0.version)},\"state\":\"doing\",\"agent\":true,\"attempt\":2,\"text\":\"Indexed schema files\"}"
+        ) ?? .Null
+        assert change(mut e, prog1).status == 200
+        let s1 = snapshot(e, 400)
+        let .Some(c1) = card_by_id(s1, "local-q") else { assert false; return }
+        assert c1.version != c0.version
+        assert c1.status == "waiting" && c1.lane == "Waiting" && c1.reason == "Question"
+        assert c1.detail == "Which database engine?" && c1.inbox == "Open"
+        assert c1.log.len() == 2 && c1.log[1].label == "agent" && c1.log[1].text == "Indexed schema files"
+
+        // Snoozed inbox mark survives agent progress updates across the version bump.
+        let snooze = std.json.Value.parse(
+            "{\"type\":\"mark\",\"id\":\"local-q\",\"version\":${quote(c1.version)},\"action\":\"snooze\"}"
+        ) ?? .Null
+        assert change(mut e, snooze).status == 200
+        let s2 = snapshot(e, 500)
+        let .Some(c2) = card_by_id(s2, "local-q") else { assert false; return }
+        assert c2.inbox == "Snoozed"
+
+        let prog2 = std.json.Value.parse(
+            "{\"type\":\"update\",\"id\":\"local-q\",\"version\":${quote(c2.version)},\"state\":\"doing\",\"agent\":true,\"attempt\":2,\"text\":\"Prepared dry run\"}"
+        ) ?? .Null
+        assert change(mut e, prog2).status == 200
+        let s3 = snapshot(e, 600)
+        let .Some(c3) = card_by_id(s3, "local-q") else { assert false; return }
+        assert c3.version != c2.version && c3.inbox == "Snoozed"
+        assert c3.status == "waiting" && c3.lane == "Waiting" && c3.reason == "Question"
+        assert c3.detail == "Which database engine?"
+        assert c3.log.len() == 3 && c3.log[2].text == "Prepared dry run"
+
+        // Handled inbox mark also survives agent progress updates.
+        let handle = std.json.Value.parse(
+            "{\"type\":\"mark\",\"id\":\"local-q\",\"version\":${quote(c3.version)},\"action\":\"handle\"}"
+        ) ?? .Null
+        assert change(mut e, handle).status == 200
+        let s4 = snapshot(e, 700)
+        let .Some(c4) = card_by_id(s4, "local-q") else { assert false; return }
+        assert c4.inbox == "Handled"
+
+        let prog3 = std.json.Value.parse(
+            "{\"type\":\"update\",\"id\":\"local-q\",\"version\":${quote(c4.version)},\"state\":\"doing\",\"agent\":true,\"attempt\":2,\"text\":\"Ready once confirmed\"}"
+        ) ?? .Null
+        assert change(mut e, prog3).status == 200
+        let s5 = snapshot(e, 800)
+        let .Some(c5) = card_by_id(s5, "local-q") else { assert false; return }
+        assert c5.version != c4.version && c5.inbox == "Handled"
+        assert c5.reason == "Question" && c5.detail == "Which database engine?"
+        assert c5.log.len() == 4 && c5.log[3].text == "Ready once confirmed"
+    }
+}
+
+test "agent stage changes on an open Question card are still rejected" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let e = Engine { demo: true, port: 1 }
+        let t = work_item("local-q", "Atlas", 100, "atlas", "Deploy release")
+        record(mut t, "waiting", "Approve production rollout?", "agent", 200, true)
+        e.ledger.tasks.push(move t)
+
+        let s0 = snapshot(e, 300)
+        let .Some(c0) = card_by_id(s0, "local-q") else { assert false; return }
+
+        for state in ["open", "dropped", "review", "done", "waiting"] {
+            for asks in [false, true] {
+                let cmd = std.json.Value.parse(
+                    "{\"type\":\"update\",\"id\":\"local-q\",\"version\":${quote(c0.version)},\"state\":${quote(state)},\"agent\":true,\"asks\":$asks,\"text\":\"Attempted transition\"}"
+                ) ?? .Null
+                let res = change(mut e, cmd)
+                assert res.status == 409
+                assert (std.text.from_utf8_slice(res.body.as_bytes()) ?? "") == "{\"error\":\"The operator must resolve questions, reopen or drop work.\"}"
+            }
+        }
+        let s1 = snapshot(e, 400)
+        let .Some(c1) = card_by_id(s1, "local-q") else { assert false; return }
+        assert c1.version == c0.version && c1.reason == "Question" && c1.log.len() == 1
+
+        // Operator updates still resolve the question normally.
+        let op = std.json.Value.parse(
+            "{\"type\":\"update\",\"id\":\"local-q\",\"version\":${quote(c1.version)},\"state\":\"doing\",\"agent\":false,\"text\":\"Approved\"}"
+        ) ?? .Null
+        assert change(mut e, op).status == 200
+        let s2 = snapshot(e, 500)
+        let .Some(c2) = card_by_id(s2, "local-q") else { assert false; return }
+        assert c2.status == "doing" && c2.lane == "Running" && c2.reason.is_empty()
+    }
+}
+
+test "replying to a linked local task thread sets taskId and clears only that task's Question" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let orch = test_card("t3:west:orch", "Running", "t3:west:p")
+        orch.threadId = "orch"
+        orch.machine = "west"
+        orch.orchestrator = true
+        orch.reply = true
+        orch.version = "v-orch"
+
+        let task_a = work_item("local-orch-a", "Atlas", 100, "t3:west:p", "Task A")
+        task_a.linked = "t3:west:orch"
+        task_a.threadId = "orch"
+        task_a.orchestrated = true
+        record(mut task_a, "waiting", "Choose schema for A?", "agent", 200, true)
+
+        let task_b = work_item("local-orch-b", "Atlas", 100, "t3:west:p", "Task B")
+        task_b.linked = "t3:west:orch"
+        task_b.threadId = "orch"
+        task_b.orchestrated = true
+        record(mut task_b, "waiting", "Choose schema for B?", "agent", 210, true)
+
+        let task_other = work_item("local-other", "Atlas", 100, "t3:west:p", "Other thread task")
+        task_other.linked = "t3:west:other"
+        task_other.threadId = "other"
+        record(mut task_other, "waiting", "Unrelated question?", "agent", 220, true)
+
+        let e = Engine {
+            demo: true, port: 1,
+            t3: Session { primary: "west", tools: ["t3_thread_send"] },
+            data: Snapshot { connection: "connected", cards: [orch.clone()] }
+        }
+        e.ledger.tasks = [task_a, task_b, task_other]
+
+        // UI submit from linked local task sets taskId to the local task; direct thread submit leaves taskId empty.
+        let snap = snapshot(e, 300)
+        let .Some(card_a) = card_by_id(snap, "local-orch-a") else { assert false; return }
+        let v = View {}
+        open_card(mut v, card_a)
+        start_reply(mut v, snap)
+        v.draft = "Use PostgreSQL for A"
+        submit(mut v, snap)
+        assert v.reader.query is .Some(q) && q.type == "message" && q.id == "t3:west:orch" && q.taskId == "local-orch-a"
+
+        let v_direct = View {}
+        open_card(mut v_direct, orch)
+        start_reply(mut v_direct, snap)
+        v_direct.draft = "General orchestrator note"
+        submit(mut v_direct, snap)
+        assert v_direct.reader.query is .Some(qd) && qd.type == "message" && qd.id == "t3:west:orch" && qd.taskId.is_empty()
+
+        // Non-demo conversation queueing records taskId and replyText on ConversationJob.
+        e.demo = false
+        let send_cmd = std.json.Value.parse(
+            "{\"type\":\"message\",\"id\":\"t3:west:orch\",\"version\":\"v-orch\",\"text\":\"Use PostgreSQL for A\",\"taskId\":\"local-orch-a\"}"
+        ) ?? .Null
+        assert conversation(mut e, send_cmd, 350).status == 200
+        assert e.conversations.len() == 1
+        assert e.conversations[0].taskId == "local-orch-a" && e.conversations[0].replyText == "Use PostgreSQL for A"
+
+        // Resolving with taskId clears ONLY local-orch-a, leaving local-orch-b and local-other untouched.
+        e.demo = true
+        resolve_linked_question(mut e, "t3:west:orch", "local-orch-a", "Use PostgreSQL for A", 400)
+        let s1 = snapshot(e, 450)
+        let .Some(a1) = card_by_id(s1, "local-orch-a") else { assert false; return }
+        let .Some(b1) = card_by_id(s1, "local-orch-b") else { assert false; return }
+        let .Some(o1) = card_by_id(s1, "local-other") else { assert false; return }
+        assert a1.status == "doing" && a1.lane == "Running" && a1.reason.is_empty()
+        assert a1.detail == "Use PostgreSQL for A" && a1.log[a1.log.len() - 1].label == "operator"
+        assert b1.reason == "Question" && b1.lane == "Waiting"
+        assert o1.reason == "Question" && o1.lane == "Waiting"
+
+        // Sending to the shared orchestrator WITHOUT taskId does NOT blindly clear local-orch-b.
+        resolve_linked_question(mut e, "t3:west:orch", "", "General orchestrator note", 500)
+        let s2 = snapshot(e, 550)
+        let .Some(b2) = card_by_id(s2, "local-orch-b") else { assert false; return }
+        assert b2.reason == "Question" && b2.lane == "Waiting"
+
+        // A mismatched taskId pointing to a task on another thread does NOT clear that other task.
+        resolve_linked_question(mut e, "t3:west:orch", "local-other", "Wrong thread", 600)
+        let s3 = snapshot(e, 650)
+        let .Some(o3) = card_by_id(s3, "local-other") else { assert false; return }
+        assert o3.reason == "Question" && o3.lane == "Waiting"
+    }
+}
+
+test "replying directly to a non-orchestrated linked thread clears its Question" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let solo = test_card("t3:west:solo", "Running", "t3:west:p")
+        solo.threadId = "solo"
+        solo.machine = "west"
+        solo.reply = true
+        solo.version = "v-solo"
+
+        let direct = work_item("local-direct", "Atlas", 100, "t3:west:p", "Direct task")
+        direct.linked = "t3:west:solo"
+        direct.threadId = "solo"
+        direct.orchestrated = false
+        record(mut direct, "waiting", "Should I enable caching?", "agent", 200, true)
+
+        let e = Engine {
+            demo: true, port: 1,
+            data: Snapshot { connection: "connected", cards: [solo.clone()] }
+        }
+        e.ledger.tasks.push(move direct)
+
+        // Direct message without taskId clears the non-orchestrated linked task's Question.
+        let cmd = std.json.Value.parse(
+            "{\"type\":\"message\",\"id\":\"t3:west:solo\",\"version\":\"v-solo\",\"text\":\"Yes, enable caching\"}"
+        ) ?? .Null
+        assert conversation(mut e, cmd, 300).status == 200
+        let s1 = snapshot(e, 350)
+        let .Some(d1) = card_by_id(s1, "local-direct") else { assert false; return }
+        assert d1.status == "doing" && d1.lane == "Running" && d1.reason.is_empty()
+        assert d1.detail == "Yes, enable caching" && d1.log[d1.log.len() - 1].label == "operator"
+
+        // Attachment upload with empty caption also clears Question with a fallback note.
+        record(mut e.ledger.tasks[0], "waiting", "Send screenshot?", "agent", 400, true)
+        let meta = "{\"id\":\"t3:west:solo\",\"version\":\"300\",\"fileName\":\"shot.png\",\"taskId\":\"local-direct\"}\nPNG"
+        assert queue_upload(mut e, bytes_of(meta), 450).status == 200
+        let s2 = snapshot(e, 500)
+        let .Some(d2) = card_by_id(s2, "local-direct") else { assert false; return }
+        assert d2.status == "doing" && d2.lane == "Running" && d2.reason.is_empty()
+        assert d2.detail == "Sent attachment." && d2.log[d2.log.len() - 1].label == "operator"
+    }
+}
