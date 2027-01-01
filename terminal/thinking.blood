@@ -20,7 +20,7 @@ priv fn thread_card_thinking(c: Card) -> bool {
 // running another task, so also match the run for orchestrated work.
 priv fn card_thinking(s: Snapshot, c: Card) -> bool {
     if c.kind == "thread" { return thread_card_thinking(c) }
-    if c.kind != "local" || c.reserved || c.lane != "Running" || (!c.reason.is_empty() && c.reason != "Idle") ||
+    if c.kind != "local" || c.reserved || c.lane != "Running" || !c.reason.is_empty() ||
         c.linked.is_empty() { return false }
     let .Some(source) = card_by_id(s, c.linked) else { return false }
     if !thread_card_thinking(source) { return false }

@@ -136,6 +136,12 @@ priv fn conversation(mut e: Engine, cmd: std.json.Value, now: u64) -> http.Respo
     }
     let snap = snapshot(e, now)
     let .Some(t) = card_by_id(snap, id) else { return error_reply("Card no longer on the board.") }
+    if sending && t.kind == "thread" && t.settled {
+        return error_reply("This thread is finished.")
+    }
+    if sending && (t.kind == "local" || t.kind == "external") && t.lane == "Done" {
+        return error_reply("This task is finished.")
+    }
     if sending && e.demo && t.kind != "local" && t.reply && t.version == str_field(cmd, "version") {
         let text = str_field(cmd, "text").trim()
         if text.is_empty() || text.len() > 8000 { return error_reply("Enter a message up to 8000 bytes.") }
@@ -194,6 +200,7 @@ priv fn conversation(mut e: Engine, cmd: std.json.Value, now: u64) -> http.Respo
     let reply_text = ""
     if sending {
         let text = str_field(cmd, "text").trim()
+        if t.settled { return error_reply("This thread is finished.") }
         if t.kind != "thread" || !t.reply || !t.questions.is_empty() || t.version != str_field(cmd, "version") {
             return error_reply("Thread changed or read-only. Check T3 and try again.")
         }

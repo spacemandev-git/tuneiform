@@ -112,6 +112,9 @@ test "Machines keeps Done hidden until requested across responsive column counts
                 let caption = std.text.from_utf8_slice(d.bytes.view_of()[start..start + d.text_len[i].to_u64()]) ?? ""
                 assert caption == (if expanded { "Hide Done · 4" } else { "Show Done · 4" })
                 assert scene.rect_of(live_scroll.child("empty")).is_some() == !expanded
+                if !expanded {
+                    assert host_text(scene, live_scroll.child("empty")) == "No active tasks (4 completed — press A to show)."
+                }
                 for k in 0..s.data.cards.len() {
                     let id = s.data.cards[k].id
                     assert scene.rect_of(demo_cards.child(id)).is_some() == (expanded && k < 4)
@@ -274,4 +277,41 @@ test "native Machines scene renders remote subagents on their executing host, co
     media_frame(mut done_scene, s)
     assert host_text(done_scene, heading.child("done")) == "Hide Done · 1"
     assert done_scene.rect_of(heart_col.child("cards").child("t3:heart:done")).is_some()
+}
+
+test "native Machines Needs you badge counts decisions only and empty state hints when Done tasks are hidden" {
+    let base = demo_snapshot(2_000_000_000).hosts[0].clone()
+    let host = Node { id: "env-a", name: "alpha-node", slots: 4, ..base }
+    let blocked = test_card("t3:a:blocked", "Waiting", "Atlas")
+    blocked.machine = "env-a"
+    blocked.host = "alpha-node"
+    blocked.reason = "Blocked"
+    let question = test_card("t3:a:question", "Waiting", "Atlas")
+    question.machine = "env-a"
+    question.host = "alpha-node"
+    question.reason = "Question"
+    question.questions = [Question { id: "q1", title: "Proceed?", multiple: false, options: ["Yes"] }]
+
+    // 1. Blocked Waiting card only (decisions == 0, waiting == 1) -> no waiting-badge.
+    let s1 = Desktop { data: Snapshot { demo: true, hosts: [host.clone()], cards: [blocked.clone()] }, view: View { mode: .Live } }
+    let sc1 = ui.Scene.open<Event>(4096, 1200.0, 800.0)
+    sc1.prefer(.Instant)
+    media_frame(mut sc1, s1)
+    let heading = ui.key("root").child("body").child("content").child("live-heading")
+    assert sc1.rect_of(heading.child("waiting-badge")).is_none()
+
+    // 2. Blocked + Question (decisions == 1, waiting == 2) -> header badge shows 1 (matching column pill).
+    let s2 = Desktop { data: Snapshot { demo: true, hosts: [host], cards: [blocked, question] }, view: View { mode: .Live } }
+    let sc2 = ui.Scene.open<Event>(4096, 1200.0, 800.0)
+    sc2.prefer(.Instant)
+    media_frame(mut sc2, s2)
+    assert host_text(sc2, heading.child("waiting-badge")) == "●  Needs you · 1"
+
+    // 3. Truly empty Machines view (no hosts, no completed tasks) keeps the generic message.
+    let s3 = Desktop { data: Snapshot { demo: true }, view: View { mode: .Live } }
+    let sc3 = ui.Scene.open<Event>(4096, 1200.0, 800.0)
+    sc3.prefer(.Instant)
+    media_frame(mut sc3, s3)
+    let empty_id = ui.key("root").child("body").child("content").child("live").child("empty")
+    assert host_text(sc3, empty_id) == "No machines or active tasks."
 }

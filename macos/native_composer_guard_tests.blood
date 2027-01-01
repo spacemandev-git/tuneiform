@@ -243,3 +243,44 @@ test "live writable T3 thread and active local Question card still render the co
             "Reply and notify the linked agent"
     }
 }
+
+test "local task viewing its settled linked thread offers Go to project thread in native composer guard" {
+    provide { std.sys.Host } {
+        let s = Desktop { data: cg_fixture() }
+        let local_settled = rc_local("local-settled-link", "Done", "t3:west:atlas", "Atlas", "Task with settled thread")
+        local_settled.linked = "t3:west:settled"
+        s.data.cards.push(local_settled.clone())
+
+        let scene = cg_scene()
+        open_card(mut s.view, local_settled)
+        assert s.view.reader.view == "messages"
+        cg_frame(mut scene, mut s)
+
+        let guard = thread_root().child("composer-guard-wrap").child("composer-guard")
+        let actions = guard.child("actions")
+        assert scene.rect_of(thread_root().child("composer").child("message")).is_none()
+        assert fleet_text(scene.slab.v.decl, guard.child("reason")) == "This thread is settled and read-only."
+        assert fleet_text(scene.slab.v.decl, actions.child("go-thread")) == "Go to Atlas Lead →"
+        assert scene.rect_of(actions.child("add-note")).is_none()
+
+        cg_click(mut scene, mut s, actions.child("go-thread"))
+        assert s.view.reader.id == "t3:west:orch" && s.view.reader.view == "messages"
+    }
+}
+
+test "attach_pasted_image rejects settled threads and Done local or external tasks" {
+    let s = Desktop { data: cg_fixture() }
+    for c in mut s.data.cards {
+        if c.id == "t3:west:settled" { c.attachments = true }
+    }
+    let ext_done = test_card("ext-done", "Done", "Atlas")
+    ext_done.kind = "external"
+    ext_done.reply = true
+    s.data.cards.push(ext_done)
+
+    for id in ["t3:west:settled", "local-done", "ext-done"] {
+        s.view = View { reader: Reader { id: id.clone(), view: "messages" } }
+        assert !attach_pasted_image(mut s.view, s.data, "/tmp/paste-1.png")
+        assert s.view.editing == .None && s.view.attachment.is_empty() && s.view.message.is_empty()
+    }
+}

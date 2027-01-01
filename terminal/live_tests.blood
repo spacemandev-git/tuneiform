@@ -306,14 +306,48 @@ test "build_machine_columns places remote subagents on their executing host and 
         assert s.cards[done_rows[done_cols[1].cards[0]]].id == "t3:heart:orch"
         assert s.cards[done_rows[done_cols[1].cards[1]]].id == "t3:heart:done"
 
-        // Left/Right navigation jumps between machine columns.
+        // Left/Right and h/l navigation jumps symmetrically between machine columns.
         v.cursor = 0
         assert s.cards[done_rows[v.cursor]].id == "t3:gym:sub"
         assert navigate(mut v, s, done_rows, terminal.KEY_RIGHT)
         assert s.cards[done_rows[v.cursor]].id == "t3:heart:orch"
-        assert navigate(mut v, s, done_rows, terminal.KEY_RIGHT)
+        assert navigate(mut v, s, done_rows, 'l')
         assert s.cards[done_rows[v.cursor]].id == "local-float"
-        assert navigate(mut v, s, done_rows, terminal.KEY_LEFT)
+        assert navigate(mut v, s, done_rows, 'h')
         assert s.cards[done_rows[v.cursor]].id == "t3:heart:orch"
+        assert navigate(mut v, s, done_rows, terminal.KEY_LEFT)
+        assert s.cards[done_rows[v.cursor]].id == "t3:gym:sub"
+    }
+}
+
+test "TUI Machines Needs you header counts decisions rather than non-decision Waiting cards" {
+    provide { std.sys.Host } {
+        let base = demo_snapshot(2_000_000_000).hosts[0].clone()
+        let host = Node { id: "env-a", name: "alpha-node", slots: 4, ..base }
+        let blocked = test_card("t3:a:blocked", "Waiting", "Atlas")
+        blocked.machine = "env-a"
+        blocked.host = "alpha-node"
+        blocked.reason = "Blocked"
+        let question = test_card("t3:a:question", "Waiting", "Atlas")
+        question.machine = "env-a"
+        question.host = "alpha-node"
+        question.reason = "Question"
+        question.questions = [Question { id: "q1", title: "Ship it?", multiple: false, options: ["Yes"] }]
+
+        // 1. Only a non-decision Blocked Waiting card -> header omits "Needs you:".
+        let s_none = Snapshot { demo: true, hosts: [host.clone()], cards: [blocked.clone()] }
+        let v_none = View { mode: .Live }
+        let g1 = terminal.new_grid(100, 16)
+        let hits1: Vec<Hit> = []
+        draw_live(mut g1, s_none, v_none, visible(s_none, v_none), 0, 16, mut hits1)
+        assert !role_row(g1, 0).contains("Needs you")
+
+        // 2. One Blocked Waiting card + one Question card -> header shows "Needs you: 1" (matching column decisions).
+        let s_one = Snapshot { demo: true, hosts: [host], cards: [blocked, question] }
+        let v_one = View { mode: .Live }
+        let g2 = terminal.new_grid(100, 16)
+        let hits2: Vec<Hit> = []
+        draw_live(mut g2, s_one, v_one, visible(s_one, v_one), 0, 16, mut hits2)
+        assert role_row(g2, 0).contains("Needs you: 1") && !role_row(g2, 0).contains("Needs you: 2")
     }
 }

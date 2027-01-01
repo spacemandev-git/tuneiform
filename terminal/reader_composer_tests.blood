@@ -269,3 +269,59 @@ test "TUI reader hides e Reply on Done/settled/read-only cards, labels open unli
         assert bar6.contains("e Reply") && !bar6.contains("e Board note")
     }
 }
+
+test "controller 'e' shortcut refuses Done local/external tasks and settled threads on Board and Inbox" {
+    provide { std.sys.Host } {
+        let done_local = rc_local("local-done", "Done", "t3:west:atlas", "Atlas", "Done Local")
+        done_local.inbox = "Open"
+        let done_ext = test_card("ext-done", "Done", "Atlas")
+        done_ext.kind = "external"
+        done_ext.reply = true
+        done_ext.inbox = "Open"
+        let settled_thread = rc_thread("t3:west:settled", "Done", "t3:west:atlas", "Atlas", "Settled Thread")
+        settled_thread.settled = true
+        settled_thread.inbox = "Open"
+
+        let s = Snapshot { demo: true, cards: [done_local, done_ext, settled_thread] }
+        let rows: Vec<u64> = [0, 1, 2]
+
+        for page in [Page.Board, Page.Inbox] {
+            let v0 = View { page, cursor: 0, collapsed: [] }
+            input(mut v0, s, rows, 'e')
+            assert v0.editing == .None && v0.reader.id.is_empty() && v0.message == "This task is finished."
+
+            let v1 = View { page, cursor: 1, collapsed: [] }
+            input(mut v1, s, rows, 'e')
+            assert v1.editing == .None && v1.reader.id.is_empty() && v1.message == "This task is finished."
+
+            let v2 = View { page, cursor: 2, collapsed: [] }
+            input(mut v2, s, rows, 'e')
+            assert v2.editing == .None && v2.reader.id.is_empty() && v2.message == "This thread is finished."
+        }
+    }
+}
+
+test "TUI reader advertises g Go to thread when a local task views its settled linked thread" {
+    provide { std.sys.Host } {
+        let orch = rc_thread("t3:west:orch", "Running", "t3:west:atlas", "Atlas", "Atlas Lead")
+        orch.orchestrator = true
+        let settled = rc_thread("t3:west:settled", "Done", "t3:west:atlas", "Atlas", "Old Linked Thread")
+        settled.settled = true
+        let local_settled = rc_local("local-settled-link", "Done", "t3:west:atlas", "Atlas", "Task with settled thread")
+        local_settled.linked = settled.id.clone()
+        let s = Snapshot { cards: [orch, settled, local_settled.clone()] }
+
+        let v = View {}
+        open_card(mut v, local_settled)
+        assert v.reader.view == "messages"
+        let g = terminal.new_grid(140, 24)
+        let hits: Vec<Hit> = []
+        draw_reader(mut g, s, mut v, false, mut hits)
+        let bar = role_row(g, 3)
+        let hints = role_row(g, 23)
+        assert !bar.contains("e Reply") && bar.contains("g Go to thread")
+        assert hints.contains("g go to thread")
+        reader_key(mut v, s, 'g')
+        assert v.reader.id == "t3:west:orch" && v.reader.view == "messages"
+    }
+}

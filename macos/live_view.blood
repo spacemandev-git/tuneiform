@@ -210,12 +210,12 @@ priv fn native_live(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, width: f3
     })
     v.row("live-heading", ui.Box { align: .Center, gap: 10.0, snap: true }) { mut v =>
         v.text("fleet-summary", "${pool_slots_label(pool)} · ${machine_count_label(s.data.hosts.len())}", fleet_pill)
-        if stats.waiting > 0 {
+        if stats.decisions > 0 {
             let badge = v.style(ui.Style {
                 bg: .Some(badge_bg(p, p.caution)), color: rgb(p.caution), radius: SUBTLE_RADIUS,
                 pad: ui.Insets.xy(9.0, 4.0), font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM }
             })
-            v.text("waiting-badge", "●  Needs you · ${stats.waiting}", badge)
+            v.text("waiting-badge", "●  Needs you · ${stats.decisions}", badge)
         }
         v.spacer("gap", .Fill, .Hug)
         let label = if s.view.liveDone { "Hide Done" } else { "Show Done" }
@@ -223,7 +223,12 @@ priv fn native_live(mut v: ui.View<Event>, s: Desktop, rows: Vec<u64>, width: f3
     }
     v.scroll("live", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
         if cols.is_empty() {
-            v.text("empty", "No machines or active tasks.", dim)
+            let empty_text = if completed > 0 && !s.view.liveDone {
+                "No active tasks ($completed completed — press A to show)."
+            } else {
+                "No machines or active tasks."
+            }
+            v.text("empty", empty_text, dim)
         } else {
             let grid_cols = machine_column_count(width)
             let across = std.num.min(grid_cols, cols.len())

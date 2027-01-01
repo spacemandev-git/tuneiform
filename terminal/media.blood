@@ -83,6 +83,7 @@ priv fn queue_upload(mut e: Engine, body: [u8], now: u64) -> http.Response needs
     }
     let id = str_field(cmd, "id")
     let .Some(t) = card_by_id(e.data, id) else { return error_reply("Unknown thread.") }
+    if t.kind == "thread" && t.settled { return error_reply("This thread is finished.") }
     if t.kind != "thread" || !t.reply || t.version != str_field(cmd, "version") || !t.questions.is_empty() {
         return error_reply("Thread changed or read-only. Reopen it before sending.")
     }
