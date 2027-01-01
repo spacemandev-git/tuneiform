@@ -293,7 +293,8 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
                 # Enter Machines, preview the theme picker, open a thread,
                 # then return through the compact list to the original board.
                 send("V")
-                live = expect(b"Machines  /")
+                live = expect(b"J jump")
+                assert b"Machines  /" in live
                 assert b"Show Done" in live and b"Needs you:" in live
                 assert b"studio" in live and b"forge-01" in live and b"nova" in live
                 assert b"slots" in live and b"CPU" in live and b"RAM" in live
@@ -302,7 +303,8 @@ def smoke(demo, shutdown=None, stall=False, zone=None):
                 send("Yj\r")
                 expect(b"Esc Back")
                 send("\x1b")
-                expect(b"Machines  /")
+                returned = expect(b"J jump")
+                assert b"Machines  /" in returned
                 send("m")
                 expect(b"m layout")
                 send("m")
