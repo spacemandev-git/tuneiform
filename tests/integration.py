@@ -44,6 +44,7 @@ sender_fixture = threading.Event()
 media_fixture = threading.Event()
 media_cited_path = ""
 media_doc_path = ""
+media_extra_doc_text = ""
 secret_fixture = threading.Event()
 fail_organize = threading.Event()
 archive_fixture = threading.Event()
@@ -444,7 +445,7 @@ class T3(BaseHTTPRequestHandler):
                     dict(type="user_message", position=2, itemId="item-upload", messageId="m",
                          createdBy="user", text="Uploaded media without attachments field"),
                     dict(type="assistant_message", position=3, itemId="item-doc",
-                         text=f"Review the [concept paper]({media_doc_path}) before launch."),
+                         text=f"Review the [concept paper]({media_doc_path}) before launch.{media_extra_doc_text}"),
                 ]))
             if sender_fixture.is_set() and args.get("view") == "messages" and args["threadId"] in ("a", "b"):
                 own = dict(type="user_message", position=1, sourceThreadId=args["threadId"], itemId="item-local",
@@ -650,8 +651,8 @@ def fetch_media_raw(path, expected=200, extra_headers=None):
         return response.headers, body
 
 
-def test_media_store(s, *, restarted=False):
-    global media_cited_path, media_doc_path
+def test_media_store(s, *, restarted=False, home_dir=None):
+    global media_cited_path, media_doc_path, media_extra_doc_text
     primary = next(t for t in s["cards"] if t["id"] == "t3:west:a")
     png = Path("docs/terminal.png").read_bytes()
     doc_bytes = b"# Concept Paper\n\nAuthenticated remote document streaming.\n"
@@ -660,8 +661,23 @@ def test_media_store(s, *, restarted=False):
         cited.write_bytes(png)
         doc_file = Path(media_tmp) / "concept.md"
         doc_file.write_bytes(doc_bytes)
+        fenced_doc = Path(media_tmp) / "fenced.md"
+        fenced_doc.write_bytes(b"# Fenced\n")
+        extra_parts = [f"\n```md\n[fenced]({fenced_doc})\n```"]
+        home_note = None
+        symlink_note = None
+        if home_dir is not None:
+            home_note = Path(home_dir) / "internal_note.md"
+            home_note.write_bytes(b"# Internal home secret\n")
+            extra_parts.append(f"\n[home]({home_note})")
+            if os.name != "nt":
+                link_home = Path(media_tmp) / "via_home"
+                link_home.symlink_to(home_dir)
+                symlink_note = link_home / "internal_note.md"
+                extra_parts.append(f"\n[sym]({symlink_note})")
         media_cited_path = str(cited)
         media_doc_path = str(doc_file)
+        media_extra_doc_text = "".join(extra_parts)
         media_fixture.set()
         try:
             page = history(primary)
@@ -669,6 +685,7 @@ def test_media_store(s, *, restarted=False):
             media_fixture.clear()
             media_cited_path = ""
             media_doc_path = ""
+            media_extra_doc_text = ""
         items = {m["itemId"]: m for m in page["items"]}
         cited_media = items["item-cited"]["media"]
         assert len(cited_media) == 1
@@ -679,25 +696,39 @@ def test_media_store(s, *, restarted=False):
         assert hdrs.get("Content-Type") == "image/png"
         assert hdrs.get("Accept-Ranges") == "bytes"
         assert hdrs.get("X-Media-Size") == str(len(png))
+        assert hdrs.get("ETag") and hdrs.get("ETag").startswith(f'"{len(png)}-')
         assert hdrs.get("X-Content-Type-Options") == "nosniff"
         assert hdrs.get("Cache-Control") == "no-store"
+
+        probe_hdrs, probe_body = fetch_media_raw(cited_src, 206, {"Range": "bytes=0-0"})
+        assert probe_body == png[:1]
+        assert probe_hdrs.get("Content-Range") == f"bytes 0-0/{len(png)}"
+        assert probe_hdrs.get("ETag") == hdrs.get("ETag")
 
         range_hdrs, range_body = fetch_media_raw(cited_src, 206, {"Range": "bytes=0-3"})
         assert range_body == png[:4]
         assert range_hdrs.get("Content-Range") == f"bytes 0-3/{len(png)}"
         assert range_hdrs.get("Accept-Ranges") == "bytes"
         assert range_hdrs.get("X-Media-Size") == str(len(png))
+        assert range_hdrs.get("ETag") == hdrs.get("ETag")
 
         oob_hdrs, _ = fetch_media_raw(cited_src, 416, {"Range": f"bytes={len(png)}-{len(png) + 10}"})
         assert oob_hdrs.get("Content-Range") == f"bytes */{len(png)}"
+        assert oob_hdrs.get("ETag") == hdrs.get("ETag")
 
         doc_map = items["item-doc"].get("documents", {})
         assert str(doc_file) in doc_map, items["item-doc"]
+        assert str(fenced_doc) not in doc_map, items["item-doc"]
+        if home_note is not None:
+            assert str(home_note) not in doc_map, items["item-doc"]
+        if symlink_note is not None:
+            assert str(symlink_note) not in doc_map, items["item-doc"]
         doc_src = doc_map[str(doc_file)]
         assert doc_src.startswith("/api/v1/media?id=")
         doc_hdrs, doc_body = fetch_media_raw(doc_src, 200)
         assert doc_body == doc_bytes
         assert doc_hdrs.get("Content-Type") == "text/markdown"
+        assert doc_hdrs.get("ETag") and doc_hdrs.get("ETag").startswith(f'"{len(doc_bytes)}-')
         assert doc_hdrs.get("X-Content-Type-Options") == "nosniff"
         assert doc_hdrs.get("Cache-Control") == "no-store"
 
@@ -1970,7 +2001,7 @@ def test_board():
     wait_for(lambda data: data["connection"] == "connected" and data["slots"] == 6)
     print("Passed retaining the last board through an MCP error and automatic recovery")
     test_conversations(api())
-    test_media_store(api())
+    test_media_store(api(), home_dir=temp)
     test_senders(api())
     test_private_card(api())
     test_queue()
@@ -2451,7 +2482,7 @@ with tempfile.TemporaryDirectory() as temp:
                     assert any(t["inbox"] == "Snoozed" for t in s["cards"])
                     assert removed_ids and not ({c["id"] for c in s["cards"]} & removed_ids)
                     test_senders(s, restarted=True)
-                    test_media_store(s, restarted=True)
+                    test_media_store(s, restarted=True, home_dir=temp)
                     prior = next(c["linked"] for c in s["cards"] if c["title"] == "Prepare tests")
                     assert any(c["id"] == prior and c["orchestrator"] and c["title"] == "Atlas coordinator"
                                for c in s["cards"])

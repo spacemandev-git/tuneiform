@@ -68,9 +68,20 @@ priv fn md_add(mut run: MdInline, text: str, code: bool = false, auto: str = "")
     }
 }
 
+priv fn md_resolve_link(raw: str, documents: Map<str, str>) -> Option<LinkDestination> {
+    if link_destination(raw) is .Some(link) { return .Some(move link) }
+    if documents.contains(raw) {
+        let decoded = decoded_document_path(raw)
+        if !decoded.is_empty() {
+            return .Some(LinkDestination { target: raw.clone(), label: file_name(decoded), document: decoded })
+        }
+    }
+    .None
+}
+
 // GFM handles web autolinks itself. Also recognize stand-alone document
 // paths, T3 links and bracketed IPv6 hosts when it leaves them in plain text.
-priv fn md_plain(mut run: MdInline, text: str) {
+priv fn md_plain(mut run: MdInline, text: str, documents: Map<str, str>) {
     let n = run.links.len()
     if n > 0 {
         let item = run.links[n - 1]
@@ -90,7 +101,7 @@ priv fn md_plain(mut run: MdInline, text: str) {
             text.byte(stop - 1) == '!' || text.byte(stop - 1) == ';') { stop -= 1 }
         if wrapped && stop > at && text.byte(stop - 1) == ']' { stop -= 1 }
         let part = text[at..stop].clone()
-        if (part.contains("/") || part.contains("\\")) && link_destination(part) is .Some(link) {
+        if (part.contains("/") || part.contains("\\")) && md_resolve_link(part, documents) is .Some(link) {
             md_add(mut run, text[pending..at])
             md_add(mut run, link.label, false, link.target)
             pending = stop
@@ -100,13 +111,13 @@ priv fn md_plain(mut run: MdInline, text: str) {
     md_add(mut run, text[pending..text.len()])
 }
 
-priv fn md_token(mut run: MdInline, event: md.Inline) {
+priv fn md_token(mut run: MdInline, event: md.Inline, documents: Map<str, str>) {
     match event {
-        .Text { text } => md_plain(mut run, md_value(text)),
+        .Text { text } => md_plain(mut run, md_value(text), documents),
         .Html { text } | .Code { text } => md_add(mut run, md_value(text), true),
         .Autolink { text, kind, .. } => {
             let raw = std.text.from_utf8_lossy(text)
-            if link_destination(if kind == .Www { "https://$raw" } else { raw.clone() }) is .Some(link) {
+            if md_resolve_link(if kind == .Www { "https://$raw" } else { raw.clone() }, documents) is .Some(link) {
                 md_add(mut run, link.label, false, link.target)
             } else { md_add(mut run, if kind == .Uri { "Link" } else { md_value(text) }) }
         },
@@ -118,7 +129,7 @@ priv fn md_token(mut run: MdInline, event: md.Inline) {
         },
         .Break { .. } => md_break(mut run),
         .Link { dest, .. } | .Image { dest, .. } => {
-            if link_destination(std.text.from_utf8_lossy(dest)) is .Some(link) {
+            if md_resolve_link(std.text.from_utf8_lossy(dest), documents) is .Some(link) {
                 run.links.push(MdAnchor { target: move link.target, label: move link.label })
             } else { run.links.push(MdAnchor {}) }
         },
@@ -164,9 +175,9 @@ priv fn md_close(mut doc: MdDocument, count: u64) {
     doc.prefixes.truncate(depth - count)
 }
 
-priv fn md_paragraph(mut doc: MdDocument, mut parser: md.Inlines, text: [u8], level: u64) {
+priv fn md_paragraph(mut doc: MdDocument, mut parser: md.Inlines, text: [u8], level: u64, documents: Map<str, str>) {
     let run = MdInline {}
-    parser.parse(text) { event => md_token(mut run, event) }
+    parser.parse(text) { event => md_token(mut run, event, documents) }
     run.before.push(std.mem.replace(mut run.line, MdLine {}))
     for line in move run.before {
         if level > 0 { line.kind = .Heading; line.level = level }
@@ -176,20 +187,20 @@ priv fn md_paragraph(mut doc: MdDocument, mut parser: md.Inlines, text: [u8], le
 
 priv struct MdCell { spans: Vec<MdSpan>, width: u64 }
 
-priv fn md_cell(mut parser: md.Inlines, text: [u8], mut width: u64, header: bool) -> MdCell {
+priv fn md_cell(mut parser: md.Inlines, text: [u8], mut width: u64, header: bool, documents: Map<str, str>) -> MdCell {
     let run = MdInline { cell: true, strong: if header { 1 } else { 0 } }
-    parser.parse_cell(text) { event => md_token(mut run, event) }
+    parser.parse_cell(text) { event => md_token(mut run, event, documents) }
     let size: u64 = 0
     for span in run.line.spans { size += std.text.str_width(span.text) }
     width = std.num.max(width, size)
     MdCell { spans: move run.line.spans, width: size }
 }
 
-priv fn md_table(mut doc: MdDocument, mut parser: md.Inlines, table: [u8], columns: [md.TableColumn], body: u64) {
+priv fn md_table(mut doc: MdDocument, mut parser: md.Inlines, table: [u8], columns: [md.TableColumn], body: u64, documents: Map<str, str>) {
     let widths = Vec.filled<u64>(columns.len(), 1)
     let header: Vec<MdCell> = []
     for i in 0..columns.len() {
-        header.push(md_cell(mut parser, columns[i].cell.slice(table), mut widths[i], true))
+        header.push(md_cell(mut parser, columns[i].cell.slice(table), mut widths[i], true, documents))
     }
     let rows: Vec<Vec<MdCell>> = []
     rows.push(move header)
@@ -204,7 +215,7 @@ priv fn md_table(mut doc: MdDocument, mut parser: md.Inlines, table: [u8], colum
         md.split_table_row(src, mut parts)
         let row: Vec<MdCell> = []
         for i in 0..std.num.min(parts.len(), columns.len()) {
-            row.push(md_cell(mut parser, parts[i].slice(src), mut widths[i], false))
+            row.push(md_cell(mut parser, parts[i].slice(src), mut widths[i], false, documents))
         }
         while row.len() < columns.len() && empty_budget > 0 {
             row.push(MdCell { spans: [], width: 0 })
@@ -257,7 +268,7 @@ priv fn md_table(mut doc: MdDocument, mut parser: md.Inlines, table: [u8], colum
     }
 }
 
-priv fn markdown_lines(text: str) -> Vec<MdLine> {
+priv fn markdown_lines_with_documents(text: str, documents: Map<str, str>) -> Vec<MdLine> {
     let clean = md_clean(text)
     let doc = MdDocument {}
     md.parse_events(clean, .Gfm) { batch, mut parser =>
@@ -286,20 +297,25 @@ priv fn markdown_lines(text: str) -> Vec<MdLine> {
             }
             doc.previous = src.end
             match event {
-                .Heading { level, text: span } => md_paragraph(mut doc, mut parser, span.slice(batch.text), level),
-                .Para { text: span, .. } => md_paragraph(mut doc, mut parser, span.slice(batch.text), 0),
+                .Heading { level, text: span } => md_paragraph(mut doc, mut parser, span.slice(batch.text), level, documents),
+                .Para { text: span, .. } => md_paragraph(mut doc, mut parser, span.slice(batch.text), 0, documents),
                 .Rule => md_write(mut doc, MdLine { kind: .Rule }),
                 .Code { text: span, .. } | .Raw { text: span } => {
                     let lines = literal_lines(std.text.from_utf8_lossy(span.slice(batch.text)))
                     for line in move lines { md_write(mut doc, move line) }
                 },
                 .Table { text: span, layout } => md_table(mut doc, mut parser, span.slice(batch.text),
-                    batch.columns[layout.start..layout.end], layout.body),
+                    batch.columns[layout.start..layout.end], layout.body, documents),
                 _ => (),
             }
         }
     }
     move doc.lines
+}
+
+priv fn markdown_lines(text: str) -> Vec<MdLine> {
+    let empty: Map<str, str> = Map.new()
+    markdown_lines_with_documents(text, empty)
 }
 
 test "Markdown retains nested inline styles and hides safe link destinations" {
@@ -377,4 +393,40 @@ test "Literal output and fences preserve spaces without interpreting Markdown or
     let unsafe = markdown_lines("<script>never()</script>\n\nA&#27;[31mB&#x202E;C")
     assert unsafe[0].kind == .Code && unsafe[0].spans[0].text == "<script>never()</script>"
     for line in unsafe { for span in line.spans { assert !terminal.has_term_hazard(span.text) } }
+}
+
+test "Markdown cross-OS document links are clickable only when present in documents map" {
+    let win_path = "Z:\\share\\spec.pdf"
+    let posix_path = "/srv/docs/concept.md"
+    let docs: Map<str, str> = Map.new()
+    docs.insert(win_path.clone(), "/api/v1/media?id=winSpec_01234567")
+    docs.insert(posix_path.clone(), "/api/v1/media?id=posixDoc_01234567")
+
+    let sample = "[Spec]($win_path)\nSee $win_path.\n[Concept]($posix_path)\nSee $posix_path."
+    let linked = markdown_lines_with_documents(sample, docs)
+    assert linked.len() == 4
+    // Explicit link labels and bare path labels both become clickable regardless of host OS.
+    assert linked[0].spans[0].link && linked[0].spans[0].text == "Spec" && linked[0].spans[0].target == win_path
+    assert linked[1].spans[1].link && linked[1].spans[1].text == "spec.pdf" && linked[1].spans[1].target == win_path
+    assert linked[2].spans[0].link && linked[2].spans[0].text == "Concept" && linked[2].spans[0].target == posix_path
+    assert linked[3].spans[1].link && linked[3].spans[1].text == "concept.md" && linked[3].spans[1].target == posix_path
+
+    // Without documents map, the foreign-OS path stays plain text (non-clickable).
+    let plain = markdown_lines(sample)
+    if std.os.target() is .Windows {
+        assert !plain[2].spans[0].link && plain[2].spans[0].target.is_empty()
+        let posix_plain_link = for s in plain[3].spans { if s.link { break true } } else { false }
+        assert !posix_plain_link
+    } else {
+        assert !plain[0].spans[0].link && plain[0].spans[0].target.is_empty()
+        let win_plain_link = for s in plain[1].spans { if s.link { break true } } else { false }
+        assert !win_plain_link
+    }
+
+    // Even if an unsafe extension were placed in documents, decoded_document_path rejects it.
+    let bad_docs: Map<str, str> = Map.new()
+    bad_docs.insert("/srv/docs/run.sh", "/api/v1/media?id=badExec_01234567")
+    let blocked = markdown_lines_with_documents("[Run](/srv/docs/run.sh)\n/srv/docs/run.sh", bad_docs)
+    assert !blocked[0].spans[0].link && blocked[0].spans[0].target.is_empty()
+    assert !blocked[1].spans[0].link && blocked[1].spans[0].target.is_empty()
 }

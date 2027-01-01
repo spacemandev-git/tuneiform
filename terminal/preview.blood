@@ -33,12 +33,6 @@ priv fn media_name_for_source(r: Reader, source: str) -> str {
     if is_proxy_media(source) { "" } else { file_name(source) }
 }
 
-priv fn decoded_document_path(raw: str) -> str {
-    if document_path(raw, false) is .Some(p) { return p }
-    if document_path(raw, true) is .Some(p) { return p }
-    ""
-}
-
 priv fn proxy_document_target(r: Reader, raw_target: str) -> Option<Media> {
     if raw_target.is_empty() { return .None }
     let decoded = decoded_document_path(raw_target)
@@ -89,7 +83,7 @@ priv fn open_local_video(path: str) -> str needs { std.sys.Process } {
     cmd.args.push(path.clone())
     cmd.timeout_ns = 3_000_000_000
     let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-    if result is .Some(out) && out.status is .Code { code: 0 } { "Opened video in system player" } else { "Cannot open video on this machine." }
+    if result is .Some(out) && document_open_succeeded(out.status, std.os.target() is .Windows) { "Opened video in system player" } else { "Cannot open video on this machine." }
 }
 
 priv fn choose_media(mut v: View, code: u32) needs { std.sys.Process } {
@@ -143,6 +137,8 @@ priv fn picture_bytes(path: str, target: Target = Target {}) -> Option<Vec<u8>> 
 
 priv const MAX_MEDIA_CACHE_FILES: u64 = 16
 priv const MAX_MEDIA_CACHE_BYTES: u64 = 6442450944
+priv const MEDIA_TMP_ORPHAN_AGE_NS: i64 = 600_000_000_000
+priv const MEDIA_CANCELLED: str = "__media_cancelled__"
 
 priv struct CachedMediaFile {
     path: str = "",
@@ -151,18 +147,30 @@ priv struct CachedMediaFile {
     sizeBytes: u64 = 0
 }
 
-priv fn prune_media_cache(dir: str, keep_path: str = "", max_items: u64 = MAX_MEDIA_CACHE_FILES, max_bytes: u64 = MAX_MEDIA_CACHE_BYTES) needs { std.sys.Fs } {
+priv fn remove_media_file_quiet(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove(path)).is_err() { return }
+}
+
+priv fn prune_media_cache(dir: str, keep_path: str = "", max_items: u64 = MAX_MEDIA_CACHE_FILES, max_bytes: u64 = MAX_MEDIA_CACHE_BYTES) needs { std.sys.Fs, std.sys.Clock } {
     if dir.is_empty() { return }
     let .Ok(entries) = try std.sys.Fs.list(dir) else { return }
+    let now_ns = std.sys.Clock.wall().ns
     let files: Vec<CachedMediaFile> = []
+    let etags: Vec<str> = []
     let total_bytes: u64 = 0
     for entry in entries {
         if entry.kind != .File || !entry.name.starts_with("tuneiform-media-") { continue }
         let full = std.path.join(dir, entry.name)
         if entry.name.ends_with(".tmp") {
-            if keep_path.is_empty() || full != keep_path {
-                if (try std.sys.Fs.remove(full)).is_err() { continue }
+            if (keep_path.is_empty() || full != keep_path) && (try std.sys.Fs.lstat(full)) is .Ok(st) {
+                if now_ns > st.modified.ns && (now_ns - st.modified.ns) >= MEDIA_TMP_ORPHAN_AGE_NS {
+                    if (try std.sys.Fs.remove(full)).is_err() { continue }
+                }
             }
+            continue
+        }
+        if entry.name.ends_with(".etag") {
+            etags.push(full)
             continue
         }
         let mtime: i64 = 0
@@ -194,21 +202,32 @@ priv fn prune_media_cache(dir: str, keep_path: str = "", max_items: u64 = MAX_ME
         }
         files = move next
         total_bytes -= std.num.min(total_bytes, evicted_size)
-        if (try std.sys.Fs.remove(target)).is_err() { continue }
+        remove_media_file_quiet("$target.etag")
+        remove_media_file_quiet(target)
+    }
+    for etag_path in etags {
+        if etag_path.len() <= 5 { continue }
+        let parent = etag_path[0..etag_path.len() - 5].clone()
+        if !(std.sys.Fs.exists(parent) ?? true) {
+            remove_media_file_quiet(etag_path)
+        }
     }
 }
 
-priv fn open_media_tmp(tmp: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
-    match try std.sys.Fs.open(tmp, std.sys.OpenHow.CreateNew) {
-        .Ok(fd) => .Some(move fd),
-        .Err(_) => {
-            if (try std.sys.Fs.remove(tmp)).is_err() { return .None }
-            match try std.sys.Fs.open(tmp, std.sys.OpenHow.CreateNew) {
-                .Ok(fd) => .Some(move fd),
-                .Err(_) => .None,
-            }
-        },
+priv fn unique_media_tmp_path(dest: str) -> str needs { std.sys.Fs } {
+    let (pid, seq) = std.sys.Fs.temp_seed(file_name(dest))
+    let stamp = std.perf.now_ns()
+    "$dest.$pid-$seq-$stamp.tmp"
+}
+
+priv fn open_unique_media_tmp(dest: str) -> Option<(str, std.os.Fd)> needs { std.sys.Fs } {
+    for _ in 0..8 {
+        let tmp = unique_media_tmp_path(dest)
+        if (try std.sys.Fs.open(tmp, std.sys.OpenHow.CreateNew)) is .Ok(fd) {
+            return .Some((tmp, move fd))
+        }
     }
+    .None
 }
 
 priv fn write_fd_at_all(fd: std.os.Fd, offset: u64, data: [u8]) -> bool needs { std.sys.Fs } {
@@ -219,6 +238,42 @@ priv fn write_fd_at_all(fd: std.os.Fd, offset: u64, data: [u8]) -> bool needs { 
         written += n
     }
     true
+}
+
+priv fn write_media_via_unique_tmp(dest: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    let .Some((tmp, fd)) = open_unique_media_tmp(dest) else { return false }
+    let ok = if data.is_empty() { true } else { write_fd_at_all(fd, 0, data) }
+    let close_ok = (try std.sys.Fs.close(move fd)).is_ok()
+    if !ok || !close_ok {
+        remove_media_file_quiet(tmp)
+        return false
+    }
+    if (try std.sys.Fs.rename(tmp, dest)).is_err() {
+        remove_media_file_quiet(tmp)
+        return false
+    }
+    true
+}
+
+priv fn valid_media_etag(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > 256 || t.contains("\n") || t.contains("\r") || t.contains("\x00") { return "" }
+    t
+}
+
+priv fn read_media_etag(dest: str) -> str needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded("$dest.etag", 512) else { return "" }
+    valid_media_etag(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+priv fn write_media_etag(dest: str, etag: str) needs { std.sys.Fs } {
+    let sidecar = "$dest.etag"
+    let clean = valid_media_etag(etag)
+    if clean.is_empty() {
+        remove_media_file_quiet(sidecar)
+        return
+    }
+    let _ = write_media_via_unique_tmp(sidecar, bytes_of(clean).view_of())
 }
 
 priv fn cached_document_filename(id: str, name: str, mime: str) -> str {
@@ -234,14 +289,34 @@ priv fn cached_document_filename(id: str, name: str, mime: str) -> str {
     "tuneiform-media-$id-$safe_name"
 }
 
-priv fn download_proxy_media_to(
+priv fn poll_media_cancel(
+    cancel_rx: Option<view std.sync.Channel<MediaFetch>>,
+    mut next_req: Option<MediaFetch>
+) -> bool {
+    if std.tasks.scope_cancelled() { return true }
+    let .Some(rx) = cancel_rx else { return false }
+    let interrupted = false
+    while rx.try_recv() is .Ok(msg) {
+        interrupted = true
+        if msg.cancel {
+            next_req = .None
+        } else {
+            next_req = .Some(move msg)
+        }
+    }
+    interrupted
+}
+
+priv fn download_proxy_media_cancellable(
     path: str,
     name: str,
     mime: str,
     target: Target,
     root: str,
-    chunk_size: u64 = MEDIA_STREAM_CHUNK
-) -> Result<str, str> needs { std.sys.Fs, http.Client } {
+    chunk_size: u64,
+    cancel_rx: Option<view std.sync.Channel<MediaFetch>>,
+    mut next_req: Option<MediaFetch>
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, http.Client } {
     let kind = if mime.starts_with("image/") || mime.starts_with("video/") || is_document_mime(mime) {
         mime.clone()
     } else {
@@ -266,6 +341,44 @@ priv fn download_proxy_media_to(
     let limit = if is_video { HARD_MAX_SERVE_VIDEO } else if is_doc { MAX_DOCUMENT } else { MAX_IMAGE }
     let step = if chunk_size == 0 { MEDIA_STREAM_CHUNK } else { std.num.min(chunk_size, MEDIA_STREAM_CHUNK) }
     let url = "${target.base}$path"
+    let dest = if is_doc {
+        std.path.join(root, cached_document_filename(id, name, kind))
+    } else {
+        std.path.join(root, "tuneiform-media-$id.$ext")
+    }
+
+    // Fast ETag-validated cache probe (1 byte instead of an 8 MiB chunk).
+    if (try std.sys.Fs.lstat(dest)) is .Ok(st) && st.kind == .File {
+        let cached_etag = read_media_etag(dest)
+        if !cached_etag.is_empty() {
+            if poll_media_cancel(cancel_rx, mut next_req) { return .Err(MEDIA_CANCELLED) }
+            let probe_opts = target_options(target, 30000, .Some(step + 65536), [("Range", "bytes=0-0")])
+            let .Ok(probe) = try http.Client.get(url, probe_opts) else { return .Err(failed) }
+            if probe.status == 413 { return .Err(too_large) }
+            if probe.status == 401 { return .Err("Remote access token rejected. Update it in Settings.") }
+            if probe.status == 404 { return .Err(unavailable) }
+            let probe_etag = valid_media_etag(probe.header("etag") ?? "")
+            if !probe_etag.is_empty() && probe_etag == cached_etag {
+                let remote_size: Option<u64> = if probe.header("x-media-size") is .Some(sz_str) {
+                    parse_ascii_u64(sz_str.trim())
+                } else if probe.status == 206 {
+                    if parse_content_range(probe.header("content-range") ?? "") is .Some(cr) { .Some(cr.total) } else { .None }
+                } else if probe.status == 200 {
+                    .Some(probe.body.len())
+                } else if probe.status == 416 && (probe.header("content-range") ?? "").trim() == "bytes */0" {
+                    .Some(0)
+                } else {
+                    .None
+                }
+                let ok_status = probe.status == 206 || probe.status == 200 || (probe.status == 416 && st.len == 0)
+                if ok_status && remote_size == .Some(st.len) && st.len <= limit {
+                    return .Ok(dest)
+                }
+            }
+        }
+    }
+
+    if poll_media_cancel(cancel_rx, mut next_req) { return .Err(MEDIA_CANCELLED) }
     let first_end = step - 1
     let opts0 = target_options(target, 30000, .Some(step + 65536), [("Range", "bytes=0-$first_end")])
     let .Ok(res0) = try http.Client.get(url, opts0) else { return .Err(failed) }
@@ -273,6 +386,7 @@ priv fn download_proxy_media_to(
     if res0.status == 401 { return .Err("Remote access token rejected. Update it in Settings.") }
     let is_empty_doc = is_doc && res0.status == 416 && (res0.header("content-range") ?? "").trim() == "bytes */0"
     if !is_empty_doc && res0.status != 200 && res0.status != 206 { return .Err(unavailable) }
+    let etag0 = valid_media_etag(res0.header("etag") ?? "")
 
     let total_size: u64 = 0
     if is_empty_doc {
@@ -292,31 +406,24 @@ priv fn download_proxy_media_to(
         }
     }
     if total_size > limit { return .Err(too_large) }
-
-    let dest = if is_doc {
-        std.path.join(root, cached_document_filename(id, name, kind))
-    } else {
-        std.path.join(root, "tuneiform-media-$id.$ext")
-    }
-    if (try std.sys.Fs.lstat(dest)) is .Ok(st) && st.kind == .File && st.len == total_size {
-        return .Ok(dest)
-    }
     if !ensure_private_dir(root) { return .Err("Could not save downloaded media locally.") }
     if is_empty_doc {
         let empty: Vec<u8> = []
-        if (try std.sys.Fs.write_atomic(dest, empty.view_of())).is_err() { return .Err("Could not save downloaded media locally.") }
+        if !write_media_via_unique_tmp(dest, empty.view_of()) { return .Err("Could not save downloaded media locally.") }
+        write_media_etag(dest, etag0)
         prune_media_cache(root, dest, MAX_MEDIA_CACHE_FILES, MAX_MEDIA_CACHE_BYTES)
         return .Ok(dest)
     }
     if res0.status == 200 || res0.body.len() >= total_size {
         if res0.body.len() != total_size { return .Err(failed) }
-        if (try std.sys.Fs.write_atomic(dest, res0.body)).is_err() { return .Err("Could not save downloaded media locally.") }
+        if !write_media_via_unique_tmp(dest, res0.body.view_of()) { return .Err("Could not save downloaded media locally.") }
+        write_media_etag(dest, etag0)
         prune_media_cache(root, dest, MAX_MEDIA_CACHE_FILES, MAX_MEDIA_CACHE_BYTES)
         return .Ok(dest)
     }
 
-    let tmp = "$dest.tmp"
-    let .Some(fd) = open_media_tmp(tmp) else { return .Err("Could not save downloaded media locally.") }
+    if poll_media_cancel(cancel_rx, mut next_req) { return .Err(MEDIA_CANCELLED) }
+    let .Some((tmp, fd)) = open_unique_media_tmp(dest) else { return .Err("Could not save downloaded media locally.") }
     let offset: u64 = 0
     let err_msg = ""
     if !write_fd_at_all(fd, 0, res0.body.view_of()) {
@@ -327,8 +434,8 @@ priv fn download_proxy_media_to(
     res0.body.clear()
 
     while err_msg.is_empty() && offset < total_size {
-        if std.tasks.scope_cancelled() {
-            err_msg = failed.clone()
+        if poll_media_cancel(cancel_rx, mut next_req) {
+            err_msg = MEDIA_CANCELLED.clone()
             break
         }
         let want_end = std.num.min(total_size - 1, offset + step - 1)
@@ -341,6 +448,11 @@ priv fn download_proxy_media_to(
         if res.status == 401 { err_msg = "Remote access token rejected. Update it in Settings."; break }
         if res.status != 206 { err_msg = unavailable.clone(); break }
         if res.body.is_empty() { err_msg = failed.clone(); break }
+        let chunk_etag = valid_media_etag(res.header("etag") ?? "")
+        if chunk_etag != etag0 {
+            err_msg = "Media changed while downloading; try again."
+            break
+        }
         let .Some(cr) = parse_content_range(res.header("content-range") ?? "") else {
             err_msg = failed.clone()
             break
@@ -360,19 +472,36 @@ priv fn download_proxy_media_to(
     let close_ok = (try std.sys.Fs.close(move fd)).is_ok()
     if !err_msg.is_empty() || !close_ok || offset != total_size {
         let out_err = if err_msg.is_empty() { failed } else { err_msg }
-        if (try std.sys.Fs.remove(tmp)).is_err() { return .Err(out_err) }
+        remove_media_file_quiet(tmp)
         return .Err(out_err)
     }
+    if poll_media_cancel(cancel_rx, mut next_req) {
+        remove_media_file_quiet(tmp)
+        return .Err(MEDIA_CANCELLED)
+    }
     if (try std.sys.Fs.rename(tmp, dest)).is_err() {
-        if (try std.sys.Fs.remove(tmp)).is_err() { return .Err("Could not save downloaded media locally.") }
+        remove_media_file_quiet(tmp)
         return .Err("Could not save downloaded media locally.")
     }
+    write_media_etag(dest, etag0)
     prune_media_cache(root, dest, MAX_MEDIA_CACHE_FILES, MAX_MEDIA_CACHE_BYTES)
     .Ok(dest)
 }
 
+priv fn download_proxy_media_to(
+    path: str,
+    name: str,
+    mime: str,
+    target: Target,
+    root: str,
+    chunk_size: u64 = MEDIA_STREAM_CHUNK
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let next_req: Option<MediaFetch> = .None
+    download_proxy_media_cancellable(path, name, mime, target, root, chunk_size, .None, mut next_req)
+}
+
 priv fn download_proxy_media(path: str, name: str, mime: str, target: Target, temp_dir: str = "") -> Option<str>
-needs { std.sys.Fs, std.sys.Env, http.Client } {
+needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } {
     let root = if temp_dir.is_empty() {
         let home = config_home()
         if home.is_empty() { return .None }

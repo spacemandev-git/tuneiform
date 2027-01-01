@@ -4,14 +4,22 @@ namespace tuneiform
 // step at a time so it never prevents navigation or a fresh board request.
 priv struct Fetch {
     target: Target = Target {}, targetRev: u64 = 0,
-    body: str = "", serial: u64 = 0, file: str = "", name: str = "", pictureRev: u64 = 0, receipt: bool = false
+    body: str = "", serial: u64 = 0, file: str = "", receipt: bool = false
 }
 priv struct Received {
     targetRev: u64 = 0, unauthorized: bool = false,
     board: Option<Snapshot> = .None, message: Option<str> = .None,
     task: Option<TaskReceipt> = .None,
-    serial: u64 = 0, page: Option<Transcript> = .None,
-    pictureRev: u64 = 0, preview: Option<image.Image> = .None
+    serial: u64 = 0, page: Option<Transcript> = .None
+}
+
+priv struct MediaFetch {
+    target: Target = Target {}, targetRev: u64 = 0,
+    mime: str = "", file: str = "", name: str = "", pictureRev: u64 = 0, cancel: bool = false
+}
+priv struct MediaReceived {
+    targetRev: u64 = 0, pictureRev: u64 = 0,
+    message: Option<str> = .None, preview: Option<image.Image> = .None
 }
 
 @derive(Copy)
@@ -19,7 +27,9 @@ priv struct Link {
     panelRequests: view std.sync.Channel<PanelRequest>,
     panelReplies: view std.sync.Channel<PanelReply>,
     requests: view std.sync.Channel<Fetch>,
-    replies: view std.sync.Channel<Received>
+    replies: view std.sync.Channel<Received>,
+    mediaRequests: Option<view std.sync.Channel<MediaFetch>> = .None,
+    mediaReplies: Option<view std.sync.Channel<MediaReceived>> = .None
 }
 
 priv fn fetch_page(target: Target, body: str, file: str) -> Transcript needs { http.Client, std.sys.Fs } {
@@ -44,54 +54,11 @@ priv fn fetch_page(target: Target, body: str, file: str) -> Transcript needs { h
     page
 }
 
-// Resolve `<config_home>/media-cache` without touching non-shareable `std.sys.Env`
-// from the background worker task.
-priv fn worker_media_cache_dir() -> str needs { std.sys.Process } {
-    let cmd = if std.os.target() is .Windows {
-        let c = std.sys.command("cmd.exe")
-        c.args.push("/c")
-        c.args.push("if defined TUNEIFORM_HOME (echo %TUNEIFORM_HOME%) else if defined HOME (echo %HOME%\\.tuneiform) else if defined USERPROFILE (echo %USERPROFILE%\\.tuneiform)")
-        c
-    } else {
-        let c = std.sys.command("/bin/sh")
-        c.args.push("-c")
-        c.args.push(r#"if [ -n "$TUNEIFORM_HOME" ]; then printf "%s" "$TUNEIFORM_HOME"; elif [ -n "$HOME" ]; then printf "%s/.tuneiform" "$HOME"; fi"#)
-        c
-    }
-    cmd.timeout_ns = 2_000_000_000
-    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-    let .Some(out) = result else { return "" }
-    if !(out.status is .Code { code: 0 }) { return "" }
-    let base = if std.os.target() is .Windows { out.stdout.trim() } else { out.stdout }
-    if base.is_empty() || has_unsafe_media_chars(base) || !is_absolute_media_path(base) { return "" }
-    std.path.join(base, "media-cache")
-}
-
 priv fn exchange(requests: std.sync.Channel<Fetch>, replies: std.sync.Channel<Received>) needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    let media_cache = ""
     while !std.tasks.scope_cancelled() {
         let .Ok(req) = try requests.recv() else { break }
         let reply = Received { targetRev: req.targetRev, serial: req.serial }
-        if req.pictureRev != 0 {
-            reply.pictureRev = req.pictureRev
-            if is_proxy_media(req.file) && req.body.starts_with("video/") {
-                if media_cache.is_empty() { media_cache = worker_media_cache_dir() }
-                let msg = match download_proxy_media_to(req.file, req.name, req.body, req.target, media_cache) {
-                    .Ok(local_path) => open_local_video(local_path),
-                    .Err(err) => err,
-                }
-                reply.message = .Some(msg)
-            } else if is_proxy_media(req.file) && is_document_mime(req.body) {
-                if media_cache.is_empty() { media_cache = worker_media_cache_dir() }
-                let msg = match download_proxy_media_to(req.file, req.name, req.body, req.target, media_cache) {
-                    .Ok(local_path) => open_cached_document(local_path),
-                    .Err(err) => err,
-                }
-                reply.message = .Some(msg)
-            } else {
-                reply.preview = picture(req.file, req.target)
-            }
-        } else if req.serial != 0 {
+        if req.serial != 0 {
             let page = fetch_page(req.target, req.body, req.file)
             // Convert once on the display machine, using the zone offset at
             // each message's instant. Preserve the source time for refreshes.
@@ -119,6 +86,78 @@ priv fn exchange(requests: std.sync.Channel<Fetch>, replies: std.sync.Channel<Re
             }
         }
         if replies.send(move reply).is_err() { break }
+    }
+}
+
+priv fn media_exchange(
+    requests: std.sync.Channel<MediaFetch>,
+    replies: std.sync.Channel<MediaReceived>,
+    media_cache: str
+) needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let queued: Option<MediaFetch> = .None
+    while !std.tasks.scope_cancelled() {
+        let req = match std.mem.take(mut queued) {
+            .Some(pending) => move pending,
+            .None => {
+                let .Ok(incoming) = try requests.recv() else { break }
+                move incoming
+            },
+        }
+        while requests.try_recv() is .Ok(newer) {
+            req = move newer
+        }
+        if req.cancel || req.pictureRev == 0 { continue }
+        let reply = MediaReceived { targetRev: req.targetRev, pictureRev: req.pictureRev }
+        let next_req: Option<MediaFetch> = .None
+        if is_proxy_media(req.file) && req.mime.starts_with("video/") {
+            match download_proxy_media_cancellable(
+                req.file, req.name, req.mime, req.target, media_cache,
+                MEDIA_STREAM_CHUNK, .Some(requests), mut next_req
+            ) {
+                .Ok(local_path) => {
+                    if poll_media_cancel(.Some(requests), mut next_req) {
+                        queued = move next_req
+                        continue
+                    }
+                    reply.message = .Some(open_local_video(local_path))
+                },
+                .Err(err) => {
+                    if err == MEDIA_CANCELLED {
+                        queued = move next_req
+                        continue
+                    }
+                    reply.message = .Some(err)
+                },
+            }
+        } else if is_proxy_media(req.file) && is_document_mime(req.mime) {
+            match download_proxy_media_cancellable(
+                req.file, req.name, req.mime, req.target, media_cache,
+                MEDIA_STREAM_CHUNK, .Some(requests), mut next_req
+            ) {
+                .Ok(local_path) => {
+                    if poll_media_cancel(.Some(requests), mut next_req) {
+                        queued = move next_req
+                        continue
+                    }
+                    reply.message = .Some(open_cached_document(local_path))
+                },
+                .Err(err) => {
+                    if err == MEDIA_CANCELLED {
+                        queued = move next_req
+                        continue
+                    }
+                    reply.message = .Some(err)
+                },
+            }
+        } else {
+            reply.preview = picture(req.file, req.target)
+            if poll_media_cancel(.Some(requests), mut next_req) {
+                queued = move next_req
+                continue
+            }
+        }
+        if replies.send(move reply).is_err() { break }
+        if next_req.is_some() { queued = move next_req }
     }
 }
 
@@ -197,7 +236,8 @@ needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
 
 @derive(Copy)
 priv struct Poll {
-    next: u64, pending: bool = false, misses: u64 = 0, overview: u64 = 0
+    next: u64, pending: bool = false, misses: u64 = 0, overview: u64 = 0,
+    mediaPending: bool = false, mediaRev: u64 = 0
 }
 
 // Only poll the local snapshot faster during discovery. T3 scans run independently.
@@ -230,21 +270,15 @@ priv fn show_created(mut v: View, s: Snapshot) -> str {
     t.id.clone()
 }
 
-priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, now: u64) -> bool {
-    if v.models.open && !v.panelBusy && v.models.due != 0 && std.perf.now_ns() >= v.models.due {
-        let query = v.models.query.trim()
-        request_models(mut v, query)
-    }
+priv fn poll_media_downloads(link: Link, mut poll: Poll, mut v: View) -> bool {
     let changed = false
-    if poll.overview == 0 { poll.overview = poll.next }
-    if poll.pending && link.replies.try_recv() is .Ok(reply) {
-        poll.pending = false
-        if reply.targetRev != v.targetRev {
-            poll.overview = now
-            return true
-        }
-        if reply.pictureRev != 0 {
-            if reply.pictureRev == v.pictureRev {
+    if link.mediaReplies is .Some(media_replies) {
+        while media_replies.try_recv() is .Ok(reply) {
+            if reply.pictureRev == poll.mediaRev {
+                poll.mediaPending = false
+            }
+            if reply.targetRev != v.targetRev { continue }
+            if reply.pictureRev != 0 && reply.pictureRev == v.pictureRev {
                 v.picture = ""
                 v.pictureMime = ""
                 v.pictureName = ""
@@ -254,8 +288,59 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
                     v.preview = reply.preview
                     v.message = if v.preview.is_some() { "Image preview · Esc close" } else { "Image unavailable. Check the source." }
                 }
+                changed = true
             }
-        } else if reply.page is .Some(page) {
+        }
+    }
+    if link.mediaRequests is .Some(media_requests) {
+        if poll.mediaPending && (v.picture.is_empty() || v.pictureRev != poll.mediaRev) {
+            if v.picture.is_empty() {
+                if media_requests.try_send(MediaFetch {
+                    targetRev: v.targetRev, pictureRev: v.pictureRev, cancel: true
+                }).is_ok() {
+                    poll.mediaPending = false
+                    poll.mediaRev = v.pictureRev
+                }
+            } else {
+                let mime = if !v.pictureMime.is_empty() { v.pictureMime.clone() } else { media_mime_for_source(v.reader, v.picture) }
+                let name = if !v.pictureName.is_empty() { v.pictureName.clone() } else { media_name_for_source(v.reader, v.picture) }
+                if media_requests.try_send(MediaFetch {
+                    target: v.target.clone(), targetRev: v.targetRev,
+                    mime, file: v.picture.clone(), name, pictureRev: v.pictureRev
+                }).is_ok() {
+                    poll.mediaPending = true
+                    poll.mediaRev = v.pictureRev
+                }
+            }
+        } else if !poll.mediaPending && !v.picture.is_empty() && v.pictureRev != poll.mediaRev {
+            let mime = if !v.pictureMime.is_empty() { v.pictureMime.clone() } else { media_mime_for_source(v.reader, v.picture) }
+            let name = if !v.pictureName.is_empty() { v.pictureName.clone() } else { media_name_for_source(v.reader, v.picture) }
+            if media_requests.try_send(MediaFetch {
+                target: v.target.clone(), targetRev: v.targetRev,
+                mime, file: v.picture.clone(), name, pictureRev: v.pictureRev
+            }).is_ok() {
+                poll.mediaPending = true
+                poll.mediaRev = v.pictureRev
+            }
+        }
+    }
+    changed
+}
+
+priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, now: u64) -> bool {
+    if v.models.open && !v.panelBusy && v.models.due != 0 && std.perf.now_ns() >= v.models.due {
+        let query = v.models.query.trim()
+        request_models(mut v, query)
+    }
+    let changed = poll_media_downloads(link, mut poll, mut v)
+    if poll.overview == 0 { poll.overview = poll.next }
+    if poll.pending && link.replies.try_recv() is .Ok(reply) {
+        poll.pending = false
+        if reply.targetRev != v.targetRev {
+            poll.overview = now
+            return true
+        }
+        if reply.page is .Some(page) {
             if reply.serial == v.serial {
                 if sending(v.reader) && page.ticket.is_empty() { poll.overview = now }
                 accept_page(mut v, page.clone(), now)
@@ -264,7 +349,7 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
         if reply.task is .Some(receipt) {
             accept_task(mut v, receipt)
             poll.overview = now
-        } else if (reply.pictureRev == 0 && reply.serial == 0) || reply.board.is_some() {
+        } else if reply.serial == 0 || reply.board.is_some() {
             let was_offline = poll.misses >= 2
             let was_remote_access = data.remoteAccess
             let was_remote_url = data.remoteUrl.clone()
@@ -351,13 +436,6 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
             poll.pending = link.requests.try_send(Fetch {
                 target: v.target.clone(), targetRev: v.targetRev, body
             }).is_ok()
-        } else if !v.picture.is_empty() {
-            let mime = if !v.pictureMime.is_empty() { v.pictureMime.clone() } else { media_mime_for_source(v.reader, v.picture) }
-            let name = if !v.pictureName.is_empty() { v.pictureName.clone() } else { media_name_for_source(v.reader, v.picture) }
-            poll.pending = link.requests.try_send(Fetch {
-                target: v.target.clone(), targetRev: v.targetRev,
-                body: mime, file: v.picture.clone(), name, pictureRev: v.pictureRev
-            }).is_ok()
         } else if v.reader.query is .Some(q) {
             poll.next = std.num.min(poll.next, v.reader.due)
             if now >= v.reader.due {
@@ -370,6 +448,6 @@ priv fn poll_board(link: Link, mut poll: Poll, mut data: Snapshot, mut v: View, 
         }
     }
     if poll.pending { poll.next = now + 40_000_000 }
-    else if v.panelBusy || (v.models.open && v.models.due != 0) { poll.next = std.num.min(poll.next, now + 40_000_000) }
+    else if poll.mediaPending || !v.picture.is_empty() || v.panelBusy || (v.models.open && v.models.due != 0) { poll.next = std.num.min(poll.next, now + 40_000_000) }
     changed
 }
