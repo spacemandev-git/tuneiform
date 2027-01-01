@@ -341,7 +341,8 @@ priv fn composer(mut v: ui.View<Event>, s: Desktop, p: AppPalette) {
         let live_linked = has_live_linked_thread(s.data, r, task)
         let reason = composer_blocked_reason(s.data, r, task, target)
         let parent_msg = target.kind == "thread" && can_message_parent(s.data, target)
-        let redirect: Option<Card> = if !parent_msg && !live_linked && target.kind == "local" {
+        let redirect: Option<Card> = if !parent_msg && !live_linked &&
+            (target.kind == "local" || (task.kind == "local" && target.settled)) {
             writable_project_thread(s.data, task)
         } else { .None }
         let link = if !parent_msg && !live_linked && redirect.is_none() { card_link(s.data, target) } else { "" }

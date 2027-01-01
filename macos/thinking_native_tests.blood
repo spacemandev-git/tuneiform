@@ -4,7 +4,6 @@ priv fn native_thinking_board() -> Snapshot {
     let task = test_card("task", "Running", "Atlas")
     task.kind = "local"
     task.linked = "source"
-    task.reason = "Idle"
     let question = asking("question")
     question.lane = "Waiting"
     Snapshot { demo: true, cards: [
@@ -184,4 +183,40 @@ test "native Kanban renders Idle cards in Review with Idle badge and thread or u
     assert scene.rect_of(sub_open.child("info").child("thinking")).is_none()
     assert fleet_text(scene.slab.v.decl, sub_open.child("info").child("reason")) == "Idle"
     assert fleet_text(scene.slab.v.decl, sub_open.child("worker").child("agent")) == "of Atlas Lead Thread"
+}
+
+test "native Kanban keeps a 2h+ active direct-launched local task in Running with Thinking pill" {
+    let e = Engine { demo: false, port: 7400 }
+    let now: u64 = 20_000_000
+    let stale_ts = now - 150 * 60_000
+
+    let direct_thread = thinking_card("t3:west:direct", "running")
+    direct_thread.title = "Long running build"
+    direct_thread.activeRunId = "run-live"
+    direct_thread.machine = "west"
+    direct_thread.host = "West"
+    direct_thread.touched = stale_ts
+
+    let direct_task = work_item("local-direct", "Atlas", stale_ts, "Atlas", "Long running build")
+    direct_task.status = "doing"
+    direct_task.lane = "Running"
+    direct_task.linked = "t3:west:direct"
+    direct_task.machine = "west"
+    direct_task.touched = stale_ts
+
+    e.data.cards = [direct_thread]
+    e.ledger.tasks = [direct_task]
+    let snap = snapshot(e, now)
+    let s = Desktop { data: snap, view: View { pulse: 2, collapsed: [] } }
+    let scene = ui.Scene.open<Event>(2048, 1280.0, 820.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, { s, mut v => paint(1, s, mut v) })
+
+    let board = ui.key("root").child("body").child("content").child("board")
+    let open = board.child("Running-0").child("local-direct").child("open")
+    assert scene.rect_of(open.child("info").child("thinking")).is_some()
+    assert fleet_text(scene.slab.v.decl, open.child("info").child("thinking")) == thinking_badge(2)
+    assert scene.rect_of(board.child("Review-0").child("local-direct")).is_none()
 }

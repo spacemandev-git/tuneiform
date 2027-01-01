@@ -90,8 +90,11 @@ priv fn draw_reader(mut g: terminal.Grid, s: Snapshot, mut v: View, offline: boo
     let private = secret_pending(r) || requires_t3(target)
     let access = composer_access(target, v.editing)
     let live_linked = has_live_linked_thread(s, r, t)
-    let redirect: Option<Card> = if target.kind == "local" && !live_linked { writable_project_thread(s, t) } else { .None }
     let parent_msg = target.kind == "thread" && can_message_parent(s, target)
+    let redirect: Option<Card> = if !live_linked && !parent_msg &&
+        (target.kind == "local" || (t.kind == "local" && target.settled)) {
+        writable_project_thread(s, t)
+    } else { .None }
     let can_answer = !target.questions.is_empty() && !target.settled && !(target.kind == "local" && target.lane == "Done")
     let has_thread = !t.linked.is_empty() || (has_decision_thread_target(t) &&
         card_by_id(s, t.waitTarget) is .Some(a) && a.kind == "thread")

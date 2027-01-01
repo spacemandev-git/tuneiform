@@ -409,8 +409,8 @@ priv fn draw_live(mut g: terminal.Grid, s: Snapshot, v: View, rows: Vec<u64>,
     action(mut g, mut hits, mut button, top, 'a', title, v.liveDone)
     let room = std.u64.saturating_sub(rightEdge, 2)
     let pool = fleet_totals(s)
-    if stats.waiting > 0 {
-        let head = "Needs you: ${stats.waiting}"
+    if stats.decisions > 0 {
+        let head = "Needs you: ${stats.decisions}"
         label(mut g, 1, top, room, head, amber(), true)
         if !s.hosts.is_empty() {
             let tail = "  ·  ${pool_slots_label(pool)}  ·  ${machine_count_label(s.hosts.len())}"

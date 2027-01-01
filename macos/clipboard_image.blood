@@ -79,6 +79,7 @@ priv fn attach_pasted_image(mut v: View, s: Snapshot, path: str) -> bool {
     if v.reader.id.is_empty() || !v.request.is_empty() || sending(v.reader) { return false }
     if v.editing != .None && v.editing != .Reply && v.editing != .Message { return false }
     let .Some(target) = recipient(s, v.reader) else { return false }
+    if target.settled || ((target.kind == "local" || target.kind == "external") && target.lane == "Done") { return false }
     if !target.reply || requires_t3(target) || secret_pending(v.reader) || !target.questions.is_empty() { return false }
     if target.kind != "thread" || !target.attachments {
         v.message = "Attachments unavailable for this thread (use Open in T3)."

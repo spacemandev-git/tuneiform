@@ -1114,3 +1114,208 @@ test "idle_context_label formats linked thread, parent title, unlinked local tas
     assert idle_context_label(s, idle_top) == "Idle 2h+"
     assert idle_context_label(s, non_idle).is_empty()
 }
+
+test "active direct-linked and matching-run orchestrated local tasks stay Running past 2h while unlinked or stale-run tasks move to Idle" {
+    let e = Engine { demo: false, port: 7400 }
+    let now: u64 = 20_000_000
+    let stale_ts = now - 150 * 60_000
+
+    // 1. Direct-launched local task linked to a T3 thread with activeRunId != "" stays Running, thinks, and is NOT can_finish.
+    let direct_run_thread = test_card("t3:west:direct-run", "Running", "t3:west:atlas")
+    direct_run_thread.title = "Direct active run"
+    direct_run_thread.activeRunId = "run-direct-1"
+    direct_run_thread.machine = "west"
+    direct_run_thread.touched = stale_ts
+
+    let direct_run_task = work_item("local-direct-run", "Atlas", stale_ts, "t3:west:atlas", "Direct active run")
+    direct_run_task.status = "doing"
+    direct_run_task.lane = "Running"
+    direct_run_task.linked = "t3:west:direct-run"
+    direct_run_task.machine = "west"
+    direct_run_task.touched = stale_ts
+
+    // 2. Direct-launched local task linked to a T3 thread with status == "running" (no activeRunId) also stays Running.
+    let direct_status_thread = test_card("t3:west:direct-status", "Running", "t3:west:atlas")
+    direct_status_thread.title = "Direct status running"
+    direct_status_thread.status = "running"
+    direct_status_thread.machine = "west"
+    direct_status_thread.touched = stale_ts
+
+    let direct_status_task = work_item("local-direct-status", "Atlas", stale_ts, "t3:west:atlas", "Direct status running")
+    direct_status_task.status = "doing"
+    direct_status_task.lane = "Running"
+    direct_status_task.linked = "t3:west:direct-status"
+    direct_status_task.machine = "west"
+    direct_status_task.touched = stale_ts
+
+    // 3. Orchestrated local task whose runId == source.activeRunId stays Running and thinks.
+    let orch = test_card("t3:west:orch-active", "Running", "t3:west:atlas")
+    orch.title = "Atlas Orchestrator"
+    orch.orchestrator = true
+    orch.activeRunId = "run-orch-current"
+    orch.machine = "west"
+    orch.touched = stale_ts
+
+    let orch_match = work_item("local-orch-match", "Atlas", stale_ts, "t3:west:atlas", "Active orchestrated task")
+    orch_match.status = "doing"
+    orch_match.lane = "Running"
+    orch_match.linked = "t3:west:orch-active"
+    orch_match.orchestrated = true
+    orch_match.runId = "run-orch-current"
+    orch_match.machine = "west"
+    orch_match.touched = stale_ts
+
+    // 4. Orchestrated local task whose runId != source.activeRunId moves to Review / Idle.
+    let orch_stale = work_item("local-orch-stale", "Atlas", stale_ts, "t3:west:atlas", "Old orchestrated task")
+    orch_stale.status = "doing"
+    orch_stale.lane = "Running"
+    orch_stale.linked = "t3:west:orch-active"
+    orch_stale.orchestrated = true
+    orch_stale.runId = "run-orch-old"
+    orch_stale.machine = "west"
+    orch_stale.touched = stale_ts
+
+    // 5. Direct-launched local task linked to a non-running thread moves to Review / Idle.
+    let quiet_thread = test_card("t3:west:quiet-thread", "Running", "t3:west:atlas")
+    quiet_thread.title = "Quiet Thread"
+    quiet_thread.status = "idle"
+    quiet_thread.machine = "west"
+    quiet_thread.touched = stale_ts
+
+    let direct_quiet_task = work_item("local-direct-quiet", "Atlas", stale_ts, "t3:west:atlas", "Direct quiet task")
+    direct_quiet_task.status = "doing"
+    direct_quiet_task.lane = "Running"
+    direct_quiet_task.linked = "t3:west:quiet-thread"
+    direct_quiet_task.machine = "west"
+    direct_quiet_task.touched = stale_ts
+
+    // 6. Unlinked local task moves to Review / Idle.
+    let unlinked_task = work_item("local-unlinked-2h", "Atlas", stale_ts, "t3:west:atlas", "Unlinked 2h task")
+    unlinked_task.status = "doing"
+    unlinked_task.lane = "Running"
+    unlinked_task.machine = "west"
+    unlinked_task.touched = stale_ts
+
+    e.data.cards = [direct_run_thread, direct_status_thread, orch, quiet_thread]
+    e.ledger.tasks = [direct_run_task, direct_status_task, orch_match, orch_stale, direct_quiet_task, unlinked_task]
+
+    let s = snapshot(e, now)
+
+    for id in ["local-direct-run", "local-direct-status", "local-orch-match"] {
+        let .Some(c) = card_by_id(s, id) else { assert false; return }
+        assert c.lane == "Running" && c.reason.is_empty() && c.inbox.is_empty()
+        assert !can_finish(c) && card_thinking(s, c)
+    }
+
+    for id in ["local-orch-stale", "local-direct-quiet", "local-unlinked-2h"] {
+        let .Some(c) = card_by_id(s, id) else { assert false; return }
+        assert c.lane == "Review" && c.reason == "Idle" && c.inbox == "Open"
+        assert can_finish(c) && !card_thinking(s, c)
+    }
+}
+
+test "TUI Kanban renders Idle context on standalone cards and grouped subagents" {
+    let lead = test_card("t3:west:lead", "Running", "Atlas")
+    lead.title = "Atlas Lead Thread"
+    lead.activeRunId = "run-1"
+    lead.host = "West"
+
+    let idle_linked = work_item("local-linked", "Atlas", 100, "Atlas", "Stale linked task")
+    idle_linked.lane = "Review"
+    idle_linked.reason = "Idle"
+    idle_linked.linked = "t3:west:lead"
+    idle_linked.age = 150
+
+    let idle_unlinked = work_item("local-unlinked", "Orbit", 100, "Orbit", "Stale MCP task")
+    idle_unlinked.lane = "Review"
+    idle_unlinked.reason = "Idle"
+    idle_unlinked.age = 140
+
+    let idle_top = test_card("t3:west:top", "Review", "Atlas")
+    idle_top.reason = "Idle"
+    idle_top.age = 130
+
+    let idle_sub = test_card("t3:west:sub", "Review", "Atlas")
+    idle_sub.parent = "t3:west:lead"
+    idle_sub.parentTitle = "Atlas Lead Thread"
+    idle_sub.reason = "Idle"
+    idle_sub.age = 135
+    idle_sub.host = "West"
+
+    let s = Snapshot { cards: [lead, idle_linked, idle_unlinked, idle_top, idle_sub] }
+    let v = View { collapsed: [], across: 1 }
+    let rows = visible(s, v)
+    let g = terminal.new_grid(80, 32)
+    let hits: Vec<Hit> = []
+    assert bands(mut g, s, v, rows, 0, 32, mut hits)
+    let all = ""
+    for y in 0..32 { all.push(role_row(g, y)); all.push("\n") }
+    assert all.contains("Idle · ↗ Atlas Lead Thread")
+    assert all.contains("Idle · No thread linked")
+    assert all.contains("Idle 2h+") && !all.contains("Idle · Idle 2h+")
+    assert all.contains("of Atlas Lead Thread")
+}
+
+test "server write paths reject replies to Done local tasks and messages or uploads to settled threads" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let now: u64 = 5_000_000
+        let settled = test_card("t3:w:settled", "Done", "one")
+        settled.threadId = "thread-settled"
+        settled.machine = "w"
+        settled.version = "v1"
+        settled.reply = true
+        settled.attachments = true
+        settled.settled = true
+
+        let ext_done = test_card("ext-done", "Done", "one")
+        ext_done.kind = "external"
+        ext_done.version = "v1"
+        ext_done.reply = true
+
+        let done_local = work_item("local-done", "One", 100, "one", "Finished task")
+        record(mut done_local, "done", "All done", "operator", 200)
+        let done_ver = done_local.version.clone()
+
+        // 1. board.blood change() rejects kind == "reply" on a Done local task with 409.
+        let e_demo = Engine { demo: true, port: 7400 }
+        e_demo.data.cards = [settled.clone(), ext_done.clone()]
+        e_demo.ledger.tasks = [done_local.clone()]
+        let reply_cmd = std.json.Value.parse("{\"type\":\"reply\",\"id\":\"local-done\",\"version\":${quote(done_ver)},\"text\":\"Too late\"}") ?? .Null
+        let reply_res = change(mut e_demo, reply_cmd)
+        let reply_body = std.text.from_utf8_slice(reply_res.body.as_bytes()) ?? ""
+        assert reply_res.status == 409 && reply_body.contains("This task is finished.")
+        assert e_demo.ledger.tasks[0].log.len() == 1
+
+        // 2. conversation.blood rejects message writes to settled threads (demo and live) and Done external cards.
+        let msg_settled = std.json.Value.parse(r#"{"type":"message","id":"t3:w:settled","version":"v1","text":"Wake up"}"#) ?? .Null
+        let res_demo_msg = conversation(mut e_demo, msg_settled.clone(), now)
+        let body_demo_msg = std.text.from_utf8_slice(res_demo_msg.body.as_bytes()) ?? ""
+        assert res_demo_msg.status == 409 && body_demo_msg.contains("This thread is finished.")
+
+        let msg_ext = std.json.Value.parse(r#"{"type":"message","id":"ext-done","version":"v1","text":"Wake up"}"#) ?? .Null
+        let res_ext_msg = conversation(mut e_demo, msg_ext, now)
+        let body_ext_msg = std.text.from_utf8_slice(res_ext_msg.body.as_bytes()) ?? ""
+        assert res_ext_msg.status == 409 && body_ext_msg.contains("This task is finished.")
+
+        let e_live = Engine {
+            demo: false, port: 7400,
+            data: Snapshot { connection: "connected", cards: [settled.clone()] },
+            t3: Session { primary: "w", tools: ["t3_thread_send", "t3_attachment_prepare_upload", "t3_thread_send_attachments"] }
+        }
+        let res_live_msg = conversation(mut e_live, msg_settled, now)
+        let body_live_msg = std.text.from_utf8_slice(res_live_msg.body.as_bytes()) ?? ""
+        assert res_live_msg.status == 409 && body_live_msg.contains("This thread is finished.")
+        assert e_live.conversations.is_empty()
+
+        // 3. media.blood queue_upload rejects attachments on settled threads (both demo and live).
+        let upload_bytes = std.bytes.of_str("{\"id\":\"t3:w:settled\",\"version\":\"v1\",\"fileName\":\"shot.png\",\"text\":\"Look\"}\nPNGDATA")
+        let up_demo = queue_upload(mut e_demo, upload_bytes.view_of(), now)
+        let up_demo_body = std.text.from_utf8_slice(up_demo.body.as_bytes()) ?? ""
+        assert up_demo.status == 409 && up_demo_body.contains("This thread is finished.")
+
+        let up_live = queue_upload(mut e_live, upload_bytes.view_of(), now)
+        let up_live_body = std.text.from_utf8_slice(up_live.body.as_bytes()) ?? ""
+        assert up_live.status == 409 && up_live_body.contains("This thread is finished.")
+        assert e_live.conversations.is_empty()
+    }
+}

@@ -158,6 +158,13 @@ priv fn link_claimed_task(mut task: Card, found: Card) {
     if !found.provider.is_empty() { task.provider = found.provider.clone() }
 }
 
+priv fn live_thread_card(t: Card) -> bool {
+    if t.kind != "thread" || t.settled || t.lane == "Done" { return false }
+    if t.status == "running" || t.status == "starting" || t.status == "preparing" { return true }
+    !t.activeRunId.is_empty() && t.status != "waiting" && t.status != "completed" && t.status != "failed" &&
+        t.status != "interrupted" && t.status != "cancelled" && t.status != "rolled_back"
+}
+
 priv fn active_thread(t: Card) -> bool {
     if t.kind != "thread" || t.settled { return false }
     if t.activeChildren > 0 || t.pendingChildren || t.lane == "Running" || t.lane == "Review" { return true }
@@ -245,6 +252,7 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
     let threads: Map<str, u64> = Map.new()
     let handoffs: Set<str> = Set.new()
     let direct_covered: Set<str> = Set.new()
+    let live_locals: Set<str> = Set.new()
     for i in 0..s.cards.len() {
         if s.cards[i].kind == "thread" {
             threads.insert(s.cards[i].id.clone(), i)
@@ -294,6 +302,10 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
             (!s.cards[i].runId.is_empty() && s.cards[i].runId == s.cards[source].runId)) {
             let _ = handoffs.insert(s.cards[source].id.clone())
         }
+        if live_thread_card(s.cards[source]) &&
+            (!s.cards[i].orchestrated || (!s.cards[i].runId.is_empty() && s.cards[i].runId == s.cards[source].activeRunId)) {
+            let _ = live_locals.insert(s.cards[i].id.clone())
+        }
         if s.cards[i].orchestrated { continue }
         if s.cards[source].orchestrator || s.cards[source].covered { continue }
         if s.cards[i].lane == "Done" && active_thread(s.cards[source]) { continue }
@@ -308,10 +320,12 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
         let kids = s.cards[source].children
         let active = s.cards[source].activeChildren
         let pending = s.cards[source].pendingChildren
+        let active_run = s.cards[source].activeRunId.clone()
         s.cards[source].covered = true
         s.cards[i].children = kids
         s.cards[i].activeChildren = active
         s.cards[i].pendingChildren = s.cards[i].pendingChildren || pending
+        if s.cards[i].lane != "Done" && !active_run.is_empty() { s.cards[i].activeRunId = active_run }
         if !is_sub {
             let _ = direct_covered.insert(s.cards[i].id.clone())
             if !title.is_empty() { s.cards[i].title = title }
@@ -350,10 +364,9 @@ priv fn snapshot(e: Engine, now: u64) -> Snapshot {
             t.lane = "Backlog"
         } else if t.reserved { t.lane = "Queued" }
         explain_wait(mut t, e, now)
-        let live_thread = t.kind == "thread" &&
-            (!t.activeRunId.is_empty() || t.status == "running" || t.status == "starting" || t.status == "preparing")
+        let live_work = live_thread_card(t) || live_locals.contains(t.id)
         if t.lane == "Running" && t.age >= 120 && t.reason.is_empty() && t.status != "waiting" &&
-            !t.pendingChildren && t.activeChildren == 0 && !live_thread {
+            !t.pendingChildren && t.activeChildren == 0 && !live_work {
             t.lane = "Review"
             t.reason = "Idle"
             if t.detail.is_empty() {
@@ -681,6 +694,7 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
                 return commit_board(mut e, move b)
             }
             if kind == "dispatch" && t.dispatch { return dispatch_one(mut e, i) }
+            if kind == "reply" && t.lane == "Done" { return error_reply("This task is finished.") }
             if text.is_empty() { return error_reply("Enter an update.") }
             if kind == "update" {
                 let status = str_field(cmd, "state")

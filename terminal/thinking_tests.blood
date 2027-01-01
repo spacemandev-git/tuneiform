@@ -429,3 +429,35 @@ test "a stale page stops showing thinking when paused, superseded or offline" {
     scrolled.reader.scroll = 5
     assert reader_thinking(live, scrolled.reader, active, active) && has_thinking_visible(live, scrolled)
 }
+
+test "card_thinking rejects Idle local cards and keeps 2h+ active direct-linked tasks spinning" {
+    let e = Engine { demo: false, port: 7400 }
+    let now: u64 = 30_000_000
+    let stale_ts = now - 140 * 60_000
+
+    let src = thinking_card("t3:w:direct", "running")
+    src.activeRunId = "run-live"
+    src.touched = stale_ts
+
+    let task = work_item("local-direct", "Atlas", stale_ts, "Atlas", "Long direct run")
+    task.status = "doing"
+    task.lane = "Running"
+    task.linked = "t3:w:direct"
+    task.touched = stale_ts
+
+    e.data.cards = [src]
+    e.ledger.tasks = [task]
+    let s = snapshot(e, now)
+    let .Some(live_task) = card_by_id(s, "local-direct") else { assert false; return }
+    assert live_task.lane == "Running" && live_task.reason.is_empty()
+    assert card_thinking(s, live_task) && !can_finish(live_task)
+
+    // Any local card marked Idle (whether in Review or Running) never shows Thinking.
+    let idle_review = live_task.clone()
+    idle_review.lane = "Review"
+    idle_review.reason = "Idle"
+    assert !card_thinking(s, idle_review)
+    let idle_running = live_task.clone()
+    idle_running.reason = "Idle"
+    assert !card_thinking(s, idle_running)
+}
