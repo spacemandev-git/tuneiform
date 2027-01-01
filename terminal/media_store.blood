@@ -58,7 +58,8 @@ priv struct MediaServeTarget {
     mime: str = "",
     maxBytes: u64 = MAX_IMAGE,
     rootDir: str = "",
-    mediaDir: str = ""
+    mediaDir: str = "",
+    home: str = ""
 }
 
 priv struct ResolvedMediaFile {
@@ -67,6 +68,8 @@ priv struct ResolvedMediaFile {
 }
 
 priv struct MediaStore {
+    home: str = "",
+    resolvedHome: str = "",
     config: MediaConfig = MediaConfig {},
     uploads: Vec<StoredMedia> = [],
     handles: Vec<MediaHandle> = []
@@ -206,6 +209,92 @@ priv fn has_traversal_segment(normalized: str) -> bool {
     false
 }
 
+priv fn has_unnormalized_or_traversal_segment(raw: str) -> bool {
+    let s = raw.replace("\\", "/")
+    if s.is_empty() || s.starts_with("//") || is_windows_drive_root(s) { return true }
+    let rest = if is_windows_drive_path(s) {
+        s[3..s.len()].clone()
+    } else if s.starts_with("/") {
+        s[1..s.len()].clone()
+    } else {
+        s
+    }
+    if rest.is_empty() { return true }
+    for seg in rest.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." { return true }
+    }
+    false
+}
+
+priv fn strip_win_verbatim_prefix(resolved: str) -> str {
+    let s = resolved.replace("\\", "/")
+    if s.starts_with("//?/") && s.len() > 6 && is_windows_drive_path(s[4..s.len()].clone()) {
+        return s[4..s.len()].clone()
+    }
+    resolved.clone()
+}
+
+priv fn lexical_normalize_for_block_check(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let s = trimmed.replace("\\", "/")
+    let prefix = ""
+    let rest = ""
+    if is_windows_drive_path(s) || is_windows_drive_root(s) {
+        prefix = std.text.lower(s[0..3].clone())
+        rest = s[3..s.len()].clone()
+    } else if s.starts_with("/") {
+        prefix = "/"
+        rest = s[1..s.len()].clone()
+    } else {
+        rest = s
+    }
+    let parts: Vec<str> = []
+    for seg in rest.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." { return .None }
+        parts.push(std.text.lower(seg))
+    }
+    if parts.is_empty() {
+        return if prefix.is_empty() { .None } else { .Some(prefix) }
+    }
+    let joined = std.text.join(parts, "/")
+    .Some("$prefix$joined")
+}
+
+priv fn path_under_dir(norm_path: str, norm_dir: str) -> bool {
+    if norm_dir.is_empty() { return false }
+    if norm_dir == "/" || is_windows_drive_root(norm_dir) {
+        return norm_path.starts_with(norm_dir)
+    }
+    norm_path == norm_dir ||
+        (norm_path.starts_with(norm_dir) && norm_path.len() > norm_dir.len() && norm_path.byte(norm_dir.len()) == 47)
+}
+
+priv fn resolve_dir_best_effort(dir: str) -> str needs { std.sys.Fs } {
+    let trimmed = dir.trim()
+    if trimmed.is_empty() { return "" }
+    if (try std.sys.Fs.resolve(trimmed)) is .Ok(resolved) {
+        return strip_win_verbatim_prefix(resolved)
+    }
+    if (try std.path.parent(trimmed)) is .Ok(parent) && !parent.is_empty() && parent != trimmed {
+        if (try std.sys.Fs.resolve(parent)) is .Ok(resolved_parent) {
+            return std.path.join(strip_win_verbatim_prefix(resolved_parent), file_name(trimmed))
+        }
+    }
+    ""
+}
+
+priv fn canonical_under_root(canonical_path: str, canonical_root: str) -> bool {
+    let p_clean = normalize_media_slashes(strip_win_verbatim_prefix(canonical_path))
+    let r_clean = normalize_media_slashes(strip_win_verbatim_prefix(canonical_root))
+    if p_clean.is_empty() || r_clean.is_empty() { return false }
+    let p = if std.os.target() is .Windows { std.text.lower(p_clean) } else { p_clean }
+    let r = if std.os.target() is .Windows { std.text.lower(r_clean) } else { r_clean }
+    if p == r { return false }
+    path_under_dir(p, r)
+}
+
 priv fn normalize_media_slashes(raw: str) -> str {
     let s = raw.replace("\\", "/")
     while s.len() > 1 && !is_windows_drive_root(s) && s.ends_with("/") {
@@ -331,7 +420,11 @@ priv fn sweep_orphaned_pending_uploads(media_dir: str) needs { std.sys.Fs } {
 }
 
 priv fn load_media_store(home: str, cfg: std.json.Value) -> MediaStore needs { std.sys.Fs, std.sys.Env } {
-    let store = MediaStore { config: parse_media_config(home, cfg) }
+    let store = MediaStore {
+        home: home.clone(),
+        resolvedHome: resolve_dir_best_effort(home),
+        config: parse_media_config(home, cfg)
+    }
     if store.config.dir.is_empty() { return store }
     sweep_orphaned_pending_uploads(store.config.dir)
     let index_path = media_index_path(store)
@@ -352,20 +445,20 @@ priv fn save_media_index(store: MediaStore) -> bool needs { std.sys.Fs } {
     (try std.sys.Fs.write_atomic(media_index_path(store), bytes_of(std.json.encode(idx)))).is_ok()
 }
 
-priv fn is_blocked_document_path(path: str, media_dir: str) -> bool {
-    if path.is_empty() { return true }
-    let norm = std.text.lower(normalize_media_slashes(path))
+priv fn is_blocked_document_path(path: str, media_dir: str, home: str = "") -> bool {
+    let .Some(norm) = lexical_normalize_for_block_check(path) else { return true }
     for dir in ["/.ssh/", "/.gnupg/", "/.aws/", "/.config/gh/", "/.tuneiform/", "/.t3/userdata/secrets/"] {
         if norm.contains(dir) { return true }
+        let trimmed = dir[0..dir.len() - 1]
+        if norm.ends_with(trimmed) { return true }
     }
-    let norm_media = std.text.lower(normalize_media_slashes(media_dir.trim()))
-    if !norm_media.is_empty() {
-        if norm_media == "/" || is_windows_drive_root(norm_media) {
-            if norm.starts_with(norm_media) { return true }
-        } else if norm == norm_media ||
-            (norm.starts_with(norm_media) && norm.len() > norm_media.len() && norm.byte(norm_media.len()) == 47) {
-            return true
-        }
+    if !media_dir.trim().is_empty() {
+        let .Some(norm_media) = lexical_normalize_for_block_check(media_dir) else { return true }
+        if path_under_dir(norm, norm_media) { return true }
+    }
+    if !home.trim().is_empty() {
+        let .Some(norm_home) = lexical_normalize_for_block_check(home) else { return true }
+        if path_under_dir(norm, norm_home) { return true }
     }
     let base = std.text.lower(file_name(norm))
     if base == "connection.json" || base == "remote_access.json" || base == "client.json" ||
@@ -376,16 +469,39 @@ priv fn is_blocked_document_path(path: str, media_dir: str) -> bool {
     false
 }
 
+priv struct DocumentPolicy {
+    mediaDir: str = "",
+    home: str = "",
+    resolvedHome: str = ""
+}
+
+priv fn is_blocked_document_path_fs(path: str, policy: DocumentPolicy) -> bool needs { std.sys.Fs } {
+    if is_blocked_document_path(path, policy.mediaDir, policy.home) { return true }
+    let canon_media = resolve_dir_best_effort(policy.mediaDir)
+    let canon_home = if !policy.resolvedHome.is_empty() {
+        strip_win_verbatim_prefix(policy.resolvedHome)
+    } else {
+        resolve_dir_best_effort(policy.home)
+    }
+    if !canon_media.is_empty() || !canon_home.is_empty() {
+        if is_blocked_document_path(path, canon_media, canon_home) { return true }
+    }
+    false
+}
+
 priv fn is_readable_media_file(path: str) -> bool needs { std.sys.Fs } {
     if media_type(path).is_empty() { return false }
     let .Ok(info) = try std.sys.Fs.lstat(path) else { return false }
     info.kind == .File
 }
 
-priv fn is_readable_document_file(path: str, media_dir: str) -> bool needs { std.sys.Fs } {
-    if document_mime(path).is_empty() || is_blocked_document_path(path, media_dir) { return false }
+priv fn is_readable_document_file(path: str, policy: DocumentPolicy) -> bool needs { std.sys.Fs } {
+    if document_mime(path).is_empty() || is_blocked_document_path_fs(path, policy) { return false }
     let .Ok(info) = try std.sys.Fs.lstat(path) else { return false }
-    info.kind == .File
+    if info.kind != .File { return false }
+    let .Ok(canon_raw) = try std.sys.Fs.resolve(path) else { return false }
+    let canon = strip_win_verbatim_prefix(canon_raw)
+    !document_mime(canon).is_empty() && !is_blocked_document_path_fs(canon, policy)
 }
 
 priv fn no_symlink_under_root(root: str, full_path: str) -> bool needs { std.sys.Fs } {
@@ -479,18 +595,27 @@ priv fn resolve_document_entry(store: MediaStore, raw_path: str) -> ResolvedMedi
     if has_unsafe_media_chars(raw_path) { return ResolvedMediaFile {} }
     if raw_path.starts_with("http://") || raw_path.starts_with("https://") || is_proxy_media(raw_path) { return ResolvedMediaFile {} }
     let norm = raw_path.replace("\\", "/")
-    if has_traversal_segment(norm) || document_mime(norm).is_empty() { return ResolvedMediaFile {} }
-    if is_blocked_document_path(norm, store.config.dir) { return ResolvedMediaFile {} }
+    if has_unnormalized_or_traversal_segment(raw_path) || document_mime(norm).is_empty() { return ResolvedMediaFile {} }
+    let policy = DocumentPolicy {
+        mediaDir: store.config.dir.clone(),
+        home: store.home.clone(),
+        resolvedHome: store.resolvedHome.clone()
+    }
+    if is_blocked_document_path_fs(norm, policy) { return ResolvedMediaFile {} }
     let direct_allowed = raw_path.starts_with("/") || (std.os.target() is .Windows && is_windows_drive_path(raw_path))
-    if direct_allowed && is_readable_document_file(raw_path, store.config.dir) {
+    if direct_allowed && is_readable_document_file(raw_path, policy) {
         return ResolvedMediaFile { path: raw_path.clone(), rootDir: "" }
     }
     for alias in store.config.pathAliases {
         let mapped = map_alias_path(alias, norm)
         let root = trim_alias_prefix(alias.to)
-        if !mapped.is_empty() && !document_mime(mapped).is_empty() &&
-            !is_blocked_document_path(mapped, store.config.dir) &&
-            no_symlink_under_root(root, mapped) && is_readable_document_file(mapped, store.config.dir) {
+        if mapped.is_empty() || has_unnormalized_or_traversal_segment(mapped) || document_mime(mapped).is_empty() { continue }
+        if is_blocked_document_path_fs(mapped, policy) { continue }
+        if !no_symlink_under_root(root, mapped) { continue }
+        let .Ok(canon_mapped) = try std.sys.Fs.resolve(mapped) else { continue }
+        let .Ok(canon_root) = try std.sys.Fs.resolve(root) else { continue }
+        if !canonical_under_root(canon_mapped, canon_root) { continue }
+        if is_readable_document_file(mapped, policy) {
             return ResolvedMediaFile { path: mapped, rootDir: root }
         }
     }
@@ -698,7 +823,47 @@ priv fn extract_document_targets(text: str) -> Vec<str> {
             }
         }
     }
-    for line in text.split("\n") {
+    let fence_char: u8 = 0
+    let fence_len: u64 = 0
+    for raw_line in text.split("\n") {
+        let line = if raw_line.ends_with("\r") { raw_line[0..raw_line.len() - 1].clone() } else { raw_line.clone() }
+        let lead: u64 = 0
+        while lead < line.len() && lead < 4 && line.byte(lead) == 32 { lead += 1 }
+        if fence_char == 0 {
+            if lead <= 3 && lead < line.len() {
+                let b = line.byte(lead)
+                if b == 96 || b == 126 {
+                    let run: u64 = 0
+                    while lead + run < line.len() && line.byte(lead + run) == b { run += 1 }
+                    if run >= 3 {
+                        let rest = line[lead + run..line.len()]
+                        let valid_open = if b == 96 { !rest.contains("`") } else { true }
+                        if valid_open {
+                            fence_char = b
+                            fence_len = run
+                            continue
+                        }
+                    }
+                }
+            }
+        } else {
+            if lead <= 3 && lead < line.len() && line.byte(lead) == fence_char {
+                let run: u64 = 0
+                while lead + run < line.len() && line.byte(lead + run) == fence_char { run += 1 }
+                if run >= fence_len {
+                    let tail = line[lead + run..line.len()]
+                    let only_space = for k in 0..tail.len() {
+                        let c = tail.byte(k)
+                        if c != 32 && c != 9 { break false }
+                    } else { true }
+                    if only_space {
+                        fence_char = 0
+                        fence_len = 0
+                    }
+                }
+            }
+            continue
+        }
         let parts = line.split("](")
         for j in 1..parts.len() {
             let raw = parts[j].split(")")[0].trim()
@@ -846,11 +1011,12 @@ priv fn resolve_media_serve_target(e: Engine, query: str) -> Result<MediaServeTa
     }
     if path.is_empty() { return .Err(404) }
     let media_dir = e.mediaStore.config.dir.clone()
+    let home = if !e.mediaStore.home.is_empty() { e.mediaStore.home.clone() } else { e.home.clone() }
     let mime = media_type(path)
     if !(mime.starts_with("image/") || mime.starts_with("video/")) {
         if from_upload { return .Err(404) }
         mime = document_mime(path)
-        if !is_document_mime(mime) || is_blocked_document_path(path, media_dir) {
+        if !is_document_mime(mime) || is_blocked_document_path(path, media_dir, home) {
             return .Err(404)
         }
     }
@@ -860,7 +1026,8 @@ priv fn resolve_media_serve_target(e: Engine, query: str) -> Result<MediaServeTa
         mime: mime.clone(),
         maxBytes: std.num.min(max_bytes, media_serve_limit_for_mime(mime, e.mediaStore.config)),
         rootDir: root_dir,
-        mediaDir: media_dir
+        mediaDir: media_dir,
+        home
     })
 }
 
@@ -945,19 +1112,30 @@ priv fn parse_content_range(header: str) -> Option<ContentRange> {
     .Some(ContentRange { start, end, total })
 }
 
+priv fn media_etag(len: u64, modified_ns: i64) -> str {
+    "\"$len-$modified_ns\""
+}
+
 priv fn media_too_large_response() -> http.Response {
     http.Response.text(413, "Media exceeds size limit.")
         .with_header("Cache-Control", "no-store")
         .with_header("X-Content-Type-Options", "nosniff")
 }
 
-priv fn media_range_not_satisfiable(total: u64) -> http.Response {
-    http.Response.status(416)
+priv fn media_conflict_response() -> http.Response {
+    http.Response.text(409, "Media changed while reading.")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv fn media_range_not_satisfiable(total: u64, etag: str = "") -> http.Response {
+    let res = http.Response.status(416)
         .with_header("Accept-Ranges", "bytes")
         .with_header("Content-Range", "bytes */$total")
         .with_header("X-Media-Size", "$total")
         .with_header("Cache-Control", "no-store")
         .with_header("X-Content-Type-Options", "nosniff")
+    if !etag.is_empty() { res.with_header("ETag", etag) } else { res }
 }
 
 priv fn read_fd_slice(fd: std.os.Fd, start: u64, want: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
@@ -975,53 +1153,92 @@ priv fn read_fd_slice(fd: std.os.Fd, start: u64, want: u64) -> Option<Vec<u8>> n
     .Some(out.into_vec())
 }
 
-priv fn read_media_slice(path: str, start: u64, want: u64, limit: u64) -> Result<(Vec<u8>, u64), u16> needs { std.sys.Fs } {
-    let .Ok(fd) = try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) else { return .Err(404) }
-    let stat_res = try std.sys.Fs.stat_fd(fd)
-    let result: Result<(Vec<u8>, u64), u16> = match stat_res {
-        .Ok(st) => {
-            if st.kind != .File { .Err(404) }
-            else if st.len > limit { .Err(413) }
-            else if want == 0 || (start == 0 && st.len == 0) { .Ok(([], st.len)) }
-            else if start >= st.len { .Err(416) }
-            else {
-                let capped = std.num.min(want, st.len - start)
-                match read_fd_slice(fd, start, capped) {
-                    .Some(data) => {
-                        if data.is_empty() { .Err(416) } else { .Ok((move data, st.len)) }
-                    },
-                    .None => .Err(404),
-                }
-            }
-        },
-        .Err(_) => .Err(404),
-    }
-    if (try std.sys.Fs.close(move fd)).is_err() { return result }
-    result
-}
-
-priv fn media_full_response(move body: Vec<u8>, mime: str, safe_name: str) -> http.Response {
+priv fn media_full_response(move body: Vec<u8>, mime: str, safe_name: str, etag: str) -> http.Response {
     let total = body.len()
     http.Response.bytes(200, move body)
         .with_content_type(mime)
         .with_header("Accept-Ranges", "bytes")
         .with_header("X-Media-Size", "$total")
+        .with_header("ETag", etag)
         .with_header("Cache-Control", "no-store")
         .with_header("X-Content-Type-Options", "nosniff")
         .with_header("Content-Disposition", "inline; filename=\"$safe_name\"")
 }
 
-priv fn media_partial_response(move data: Vec<u8>, start: u64, total: u64, mime: str, safe_name: str) -> http.Response {
-    if data.is_empty() { return media_range_not_satisfiable(total) }
+priv fn media_partial_response(move data: Vec<u8>, start: u64, total: u64, mime: str, safe_name: str, etag: str) -> http.Response {
+    if data.is_empty() { return media_range_not_satisfiable(total, etag) }
     let last = start + data.len() - 1
     http.Response.bytes(206, move data)
         .with_content_type(mime)
         .with_header("Accept-Ranges", "bytes")
         .with_header("Content-Range", "bytes $start-$last/$total")
         .with_header("X-Media-Size", "$total")
+        .with_header("ETag", etag)
         .with_header("Cache-Control", "no-store")
         .with_header("X-Content-Type-Options", "nosniff")
         .with_header("Content-Disposition", "inline; filename=\"$safe_name\"")
+}
+
+priv fn serve_opened_media(
+    fd: std.os.Fd,
+    target: MediaServeTarget,
+    mime: str,
+    range_header: str,
+    eff_chunk: u64,
+    eff_full_max: u64
+) -> http.Response needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat_fd(fd) else {
+        return http.Response.status(404)
+    }
+    if st.kind != .File {
+        return http.Response.status(404)
+    }
+    let limit = std.num.min(target.maxBytes, media_hard_serve_limit_for_mime(mime))
+    if st.len > limit {
+        return media_too_large_response()
+    }
+    let safe_name = sanitize_media_filename(target.name, mime)
+    let etag = media_etag(st.len, st.modified.ns)
+    let trimmed_range = range_header.trim()
+    if !trimmed_range.is_empty() {
+        let .Some(r) = parse_byte_range(trimmed_range, st.len, eff_chunk) else {
+            return media_range_not_satisfiable(st.len, etag)
+        }
+        let want = r.end - r.start + 1
+        let .Some(data) = read_fd_slice(fd, r.start, want) else {
+            return http.Response.status(500)
+                .with_header("Cache-Control", "no-store")
+                .with_header("X-Content-Type-Options", "nosniff")
+        }
+        if data.len() < want {
+            return media_conflict_response()
+        }
+        return media_partial_response(move data, r.start, st.len, mime, safe_name, etag)
+    }
+    if st.len > eff_full_max {
+        let want = std.num.min(eff_chunk, st.len)
+        let .Some(data) = read_fd_slice(fd, 0, want) else {
+            return http.Response.status(500)
+                .with_header("Cache-Control", "no-store")
+                .with_header("X-Content-Type-Options", "nosniff")
+        }
+        if data.len() < want {
+            return media_conflict_response()
+        }
+        return media_partial_response(move data, 0, st.len, mime, safe_name, etag)
+    }
+    if st.len == 0 {
+        return media_full_response([], mime, safe_name, etag)
+    }
+    let .Some(data) = read_fd_slice(fd, 0, st.len) else {
+        return http.Response.status(500)
+            .with_header("Cache-Control", "no-store")
+            .with_header("X-Content-Type-Options", "nosniff")
+    }
+    if data.len() < st.len {
+        return media_conflict_response()
+    }
+    media_full_response(move data, mime, safe_name, etag)
 }
 
 priv fn read_and_serve_media(
@@ -1030,59 +1247,47 @@ priv fn read_and_serve_media(
     max_chunk: u64 = MEDIA_STREAM_CHUNK,
     full_max: u64 = MEDIA_FULL_MAX
 ) -> http.Response needs { std.sys.Fs } {
-    if target.path.is_empty() || has_unsafe_media_chars(target.path) || has_traversal_segment(target.path.replace("\\", "/")) {
+    if target.path.is_empty() || has_unsafe_media_chars(target.path) || has_unnormalized_or_traversal_segment(target.path) {
         return http.Response.status(404)
     }
     let mime = media_type(target.path)
+    let is_doc = false
+    let policy = DocumentPolicy { mediaDir: target.mediaDir.clone(), home: target.home.clone() }
     if !(mime.starts_with("image/") || mime.starts_with("video/")) {
         mime = document_mime(target.path)
-        if !is_document_mime(mime) || is_blocked_document_path(target.path, target.mediaDir) {
+        is_doc = true
+        if !is_document_mime(mime) || is_blocked_document_path_fs(target.path, policy) {
             return http.Response.status(404)
         }
     }
     if !target.rootDir.is_empty() && !no_symlink_under_root(target.rootDir, target.path) {
         return http.Response.status(404)
     }
-    let .Ok(info) = try std.sys.Fs.lstat(target.path) else {
+    let .Ok(canon_raw) = try std.sys.Fs.resolve(target.path) else {
         return http.Response.status(404)
     }
-    if info.kind != .File {
-        return http.Response.status(404)
+    let canon = strip_win_verbatim_prefix(canon_raw)
+    if !target.rootDir.is_empty() {
+        let .Ok(canon_root) = try std.sys.Fs.resolve(target.rootDir) else {
+            return http.Response.status(404)
+        }
+        if !canonical_under_root(canon, canon_root) {
+            return http.Response.status(404)
+        }
     }
-    let limit = std.num.min(target.maxBytes, media_hard_serve_limit_for_mime(mime))
-    if info.len > limit {
-        return media_too_large_response()
+    if is_doc {
+        if !is_document_mime(document_mime(canon)) || is_blocked_document_path_fs(canon, policy) {
+            return http.Response.status(404)
+        }
     }
-    let safe_name = sanitize_media_filename(target.name, mime)
     let eff_chunk = if max_chunk == 0 { MEDIA_STREAM_CHUNK } else { max_chunk }
     let eff_full_max = if full_max == 0 { MEDIA_FULL_MAX } else { full_max }
-    let trimmed_range = range_header.trim()
-    if !trimmed_range.is_empty() {
-        let .Some(r) = parse_byte_range(trimmed_range, info.len, eff_chunk) else {
-            return media_range_not_satisfiable(info.len)
-        }
-        let want = r.end - r.start + 1
-        return match read_media_slice(target.path, r.start, want, limit) {
-            .Ok((data, total)) => media_partial_response(move data, r.start, total, mime, safe_name),
-            .Err(413) => media_too_large_response(),
-            .Err(416) => media_range_not_satisfiable(info.len),
-            .Err(_) => http.Response.status(404),
-        }
+    let .Ok(fd) = try std.sys.Fs.open(target.path, std.sys.OpenHow.ReadNonBlockNoFollow) else {
+        return http.Response.status(404)
     }
-    if info.len > eff_full_max {
-        return match read_media_slice(target.path, 0, eff_chunk, limit) {
-            .Ok((data, total)) => media_partial_response(move data, 0, total, mime, safe_name),
-            .Err(413) => media_too_large_response(),
-            .Err(416) => media_range_not_satisfiable(info.len),
-            .Err(_) => http.Response.status(404),
-        }
-    }
-    let read_cap = std.num.min(limit, eff_full_max)
-    match read_media_slice(target.path, 0, read_cap, read_cap) {
-        .Ok((data, _)) => media_full_response(move data, mime, safe_name),
-        .Err(413) => media_too_large_response(),
-        .Err(_) => http.Response.status(404),
-    }
+    let res = serve_opened_media(fd, target, mime, range_header, eff_chunk, eff_full_max)
+    if (try std.sys.Fs.close(move fd)).is_err() { return res }
+    res
 }
 
 priv fn serve_media(e: Engine, query: str, range_header: str = "") -> http.Response needs { std.sys.Fs } {

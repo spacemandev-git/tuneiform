@@ -89,7 +89,7 @@ priv fn message_time(stamp: str) -> str needs { std.sys.Clock } {
 }
 
 priv fn message_lines(m: Message) -> Vec<MdLine> {
-    if m.literal { literal_lines(m.text) } else { markdown_lines(m.text) }
+    if m.literal { literal_lines(m.text) } else { markdown_lines_with_documents(m.text, m.documents) }
 }
 
 // Parse only when the page changes. Scrolling, resizing and typing only

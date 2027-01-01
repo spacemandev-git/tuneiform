@@ -675,14 +675,16 @@ priv fn response_to_stub_reply(res: http.Response) -> http.StubReply {
     if res.header("content-range") is .Some(v) { let _ = try hdrs.append("Content-Range", v) }
     if res.header("accept-ranges") is .Some(v) { let _ = try hdrs.append("Accept-Ranges", v) }
     if res.header("x-media-size") is .Some(v) { let _ = try hdrs.append("X-Media-Size", v) }
+    if res.header("etag") is .Some(v) { let _ = try hdrs.append("ETag", v) }
     http.StubReply.Ok { status: res.status, headers: move hdrs, body: res.body.as_bytes().to_vec() }
 }
 
-priv fn stub_range_headers(content_range: str, mime: str = "video/mp4") -> http.ClientHeaders {
+priv fn stub_range_headers(content_range: str, mime: str = "video/mp4", etag: str = "") -> http.ClientHeaders {
     let hdrs = http.ClientHeaders.new()
     let _ = try hdrs.append("Content-Type", mime)
     let _ = try hdrs.append("Accept-Ranges", "bytes")
     if !content_range.is_empty() { let _ = try hdrs.append("Content-Range", content_range) }
+    if !etag.is_empty() { let _ = try hdrs.append("ETag", etag) }
     hdrs
 }
 
@@ -786,6 +788,7 @@ test "read_and_serve_media serves multi-chunk 206 slices, 416 errors, un-ranged 
             assert res.header("content-type") == .Some("video/mp4")
             assert res.header("accept-ranges") == .Some("bytes")
             assert res.header("x-media-size") == .Some("25")
+            assert (res.header("etag") ?? "").starts_with("\"25-")
             assert res.header("cache-control") == .Some("no-store")
             assert res.header("x-content-type-options") == .Some("nosniff")
             assert (res.header("content-disposition") ?? "").starts_with("inline; filename=")
@@ -862,14 +865,14 @@ test "download_proxy_media_to streams multi-chunk 206, hits cache on replay, cle
         let target = Target { base: "https://heart.example.ts.net:17402", token: "tok_stream", remote: true }
         let vid_proxy = "/api/v1/media?id=chunkVid_01234567"
 
-        // 1. Multi-chunk 206 download & exact byte-for-byte reassembly + instant cache hit on replay.
+        // 1. Multi-chunk 206 download & exact byte-for-byte reassembly + 1-byte ETag cache hit + same-size invalidation.
         provide { http.Client.Stub(http.ClientStubConfig {}) } {
             provide { MediaRangeStub(MediaStubState { target: .Some(move serve_target), maxChunk: 16 }) } {
                 let .Ok(dest) = download_proxy_media_to(vid_proxy, "big_clip.mp4", "video/mp4", target, cache_dir, 16) else {
                     assert false; return
                 }
                 assert dest == std.path.join(cache_dir, "tuneiform-media-chunkVid_01234567.mp4")
-                assert !(std.sys.Fs.exists("$dest.tmp") ?? true)
+                assert std.sys.Fs.exists("$dest.etag") ?? false
                 let .Ok(saved) = try std.sys.Fs.read_regular_bounded(dest, 1024) else { assert false; return }
                 assert saved.view_of() == payload.view_of()
 
@@ -881,16 +884,36 @@ test "download_proxy_media_to streams multi-chunk 206, hits cache on replay, cle
                 assert reqs1[3].headers.get("Range") == .Some("bytes=48-52")
                 http.ClientStubCtrl.clear_requests()
 
-                // Replay hits local cache after chunk 0 size check: zero extra chunk requests!
+                // Replay validates via a 1-byte Range: bytes=0-0 ETag probe: zero extra chunk requests!
                 let .Ok(replayed) = download_proxy_media_to(vid_proxy, "big_clip.mp4", "video/mp4", target, cache_dir, 16) else {
                     assert false; return
                 }
                 assert replayed == dest
-                assert http.ClientStubCtrl.request_count() == 1
+                let probe_reqs = http.ClientStubCtrl.requests()
+                assert probe_reqs.len() == 1
+                assert probe_reqs[0].headers.get("Range") == .Some("bytes=0-0")
+                http.ClientStubCtrl.clear_requests()
+
+                // Overwrite source with DIFFERENT bytes of the EXACT SAME SIZE and a newer mtime -> ETag changes -> re-downloads!
+                let updated: Vec<u8> = []
+                for i in 0..53u64 { updated.push((i * 19 + 11).to_u8()) }
+                assert updated.len() == payload.len() && updated != payload
+                std.sys.Fs.write_atomic(src_file, updated.view_of())?
+                let bumped = std.time.Timestamp { ns: std.sys.Clock.wall().ns + 5_000_000_000 }
+                let _ = try std.sys.Fs.set_times(src_file, .At { value: bumped }, .At { value: bumped })
+
+                let .Ok(refreshed) = download_proxy_media_to(vid_proxy, "big_clip.mp4", "video/mp4", target, cache_dir, 16) else {
+                    assert false; return
+                }
+                assert refreshed == dest
+                let .Ok(saved2) = try std.sys.Fs.read_regular_bounded(dest, 1024) else { assert false; return }
+                assert saved2.view_of() == updated.view_of()
+                // 1 probe (bytes=0-0) + 4 chunk requests.
+                assert http.ClientStubCtrl.request_count() == 5
             }
         }
 
-        // 2. Mid-download failure removes partial .tmp file cleanly.
+        // 2. Mid-download failure removes partial unique .tmp file cleanly.
         let fail_proxy = "/api/v1/media?id=failVid_01234567"
         provide { http.Client.Stub(http.ClientStubConfig {}) } {
             provide { MediaRangeStub(MediaStubState {
@@ -905,11 +928,12 @@ test "download_proxy_media_to streams multi-chunk 206, hits cache on replay, cle
                 assert res == .Err("Video download failed. Check the connection and try again.")
                 let fail_dest = std.path.join(cache_dir, "tuneiform-media-failVid_01234567.mp4")
                 assert !(std.sys.Fs.exists(fail_dest) ?? true)
-                assert !(std.sys.Fs.exists("$fail_dest.tmp") ?? true)
+                let .Ok(entries) = try std.sys.Fs.list(cache_dir) else { assert false; return }
+                for e in entries { assert !e.name.contains("failVid_01234567") }
             }
         }
 
-        // 3. Content-Range total mismatch (server file modified mid-transfer) aborts and cleans .tmp.
+        // 3. Content-Range total mismatch or mid-stream ETag change aborts and cleans .tmp.
         let mismatch_proxy = "/api/v1/media?id=mismVid_01234567"
         provide { http.Client.Stub(http.ClientStubConfig {}) } {
             provide { MediaRangeStub(MediaStubState {
@@ -926,7 +950,24 @@ test "download_proxy_media_to streams multi-chunk 206, hits cache on replay, cle
                 assert res == .Err("Video download failed. Check the connection and try again.")
                 let mism_dest = std.path.join(cache_dir, "tuneiform-media-mismVid_01234567.mp4")
                 assert !(std.sys.Fs.exists(mism_dest) ?? true)
-                assert !(std.sys.Fs.exists("$mism_dest.tmp") ?? true)
+            }
+        }
+        let etag_chg_proxy = "/api/v1/media?id=etagChg_01234567"
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            provide { MediaRangeStub(MediaStubState {
+                scripted: [
+                    http.StubReply.Ok {
+                        status: 206, headers: stub_range_headers("bytes 0-15/40", "video/mp4", "\"40-1000\""), body: Vec.filled<u8>(16, 2)
+                    },
+                    http.StubReply.Ok {
+                        status: 206, headers: stub_range_headers("bytes 16-31/40", "video/mp4", "\"40-2000\""), body: Vec.filled<u8>(16, 3)
+                    }
+                ]
+            }) } {
+                let res = download_proxy_media_to(etag_chg_proxy, "chg.mp4", "video/mp4", target, cache_dir, 16)
+                assert res == .Err("Media changed while downloading; try again.")
+                let .Ok(entries) = try std.sys.Fs.list(cache_dir) else { assert false; return }
+                for e in entries { assert !e.name.contains("etagChg_01234567") }
             }
         }
 
@@ -945,18 +986,26 @@ test "download_proxy_media_to streams multi-chunk 206, hits cache on replay, cle
             }) } {
                 let res = download_proxy_media_to(empty_proxy, "empty.mp4", "video/mp4", target, cache_dir, 16)
                 assert res == .Err("Video download failed. Check the connection and try again.")
-                let empty_dest = std.path.join(cache_dir, "tuneiform-media-emptyVid_01234567.mp4")
-                assert !(std.sys.Fs.exists("$empty_dest.tmp") ?? true)
+                let .Ok(entries) = try std.sys.Fs.list(cache_dir) else { assert false; return }
+                for e in entries { assert !e.name.contains("emptyVid_01234567") }
             }
         }
 
-        // 5. Orphaned tuneiform-media-*.tmp files are swept by prune_media_cache.
-        let orphan_tmp = std.path.join(cache_dir, "tuneiform-media-crashed_01234567.mp4.tmp")
+        // 5. Only stale (>10 min old) .tmp orphans are swept; active fresh .tmp files are preserved; orphaned .etag sidecars are swept.
+        let stale_tmp = std.path.join(cache_dir, "tuneiform-media-crashed_01234567.mp4.1-2-3.tmp")
+        let active_tmp = std.path.join(cache_dir, "tuneiform-media-active_01234567.mp4.4-5-6.tmp")
+        let orphan_etag = std.path.join(cache_dir, "tuneiform-media-gone_01234567.mp4.etag")
         let keep_other = std.path.join(cache_dir, "unrelated.tmp")
-        std.sys.Fs.write_atomic(orphan_tmp, bytes_of("half"))?
+        std.sys.Fs.write_atomic(stale_tmp, bytes_of("old-half"))?
+        let stale_ts = std.time.Timestamp { ns: std.sys.Clock.wall().ns - MEDIA_TMP_ORPHAN_AGE_NS - 60_000_000_000 }
+        let _ = try std.sys.Fs.set_times(stale_tmp, .At { value: stale_ts }, .At { value: stale_ts })
+        std.sys.Fs.write_atomic(active_tmp, bytes_of("active-half"))?
+        std.sys.Fs.write_atomic(orphan_etag, bytes_of("\"10-1\""))?
         std.sys.Fs.write_atomic(keep_other, bytes_of("stay"))?
         prune_media_cache(cache_dir)
-        assert !(std.sys.Fs.exists(orphan_tmp) ?? true)
+        assert !(std.sys.Fs.exists(stale_tmp) ?? true)
+        assert std.sys.Fs.exists(active_tmp) ?? false
+        assert !(std.sys.Fs.exists(orphan_etag) ?? true)
         assert std.sys.Fs.exists(keep_other) ?? false
     }
 }
@@ -1133,9 +1182,13 @@ test "read_and_serve_media serves .md and .pdf handles with security headers, 41
     provide { std.sys.Host } {
         let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-doc-serve-") else { assert false; return }
         defer { let _ = try tmp.close() }
-        let md_file = std.path.join(tmp.path(), "concept.md")
-        let pdf_file = std.path.join(tmp.path(), "spec.pdf")
-        let empty_md = std.path.join(tmp.path(), "empty.md")
+        let docs_dir = std.path.join(tmp.path(), "docs")
+        let home_dir = std.path.join(tmp.path(), "home")
+        std.sys.Fs.make_dir_all(docs_dir)?
+        std.sys.Fs.make_dir_all(home_dir)?
+        let md_file = std.path.join(docs_dir, "concept.md")
+        let pdf_file = std.path.join(docs_dir, "spec.pdf")
+        let empty_md = std.path.join(docs_dir, "empty.md")
         let md_bytes = bytes_of("# Concept Paper\n\nSection 1.\n")
         let pdf_bytes = bytes_of("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n")
         std.sys.Fs.write_atomic(md_file, md_bytes.view_of())?
@@ -1143,10 +1196,10 @@ test "read_and_serve_media serves .md and .pdf handles with security headers, 41
         let zero: Vec<u8> = []
         std.sys.Fs.write_atomic(empty_md, zero.view_of())?
 
-        let e = Engine { demo: false, port: 7400, home: tmp.path().clone() }
-        let .Some(board) = load_ledger(tmp.path()) else { assert false; return }
+        let e = Engine { demo: false, port: 7400, home: home_dir.clone() }
+        let .Some(board) = load_ledger(home_dir) else { assert false; return }
         e.ledger = board
-        e.mediaStore = MediaStore { config: MediaConfig { dir: std.path.join(tmp.path(), "media") } }
+        e.mediaStore = load_media_store(home_dir, .Null)
 
         let page = Transcript {
             items: [Message { author: "Agent", text: "Docs: [concept]($md_file) [spec]($pdf_file) [empty]($empty_md)" }]
@@ -1165,6 +1218,7 @@ test "read_and_serve_media serves .md and .pdf handles with security headers, 41
         assert md_res.status == 200
         assert md_res.body.as_bytes() == md_bytes.view_of()
         assert md_res.header("content-type") == .Some("text/markdown")
+        assert (md_res.header("etag") ?? "").starts_with("\"${md_bytes.len()}-")
         assert md_res.header("x-content-type-options") == .Some("nosniff")
         assert md_res.header("cache-control") == .Some("no-store")
         assert md_res.header("accept-ranges") == .Some("bytes")
@@ -1175,14 +1229,16 @@ test "read_and_serve_media serves .md and .pdf handles with security headers, 41
         assert pdf_res.status == 200
         assert pdf_res.body.as_bytes() == pdf_bytes.view_of()
         assert pdf_res.header("content-type") == .Some("application/pdf")
+        assert (pdf_res.header("etag") ?? "").starts_with("\"${pdf_bytes.len()}-")
         assert pdf_res.header("x-content-type-options") == .Some("nosniff")
         assert pdf_res.header("cache-control") == .Some("no-store")
 
-        // Empty document serves 200 with 0 bytes.
+        // Empty document serves 200 with 0 bytes and ETag.
         let .Ok(empty_target) = resolve_media_serve_target(e, "id=$empty_id") else { assert false; return }
         let empty_res = read_and_serve_media(empty_target)
         assert empty_res.status == 200 && empty_res.body.as_bytes().is_empty()
         assert empty_res.header("x-media-size") == .Some("0")
+        assert (empty_res.header("etag") ?? "").starts_with("\"0-")
 
         // Exceeding size limit returns 413 with security headers.
         let over = read_and_serve_media(MediaServeTarget {
@@ -1300,5 +1356,155 @@ test "client download_proxy_media_to caches remote .md and .pdf documents with p
         v.target = local_target(7400)
         assert should_proxy_document(v, raw_link).is_none()
         assert should_proxy_document(v, missing_link).is_some()
+    }
+}
+
+test "custom TUNEIFORM_HOME, unnormalized segments, and parent-dir symlinks are blocked" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-doc-sec-") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let custom_home = std.path.join(tmp.path(), "custom-home")
+        let sibling_home = std.path.join(tmp.path(), "custom-home2")
+        let ssh_dir = std.path.join(tmp.path(), ".ssh")
+        let safe_dir = std.path.join(tmp.path(), "docs")
+        for d in [custom_home.clone(), sibling_home.clone(), ssh_dir.clone(), safe_dir.clone()] {
+            std.sys.Fs.make_dir_all(d)?
+        }
+        let home_note = std.path.join(custom_home, "notes.md")
+        let sibling_note = std.path.join(sibling_home, "notes.md")
+        let ssh_txt = std.path.join(ssh_dir, "id_rsa.txt")
+        let ok_doc = std.path.join(safe_dir, "ok.md")
+        std.sys.Fs.write_atomic(home_note, bytes_of("home-secret"))?
+        std.sys.Fs.write_atomic(sibling_note, bytes_of("sibling-ok"))?
+        std.sys.Fs.write_atomic(ssh_txt, bytes_of("ssh-secret"))?
+        std.sys.Fs.write_atomic(ok_doc, bytes_of("# OK"))?
+
+        let store = load_media_store(custom_home, .Null)
+        assert store.home == custom_home
+        let media_dir = store.config.dir.clone()
+
+        // Unnormalized segments are normalized before blocking checks and rejected in resolve/serve.
+        assert is_blocked_document_path("/home/alice/./.ssh//id_rsa.txt", media_dir, custom_home)
+        assert is_blocked_document_path("/home/alice/.tuneiform//./notes.md", media_dir, custom_home)
+        assert is_blocked_document_path("/home/alice/docs/../.ssh/id_rsa.txt", media_dir, custom_home)
+        assert is_blocked_document_path("$custom_home/./notes.md", media_dir, custom_home)
+        assert !is_blocked_document_path(sibling_note, media_dir, custom_home)
+
+        // Custom TUNEIFORM_HOME is blocked while sibling prefix directory is allowed.
+        assert resolve_document_entry(store, home_note).path.is_empty()
+        assert !resolve_document_entry(store, sibling_note).path.is_empty()
+        assert read_and_serve_media(MediaServeTarget {
+            path: home_note.clone(), name: "notes.md", mime: "text/markdown",
+            maxBytes: MAX_DOCUMENT, mediaDir: media_dir.clone(), home: custom_home.clone()
+        }).status == 404
+
+        // Empty (//) and dot (/./, trailing /.) segments are rejected by resolve_document_entry and read_and_serve_media.
+        let dup_slash = "${safe_dir}//ok.md"
+        let dot_seg = "${safe_dir}/./ok.md"
+        assert resolve_document_entry(store, dup_slash).path.is_empty()
+        assert resolve_document_entry(store, dot_seg).path.is_empty()
+        assert read_and_serve_media(MediaServeTarget {
+            path: dup_slash, name: "ok.md", mime: "text/markdown", maxBytes: MAX_DOCUMENT, mediaDir: media_dir.clone(), home: custom_home.clone()
+        }).status == 404
+        assert read_and_serve_media(MediaServeTarget {
+            path: dot_seg, name: "ok.md", mime: "text/markdown", maxBytes: MAX_DOCUMENT, mediaDir: media_dir.clone(), home: custom_home.clone()
+        }).status == 404
+
+        // Intermediate parent-directory symlinks pointing to ~/.ssh or custom TUNEIFORM_HOME are blocked via Fs.resolve!
+        if !(std.os.target() is .Windows) {
+            let link_ssh = std.path.join(safe_dir, "via_ssh")
+            let link_home = std.path.join(safe_dir, "via_home")
+            std.sys.Fs.symlink(ssh_dir, link_ssh)?
+            std.sys.Fs.symlink(custom_home, link_home)?
+            let via_ssh_file = std.path.join(link_ssh, "id_rsa.txt")
+            let via_home_file = std.path.join(link_home, "notes.md")
+            assert resolve_document_entry(store, via_ssh_file).path.is_empty()
+            assert resolve_document_entry(store, via_home_file).path.is_empty()
+            assert read_and_serve_media(MediaServeTarget {
+                path: via_ssh_file, name: "id_rsa.txt", mime: "text/plain",
+                maxBytes: MAX_DOCUMENT, mediaDir: media_dir.clone(), home: custom_home.clone()
+            }).status == 404
+            assert read_and_serve_media(MediaServeTarget {
+                path: via_home_file, name: "notes.md", mime: "text/markdown",
+                maxBytes: MAX_DOCUMENT, mediaDir: media_dir.clone(), home: custom_home.clone()
+            }).status == 404
+        }
+    }
+}
+
+test "extract_document_targets skips fenced code blocks and keeps links outside fences" {
+    let text = "Intro [real](/srv/docs/real.md)\n```markdown\n[inside-bt](/srv/docs/ignored1.md)\n/srv/docs/ignored2.pdf\n```\n   ~~~\n[inside-tilde](/srv/docs/ignored3.md)\n   ~~~\nOutro [after](Z:\\share\\after.pdf)"
+    let targets = extract_document_targets(text)
+    assert targets.contains("/srv/docs/real.md")
+    assert targets.contains("Z:\\share\\after.pdf")
+    assert !targets.contains("/srv/docs/ignored1.md")
+    assert !targets.contains("/srv/docs/ignored2.pdf")
+    assert !targets.contains("/srv/docs/ignored3.md")
+}
+
+test "poll_board dispatches media on dedicated non-blocking channel and supports mid-download cancellation" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("tuneiform-media-async-") else { assert false; return }
+        defer { let _ = try tmp.close() }
+        let cache_dir = std.path.join(tmp.path(), "media-cache")
+        let requests = std.sync.Channel.new<Fetch>(1)
+        defer std.sync.Channel.release(move requests)
+        let replies = std.sync.Channel.new<Received>(1)
+        defer std.sync.Channel.release(move replies)
+        let panelRequests = std.sync.Channel.new<PanelRequest>(1)
+        defer std.sync.Channel.release(move panelRequests)
+        let panelReplies = std.sync.Channel.new<PanelReply>(1)
+        defer std.sync.Channel.release(move panelReplies)
+        let mediaRequests = std.sync.Channel.new<MediaFetch>(4)
+        defer std.sync.Channel.release(move mediaRequests)
+        let mediaReplies = std.sync.Channel.new<MediaReceived>(4)
+        defer std.sync.Channel.release(move mediaReplies)
+
+        let link = Link {
+            requests, replies, panelRequests, panelReplies,
+            mediaRequests: .Some(mediaRequests), mediaReplies: .Some(mediaReplies)
+        }
+        let target = Target { base: "https://heart.example.ts.net:17402", token: "tok_async", remote: true }
+        let v = View { target: target.clone() }
+        let data = Snapshot {}
+        let poll = Poll { next: 100, overview: 100 }
+
+        // Start a remote document download: dispatched on mediaRequests without blocking board polls.
+        open_proxy_document(mut v, Media { name: "spec.pdf", source: "/api/v1/media?id=asyncDoc_0123456", mime: "application/pdf" })
+        let _ = poll_board(link, mut poll, mut data, mut v, 100)
+        assert poll.mediaPending && poll.mediaRev == v.pictureRev
+        // Board overview was ALSO dispatched independently on link.requests!
+        assert poll.pending
+        assert requests.try_recv().is_ok()
+        let .Ok(mreq) = mediaRequests.try_recv() else { assert false; return }
+        assert !mreq.cancel && mreq.file == "/api/v1/media?id=asyncDoc_0123456" && mreq.mime == "application/pdf"
+
+        // Pressing Esc (clear_picture) sends a cancel message on mediaRequests immediately.
+        clear_picture(mut v)
+        let _ = poll_board(link, mut poll, mut data, mut v, 120)
+        assert !poll.mediaPending
+        let .Ok(creq) = mediaRequests.try_recv() else { assert false; return }
+        assert creq.cancel
+
+        // Mid-download cancellation inside download_proxy_media_cancellable aborts after chunk 0 and removes .tmp.
+        let src = std.path.join(tmp.path(), "big.mp4")
+        std.sys.Fs.write_atomic(src, Vec.filled<u8>(64, 7).view_of())?
+        let serve = MediaServeTarget { path: src, name: "big.mp4", mime: "video/mp4", maxBytes: DEFAULT_MAX_SERVE_VIDEO }
+        let next_req: Option<MediaFetch> = .None
+        assert mediaRequests.try_send(MediaFetch {
+            target: target.clone(), targetRev: 0, mime: "application/pdf",
+            file: "/api/v1/media?id=nextDoc_01234567", name: "next.pdf", pictureRev: 9
+        }).is_ok()
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            provide { MediaRangeStub(MediaStubState { target: .Some(move serve), maxChunk: 16 }) } {
+                let res = download_proxy_media_cancellable(
+                    "/api/v1/media?id=cancelVid_012345", "big.mp4", "video/mp4",
+                    target, cache_dir, 16, .Some(mediaRequests), mut next_req
+                )
+                assert res == .Err(MEDIA_CANCELLED)
+                assert next_req is .Some(nr) && nr.pictureRev == 9 && nr.file == "/api/v1/media?id=nextDoc_01234567"
+                assert http.ClientStubCtrl.request_count() == 0
+            }
+        }
     }
 }

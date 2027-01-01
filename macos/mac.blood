@@ -1101,7 +1101,7 @@ needs { ui.WindowHost, AppKit, http.Client, std.sys.Process, std.sys.Env, std.sy
         }
         // Headless screenshots never read or download inline media.
         if capture.is_empty() && sync_media(mut r, mut s, mut media_seen, media) { r.invalidate_all() }
-        let wait: u64 = if poll.pending || !s.view.picture.is_empty() || s.mediaCache.pending.len() > 0 || s.view.panelBusy || loading_fleet(s.data) || s.view.reader.query.is_some() { 40 } else { 200 }
+        let wait: u64 = if poll.pending || poll.mediaPending || !s.view.picture.is_empty() || s.mediaCache.pending.len() > 0 || s.view.panelBusy || loading_fleet(s.data) || s.view.reader.query.is_some() { 40 } else { 200 }
         // Headless screenshots always keep a solid caret.
         if capture.is_empty() {
             let now = std.perf.now_ns()
@@ -1189,6 +1189,12 @@ needs { ui.WindowHost, AppKit, std.sys.Env, std.sys.Process, std.sys.Stdio, http
     defer std.sync.Channel.release(move requests)
     let replies = std.sync.Channel.new<Received>(1)
     defer std.sync.Channel.release(move replies)
+    let proxyMediaRequests = std.sync.Channel.new<MediaFetch>(4)
+    defer std.sync.Channel.release(move proxyMediaRequests)
+    let proxyMediaReplies = std.sync.Channel.new<MediaReceived>(4)
+    defer std.sync.Channel.release(move proxyMediaReplies)
+    let media_home = config_home()
+    let media_cache = if media_home.is_empty() { "" } else { std.path.join(media_home, "media-cache") }
     let updatePath = automatic_updates(launch_state.initial.demo)
     let updates = std.sync.Channel.new<str>(1)
     if updatePath.is_empty() && !launch_state.initial.demo { let _ = updates.try_send("Tuneiform v$VERSION · Automatic updates off") }
@@ -1208,12 +1214,17 @@ needs { ui.WindowHost, AppKit, std.sys.Env, std.sys.Process, std.sys.Stdio, http
         let update = fork { update_monitor(updatePath, updates) }
         let panel = fork { panel_exchange(panelRequests, panelReplies) }
         let worker = fork { exchange(requests, replies) }
+        let proxy_media = fork { media_exchange(proxyMediaRequests, proxyMediaReplies, media_cache) }
         let sound = fork { sound_worker(sounds) }
         let media = fork { media_worker(mediaRequests, mediaReplies) }
-        status = desktop(launch_state, updates, sounds, MediaLink { requests: mediaRequests, replies: mediaReplies }, Link { requests, replies, panelRequests, panelReplies }, std.sys.Env.var("TUNEIFORM_DEMO_SCREENSHOT") ?? "", move owned)
+        status = desktop(launch_state, updates, sounds, MediaLink { requests: mediaRequests, replies: mediaReplies }, Link {
+            requests, replies, panelRequests, panelReplies,
+            mediaRequests: .Some(proxyMediaRequests), mediaReplies: .Some(proxyMediaReplies)
+        }, std.sys.Env.var("TUNEIFORM_DEMO_SCREENSHOT") ?? "", move owned)
         std.tasks.Task.cancel(move update)
         std.tasks.Task.cancel(move panel)
         std.tasks.Task.cancel(move worker)
+        std.tasks.Task.cancel(move proxy_media)
         std.tasks.Task.cancel(move sound)
         std.tasks.Task.cancel(move media)
     }

@@ -40,6 +40,26 @@ priv fn document_path(raw: str, windows: bool) -> Option<str> {
     .None
 }
 
+priv fn decoded_document_path(raw: str) -> str {
+    if raw.is_empty() || raw.len() > 8192 || terminal.has_term_hazard(raw) { return "" }
+    if document_path(raw, false) is .Some(p) { return p }
+    if document_path(raw, true) is .Some(p) { return p }
+    if raw.starts_with("file:///") {
+        let posix = raw[7..raw.len()].clone()
+        if document_path(posix, false) is .Some(p) { return p }
+        if posix.len() > 3 && posix.byte(0) == '/' {
+            let win = posix[1..posix.len()].clone()
+            if document_path(win, true) is .Some(p) { return p }
+        }
+    }
+    ""
+}
+
+priv fn document_label(raw: str) -> str {
+    let decoded = decoded_document_path(raw)
+    if decoded.is_empty() { "" } else { file_name(decoded) }
+}
+
 priv fn link_destination(raw: str) -> Option<LinkDestination> {
     if raw.is_empty() || raw.len() > 8192 || terminal.has_term_hazard(raw) { return .None }
     if raw.starts_with("https://") || raw.starts_with("http://") {
@@ -94,26 +114,40 @@ priv fn cached_document_command(path: str) -> std.sys.Command {
     cmd
 }
 
+priv fn document_open_succeeded(status: std.sys.Exit, windows: bool) -> bool {
+    match status {
+        .Code { code: 0 } => true,
+        .Code { code: 1 } => windows,
+        _ => false,
+    }
+}
+
+priv fn cached_document_opened_label(windows: bool) -> str {
+    if windows { "Opened containing folder" } else { "Opened document" }
+}
+
 // Open a document cached inside the client's private media-cache directory.
 priv fn open_cached_document(path: str) -> str needs { std.sys.Process } {
     if has_unsafe_media_chars(path) || !is_absolute_media_path(path) || !is_document_mime(document_mime(path)) {
         return "Could not open this document on this machine."
     }
+    let win = std.os.target() is .Windows
     let cmd = cached_document_command(path)
     let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-    if !(result is .Some(out) && out.status is .Code { code: 0 }) {
+    if !(result is .Some(out) && document_open_succeeded(out.status, win)) {
         return "Could not open this document on this machine."
     }
-    "Opened document"
+    cached_document_opened_label(win)
 }
 
 // Called only for an explicit user gesture. Recheck even a cached span.
 priv fn open_target(target: str) -> str needs { std.sys.Process } {
     let .Some(link) = link_destination(target) else { return "Unsupported or invalid link." }
     if link.document.is_empty() { return open_link(link.target) }
+    let win = std.os.target() is .Windows
     let cmd = document_command(link.document)
     let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-    if !(result is .Some(out) && out.status is .Code { code: 0 }) {
+    if !(result is .Some(out) && document_open_succeeded(out.status, win)) {
         return "Could not open this document on this machine."
     }
     if std.os.target() is .MacOs && cmd.args[0] == "-t" { "Opened in text editor" } else { "Opened containing folder" }
@@ -142,4 +176,25 @@ test "only absolute local documents may be opened, even after decoding" {
         "C:\\run.bat", "C:\\folder\\..\\file.md", "C:\\.. \\file.md", "C:\\nul.md", "C:\\COM2.txt"] {
         assert document_path(bad, true).is_none()
     }
+}
+
+test "decoded_document_path supports cross-OS document paths and Windows explorer exit code rules" {
+    assert decoded_document_path("/srv/docs/concept.md#sec") == "/srv/docs/concept.md"
+    assert decoded_document_path("Z:\\share\\spec.pdf") == "Z:\\share\\spec.pdf"
+    assert decoded_document_path("file:///srv/docs/concept%20v2.md") == "/srv/docs/concept v2.md"
+    assert decoded_document_path("file:///C:/Docs/report.pdf") == "C:/Docs/report.pdf"
+    assert document_label("Z:\\share\\spec.pdf") == "spec.pdf"
+    assert document_label("/srv/docs/concept.md#intro") == "concept.md"
+    assert decoded_document_path("/srv/docs/script.sh").is_empty()
+    assert decoded_document_path("Z:\\share\\run.exe").is_empty()
+    assert decoded_document_path("file:///srv/docs/../secret.md").is_empty()
+    assert link_destination("file:///srv/docs/concept.md").is_none()
+
+    assert document_open_succeeded(.Code { code: 0 }, false)
+    assert document_open_succeeded(.Code { code: 0 }, true)
+    assert !document_open_succeeded(.Code { code: 1 }, false)
+    assert document_open_succeeded(.Code { code: 1 }, true)
+    assert !document_open_succeeded(.Code { code: 2 }, true)
+    assert cached_document_opened_label(false) == "Opened document"
+    assert cached_document_opened_label(true) == "Opened containing folder"
 }
